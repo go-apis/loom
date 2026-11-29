@@ -51,3 +51,10 @@ deploying for two and a half hours.
 - A reactor that stops colliding (its aggregate renamed or retired) loses
   the suffix at the next generate. That is a field rename in loomgen and
   in the consumer's `registry.go` stub, which the compiler names.
+
+## Amendment 2026-11-19 — registry_gen.go no longer written, suffix handling is automated
+
+The Context section describes hand-edits to `registry_gen.go` to fix collisions.
+As of v0.95.0 (ADR 0008 amendment, 2026-11-19), `registry_gen.go` is no longer
+written, and the suffix logic is built into the generator itself. No hand-edits
+are needed.
