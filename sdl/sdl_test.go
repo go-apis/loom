@@ -720,7 +720,10 @@ entity WorkItem @table {
 		t.Fatal(err)
 	}
 	ent := s.FindEntity("WorkItem")
-	if ent == nil || len(ent.Indexes) != 2 {
+	// a third index — the default paging index every @table entity gets
+	// — is appended automatically (service, namespace, updated_at desc
+	// nulls last, id desc); neither hand-written line names that shape.
+	if ent == nil || len(ent.Indexes) != 3 {
 		t.Fatalf("index misparsed: %+v", ent)
 	}
 	cols := ent.Indexes[0].Columns
@@ -736,6 +739,15 @@ entity WorkItem @table {
 	}
 	if other := ent.Indexes[1]; len(other.Columns) != 1 || other.Columns[0].Name != "status" || other.Name != "idx_work_item_status" {
 		t.Fatalf("second index misparsed: %+v", other)
+	}
+	def := ent.Indexes[2]
+	if len(def.Columns) != 4 ||
+		def.Columns[0].Name != "service" ||
+		def.Columns[1].Name != "namespace" ||
+		def.Columns[2].Name != "updated_at" || !def.Columns[2].Desc || def.Columns[2].Nulls != "last" ||
+		def.Columns[3].Name != "id" || !def.Columns[3].Desc ||
+		def.Name != "idx_work_item_service_namespace_updated_at_id" {
+		t.Fatalf("default paging index misparsed: %+v", def)
 	}
 }
 
@@ -755,8 +767,10 @@ entity WorkItem @table {
 }
 
 // TestParseQueryDeclaration: a `query (...)` line desugars into the exact
-// Index a hand-written `index (...)` line naming the same filter columns,
-// order column, and a trailing id tie-breaker would produce.
+// Index a hand-written `index (...)` line naming `service, namespace`,
+// the same filter columns, order column, and a trailing id tie-breaker
+// would produce — `query` prepends `service, namespace` to the filters
+// automatically (amended 2026-12-01 to ADR 0011).
 func TestParseQueryDeclaration(t *testing.T) {
 	src := `
 service s
@@ -771,17 +785,26 @@ entity WorkItem @table {
 		t.Fatal(err)
 	}
 	ent := s.FindEntity("WorkItem")
-	if ent == nil || len(ent.Indexes) != 1 {
+	// a second index — the default paging index every @table entity gets
+	// (service, namespace, updated_at desc nulls last, id desc) — is
+	// appended automatically; it is distinct from the query's own (it has
+	// no status filter), so both are present.
+	if ent == nil || len(ent.Indexes) != 2 {
 		t.Fatalf("query misparsed: %+v", ent)
 	}
 	cols := ent.Indexes[0].Columns
-	if len(cols) != 3 ||
-		cols[0].Name != "status" || cols[0].Desc || cols[0].Nulls != "" ||
-		cols[1].Name != "updated_at" || !cols[1].Desc || cols[1].Nulls != "last" ||
-		cols[2].Name != "id" || !cols[2].Desc || cols[2].Nulls != "" {
+	if len(cols) != 5 ||
+		cols[0].Name != "service" || cols[0].Desc || cols[0].Nulls != "" ||
+		cols[1].Name != "namespace" || cols[1].Desc || cols[1].Nulls != "" ||
+		cols[2].Name != "status" || cols[2].Desc || cols[2].Nulls != "" ||
+		cols[3].Name != "updated_at" || !cols[3].Desc || cols[3].Nulls != "last" ||
+		cols[4].Name != "id" || !cols[4].Desc || cols[4].Nulls != "" {
 		t.Fatalf("query columns misparsed: %+v", cols)
 	}
-	if name := ent.Indexes[0].Name; name != "idx_work_item_status_updated_at_id" {
+	if name := ent.Indexes[0].Name; name != "idx_work_item_service_namespace_status_updated_at_id" {
 		t.Fatalf("query index name misparsed: %q", name)
+	}
+	if def := ent.Indexes[1]; def.Name != "idx_work_item_service_namespace_updated_at_id" {
+		t.Fatalf("default paging index misparsed: %+v", def)
 	}
 }

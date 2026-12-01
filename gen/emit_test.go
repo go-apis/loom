@@ -333,11 +333,17 @@ entity WorkItem @table {
 	}
 	cfg := gen.Config{Package: "s", Module: "example.com/s"}
 
+	// a third index — the default paging index every @table entity gets
+	// whether or not it declares one itself (service, namespace,
+	// updated_at desc nulls last, id desc) — rides along after the two
+	// declared here, since neither names that exact shape.
 	wantRegistry := `Indexes:[]loom.TableIndex{` +
 		`{Name:"idx_work_item_service_namespace_org_id_updated_at",DDL:` + "`" +
 		`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_org_id_updated_at ON loom_t_s_work_item ("service", "namespace", "org_id", "updated_at" DESC NULLS LAST);` + "`" + `},` +
 		`{Name:"idx_work_item_status",DDL:` + "`" +
 		`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_status ON loom_t_s_work_item ("status");` + "`" + `},` +
+		`{Name:"idx_work_item_service_namespace_updated_at_id",DDL:` + "`" +
+		`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_updated_at_id ON loom_t_s_work_item ("service", "namespace", "updated_at" DESC NULLS LAST, "id" DESC);` + "`" + `},` +
 		`},`
 	wantSQL1 := `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_org_id_updated_at ON loom_t_s_work_item ("service", "namespace", "org_id", "updated_at" DESC NULLS LAST);`
 	wantSQL2 := `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_status ON loom_t_s_work_item ("status");`
@@ -388,5 +394,65 @@ entity WorkItem @table {
 	}
 	if string(renders[0]) != string(renders[1]) {
 		t.Fatal("rendering twice produced different bytes")
+	}
+}
+
+// TestEmitQueryIndexPrefixesServiceNamespace proves a `query (...)` line
+// on a @table entity renders tables_gen.sql's CREATE INDEX with
+// service, namespace named ahead of the author's own filter and order
+// columns — `query` prepends them automatically (amended 2026-12-01 to
+// ADR 0011) — and that the same entity still carries the default paging
+// index (service, namespace, updated_at desc nulls last, id desc) every
+// @table entity gets, distinct from the query's own index since this one
+// also filters on status.
+func TestEmitQueryIndexPrefixesServiceNamespace(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		wantDDL    string
+		defaultDDL string
+	}{
+		{
+			name:       "status and updated_at",
+			query:      "query (status, updated_at)",
+			wantDDL:    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_status_updated_at_id ON loom_t_s_work_item ("service", "namespace", "status", "updated_at", "id");`,
+			defaultDDL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_updated_at_id ON loom_t_s_work_item ("service", "namespace", "updated_at" DESC NULLS LAST, "id" DESC);`,
+		},
+		{
+			name:       "status and updated_at desc nulls last",
+			query:      "query (status, updated_at desc nulls last)",
+			wantDDL:    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_status_updated_at_id ON loom_t_s_work_item ("service", "namespace", "status", "updated_at" DESC NULLS LAST, "id" DESC);`,
+			defaultDDL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_work_item_service_namespace_updated_at_id ON loom_t_s_work_item ("service", "namespace", "updated_at" DESC NULLS LAST, "id" DESC);`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := `
+service s
+
+entity WorkItem @table {
+  status: string
+  ` + tt.query + `
+}
+`
+			s, err := sdl.Parse(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if _, err := gen.Generate(s, gen.Config{Dir: dir, Package: "s", Module: "example.com/s"}); err != nil {
+				t.Fatal(err)
+			}
+			sql, err := os.ReadFile(filepath.Join(dir, "loomgen", "tables_gen.sql"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(sql), tt.wantDDL) {
+				t.Fatalf("tables_gen.sql missing the query's index %q, got:\n%s", tt.wantDDL, sql)
+			}
+			if !strings.Contains(string(sql), tt.defaultDDL) {
+				t.Fatalf("tables_gen.sql missing the default paging index %q, got:\n%s", tt.defaultDDL, sql)
+			}
+		})
 	}
 }

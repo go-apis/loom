@@ -1205,12 +1205,17 @@ func (p *parser) indexColumns(ent *schema.Entity, kind string) ([]schema.IndexCo
 // Columns parse exactly like index's (optional desc, nulls first|last).
 // All but the last column are the query's equality filters, named plain;
 // the last is its order column, carrying whatever desc/nulls it declares.
-// A trailing id column, in the order column's own direction, is appended
-// automatically — the stable tie-breaker a hand-written index would also
-// need for keyset pagination — so the desugared Index is the same one a
-// hand-written `index (...)` line naming the same columns plus `id` would
-// produce. Restricted to @table like index; schema.Validate enforces both
-// that and that every named column is real.
+// Every @table row is already scoped to one service and namespace (the
+// table's primary key), so every list read filters on them first — `query`
+// prepends `service, namespace` to the filters automatically (amended
+// 2026-12-01), ahead of whatever the author names, instead of asking them
+// to type it on every line. A trailing id column, in the order column's
+// own direction, is appended automatically — the stable tie-breaker a
+// hand-written index would also need for keyset pagination — so the
+// desugared Index is the same one a hand-written `index (...)` line naming
+// `service, namespace`, the declared columns, and `id` would produce.
+// Restricted to @table like index; schema.Validate enforces both that and
+// that every named column is real.
 func (p *parser) query(ent *schema.Entity) error {
 	t := p.peek()
 	cols, err := p.indexColumns(ent, "query")
@@ -1220,8 +1225,9 @@ func (p *parser) query(ent *schema.Entity) error {
 	if len(cols) == 0 {
 		return p.errf(t, "entity %s: query has no columns", ent.Name)
 	}
-	cols = append(cols, schema.IndexColumn{Name: "id", Desc: cols[len(cols)-1].Desc})
-	ent.Indexes = append(ent.Indexes, &schema.Index{Columns: cols})
+	all := append([]schema.IndexColumn{{Name: "service"}, {Name: "namespace"}}, cols...)
+	all = append(all, schema.IndexColumn{Name: "id", Desc: cols[len(cols)-1].Desc})
+	ent.Indexes = append(ent.Indexes, &schema.Index{Columns: all})
 	return nil
 }
 

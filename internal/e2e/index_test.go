@@ -112,6 +112,81 @@ func TestMigrateCreatesDeclaredIndexes(t *testing.T) {
 	requireSummaryIndex(t, ctx, pool, "Migrate over an invalid index")
 }
 
+// the default paging index every @table entity gets whether or not it
+// declares an `index`/`query` line of its own (amended 2026-12-01 to ADR
+// 0011) — OrderSummary names neither its filter columns nor its order
+// column, so this is wholly synthesized
+const (
+	summaryDefaultIndex     = "idx_order_summary_service_namespace_updated_at_id"
+	summaryDefaultIndexCols = `(service, namespace, updated_at DESC NULLS LAST, id DESC)`
+)
+
+func summaryDefaultIndexState(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (n int, def string, valid bool) {
+	t.Helper()
+	rows, err := pool.Query(ctx, `
+		SELECT p.indexdef, i.indisvalid FROM pg_indexes p
+		JOIN pg_class c ON c.relname = p.indexname
+		JOIN pg_namespace ns ON ns.oid = c.relnamespace AND ns.nspname = p.schemaname
+		JOIN pg_index i ON i.indexrelid = c.oid
+		WHERE p.schemaname = current_schema() AND p.tablename = 'loom_t_orders_order_summary'
+		  AND p.indexname = $1`, summaryDefaultIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		n++
+		if err := rows.Scan(&def, &valid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return n, def, valid
+}
+
+// TestMigrateCreatesDefaultPagingIndex: a @table entity gets a default
+// newest-first paging index (service, namespace, updated_at desc nulls
+// last, id desc) even when it declares no `index`/`query` line naming
+// those columns itself — OrderSummary declares a customer_id index and a
+// status query, neither of which names this shape, so the default rides
+// alongside both, distinct from each.
+func TestMigrateCreatesDefaultPagingIndex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := testDB(t, ctx)
+	cli, err := loom.New(loom.Config{DB: pool, Registry: orders.NewRegistry(), Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	n, def, valid := summaryDefaultIndexState(t, ctx, pool)
+	if n != 1 {
+		t.Fatalf("Migrate: %d indexes named %s, want 1", n, summaryDefaultIndex)
+	}
+	if !strings.HasSuffix(def, summaryDefaultIndexCols) || strings.Contains(def, "UNIQUE") {
+		t.Fatalf("Migrate: index is %q, want the default paging %s", def, summaryDefaultIndexCols)
+	}
+	if !valid {
+		t.Fatalf("Migrate: index %s is not valid", summaryDefaultIndex)
+	}
+
+	// distinct from the customer_id index and the status query's index —
+	// three different indexes on the same table, none a duplicate of
+	// another
+	if n, _, _ := summaryIndexState(t, ctx, pool); n != 1 {
+		t.Fatalf("Migrate: %d indexes named %s, want 1", n, summaryIndex)
+	}
+	if n, _, _ := summaryQueryIndexState(t, ctx, pool); n != 1 {
+		t.Fatalf("Migrate: %d indexes named %s, want 1", n, summaryQueryIndex)
+	}
+}
+
 // TestRebuildKeepsIndexes: Rebuild empties a @table read model with a
 // service-scoped DELETE, so its declared index outlives the rebuild.
 func TestRebuildKeepsIndexes(t *testing.T) {
