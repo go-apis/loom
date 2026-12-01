@@ -456,3 +456,31 @@ entity WorkItem @table {
 		})
 	}
 }
+
+// TestEmitSupersededIndexComment proves orders.loom's declared
+// `query (status, updated_at desc nulls last)` line, which the
+// service/namespace auto-prefix (ADR 0011, amended 2026-12-01) renamed
+// from idx_order_summary_status_updated_at_id to
+// idx_order_summary_service_namespace_status_updated_at_id, renders a
+// tables_gen.sql comment naming the old index as superseded by the new
+// one — Migrate never drops an index it doesn't declare, so a database
+// migrated before the amendment still carries the old name, and this
+// comment is how a reviewer learns it is safe to drop by hand.
+func TestEmitSupersededIndexComment(t *testing.T) {
+	s, err := sdl.Parse(string(ordersSchema(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if _, err := gen.Generate(s, gen.Config{Dir: dir, Package: "orders", Module: "example.com/orders"}); err != nil {
+		t.Fatal(err)
+	}
+	sql, err := os.ReadFile(filepath.Join(dir, "loomgen", "tables_gen.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantComment = "idx_order_summary_status_updated_at_id is superseded by idx_order_summary_service_namespace_status_updated_at_id"
+	if !strings.Contains(string(sql), wantComment) {
+		t.Fatalf("tables_gen.sql missing superseded-index comment %q, got:\n%s", wantComment, sql)
+	}
+}

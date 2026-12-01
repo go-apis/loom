@@ -2,7 +2,7 @@
 title: "ADR 0011 — a declared query generates its index"
 status: accepted
 date: 2026-11-14
-summary: Inside entity X @table, a line `query (filter_col, ..., order_col [desc] [nulls first|last])` desugars at parse time into a schema.Index — the named filter columns, then the order column with its declared direction, then a trailing id column in the same direction for stable pagination — so it rides ADR 0009's generator/Migrate pipeline unchanged; restricted to entity @table, like index itself. Amended 2026-12-01: `query` prepends `service, namespace` to the filters automatically, and every @table entity gets a default paging index (service, namespace, updated_at desc nulls last, id desc) whether or not it declares one itself.
+summary: Inside entity X @table, a line `query (filter_col, ..., order_col [desc] [nulls first|last])` desugars at parse time into a schema.Index — the named filter columns, then the order column with its declared direction, then a trailing id column in the same direction for stable pagination — so it rides ADR 0009's generator/Migrate pipeline unchanged; restricted to entity @table, like index itself. Amended 2026-12-01: `query` prepends `service, namespace` to the filters automatically, and every @table entity gets a default paging index (service, namespace, updated_at desc nulls last, id desc) whether or not it declares one itself. Further amended 2026-12-01: an auto-prefixed index's pre-prefix default name is recorded as Index.Supersedes and rendered as a comment in tables_gen.sql, so generate --check flags an on-disk tables_gen.sql that predates the prefix as stale.
 ---
 
 # ADR 0011 — a declared query generates its index
@@ -79,6 +79,19 @@ hand.**
   model other than the one a hand-written `index` or `query` line was
   written for still gets a correct newest-first page instead of a
   sequential scan.
+- **An auto-prefixed index records the name it superseded** (amended
+  2026-12-01). `schema.Index` carries `AutoPrefix` — how many of its
+  leading columns `query` prepended rather than the author naming them
+  (2, for `service, namespace`; 0 for a hand-written `index` line, which
+  never sets it). `Schema.Sort` uses it to compute `Supersedes`: the
+  default name the same columns would produce without that prefix, when
+  it differs from the index's actual name. `gen.go`'s `tablesSQL` renders
+  `Supersedes` as a comment directly above the index's `CREATE INDEX
+  CONCURRENTLY` line, naming the pre-prefix index as superseded by the
+  current one. `Migrate` only ever creates what is declared and drops
+  nothing it doesn't recognize, so a database migrated before the prefix
+  existed keeps the pre-prefix index, orphaned; the comment is how a
+  reviewer learns it is safe to drop by hand.
 
 ## Consequences
 
@@ -90,10 +103,17 @@ hand.**
   under `schema.Validate`'s "declared twice" check, same as two
   hand-written `index` lines would — the declared columns are the only
   thing either kind of line is remembered by.
-- `query` is sugar, not a new concept the runtime has to know about:
-  nothing downstream of parsing — `loom.TableDef`, `tables_gen.sql`,
-  `Migrate`, `generate --check`'s byte compare — can tell a query-declared
-  index from a hand-written one, so none of it changed.
+- `query` is sugar at the `schema.Index` level `Migrate` executes
+  against: it builds the same `CREATE INDEX CONCURRENTLY` DDL a
+  hand-written `index` line naming the same columns would, so the
+  database itself never tells the two apart. But (amended 2026-12-01)
+  `tables_gen.sql` and `generate --check` now do: `AutoPrefix` is set
+  only by `query`, never by `index`, and drives whether `Schema.Sort`
+  computes a `Supersedes` name and whether `gen.go` renders a
+  superseded-index comment — so a query-declared index's generated SQL
+  can differ, by design, from what a hand-written `index` line naming
+  the same columns would render, and `generate --check`'s byte compare
+  treats a tables_gen.sql that predates this comment as stale.
 - A query with only filter columns and no real order column (e.g.
   `query (status)`) still appends an ascending `id`, which is a legal
   index but not yet validated against any particular read pattern;
