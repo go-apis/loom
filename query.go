@@ -42,6 +42,16 @@ type Query struct {
 	// updated_at) ride every Row regardless and are ignored here. Filters
 	// and OrderBy may name fields that Fields leaves out.
 	Fields []string
+	// OrderNotNull declares that OrderBy's column never holds NULL, so a
+	// cursor-paged read of it uses a plain row-value comparison —
+	// (col, id) < ($1, $2), no "IS NULL OR" — letting a matching
+	// (filter columns…, col, id) index serve the whole predicate as an
+	// Index Cond instead of a Filter. The default order (OrderBy empty,
+	// or "updated_at") is always treated this way; OrderNotNull only
+	// matters for a custom field. Setting it on a column that can be
+	// NULL silently drops rows with a NULL value past the first page —
+	// they neither sort nor compare the same way again.
+	OrderNotNull bool
 }
 
 // Row is one query hit: the entity/record id plus its state document.
@@ -97,12 +107,25 @@ func (r Row) Cursor(orderBy string) (Cursor, error) {
 // past Cursor c on a column read as orderExpr (descending when desc),
 // tie-broken by idExpr: a row matches exactly when it sorts strictly
 // after c in that order — the same order the paired ORDER BY clause
-// produces, NULLS always last — so paging with this predicate between
-// calls visits every row once even when orderExpr ties.
-func keysetFilter(b *strings.Builder, args *[]any, orderExpr, idExpr string, desc bool, c Cursor) {
+// produces — so paging with this predicate between calls visits every
+// row once even when orderExpr ties.
+//
+// notNull declares orderExpr never holds NULL (the caller's default
+// order, or a custom field with Query.OrderNotNull set): the predicate
+// is then the plain row-value comparison (orderExpr, idExpr) <op>
+// (value, id), which a matching multicolumn index can serve as an
+// Index Cond. Otherwise the predicate is the NULLS-last-safe OR form,
+// unchanged from before, with NULLS always last.
+func keysetFilter(b *strings.Builder, args *[]any, orderExpr, idExpr string, desc, notNull bool, c Cursor) {
 	cmp := ">"
 	if desc {
 		cmp = "<"
+	}
+	if notNull {
+		*args = append(*args, c.Value, c.ID)
+		valArg, idArg := len(*args)-1, len(*args)
+		fmt.Fprintf(b, " AND (%s, %s) %s ($%d, $%d)", orderExpr, idExpr, cmp, valArg, idArg)
+		return
 	}
 	*args = append(*args, c.ID)
 	idArg := len(*args)
@@ -200,7 +223,7 @@ func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []a
 		fmt.Fprintf(&b, " AND %s$%d)", frag, len(args))
 	}
 
-	orderCol, desc := "updated_at", true
+	orderCol, desc, notNull := "updated_at", true, true
 	if q.OrderBy != "" {
 		field := strings.TrimPrefix(q.OrderBy, "-")
 		desc = strings.HasPrefix(q.OrderBy, "-")
@@ -211,20 +234,25 @@ func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []a
 				return "", nil, fmt.Errorf("loom: bad order field %q", field)
 			}
 			orderCol = fmt.Sprintf("data->>'%s'", field)
+			notNull = q.OrderNotNull
 		}
 	}
 
 	if q.After != nil {
-		keysetFilter(&b, &args, orderCol, "id", desc, *q.After)
+		keysetFilter(&b, &args, orderCol, "id", desc, notNull, *q.After)
 	}
 
 	dir, idDir := "ASC", "ASC"
 	if desc {
-		// Postgres defaults DESC to NULLS FIRST, so every row missing the
-		// order field would pin to the top of a newest-first list (e.g. a
-		// backfilled invoice with no requested_at leading the admin list
-		// forever). Rows without the field sort last in both directions.
-		dir, idDir = "DESC NULLS LAST", "DESC"
+		dir, idDir = "DESC", "DESC"
+		if !notNull {
+			// Postgres defaults DESC to NULLS FIRST, so every row missing
+			// the order field would pin to the top of a newest-first list
+			// (e.g. a backfilled invoice with no requested_at leading the
+			// admin list forever). Rows without the field sort last in
+			// both directions.
+			dir = "DESC NULLS LAST"
+		}
 	}
 	fmt.Fprintf(&b, " ORDER BY %s %s, id %s LIMIT %d", orderCol, dir, idDir, q.Limit)
 	return b.String(), args, nil

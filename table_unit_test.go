@@ -79,7 +79,7 @@ func TestListSQLOmitsUnaskedColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantDocs := `SELECT id, namespace, updated_at, data FROM loom_entities WHERE service=$1 AND namespace=$2 AND entity_type=$3 ORDER BY updated_at DESC NULLS LAST, id DESC LIMIT 100`
+	wantDocs := `SELECT id, namespace, updated_at, data FROM loom_entities WHERE service=$1 AND namespace=$2 AND entity_type=$3 ORDER BY updated_at DESC, id DESC LIMIT 100`
 	if docs != wantDocs {
 		t.Fatalf("whole-doc SQL changed:\n got %s\nwant %s", docs, wantDocs)
 	}
@@ -108,6 +108,12 @@ func TestListSQLOmitsUnaskedColumns(t *testing.T) {
 // no OFFSET ever, ORDER BY always tie-broken by id, and a keyset WHERE
 // predicate appears only once Query.After is set — built from the
 // boundary row's Cursor, carrying both the order value and its id.
+//
+// The default order column (updated_at) is never NULL, so its keyset
+// predicate is the plain row-value comparison (updated_at, id) <op>
+// ($n, $n+1) — no "IS NULL OR" — and its ORDER BY carries no NULLS
+// clause. A custom OrderBy column stays on the old NULLS-safe OR form
+// unless the caller sets Query.OrderNotNull.
 func TestListSQLKeysetPagesByCursor(t *testing.T) {
 	def := &TableDef{
 		Name: "loom_t_svc_thing",
@@ -116,20 +122,22 @@ func TestListSQLKeysetPagesByCursor(t *testing.T) {
 		},
 	}
 
-	// no After: no keyset predicate, no OFFSET, still tie-broken by id
+	// no After: no keyset predicate, no OFFSET, still tie-broken by id,
+	// no NULLS clause since the default order column is NOT NULL
 	bare, _, err := tableListSQL(def, "svc", Query{Namespace: "default", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(bare, `ORDER BY updated_at DESC NULLS LAST, id DESC LIMIT 10`) {
+	if !strings.HasSuffix(bare, `ORDER BY updated_at DESC, id DESC LIMIT 10`) {
 		t.Fatalf("missing id tie-break: %s", bare)
 	}
 	if strings.Contains(bare, "OFFSET") {
 		t.Fatalf("OFFSET in emitted SQL: %s", bare)
 	}
 
-	// After set: a keyset WHERE predicate names the order column and id,
-	// bound by position — not OFFSET
+	// After set, default order column: a row-value comparison names the
+	// order column and id together, bound by position — not OFFSET, and
+	// no "IS NULL OR"
 	after := Query{Namespace: "default", Limit: 10, After: &Cursor{Value: "2026-01-01T00:00:00Z", ID: "row-1"}}
 	withAfter, args, err := tableListSQL(def, "svc", after)
 	if err != nil {
@@ -138,8 +146,11 @@ func TestListSQLKeysetPagesByCursor(t *testing.T) {
 	if strings.Contains(withAfter, "OFFSET") {
 		t.Fatalf("OFFSET in emitted SQL: %s", withAfter)
 	}
-	if !strings.Contains(withAfter, "updated_at IS NULL OR updated_at <") || !strings.Contains(withAfter, "AND id <") {
-		t.Fatalf("missing keyset predicate: %s", withAfter)
+	if strings.Contains(withAfter, "IS NULL") {
+		t.Fatalf("NOT-NULL order column should carry no IS NULL check: %s", withAfter)
+	}
+	if !strings.Contains(withAfter, "(updated_at, id) < (") {
+		t.Fatalf("missing row-value keyset predicate: %s", withAfter)
 	}
 	foundValue, foundID := false, false
 	for _, a := range args {
@@ -154,30 +165,51 @@ func TestListSQLKeysetPagesByCursor(t *testing.T) {
 		t.Fatalf("cursor value/id not bound as args: %v", args)
 	}
 
-	// a NULL-valued cursor compares only the id, within the NULL group
-	nullAfter := Query{Namespace: "default", Limit: 10, After: &Cursor{Null: true, ID: "row-2"}}
+	// a nullable custom OrderBy column, Query.OrderNotNull unset: still
+	// the old NULLS-safe OR form, including the NULL-cursor branch
+	nullAfter := Query{Namespace: "default", Limit: 10, OrderBy: "total_cents", After: &Cursor{Null: true, ID: "row-2"}}
 	withNullAfter, _, err := tableListSQL(def, "svc", nullAfter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(withNullAfter, "updated_at IS NULL AND id <") {
+	if !strings.Contains(withNullAfter, `"total_cents" IS NULL AND id >`) {
 		t.Fatalf("missing null-cursor predicate: %s", withNullAfter)
 	}
 
-	// an ascending OrderBy flips both comparisons to >
+	// an ascending OrderBy flips both comparisons to >, and (unset
+	// OrderNotNull) keeps the OR-predicate shape
 	asc := Query{Namespace: "default", Limit: 10, OrderBy: "total_cents", After: &Cursor{Value: "5", ID: "row-3"}}
 	ascSQL, _, err := tableListSQL(def, "svc", asc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ascSQL, `"total_cents" > `) || !strings.Contains(ascSQL, "AND id > ") {
-		t.Fatalf("ascending keyset predicate wrong direction: %s", ascSQL)
+	if !strings.Contains(ascSQL, `"total_cents" IS NULL OR "total_cents" > `) || !strings.Contains(ascSQL, "AND id > ") {
+		t.Fatalf("ascending keyset predicate wrong direction or shape: %s", ascSQL)
 	}
 	if !strings.HasSuffix(ascSQL, `ORDER BY "total_cents" ASC, id ASC LIMIT 10`) {
 		t.Fatalf("ascending ORDER BY wrong: %s", ascSQL)
 	}
 
-	// same shape on the jsonb-document path
+	// OrderNotNull on a custom column switches it to the same row-value
+	// comparison as the default order column, and drops the DESC NULLS
+	// LAST clause
+	notNull := Query{Namespace: "default", Limit: 10, OrderBy: "-total_cents", OrderNotNull: true,
+		After: &Cursor{Value: "5", ID: "row-4"}}
+	notNullSQL, _, err := tableListSQL(def, "svc", notNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(notNullSQL, "IS NULL") {
+		t.Fatalf("OrderNotNull column should carry no IS NULL check: %s", notNullSQL)
+	}
+	if !strings.Contains(notNullSQL, `("total_cents", id) < (`) {
+		t.Fatalf("missing row-value keyset predicate: %s", notNullSQL)
+	}
+	if !strings.HasSuffix(notNullSQL, `ORDER BY "total_cents" DESC, id DESC LIMIT 10`) {
+		t.Fatalf("OrderNotNull ORDER BY should carry no NULLS clause: %s", notNullSQL)
+	}
+
+	// same shape on the jsonb-document path, default order column
 	docsAfter, _, err := docsListSQL("loom_entities", "entity_type", "Thing", "svc",
 		Query{Namespace: "default", After: &Cursor{Value: "2026-01-01T00:00:00Z", ID: "row-1"}})
 	if err != nil {
@@ -186,8 +218,11 @@ func TestListSQLKeysetPagesByCursor(t *testing.T) {
 	if strings.Contains(docsAfter, "OFFSET") {
 		t.Fatalf("OFFSET in emitted SQL: %s", docsAfter)
 	}
-	if !strings.Contains(docsAfter, "updated_at IS NULL OR updated_at <") {
-		t.Fatalf("missing keyset predicate: %s", docsAfter)
+	if strings.Contains(docsAfter, "IS NULL") {
+		t.Fatalf("NOT-NULL order column should carry no IS NULL check: %s", docsAfter)
+	}
+	if !strings.Contains(docsAfter, "(updated_at, id) < (") {
+		t.Fatalf("missing row-value keyset predicate: %s", docsAfter)
 	}
 	if !strings.HasSuffix(docsAfter, ", id DESC LIMIT 100") {
 		t.Fatalf("missing id tie-break: %s", docsAfter)
