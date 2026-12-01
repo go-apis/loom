@@ -1227,7 +1227,7 @@ func (p *parser) query(ent *schema.Entity) error {
 	}
 	all := append([]schema.IndexColumn{{Name: "service"}, {Name: "namespace"}}, cols...)
 	all = append(all, schema.IndexColumn{Name: "id", Desc: cols[len(cols)-1].Desc})
-	ent.Indexes = append(ent.Indexes, &schema.Index{Columns: all})
+	ent.Indexes = append(ent.Indexes, &schema.Index{Columns: all, AutoPrefix: 2})
 	return nil
 }
 

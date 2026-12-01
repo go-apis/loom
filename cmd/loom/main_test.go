@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -577,5 +578,59 @@ func TestGenerateCheckFailsOnIndexMismatch(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, snapshot(t, dir)) {
 		t.Fatal("--check wrote files")
+	}
+}
+
+// TestGenerateCheckStaleOnSupersededIndexComment proves --check names
+// tables_gen.sql stale when the on-disk file predates the
+// service/namespace auto-prefix amendment to ADR 0011 (2026-12-01): a
+// `query (...)` line's index used to carry its pre-prefix name and no
+// superseded-index comment, which now differs byte-for-byte from what
+// the current generator renders.
+func TestGenerateCheckStaleOnSupersededIndexComment(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, src string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/orders\n\ngo 1.22\n")
+	write("loom.yml", "schema: schema\n")
+	withQuery := strings.Replace(indexCheckSchema, "  status: string\n}", "  status: string\n  query (status)\n}", 1)
+	write("schema/orders.loom", withQuery)
+	if err := runGenerate([]string{"--dir", dir}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+
+	// rewrite tables_gen.sql as it would have read before the amendment:
+	// the query's index kept its pre-prefix name, with no
+	// superseded-index comment above it
+	sqlPath := filepath.Join(dir, "loomgen", "tables_gen.sql")
+	current, err := os.ReadFile(sqlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commentBlock := regexp.MustCompile(`(?m)^-- idx_work_item_status_id is superseded.*\n(?:^--.*\n)*`)
+	stale := commentBlock.ReplaceAll(current, nil)
+	newDDL := `idx_work_item_service_namespace_status_id ON loom_t_orders_work_item ("service", "namespace", "status", "id")`
+	oldDDL := `idx_work_item_status_id ON loom_t_orders_work_item ("status", "id")`
+	stale = bytes.ReplaceAll(stale, []byte(newDDL), []byte(oldDDL))
+	if bytes.Equal(stale, current) {
+		t.Fatal("rewrite did not change tables_gen.sql; fixture is out of date")
+	}
+	if err := os.WriteFile(sqlPath, stale, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runGenerate([]string{"--dir", dir, "--check"}, &out); err == nil {
+		t.Fatal("want --check to fail against a pre-amendment tables_gen.sql")
+	}
+	if !strings.Contains(out.String(), "stale   loomgen/tables_gen.sql") {
+		t.Fatalf("want tables_gen.sql named stale, got:\n%s", out.String())
 	}
 }

@@ -1315,6 +1315,9 @@ func (g *generator) tablesSQL() string {
 		b.WriteString(g.tableDDL(t.Name, t.State))
 		b.WriteString("\n\n")
 		for _, idx := range t.Indexes {
+			if idx.Supersedes != "" {
+				fmt.Fprintf(&b, "-- %s is superseded by %s: its declared `query` now prepends service, namespace\n-- to its filter columns (ADR 0011, amended 2026-12-01), which changed this index's\n-- default name. Migrate only ever creates what is declared, so a database migrated\n-- before the amendment still carries the old index, unused — drop it by hand once\n-- nothing needs it.\n", idx.Supersedes, idx.Name)
+			}
 			b.WriteString(g.indexDDL(g.tableName(t.Name), idx))
 			b.WriteString("\n\n")
 		}

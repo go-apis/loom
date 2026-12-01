@@ -310,6 +310,17 @@ type Entity struct {
 type Index struct {
 	Name    string        `yaml:"name" json:"name"`
 	Columns []IndexColumn `yaml:"columns" json:"columns"`
+	// AutoPrefix is how many of Columns' leading entries were prepended
+	// automatically rather than named by the author — `query` prepends
+	// service, namespace (AutoPrefix 2); 0 for a hand-written `index`
+	// line. Schema.Sort uses it to work out Supersedes.
+	AutoPrefix int `yaml:"-" json:"-"`
+	// Supersedes is the default name this index's columns would have
+	// produced without its automatic prefix, when that differs from Name
+	// — the name a database migrated before the prefix existed still
+	// carries, orphaned (Migrate never drops an index it does not
+	// declare). Empty when AutoPrefix is 0 or the name did not change.
+	Supersedes string `yaml:"supersedes,omitempty" json:"supersedes,omitempty"`
 }
 
 // IndexColumn is one column of an Index, in declared order. Nulls is
@@ -841,6 +852,17 @@ func (s *Schema) Sort() {
 		for _, idx := range e.Indexes {
 			if idx.Name == "" {
 				idx.Name = defaultIndexName(e.Name, idx.Columns)
+			}
+			// an auto-prefixed index (query's service, namespace) whose name
+			// would have been different without that prefix supersedes the
+			// name it carried before the prefix existed: a database migrated
+			// then still has an index by that name, which Migrate never
+			// drops (it only ever creates what is declared) — recorded here
+			// so the generator can call it out in tables_gen.sql.
+			if idx.AutoPrefix > 0 {
+				if legacy := defaultIndexName(e.Name, idx.Columns[idx.AutoPrefix:]); legacy != idx.Name {
+					idx.Supersedes = legacy
+				}
 			}
 		}
 	}

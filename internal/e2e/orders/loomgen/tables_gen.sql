@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS loom_t_orders_order_summary (
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_order_summary_service_namespace_customer_id_updated_at ON loom_t_orders_order_summary ("service", "namespace", "customer_id", "updated_at" DESC NULLS LAST);
 
+-- idx_order_summary_status_updated_at_id is superseded by idx_order_summary_service_namespace_status_updated_at_id: its declared `query` now prepends service, namespace
+-- to its filter columns (ADR 0011, amended 2026-12-01), which changed this index's
+-- default name. Migrate only ever creates what is declared, so a database migrated
+-- before the amendment still carries the old index, unused — drop it by hand once
+-- nothing needs it.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_order_summary_service_namespace_status_updated_at_id ON loom_t_orders_order_summary ("service", "namespace", "status", "updated_at" DESC NULLS LAST, "id" DESC);
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_order_summary_service_namespace_updated_at_id ON loom_t_orders_order_summary ("service", "namespace", "updated_at" DESC NULLS LAST, "id" DESC);
