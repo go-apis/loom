@@ -2,7 +2,7 @@
 title: "ADR 0005 — The generator is pinned per consumer, and `generate --check` compares rendered bytes"
 status: accepted
 date: 2026-10-09
-summary: A consumer pins the generator with a go.mod tool directive (added by `loom init`) so a loom bump moves it and is labelled [needs loomgen]; `loom generate --check` renders loomgen files in memory and compares bytes, never stubs.
+summary: A consumer pins the generator with a go.mod tool directive (added by `loom init`) so a loom bump moves it and is labelled [needs loomgen]; `loom generate --check` renders loomgen files in memory and compares bytes, never stubs. Amended 2026-12-01: `--check` also scans hand-written source for a literal list read no declared index ([ADR 0011](0011-a-declared-query-generates-its-index.md)) covers, and fails the same way.
 ---
 
 # ADR 0005 — The generator is pinned per consumer, and `generate --check` compares rendered bytes
@@ -37,6 +37,21 @@ output, as v0.58's nested-input nullability does. Loom had no check mode and
   the same path as `generate`, writes nothing, and exits non-zero naming each
   file that differs from disk or is missing. It never looks at stubs, which
   belong to the user and are written once.
+- **`--check` also flags a hand-written list read no declared index
+  covers** (amended 2026-12-01). `gen.UnindexedReads` walks the
+  consumer's own Go source — never a `_test.go` or generated `_gen.go`
+  file — for a literal `loom.Query{Filters, OrderBy}` passed straight to
+  `QueryEntities`, resolves its entity through the compiled schema, and
+  reports one whose filter/order combination no index declared on that
+  entity ([ADR 0011](0011-a-declared-query-generates-its-index.md))
+  covers. This is not a rendered-bytes comparison: there is no generated
+  file to be stale or missing, and the fix is to declare a `query (...)`
+  or `index (...)` line in the schema, not to regenerate. `runGenerate`
+  runs it alongside the stale/missing comparison and reports each one as
+  `unindexed <file>:<line>: ...`, with the suggested `query (...)` line;
+  either kind of finding makes `--check` exit non-zero, counted together
+  in the same "generated file(s) out of date or list read(s) with no
+  covering index" error.
 
 ## Consequences
 
@@ -46,3 +61,7 @@ output, as v0.58's nested-input nullability does. Loom had no check mode and
   follow-up work on each consumer's project.
 - A stale file is found by content, so a formatting-only generator change
   also fails the check until regenerated. That is intended.
+- (amended 2026-12-01) A read built from anything but a literal
+  `loom.Query{...}` — a variable, a helper's return value — is not this
+  check's to judge; nothing here claims to find every unindexed read,
+  only the ones written as a literal the check can resolve statically.

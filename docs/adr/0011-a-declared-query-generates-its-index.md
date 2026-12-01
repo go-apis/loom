@@ -2,7 +2,7 @@
 title: "ADR 0011 — a declared query generates its index"
 status: accepted
 date: 2026-11-14
-summary: Inside entity X @table, a line `query (filter_col, ..., order_col [desc] [nulls first|last])` desugars at parse time into a schema.Index — the named filter columns, then the order column with its declared direction, then a trailing id column in the same direction for stable pagination — so it rides ADR 0009's generator/Migrate pipeline unchanged; restricted to entity @table, like index itself. Amended 2026-12-01: `query` prepends `service, namespace` to the filters automatically, and every @table entity gets a default paging index (service, namespace, updated_at desc nulls last, id desc) whether or not it declares one itself. Further amended 2026-12-01: an auto-prefixed index's pre-prefix default name is recorded as Index.Supersedes and rendered as a comment in tables_gen.sql, so generate --check flags an on-disk tables_gen.sql that predates the prefix as stale.
+summary: Inside entity X @table, a line `query (filter_col, ..., order_col [desc] [nulls first|last])` desugars at parse time into a schema.Index — the named filter columns, then the order column with its declared direction, then a trailing id column in the same direction for stable pagination — so it rides ADR 0009's generator/Migrate pipeline unchanged; restricted to entity @table, like index itself. Amended 2026-12-01: `query` prepends `service, namespace` to the filters automatically, and every @table entity gets a default paging index (service, namespace, updated_at desc nulls last, id desc) whether or not it declares one itself. Further amended 2026-12-01: an auto-prefixed index's pre-prefix default name is recorded as Index.Supersedes and rendered as a comment in tables_gen.sql, so generate --check flags an on-disk tables_gen.sql that predates the prefix as stale. Further amended 2026-12-01: `generate --check` ([ADR 0005](0005-generator-is-pinned-and-checked.md)) now also scans hand-written source for a literal list read naming a filter/order combination no index declared here covers.
 ---
 
 # ADR 0011 — a declared query generates its index
@@ -125,3 +125,10 @@ hand.**
   is the same tradeoff ADR 0009 already made for the primary key and the
   typed columns themselves, extended to the one list every `@table`
   entity can answer.
+- (amended 2026-12-01) A declared index is no longer only a schema-side
+  concern: [ADR 0005](0005-generator-is-pinned-and-checked.md)'s
+  `generate --check` now reads the consumer's own hand-written source for
+  a literal list read and fails when no index declared here covers it,
+  naming the `query (...)` line that would — so the index a read needs
+  is enforced from the read's own call site, not just reviewed by hand
+  against the schema.

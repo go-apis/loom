@@ -508,14 +508,22 @@ func runGenerate(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		unindexed, err := gen.UnindexedReads(s, *dir)
+		if err != nil {
+			return err
+		}
 		for _, f := range stale {
 			fmt.Fprintln(out, "stale  ", rel(*dir, f))
 		}
 		for _, f := range missing {
 			fmt.Fprintln(out, "missing", rel(*dir, f))
 		}
-		if n := len(stale) + len(missing); n > 0 {
-			return fmt.Errorf("%d generated file(s) out of date; run loom generate", n)
+		for _, u := range unindexed {
+			u.File = rel(*dir, u.File)
+			fmt.Fprintln(out, "unindexed", u.String())
+		}
+		if n := len(stale) + len(missing) + len(unindexed); n > 0 {
+			return fmt.Errorf("%d generated file(s) out of date or list read(s) with no covering index; run loom generate, or declare the suggested index", n)
 		}
 		return nil
 	}
