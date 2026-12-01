@@ -444,7 +444,7 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 		fmt.Fprintf(&b, " AND %s %s $%d", quoteIdent(f.Field), op, len(args))
 	}
 
-	orderCol, desc := "updated_at", true
+	orderCol, desc, notNull := "updated_at", true, true
 	if q.OrderBy != "" {
 		field := strings.TrimPrefix(q.OrderBy, "-")
 		desc = strings.HasPrefix(q.OrderBy, "-")
@@ -453,18 +453,22 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 				return "", nil, fmt.Errorf("loom: bad order field %q", field)
 			}
 			orderCol = quoteIdent(field)
+			notNull = q.OrderNotNull
 		}
 	}
 
 	if q.After != nil {
-		keysetFilter(&b, &args, orderCol, "id", desc, *q.After)
+		keysetFilter(&b, &args, orderCol, "id", desc, notNull, *q.After)
 	}
 
 	dir, idDir := "ASC", "ASC"
 	if desc {
-		// same as queryDocs: Postgres defaults DESC to NULLS FIRST, which
-		// pins never-set rows to the top of newest-first lists
-		dir, idDir = "DESC NULLS LAST", "DESC"
+		dir, idDir = "DESC", "DESC"
+		if !notNull {
+			// same as queryDocs: Postgres defaults DESC to NULLS FIRST,
+			// which pins never-set rows to the top of newest-first lists
+			dir = "DESC NULLS LAST"
+		}
 	}
 	fmt.Fprintf(&b, " ORDER BY %s %s, id %s LIMIT %d", orderCol, dir, idDir, q.Limit)
 	return b.String(), args, nil

@@ -33,10 +33,16 @@ two.
 ## Decision
 
 - **`ORDER BY` always tie-breaks on `id`.** Both builders now emit
-  `ORDER BY <col> <dir>[ NULLS LAST], id <dir>` — `id` is the primary key
-  of every table either path reads (`loom_t_<service>_<entity>`,
-  `loom_entities`, `loom_records`), so pairing it with `<col>` makes the
-  order total: two rows are never interchangeable, tied or not.
+  `ORDER BY <col> <dir>, id <dir>` — `id` is the primary key of every
+  table either path reads (`loom_t_<service>_<entity>`, `loom_entities`,
+  `loom_records`), so pairing it with `<col>` makes the order total: two
+  rows are never interchangeable, tied or not. A NOT-NULL order column
+  (the default `updated_at`, or a custom field with `Query.OrderNotNull`
+  set) carries no `NULLS` clause at all — there is no `NULL` to place.
+  A nullable column without `OrderNotNull` adds `NULLS LAST` only when
+  `<dir>` is `DESC`, to override Postgres's default `NULLS FIRST` for a
+  descending sort; ascending already defaults to `NULLS LAST`, so that
+  direction needs no explicit clause.
 - **`Query.Offset` is gone; `Query.After *Cursor` replaces it.** A
   `Cursor` is `{Value string, Null bool, ID string}` — the order
   column's value (as text, bound the same untyped way a `Filter`'s value
@@ -50,21 +56,43 @@ two.
   re-running the same query (same `Namespace`/`Filters`/`OrderBy`) reads
   the next page.
 - **The keyset `WHERE` predicate (`keysetFilter`, `query.go`) replaces
-  `OFFSET` entirely — no list read emits `OFFSET` any more.** For a
-  non-null cursor value it is
-  `(<col> IS NULL OR <col> <cmp> $v OR (<col> = $v AND id <cmp> $id))`,
-  `<cmp>` being `<` for a descending order and `>` for ascending; the
-  `<col> IS NULL` arm keeps every page landing the NULLS-LAST rows after
-  every non-null one, matching the `ORDER BY` this pairs with. A cursor
-  whose own value was `NULL` (`Cursor.Null`) compares only `id`, since
-  it is already within the trailing NULL group. This predicate names the
-  exact row set that sorts strictly after the cursor in the same total
-  order the query's own `ORDER BY` produces, so it can never skip or
-  repeat a row regardless of how many rows tie — proven by
-  `TestQueryEntitiesCursorPagesEveryRowOnce` (`internal/e2e/pagination_test.go`):
-  250 rows forced to one identical `updated_at`, read back over three
-  `Limit=100` pages by feeding each page's last cursor into the next,
-  union exactly the 250 ids, each exactly once.
+  `OFFSET` entirely — no list read emits `OFFSET` any more.** Its shape
+  depends on whether the order column can hold `NULL`:
+  - **A NOT-NULL order column** — the default `updated_at` (every row
+    carries one), or a custom `OrderBy` field with `Query.OrderNotNull`
+    set — gets the plain row-value comparison
+    `(<col>, id) <cmp> ($v, $id)`, `<cmp>` being `<` for a descending
+    order and `>` for ascending. There is no `IS NULL OR` arm and the
+    paired `ORDER BY` carries no `NULLS LAST`: with no `NULL` ever in
+    play, both would be dead weight, and the row-value form lets a
+    matching `(filter columns…, <col>, id)` index serve the whole
+    predicate as an `Index Cond` instead of a `Filter` — the plan no
+    longer rescans and re-filters every row the index already placed
+    in order, so a late page costs the same buffer reads as an early
+    one instead of growing with the offset the old plan had to walk
+    past. Setting `OrderNotNull` on a column that can in fact be `NULL`
+    silently drops those rows past the first page, since a `NULL`
+    neither sorts nor compares the way this predicate assumes.
+  - **A nullable order column without `OrderNotNull`** keeps the
+    original form: for a non-null cursor value it is
+    `(<col> IS NULL OR <col> <cmp> $v OR (<col> = $v AND id <cmp> $id))`;
+    the `<col> IS NULL` arm keeps every page landing the NULLS-LAST rows
+    after every non-null one, matching the `NULLS LAST` `ORDER BY` this
+    pairs with. A cursor whose own value was `NULL` (`Cursor.Null`)
+    compares only `id`, since it is already within the trailing NULL
+    group.
+
+  Either form names the exact row set that sorts strictly after the
+  cursor in the same total order the query's own `ORDER BY` produces, so
+  it can never skip or repeat a row regardless of how many rows tie —
+  proven by `TestQueryEntitiesCursorPagesEveryRowOnce`
+  (`internal/e2e/pagination_test.go`): 250 rows forced to one identical
+  `updated_at`, read back over three `Limit=100` pages by feeding each
+  page's last cursor into the next, union exactly the 250 ids, each
+  exactly once; and by `keyset_rowcmp_pg_test.go`, which pages 10,000
+  rows with repeated `updated_at` 100 at a time over a matching
+  `(status, updated_at, id)` index and checks a late page's `EXPLAIN
+  (ANALYZE, BUFFERS)` plan directly.
 - **The HTTP list endpoints (`GET /entities/{name}`, `GET
   /records/{name}`) take `after_id` (plus `after_value`, or
   `after_null=1` for a NULL-valued boundary) instead of `offset`**
@@ -90,10 +118,20 @@ two.
   pages a caller walks, even when the order column ties across a page
   boundary — the OFFSET-era failure mode this ADR fixes is now
   structurally impossible, not just less likely.
+- Paging a NOT-NULL order column (the default `updated_at`, or a custom
+  field with `OrderNotNull` set) against a matching
+  `(filter columns…, <col>, id)` index costs about the same shared
+  buffer reads on a late page as on an early one: the row-value
+  predicate is served entirely as an `Index Cond`, instead of an
+  `Index Cond` (or scan) followed by a `Filter` that re-walks and
+  discards every row the index already placed before the cursor.
 - `tableListSQL`'s and `docsListSQL`'s unit tests
   (`table_unit_test.go`) assert the new shape directly: no `OFFSET` in
-  any emitted SQL, `ORDER BY` always carrying the `id` tie-break, and the
-  keyset predicate appearing only once `Query.After` is set.
+  any emitted SQL, `ORDER BY` always carrying the `id` tie-break, the
+  keyset predicate appearing only once `Query.After` is set, and — for
+  the default order column, or a custom one with `OrderNotNull` — the
+  row-value comparison shape with no `IS NULL OR` and no `NULLS`
+  clause.
 - A caller that only ever reads page 1 (`After` nil) sees no behavior
   change beyond the `ORDER BY` clause itself now naming `id` — the
   `LIMIT` and row contents are identical to before.
