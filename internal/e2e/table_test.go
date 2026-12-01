@@ -3,11 +3,15 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/e2e/orders"
@@ -135,5 +139,179 @@ func TestTypedEntityTable(t *testing.T) {
 	err = cli.Migrate(ctx)
 	if err == nil || !strings.Contains(err.Error(), "drift") {
 		t.Fatalf("expected drift error, got %v", err)
+	}
+}
+
+// tableStatementCounter is a pgx tracer counting every statement a pool
+// sends, like checkpoint_pg_test.go's statementCounter (package loom)
+// drives directly; here it rides a plain *pgxpool.Pool over the public
+// API instead.
+type tableStatementCounter struct {
+	mu   sync.Mutex
+	sqls []string
+}
+
+func (s *tableStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	s.mu.Lock()
+	s.sqls = append(s.sqls, strings.Join(strings.Fields(data.SQL), " "))
+	s.mu.Unlock()
+	return ctx
+}
+
+func (s *tableStatementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (s *tableStatementCounter) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.sqls
+	s.sqls = nil
+	return out
+}
+
+// tracedOrdersDB makes a fresh database for the test (dropped on cleanup)
+// and returns two pools over it: one with tracer attached, for the loom
+// client under test, and a plain one for verification reads, so those
+// never show up in what the tracer captures.
+func tracedOrdersDB(t *testing.T, tracer pgx.QueryTracer) (traced, plain *pgxpool.Pool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	admin := os.Getenv("LOOM_TEST_PG")
+	if admin == "" {
+		admin = "postgres://postgres:mysecret@localhost:5432/postgres"
+	}
+	adminPool, err := pgxpool.New(ctx, admin)
+	if err != nil {
+		t.Skipf("no postgres available: %v", err)
+	}
+	if err := adminPool.Ping(ctx); err != nil {
+		adminPool.Close()
+		t.Skipf("no postgres available: %v", err)
+	}
+	name := "loom_tbatch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	if _, err := adminPool.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		adminPool.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = adminPool.Exec(cleanCtx, "DROP DATABASE "+name+" WITH (FORCE)")
+		adminPool.Close()
+	})
+	newPool := func(tr pgx.QueryTracer) *pgxpool.Pool {
+		cfg, err := pgxpool.ParseConfig(admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.ConnConfig.Database = name
+		cfg.ConnConfig.Tracer = tr
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	return newPool(tracer), newPool(nil)
+}
+
+// TestATableProjectionFoldsABatchWithOneReadAndWrite proves the @table
+// fold of a batch carrying more than one event per row behaves exactly
+// like folding those events one at a time, and does it with one locked
+// read and one write for the whole batch rather than a round trip per
+// event: every statement the batched fold step sends is captured, and
+// none of them is the whole-row to_jsonb(t) read the per-event path (and
+// Entity/list reads) use.
+func TestATableProjectionFoldsABatchWithOneReadAndWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	old := orders.AutoCancelAfter
+	orders.AutoCancelAfter = time.Hour
+	t.Cleanup(func() { orders.AutoCancelAfter = old })
+
+	counter := &tableStatementCounter{}
+	traced, plain := tracedOrdersDB(t, counter)
+
+	cli, err := loom.New(loom.Config{DB: traced, Registry: orders.NewRegistry(), Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 50
+	customer := uuid.New()
+	type order struct {
+		id   uuid.UUID
+		want string
+	}
+	placed := make([]order, n)
+	for i := range placed {
+		placed[i].id = uuid.New()
+		placeOrder(t, ctx, cli, placed[i].id, customer, int64(100+i))
+	}
+	// a second event per order: alternately ships or cancels it. Dispatch
+	// before Start, so every event lands in the log before any projection
+	// step runs — the first step then folds all 2*n of them as one batch.
+	for i := range placed {
+		base := loom.CommandBase{AggregateID: placed[i].id, Namespace: "default"}
+		var cmd loom.Command
+		if i%2 == 0 {
+			cmd = &ordersgen.ShipOrder{CommandBase: base}
+			placed[i].want = string(ordersgen.OrderStatusShipped)
+		} else {
+			cmd = &ordersgen.CancelOrder{CommandBase: base, Reason: "test"}
+			placed[i].want = string(ordersgen.OrderStatusCancelled)
+		}
+		if err := cli.Dispatch(ctx, cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	counter.take() // drop Migrate's and Dispatch's own statements
+	if err := cli.Start(ctx, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, ctx, "every order summary folded", func() bool {
+		var got int
+		if err := plain.QueryRow(ctx, `SELECT count(*) FROM loom_t_orders_order_summary WHERE service='orders'`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got == n
+	})
+
+	sqls := counter.take()
+	var reads, writes int
+	for _, sql := range sqls {
+		if strings.Contains(sql, "to_jsonb") {
+			t.Fatalf("batched @table fold step used to_jsonb: %q", sql)
+		}
+		if strings.Contains(sql, "FOR UPDATE OF t") {
+			reads++
+		}
+		if strings.Contains(sql, "jsonb_to_recordset") {
+			writes++
+		}
+	}
+	if reads != 1 || writes != 1 {
+		t.Fatalf("batched fold step sent %d locked reads and %d batched writes, want exactly one of each: %q", reads, writes, sqls)
+	}
+
+	// every row ends exactly as its last event left it, same as sequential
+	// per-event folding would leave it
+	for _, o := range placed {
+		var status string
+		var cents int64
+		if err := plain.QueryRow(ctx, `
+			SELECT status, total_cents FROM loom_t_orders_order_summary
+			WHERE service='orders' AND namespace='default' AND id=$1`, o.id).Scan(&status, &cents); err != nil {
+			t.Fatalf("order %s: %v", o.id, err)
+		}
+		if status != o.want {
+			t.Fatalf("order %s: status %q, want %q", o.id, status, o.want)
+		}
 	}
 }
