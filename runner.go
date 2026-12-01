@@ -505,15 +505,7 @@ func (c *Client) foldEvents(ctx context.Context, tx pgx.Tx, p *ProjectionDef, ev
 	if table == nil {
 		return c.foldEventsBatched(ctx, tx, p, events)
 	}
-	for i, evt := range events {
-		if !contains(p.Events, evt.Type) {
-			continue
-		}
-		if err := c.foldEvent(ctx, tx, p, table, evt); err != nil {
-			return i, fmt.Errorf("projection %s at seq %d (%s): %w", p.Name, evt.GlobalSeq, evt.Type, err)
-		}
-	}
-	return 0, nil
+	return c.foldTableEventsBatched(ctx, tx, p, table, events)
 }
 
 // foldEventsBatched folds a batch into the doc store with one read and
@@ -637,63 +629,121 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx pgx.Tx, p *Projection
 	return 0, nil
 }
 
-func (c *Client) foldEvent(ctx context.Context, tx pgx.Tx, p *ProjectionDef, table *tableSQL, evt *Event) error {
-	// decode only what this projection subscribes to, into a copy:
-	// the batch is shared with every other runner on this instance
-	evt, err := c.decodeEvent(evt)
+// foldTableEventsBatched is the @table twin of foldEventsBatched: one read
+// and one write for the whole batch, not two round trips per event. It
+// reads (and locks) every row the batch touches at once via
+// table.selectBatch, folds the events into them in order in memory, then
+// writes every changed row in one statement via table.upsertBatch. A
+// @table excludes @pii by validation, so no decrypt/encrypt rides along,
+// unlike the doc-store batch. A fold that fails answers its event's index
+// with nothing written, as the per-event fold did; a write that fails
+// answers the batch's first folded event, since one statement wrote them
+// all.
+func (c *Client) foldTableEventsBatched(ctx context.Context, tx pgx.Tx, p *ProjectionDef, table *tableSQL, events []*Event) (int, error) {
+	type key struct {
+		ns string
+		id uuid.UUID
+	}
+	type step struct {
+		i   int
+		evt *Event
+		k   key
+	}
+	var (
+		steps   []step
+		keys    []key
+		firstOf = map[key]int{}
+	)
+	for i, evt := range events {
+		if !contains(p.Events, evt.Type) {
+			continue
+		}
+		// decode only what this projection subscribes to, into a copy:
+		// the batch is shared with every other runner on this instance
+		evt, err := c.decodeEvent(evt)
+		if err != nil {
+			return i, fmt.Errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
+		}
+		k := key{evt.Namespace, p.EntityID(evt)}
+		steps = append(steps, step{i, evt, k})
+		if _, ok := firstOf[k]; !ok {
+			firstOf[k] = i
+			keys = append(keys, k)
+		}
+	}
+	if len(steps) == 0 {
+		return 0, nil
+	}
+	nss := make([]string, len(keys))
+	ids := make([]uuid.UUID, len(keys))
+	for j, k := range keys {
+		nss[j], ids[j] = k.ns, k.id
+	}
+	rows, err := tx.Query(ctx, table.selectBatch, c.reg.Service, nss, ids)
 	if err != nil {
-		return err
+		return steps[0].i, err
 	}
-	id := p.EntityID(evt)
-	state := p.NewState()
-	var data []byte
-	if table != nil {
-		err = tx.QueryRow(ctx, table.selectForUpdate, c.reg.Service, evt.Namespace, id).Scan(&data)
-	} else {
-		err = tx.QueryRow(ctx, `
-			SELECT data FROM loom_entities
-			WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id=$4
-			FOR UPDATE`,
-			c.reg.Service, evt.Namespace, p.Entity, id).Scan(&data)
+	stored := map[key][]byte{}
+	for rows.Next() {
+		var (
+			k    key
+			data []byte
+		)
+		if err := rows.Scan(&k.ns, &k.id, &data); err != nil {
+			rows.Close()
+			return steps[0].i, err
+		}
+		stored[k] = data
 	}
-	if err == nil {
-		if table == nil { // @table excludes @pii by validation
-			if data, err = c.decryptFields(ctx, tx, evt.Namespace, id, data, p.PII); err != nil {
-				return fmt.Errorf("entity %s/%s: %w", p.Entity, id, err)
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return steps[0].i, err
+	}
+	states := map[key]EntityState{}
+	for _, st := range steps {
+		state, ok := states[st.k]
+		if !ok {
+			state = p.NewState()
+			if data, found := stored[st.k]; found {
+				if err := json.Unmarshal(data, state); err != nil {
+					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
+				}
 			}
+			states[st.k] = state
 		}
-		if err := json.Unmarshal(data, state); err != nil {
-			return fmt.Errorf("entity %s/%s: %w", p.Entity, id, err)
+		var ferr error
+		if p.Fold != nil { // @fold: the hand-written fold
+			ferr = p.Fold(state, st.evt)
+		} else {
+			ferr = state.Fold(st.evt.Type, st.evt.Data)
 		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		if ferr != nil {
+			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, ferr)
+		}
 	}
-	fold := func() error { return state.Fold(evt.Type, evt.Data) }
-	if p.Fold != nil { // @fold: the hand-written fold
-		fold = func() error { return p.Fold(state, evt) }
+	rowsOut := make([]map[string]any, len(keys))
+	for j, k := range keys {
+		row := map[string]any{"namespace": k.ns, "id": k.id}
+		for ci, v := range table.def.Values(states[k]) {
+			// JSONValue answers a marshal failure as the value itself
+			// (loom.go): bound straight to pgx it fails the write loudly;
+			// marshaled through our own json.Marshal below it would
+			// otherwise silently encode as "{}" instead
+			if verr, ok := v.(error); ok {
+				return firstOf[k], fmt.Errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, verr)
+			}
+			row[table.def.Columns[ci].Name] = v
+		}
+		rowsOut[j] = row
 	}
-	if err := fold(); err != nil {
-		return fmt.Errorf("fold: %w", err)
-	}
-	if table != nil {
-		args := append([]any{c.reg.Service, evt.Namespace, id}, table.def.Values(state)...)
-		_, err := tx.Exec(ctx, table.upsert, args...)
-		return err
-	}
-	out, err := json.Marshal(state)
+	batch, err := json.Marshal(rowsOut)
 	if err != nil {
-		return err
+		return steps[0].i, err
 	}
-	if out, err = c.encryptFields(ctx, tx, evt.Namespace, id, out, p.PII); err != nil {
-		return err
+	if _, err := tx.Exec(ctx, table.upsertBatch, c.reg.Service, string(batch)); err != nil {
+		return steps[0].i, err
 	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO loom_entities (service, namespace, entity_type, id, data, updated_at)
-		VALUES ($1,$2,$3,$4,$5, now())
-		ON CONFLICT (service, namespace, entity_type, id)
-		DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
-		c.reg.Service, evt.Namespace, p.Entity, id, out)
-	return err
+	return 0, nil
 }
 
 // haltProjection stalls a projection on the event it cannot get past. In

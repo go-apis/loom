@@ -18,20 +18,22 @@ import (
 // reflects.
 
 type tableSQL struct {
-	def             *TableDef
-	upsert          string
-	selectDoc       string // one row, doc-shaped (fold/Entity reads)
-	selectForUpdate string
+	def         *TableDef
+	upsert      string
+	selectDoc   string // one row, doc-shaped (Entity reads)
+	selectBatch string // every row a fold batch touches, doc-shaped, locked
+	upsertBatch string // every row a fold batch changed, one statement
 }
 
 func buildTables(reg *Registry) map[string]*tableSQL {
 	out := map[string]*tableSQL{}
 	for _, def := range reg.Tables {
 		out[def.Entity] = &tableSQL{
-			def:             def,
-			upsert:          tableUpsert(def),
-			selectDoc:       tableSelectDoc(def, false),
-			selectForUpdate: tableSelectDoc(def, true),
+			def:         def,
+			upsert:      tableUpsert(def),
+			selectDoc:   tableSelectDoc(def),
+			selectBatch: tableSelectBatch(def),
+			upsertBatch: tableUpsertBatch(def),
 		}
 	}
 	return out
@@ -39,16 +41,52 @@ func buildTables(reg *Registry) map[string]*tableSQL {
 
 // tableSelectDoc reads one row back into the shared doc shape: to_jsonb of
 // the row minus the meta columns is exactly the entity state document, so
-// fold loading and typed reads reuse the same unmarshal path as the doc
-// store.
-func tableSelectDoc(def *TableDef, forUpdate bool) string {
-	q := fmt.Sprintf(
+// typed Entity reads reuse the same unmarshal path as the doc store.
+func tableSelectDoc(def *TableDef) string {
+	return fmt.Sprintf(
 		`SELECT to_jsonb(t) - 'service' - 'namespace' - 'id' - 'updated_at' FROM %s t WHERE service=$1 AND namespace=$2 AND id=$3`,
 		def.Name)
-	if forUpdate {
-		q += " FOR UPDATE"
+}
+
+// tableSelectBatch reads every row a fold batch touches at once, locked for
+// the rest of the transaction: namespace, id and the doc-shaped columns,
+// keyed by the (namespace, id) pairs the batch names. It builds the doc
+// with jsonb_build_object over the named columns rather than to_jsonb(t):
+// a batch's whole point is one read instead of one per event, and
+// jsonb_build_object is the same column-naming path tableListSQL already
+// uses for a narrowed field list.
+func tableSelectBatch(def *TableDef) string {
+	var pairs []string
+	for _, col := range def.Columns {
+		pairs = append(pairs, fmt.Sprintf("'%s', %s", col.Name, quoteIdent(col.Name)))
 	}
-	return q
+	return fmt.Sprintf(`
+		SELECT t.namespace, t.id, %s FROM %s t
+		JOIN unnest($2::text[], $3::uuid[]) AS want(namespace, id) USING (namespace, id)
+		WHERE t.service=$1
+		FOR UPDATE OF t`, buildObjectSQL(pairs), def.Name)
+}
+
+// tableUpsertBatch writes every row a fold batch changed in one statement:
+// $2 is a jsonb array of {namespace, id, <columns>} objects, unpacked by
+// jsonb_to_recordset — one parameter regardless of column count, unlike a
+// parallel-array unnest, since a @table's column list (and its types)
+// varies per entity.
+func tableUpsertBatch(def *TableDef) string {
+	var insertCols, selectCols, sets, fields []string
+	for _, col := range def.Columns {
+		insertCols = append(insertCols, quoteIdent(col.Name))
+		selectCols = append(selectCols, "w."+quoteIdent(col.Name))
+		sets = append(sets, fmt.Sprintf("%s = EXCLUDED.%s", quoteIdent(col.Name), quoteIdent(col.Name)))
+		fields = append(fields, fmt.Sprintf("%s %s", quoteIdent(col.Name), col.Type))
+	}
+	return fmt.Sprintf(
+		`INSERT INTO %s (service, namespace, id, %s, updated_at)
+		 SELECT $1, w.namespace, w.id, %s, now()
+		 FROM jsonb_to_recordset($2::jsonb) AS w(namespace text, id uuid, %s)
+		 ON CONFLICT (service, namespace, id) DO UPDATE SET %s, updated_at = now()`,
+		def.Name, strings.Join(insertCols, ", "), strings.Join(selectCols, ", "),
+		strings.Join(fields, ", "), strings.Join(sets, ", "))
 }
 
 func tableUpsert(def *TableDef) string {
