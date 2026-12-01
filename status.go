@@ -223,7 +223,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	}
 	if err := c.db.QueryRow(ctx, `
 		SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed')
-		FROM loom_effects WHERE service=$1`, c.reg.Service).Scan(&st.EffectsRunning, &st.EffectsFailed); err != nil {
+		FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(&st.EffectsRunning, &st.EffectsFailed); err != nil {
 		return nil, err
 	}
 	if err := c.db.QueryRow(ctx, `

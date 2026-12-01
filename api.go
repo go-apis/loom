@@ -717,7 +717,7 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 	var deadLetters, timers, effectsRunning, effectsFailed int64
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_dead_letters WHERE service=$1`, c.reg.Service).Scan(&deadLetters)
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&timers)
-	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed') FROM loom_effects WHERE service=$1`, c.reg.Service).Scan(&effectsRunning, &effectsFailed)
+	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed') FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(&effectsRunning, &effectsFailed)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":            c.reg.Service,
 		"outbox_depth":       depth,

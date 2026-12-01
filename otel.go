@@ -152,7 +152,7 @@ func (c *Client) registerGauges() {
 		}
 		if err := c.db.QueryRow(ctx, `
 			SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed')
-			FROM loom_effects WHERE service=$1`, c.reg.Service).Scan(&fxR, &fxF); err == nil {
+			FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(&fxR, &fxF); err == nil {
 			o.ObserveInt64(fxRunning, fxR, svc)
 			o.ObserveInt64(fxFailed, fxF, svc)
 		}
