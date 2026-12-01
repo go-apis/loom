@@ -13,10 +13,13 @@ import (
 )
 
 // the index orders.loom's declared `query (status, updated_at desc nulls
-// last)` line desugars into, under its deterministic default name
+// last)` line desugars into, under its deterministic default name — query
+// prepends service, namespace to the filters automatically (amended
+// 2026-12-01 to ADR 0011), so neither the name nor the columns need the
+// author to type them
 const (
-	summaryQueryIndex     = "idx_order_summary_status_updated_at_id"
-	summaryQueryIndexCols = `(status, updated_at DESC NULLS LAST, id DESC)`
+	summaryQueryIndex     = "idx_order_summary_service_namespace_status_updated_at_id"
+	summaryQueryIndexCols = `(service, namespace, status, updated_at DESC NULLS LAST, id DESC)`
 )
 
 // summaryQueryIndexState reads how many indexes carry the declared-query's

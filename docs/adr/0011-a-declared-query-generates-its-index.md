@@ -2,7 +2,7 @@
 title: "ADR 0011 — a declared query generates its index"
 status: accepted
 date: 2026-11-14
-summary: Inside entity X @table, a line `query (filter_col, ..., order_col [desc] [nulls first|last])` desugars at parse time into a schema.Index — the named filter columns, then the order column with its declared direction, then a trailing id column in the same direction for stable pagination — so it rides ADR 0009's generator/Migrate pipeline unchanged; restricted to entity @table, like index itself.
+summary: Inside entity X @table, a line `query (filter_col, ..., order_col [desc] [nulls first|last])` desugars at parse time into a schema.Index — the named filter columns, then the order column with its declared direction, then a trailing id column in the same direction for stable pagination — so it rides ADR 0009's generator/Migrate pipeline unchanged; restricted to entity @table, like index itself. Amended 2026-12-01: `query` prepends `service, namespace` to the filters automatically, and every @table entity gets a default paging index (service, namespace, updated_at desc nulls last, id desc) whether or not it declares one itself.
 ---
 
 # ADR 0011 — a declared query generates its index
@@ -61,6 +61,24 @@ hand.**
   on `@table`, every column must be real, no two indexes naming the same
   columns the same way) cover a query-declared index for free, since by
   the time `Validate` runs it is just another `*schema.Index`.
+- **`query` prepends `service, namespace` automatically** (amended
+  2026-12-01). Every `@table` row's primary key is `(service, namespace,
+  id)`, so every list read it supports is already scoped to one service
+  and namespace — `sdl/parse.go`'s `query` now puts `service, namespace`
+  ahead of the author's own filter columns, before the order column and
+  the trailing `id`, instead of asking them to type it on every line.
+  `query (status, updated_at desc nulls last)` desugars into the same
+  `Index` that `index (service, namespace, status, updated_at desc nulls
+  last, id desc)` would.
+- **Every `@table` entity gets a default paging index** (amended
+  2026-12-01). `Schema.Sort` appends `(service, namespace, updated_at desc
+  nulls last, id desc)` — the shape `query (updated_at desc nulls last)`
+  would desugar into — to every `@table` entity's `Indexes`, unless an
+  identical index is already declared, by hand or desugared from a
+  `query`, in which case the declared one is left as the only one. A read
+  model other than the one a hand-written `index` or `query` line was
+  written for still gets a correct newest-first page instead of a
+  sequential scan.
 
 ## Consequences
 
@@ -80,3 +98,10 @@ hand.**
   `query (status)`) still appends an ascending `id`, which is a legal
   index but not yet validated against any particular read pattern;
   nothing in this change recommends or rejects that shape.
+- (amended 2026-12-01) A consumer no longer names `service, namespace` on
+  a `query` line — they are prepended automatically — and every `@table`
+  entity carries a default paging index even with no `index`/`query` line
+  at all, so a read model gains an extra index it did not ask for; this
+  is the same tradeoff ADR 0009 already made for the primary key and the
+  typed columns themselves, extended to the one list every `@table`
+  entity can answer.

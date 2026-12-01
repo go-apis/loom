@@ -288,8 +288,13 @@ type Entity struct {
 	// fields or the meta columns service, namespace, id, updated_at.
 	// Declared directly with `index`, or desugared from a `query` line
 	// (ADR 0011) — by the time parsing is done, the two are
-	// indistinguishable. Only meaningful alongside @table — the doc store
-	// has no real columns to index.
+	// indistinguishable. Schema.Sort appends a default paging index
+	// (service, namespace, updated_at desc nulls last, id desc) to every
+	// @table entity that has not already declared one naming those same
+	// columns (amended 2026-12-01 to ADR 0011), so every such entity
+	// supports a newest-first list even with no `index`/`query` line of
+	// its own. Only meaningful alongside @table — the doc store has no
+	// real columns to index.
 	Indexes []*Index `yaml:"indexes,omitempty" json:"indexes,omitempty"`
 	// ReadRoles (@role) — see Aggregate.ReadRoles; gates the entity's
 	// generated get, list, and both Changed subscriptions.
@@ -813,6 +818,24 @@ func (s *Schema) Sort() {
 	}
 	sort.Slice(s.Entities, func(i, j int) bool { return s.Entities[i].Name < s.Entities[j].Name })
 	for _, e := range s.Entities {
+		// every @table entity gets a default paging index — the list every
+		// such entity supports even with no `index`/`query` line of its own
+		// (amended 2026-12-01 to ADR 0011) — unless an identical index is
+		// already declared, by hand or desugared from a `query`, in which
+		// case the declared one is left as the only one.
+		if e.Table {
+			def := defaultPagingIndexColumns()
+			dup := false
+			for _, idx := range e.Indexes {
+				if indexColumnsEqual(idx.Columns, def) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				e.Indexes = append(e.Indexes, &Index{Columns: def})
+			}
+		}
 		// column order within an index is meaningful (it is the SQL column
 		// order), so only a missing name is filled in, never the columns
 		for _, idx := range e.Indexes {
@@ -1607,6 +1630,19 @@ func scalarColumn(s *Schema, pl *Payload) bool {
 		return true
 	}
 	return false
+}
+
+// defaultPagingIndexColumns is the index every @table entity gets whether
+// or not it declares one itself: newest-first paging scoped to one
+// service and namespace, with id as the stable tie-breaker — the same
+// shape a `query (updated_at desc nulls last)` line would desugar into.
+func defaultPagingIndexColumns() []IndexColumn {
+	return []IndexColumn{
+		{Name: "service"},
+		{Name: "namespace"},
+		{Name: "updated_at", Desc: true, Nulls: "last"},
+		{Name: "id", Desc: true},
+	}
 }
 
 // defaultIndexName derives a deterministic index name from the entity and
