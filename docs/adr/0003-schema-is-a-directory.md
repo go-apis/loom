@@ -45,10 +45,6 @@ If each feature adds a new file instead, the conflict goes away.
   different service is refused at its `path:line`. `service` is only a header
   at the top of a file. Anywhere else it is an unexpected token.
   "First" is by path, not by intent: `billing/schema/billing.loom` sorts before
-  `internal/e2e/billing/schema/billing.loom` sorts before
-  `internal/e2e/orders/schema/orders.loom`, so a layout that puts the header only in a "home" file
-  breaks as soon as another file sorts ahead of it. The recommended layout
-  opens every file with the same `service X`.
 - **A declaration ends in the file it starts in.** The streams are joined,
   but each file keeps its own end-of-file token, which the top level steps
   over and a declaration cannot: an `aggregate` opened in one file and
