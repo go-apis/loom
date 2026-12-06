@@ -110,6 +110,7 @@ holds.
   (`ABc`, `Abc`). So an `aggregate Registry` would be written to
   `registry_aggregate_gen.go`. If that name is taken too, a number is appended.
   Names are assigned in schema order, aggregates first, then records.
+  Note: This naming scheme was in effect through v0.94.0.
 - **Determinism.** Rendering must return identical bytes for identical
   schemas:
   - Every file's content, and the set of files, comes only from the
