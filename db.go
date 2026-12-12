@@ -501,7 +501,28 @@ type storedEvent struct {
 // dispatches) is a no-op. Should one-writer-at-a-time per service ever
 // bind, the escape hatch is a commit-visibility barrier on the read
 // side, not dropping this lock.
+//
+// Each event's @pii fields are sealed before the lock is taken, never
+// while holding it: encryptFields's dek call may mint or unwrap a data
+// key, a KeyWrapper round trip to a KMS that can take as long as the
+// network and the KMS let it. Doing that under the lock would hang
+// every other dispatch to this service behind it, each waiting on a
+// pooled connection, for as long as the KMS call runs (see lockLog).
 func (c *Client) appendEvents(ctx context.Context, tx pgx.Tx, evts []*Event) error {
+	sealed := make([][]byte, len(evts))
+	for i, e := range evts {
+		data, err := json.Marshal(e.Data)
+		if err != nil {
+			return fmt.Errorf("marshal %s: %w", e.Type, err)
+		}
+		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
+			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, def.PII); err != nil {
+				return err
+			}
+		}
+		sealed[i] = data
+	}
+
 	// a plan's appends are rolled back, never committed: there is no
 	// commit order to keep, and it holds up no dispatch but one to a
 	// stream it has written to
@@ -514,21 +535,12 @@ func (c *Client) appendEvents(ctx context.Context, tx pgx.Tx, evts []*Event) err
 	if err := c.recordFloors(ctx, tx, evts); err != nil {
 		return err
 	}
-	for _, e := range evts {
-		data, err := json.Marshal(e.Data)
-		if err != nil {
-			return fmt.Errorf("marshal %s: %w", e.Type, err)
-		}
-		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
-			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, def.PII); err != nil {
-				return err
-			}
-		}
-		err = tx.QueryRow(ctx, `
+	for i, e := range evts {
+		err := tx.QueryRow(ctx, `
 			INSERT INTO loom_events (service, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data, command)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 			RETURNING global_seq`,
-			e.Service, e.Namespace, e.AggregateType, e.AggregateID, e.Version, e.Type, e.SchemaVersion, e.At, e.Meta.CorrelationID, e.Meta.CausationID, e.Meta.Actor, data, e.Command,
+			e.Service, e.Namespace, e.AggregateType, e.AggregateID, e.Version, e.Type, e.SchemaVersion, e.At, e.Meta.CorrelationID, e.Meta.CausationID, e.Meta.Actor, sealed[i], e.Command,
 		).Scan(&e.GlobalSeq)
 		if err != nil {
 			var pgErr *pgconn.PgError

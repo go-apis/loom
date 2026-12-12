@@ -12,6 +12,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An append resolves its DEK before taking the log lock, not while
+  holding it.** `appendEvents` sealed each event's `@pii` fields (minting
+  or unwrapping its stream's data key through `KeyWrapper`) after taking
+  the service-wide log lock, so a `KeyWrapper.Wrap` or `.Unwrap` that
+  reached a real KMS over the network — the latchkey symptom: a slow or
+  stuck KMS call — held the lock for as long as the call took, hanging
+  every other dispatch to the service behind it. Every event's PII is now
+  sealed before the lock is taken.
+
 ### Changed
 
 - **Two unused indexes on loom's own tables are gone.** `Migrate` no

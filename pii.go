@@ -101,6 +101,13 @@ func open(key, sealed []byte) ([]byte, error) {
 // with every pooled connection held by such a caller, the pool deadlocks
 // (readLog decrypting with its rows open was the case that hung).
 //
+// Minting or reading a key wrapped by a real KMS calls out over the
+// network (KeyWrapper.Wrap/Unwrap), which can block for as long as the
+// KMS lets it. appendEvents resolves every event's key through this
+// before it takes the service's log lock, never while holding it: a
+// slow KMS call under that lock would hang every other dispatch to the
+// service behind it.
+//
 // Inside a transaction a minted key commits or rolls back with the writes
 // it seals, so it is cached only once it is known to be committed: a key
 // this transaction inserted (xmin is its own xid) is used but not cached,
@@ -229,6 +236,11 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 
 // encryptFields seals the named top-level fields of a JSON document under
 // the stream's data key. Already-sealed and null fields pass through.
+//
+// Sealing a field may mint or unwrap the stream's key (dek), a KeyWrapper
+// call that can reach a KMS over the network. Callers that also hold a
+// lock meant to be held only briefly (appendEvents and the service's log
+// lock) must call this before taking it, not after.
 func (c *Client) encryptFields(ctx context.Context, q querier, namespace string, id uuid.UUID, data []byte, fields []string) ([]byte, error) {
 	if len(fields) == 0 {
 		return data, nil
