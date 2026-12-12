@@ -508,6 +508,10 @@ type storedEvent struct {
 // network and the KMS let it. Doing that under the lock would hang
 // every other dispatch to this service behind it, each waiting on a
 // pooled connection, for as long as the KMS call runs (see lockLog).
+// The same is true of a snapshot due this dispatch: handleCommand calls
+// sealSnapshot before appendEvents, for the same reason — the lock, once
+// taken, is held for the rest of the transaction, including the
+// writeSnapshot call that follows appendEvents.
 func (c *Client) appendEvents(ctx context.Context, tx pgx.Tx, evts []*Event) error {
 	sealed := make([][]byte, len(evts))
 	for i, e := range evts {
@@ -777,15 +781,25 @@ func (c *Client) decodeEvent(evt *Event) (*Event, error) {
 	return &local, nil
 }
 
-func (c *Client) saveSnapshot(ctx context.Context, tx pgx.Tx, agg *AggregateDef, namespace string, id uuid.UUID, state AggregateState, version int) error {
+// sealSnapshot seals state's StatePII fields for agg's snapshot. Like
+// encryptFields generally, this may mint or unwrap the stream's data key
+// through KeyWrapper — a call that can reach a KMS over the network — so
+// the caller (handleCommand) does this before appendEvents takes the
+// service's log lock, never after: the lock is held for the rest of that
+// transaction, so an encryptFields call made once it's taken would hang
+// every other dispatch behind it for as long as the KMS call runs.
+func (c *Client) sealSnapshot(ctx context.Context, tx pgx.Tx, agg *AggregateDef, namespace string, id uuid.UUID, state AggregateState) ([]byte, error) {
 	data, err := json.Marshal(state)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if data, err = c.encryptFields(ctx, tx, namespace, id, data, agg.StatePII); err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `
+	return c.encryptFields(ctx, tx, namespace, id, data, agg.StatePII)
+}
+
+// writeSnapshot persists data — already sealed by sealSnapshot — as agg's
+// snapshot at version.
+func (c *Client) writeSnapshot(ctx context.Context, tx pgx.Tx, agg *AggregateDef, namespace string, id uuid.UUID, data []byte, version int) error {
+	_, err := tx.Exec(ctx, `
 		INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (service, namespace, aggregate_type, aggregate_id)

@@ -49,6 +49,35 @@ func (g *gateKeys) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
 	return g.inner.Unwrap(ctx, wrapped)
 }
 
+// everyCallGate wraps a real KeyWrapper and blocks on EVERY Wrap/Unwrap
+// call, not just the first — unlike gateKeys, which is spent after one
+// trip. A single dispatch can make several KeyWrapper calls (minting a
+// new stream's key takes a Wrap then an Unwrap to use it right away; a
+// due snapshot's StatePII resolves the same key a second time), and a
+// test that releases after the first call would never notice the lock
+// being held across a later one. entered reports which call is blocked
+// so the test can drive an arbitrary, unknown-in-advance number of them.
+type everyCallGate struct {
+	inner   loom.KeyWrapper
+	entered chan string
+	release chan struct{}
+}
+
+func (g *everyCallGate) gate(which string) {
+	g.entered <- which
+	<-g.release
+}
+
+func (g *everyCallGate) Wrap(ctx context.Context, dek []byte) ([]byte, error) {
+	g.gate("Wrap")
+	return g.inner.Wrap(ctx, dek)
+}
+
+func (g *everyCallGate) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
+	g.gate("Unwrap")
+	return g.inner.Unwrap(ctx, wrapped)
+}
+
 // raiseInvoiceErr dispatches a plain, non-PII command on its own stream —
 // the "a different stream" of this file's two tests, which must never
 // wait on a PII stream's key resolution — returning the error instead of
@@ -201,5 +230,77 @@ func TestDispatchDoesNotHoldTheLockThroughUnwrap(t *testing.T) {
 	}
 	if _, version, err := cli.Load(ctx, "Payee", "default", payee); err != nil || version != 1 {
 		t.Fatalf("payee after release: version %d (%v), want 1", version, err)
+	}
+}
+
+// TestDispatchDoesNotHoldTheLockThroughAnyKeyCall: RegisterPayee targets
+// Payee, which snapshots every version (`@snapshot(1)`) and carries `tin`
+// as both event `@pii` and aggregate `StatePII`. Minting its stream's key
+// takes a Wrap (to store it) and an Unwrap (to use it right away), and a
+// due snapshot resolves the same key a second time — three KeyWrapper
+// calls in one dispatch. Gating every one of them (not just the first, as
+// TestDispatchDoesNotHoldTheLockThroughWrap/Unwrap above do) and checking
+// a concurrent dispatch to an unrelated stream commits at each one in turn
+// proves the log lock is never held across ANY of them — including the
+// snapshot's, which a fix that only moved the event-PII seal ahead of the
+// lock would still hold.
+func TestDispatchDoesNotHoldTheLockThroughAnyKeyCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := testDB(t, ctx)
+
+	seed, err := loom.New(loom.Config{DB: pool, Registry: billing.NewRegistry(), Keys: testKeys(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := &everyCallGate{inner: testKeys(t), entered: make(chan string), release: make(chan struct{})}
+	cli, err := loom.New(loom.Config{DB: pool, Registry: billing.NewRegistry(), Keys: gate})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payee := uuid.New()
+	errA := make(chan error, 1)
+	go func() {
+		errA <- cli.Dispatch(ctx, &billinggen.RegisterPayee{
+			CommandBase: loom.CommandBase{AggregateID: payee, Namespace: "default"},
+			Name:        "Blocked", Tin: "333-33-3333", TinLast4: "3333",
+		})
+	}()
+
+	calls := 0
+	for {
+		select {
+		case which := <-gate.entered:
+			calls++
+			invoice := uuid.New()
+			bctx, bcancel := context.WithTimeout(ctx, 5*time.Second)
+			err := raiseInvoiceErr(bctx, cli, invoice)
+			bcancel()
+			if err != nil {
+				t.Fatalf("dispatch B to an unrelated stream, while A is blocked in %s (call %d): %v (the log lock is held across the KeyWrapper call)", which, calls, err)
+			}
+			gate.release <- struct{}{}
+		case err := <-errA:
+			if err != nil {
+				t.Fatalf("dispatch A: %v", err)
+			}
+			if calls < 3 {
+				t.Fatalf("dispatch A made only %d KeyWrapper call(s); want 3 (mint Wrap, mint Unwrap, snapshot StatePII Unwrap) — this test proves nothing about the snapshot path otherwise", calls)
+			}
+			// seed, not cli: cli's every Wrap/Unwrap still gates on
+			// nothing reading gate.entered now that the loop is about
+			// to return, and Load decrypts tin, so it would deadlock.
+			if _, version, err := seed.Load(ctx, "Payee", "default", payee); err != nil || version != 1 {
+				t.Fatalf("payee after release: version %d (%v), want 1", version, err)
+			}
+			return
+		case <-time.After(10 * time.Second):
+			t.Fatal("dispatch A stalled: neither a gated KeyWrapper call nor completion within 10s")
+		}
 	}
 }

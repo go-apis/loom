@@ -21,7 +21,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   reached a real KMS over the network — the latchkey symptom: a slow or
   stuck KMS call — held the lock for as long as the call took, hanging
   every other dispatch to the service behind it. Every event's PII is now
-  sealed before the lock is taken.
+  sealed before the lock is taken. The same gap existed one step later for
+  an aggregate's snapshot: `handleCommand` called `saveSnapshot` right
+  after `appendEvents`, in the same transaction, so a due snapshot's
+  `StatePII` was still sealed while the log lock — transaction-scoped and
+  so impossible to release early — was held. `handleCommand` now seals a
+  due snapshot (`sealSnapshot`) before calling `appendEvents`, and only
+  writes the already-sealed bytes (`writeSnapshot`) after.
 
 ### Changed
 

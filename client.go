@@ -594,6 +594,24 @@ func (c *Client) handleCommand(ctx context.Context, tx pgx.Tx, cmd Command, meta
 		return nil, nil
 	}
 
+	// a snapshot due this dispatch is sealed before appendEvents takes the
+	// log lock, same as every event's own @pii fields: sealSnapshot's
+	// encryptFields call can mint or unwrap the stream's data key through
+	// KeyWrapper, a KMS round trip that must never run while that lock is
+	// held (see appendEvents, sealSnapshot).
+	needSnapshot := false
+	var sealedSnapshot []byte
+	if agg.SnapshotEvery > 0 {
+		first := events[0].Version - 1
+		if version/agg.SnapshotEvery > first/agg.SnapshotEvery {
+			needSnapshot = true
+			var err error
+			if sealedSnapshot, err = c.sealSnapshot(ctx, tx, agg, namespace, id, state); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	if err := c.appendEvents(ctx, tx, events); err != nil {
 		return nil, err
 	}
@@ -607,12 +625,9 @@ func (c *Client) handleCommand(ctx context.Context, tx pgx.Tx, cmd Command, meta
 		}
 	}
 
-	if agg.SnapshotEvery > 0 {
-		first := events[0].Version - 1
-		if version/agg.SnapshotEvery > first/agg.SnapshotEvery {
-			if err := c.saveSnapshot(ctx, tx, agg, namespace, id, state, version); err != nil {
-				return nil, err
-			}
+	if needSnapshot {
+		if err := c.writeSnapshot(ctx, tx, agg, namespace, id, sealedSnapshot, version); err != nil {
+			return nil, err
 		}
 	}
 	return events, nil

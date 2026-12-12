@@ -813,8 +813,10 @@ generated switches, folds from generated assignments.
   redacts every fork (ADR 0018). `appendEvents` seals every event's
   `@pii` fields — minting or unwrapping a key, a `KeyWrapper` call that
   may reach a KMS over the network — before it takes the service's log
-  lock, never while holding it: a slow KMS call under that lock would
-  hang every other dispatch to the service behind it.
+  lock, never while holding it, and `handleCommand` seals a due
+  snapshot's `StatePII` the same way, before `appendEvents` is called:
+  a slow KMS call under that lock would hang every other dispatch to
+  the service behind it.
 - **Forks** (`fork.go`, `compare.go`, ADR 0018): `ForkStream` copies an
   instance's events up to a version into another namespace through
   `appendEvents`, with the settled `loom_effects` of reactions to them
