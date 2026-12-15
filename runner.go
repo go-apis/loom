@@ -37,6 +37,11 @@ const (
 // Start launches the relay and every runner, returning immediately. Safe on
 // every instance: advisory locks elect active workers per service.
 func (c *Client) Start(ctx context.Context, poll time.Duration) error {
+	// a generation exists to order this instance against a second one;
+	// a single SQLite file has none to order against (election.go)
+	if err := c.refuseMultiInstanceSQLite(); err != nil {
+		return err
+	}
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}
