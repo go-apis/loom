@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -396,7 +394,7 @@ func (c *Client) redriveEffectLetter(ctx context.Context, scope, key string) (le
 		ORDER BY id ASC
 		LIMIT 1`,
 		c.reg.Service, "process:"+process, service, seq).Scan(&letterID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
@@ -431,7 +429,7 @@ func parseEffectScope(scope string) (process, service string, seq int64, ok bool
 }
 
 func (c *Client) resolveEffect(ctx context.Context, scope, key string, result json.RawMessage) error {
-	var tag pgconn.CommandTag
+	var tag CommandTag
 	var err error
 	if result != nil {
 		tag, err = c.db.Exec(ctx, `
@@ -454,7 +452,7 @@ func (c *Client) resolveEffect(ctx context.Context, scope, key string, result js
 	err = c.db.QueryRow(ctx, `
 		SELECT status FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
 		c.reg.Service, scope, key).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return fmt.Errorf("loom: no effect %s %s", scope, key)
 	}
 	if err != nil {

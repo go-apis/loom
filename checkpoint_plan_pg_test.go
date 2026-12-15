@@ -109,7 +109,7 @@ func TestCheckpointProbeUsesTheIndex(t *testing.T) {
 					t.Fatalf("%s: the probe touched %d pages, want an index lookup:\n%s", mode, pages, plan)
 				}
 			}
-			_, _, _, more, err := cli.probeCheckpoint(ctx, pool, pos, true)
+			_, _, _, more, err := cli.probeCheckpoint(ctx, cli.db, pos, true)
 			if err != nil {
 				t.Fatal(err)
 			}

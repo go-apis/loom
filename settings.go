@@ -8,8 +8,6 @@ import (
 	"math"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // Settings are the values a service's behaviour reads and a person may
@@ -347,7 +345,7 @@ func (c *Client) changeSetting(ctx context.Context, d *SettingDef, namespace str
 	err = tx.QueryRow(ctx, `
 		SELECT value FROM loom_settings WHERE service=$1 AND namespace=$2 AND name=$3 FOR UPDATE`,
 		c.reg.Service, namespace, d.Name).Scan(&prev)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err != nil && !errors.Is(err, ErrNoRows) {
 		return err
 	}
 	if next == nil {

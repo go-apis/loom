@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // The loop runner. A @loop aggregate's look is called for each live
@@ -97,7 +96,7 @@ func withOwnLook(ctx context.Context, in loopInstance) context.Context {
 // event (event_at) and not as one from outside (outside_at): the look
 // that ends writes the next look itself, and holds it back when its
 // looks keep acting without progress (LoopState.NextLook).
-func (c *Client) noteLoopEvents(ctx context.Context, tx pgx.Tx, evts []*Event) error {
+func (c *Client) noteLoopEvents(ctx context.Context, tx Tx, evts []*Event) error {
 	own, _ := ctx.Value(ownLookKey{}).(loopInstance)
 	seen := map[loopInstance]bool{}
 	for _, e := range evts {
@@ -417,7 +416,7 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		FOR UPDATE`,
 		c.reg.Service, l.aggregate, l.namespace, l.id).Scan(&looked, &event, &outside, &prior.Acting, &prior.Sent, &held, &prior.Failures, &prior.LastError, &prior.Parked, &notes)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return after, nil // done with, by LookDone
 	}
 	if err != nil {
@@ -553,7 +552,7 @@ func (c *Client) LoopDue(ctx context.Context, aggregate, namespace string, id uu
 		SELECT next_look, looked_at, event_at, outside_at, acting, acting_sent, waits, failures, last_error, parked, parent_type, parent_id, restarted_at, restarted_by FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 		c.reg.Service, aggregate, namespace, id).Scan(&due.NextLook, &looked, &event, &outside, &due.Acting, &due.Sent, &waits, &due.Failures, &due.LastError, &due.Parked, &parentType, &parentID, &due.RestartedAt, &due.RestartedBy)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return due, false, nil
 	}
 	if err != nil {

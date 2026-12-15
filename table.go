@@ -8,8 +8,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Typed entity tables (@table). The generated TableDef owns the shape —
@@ -254,7 +252,7 @@ func (c *Client) createIndex(ctx context.Context, table string, idx TableIndex) 
 // indexValid reports whether an index of this name exists in the current
 // schema and, if so, whether pg_index marks it valid. The name is cut to
 // Postgres's 63-byte identifier limit, as CREATE INDEX cuts it.
-func indexValid(ctx context.Context, conn *pgxpool.Conn, name string) (valid, exists bool, err error) {
+func indexValid(ctx context.Context, conn Conn, name string) (valid, exists bool, err error) {
 	if len(name) > 63 {
 		name = name[:63]
 	}
@@ -263,7 +261,7 @@ func indexValid(ctx context.Context, conn *pgxpool.Conn, name string) (valid, ex
 		JOIN pg_class ic ON ic.oid = i.indexrelid
 		JOIN pg_namespace n ON n.oid = ic.relnamespace
 		WHERE n.nspname = current_schema() AND ic.relname = $1`, name).Scan(&valid)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return false, false, nil
 	}
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -400,17 +401,17 @@ var migrating sync.Map // *pgxpool.Pool → chan struct{}
 // other connections, so a pool of one connection migrates unlocked
 // across processes rather than waiting on itself.
 func (c *Client) migrateLock(ctx context.Context) (func(), error) {
-	t, _ := migrating.LoadOrStore(c.db, make(chan struct{}, 1))
+	t, _ := migrating.LoadOrStore(c.pool, make(chan struct{}, 1))
 	turn := t.(chan struct{})
 	select {
 	case turn <- struct{}{}:
 	case <-ctx.Done():
 		return nil, fmt.Errorf("loom: migrate lock: %w", ctx.Err())
 	}
-	if c.db.Config().MaxConns < 2 {
+	if c.pool.Config().MaxConns < 2 {
 		return func() { <-turn }, nil
 	}
-	conn, err := c.db.Acquire(ctx)
+	conn, err := c.pool.Acquire(ctx)
 	if err != nil {
 		<-turn
 		return nil, fmt.Errorf("loom: migrate lock: %w", err)
@@ -512,7 +513,7 @@ type storedEvent struct {
 // sealSnapshot before appendEvents, for the same reason — the lock, once
 // taken, is held for the rest of the transaction, including the
 // writeSnapshot call that follows appendEvents.
-func (c *Client) appendEvents(ctx context.Context, tx pgx.Tx, evts []*Event) error {
+func (c *Client) appendEvents(ctx context.Context, tx Tx, evts []*Event) error {
 	sealed := make([][]byte, len(evts))
 	for i, e := range evts {
 		data, err := json.Marshal(e.Data)
@@ -572,7 +573,7 @@ const defaultLogLockWait = 15 * time.Second
 // the wait the statement is cancelled, the dispatch fails with a
 // *LogLockError, and its connection goes back to the pool, which is
 // also what lets a holder waiting on the pool go on.
-func (c *Client) lockLog(ctx context.Context, tx pgx.Tx) error {
+func (c *Client) lockLog(ctx context.Context, tx Tx) error {
 	lctx, cancel := context.WithTimeout(ctx, c.logLockWait)
 	defer cancel()
 	_, err := tx.Exec(lctx, `SELECT pg_advisory_xact_lock(hashtext('loom_log_' || $1))`, c.reg.Service)
@@ -788,7 +789,7 @@ func (c *Client) decodeEvent(evt *Event) (*Event, error) {
 // service's log lock, never after: the lock is held for the rest of that
 // transaction, so an encryptFields call made once it's taken would hang
 // every other dispatch behind it for as long as the KMS call runs.
-func (c *Client) sealSnapshot(ctx context.Context, tx pgx.Tx, agg *AggregateDef, namespace string, id uuid.UUID, state AggregateState) ([]byte, error) {
+func (c *Client) sealSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, namespace string, id uuid.UUID, state AggregateState) ([]byte, error) {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return nil, err
@@ -798,7 +799,7 @@ func (c *Client) sealSnapshot(ctx context.Context, tx pgx.Tx, agg *AggregateDef,
 
 // writeSnapshot persists data — already sealed by sealSnapshot — as agg's
 // snapshot at version.
-func (c *Client) writeSnapshot(ctx context.Context, tx pgx.Tx, agg *AggregateDef, namespace string, id uuid.UUID, data []byte, version int) error {
+func (c *Client) writeSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, namespace string, id uuid.UUID, data []byte, version int) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state)
 		VALUES ($1,$2,$3,$4,$5,$6)
@@ -858,13 +859,32 @@ func (c *Client) queryEvents(ctx context.Context, q querier, sql string, args ..
 	return out, nil
 }
 
+// ScanRow is one row of a query result, read by Scan.
+type ScanRow interface {
+	Scan(dest ...any) error
+}
+
+// Rows is a query's result set, read row by row with Next and Scan and
+// released with Close whether or not it was read to the end.
+type Rows interface {
+	ScanRow
+	Next() bool
+	Close()
+	Err() error
+}
+
+// CommandTag reports how many rows a write affected.
+type CommandTag interface {
+	RowsAffected() int64
+}
+
 type querier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) ScanRow
 }
 
 type executor interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Exec(ctx context.Context, sql string, args ...any) (CommandTag, error)
 }
 
 // dbConn is the pool or a transaction on it, where a write may also seal.
@@ -872,6 +892,127 @@ type dbConn interface {
 	querier
 	executor
 }
+
+// Tx is a transaction on Storage. Begin opens a SAVEPOINT nested inside
+// it — a reactor step (plans.go) rolls that back without losing the rest
+// of the plan's work. Closed reports whether the underlying connection
+// has already failed, which a plan checks after a context deadline
+// before trying to use the transaction again.
+type Tx interface {
+	querier
+	executor
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+	Begin(ctx context.Context) (Tx, error)
+	Closed() bool
+	CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error)
+}
+
+// Conn is one connection acquired from Storage, returned to the pool by
+// Release. Conn exposes the underlying *pgx.Conn for LISTEN/NOTIFY
+// (election.go, stream.go), which a minimal Query/Exec abstraction
+// cannot carry.
+type Conn interface {
+	querier
+	executor
+	Release()
+	Conn() *pgx.Conn
+}
+
+// Storage is the store behind a Client: Postgres today (pgPool, below),
+// reached only through this interface and Tx/Conn/ScanRow/Rows/CommandTag.
+type Storage interface {
+	querier
+	executor
+	Begin(ctx context.Context) (Tx, error)
+	Acquire(ctx context.Context) (Conn, error)
+}
+
+// ErrNoRows is returned by QueryRow and Scan when a query finds no rows.
+var ErrNoRows = pgx.ErrNoRows
+
+// pgPool adapts *pgxpool.Pool to Storage.
+type pgPool struct{ pool *pgxpool.Pool }
+
+func (p *pgPool) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return p.pool.Query(ctx, sql, args...)
+}
+
+func (p *pgPool) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	return p.pool.QueryRow(ctx, sql, args...)
+}
+
+func (p *pgPool) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	return p.pool.Exec(ctx, sql, args...)
+}
+
+func (p *pgPool) Begin(ctx context.Context) (Tx, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgTx{tx: tx}, nil
+}
+
+func (p *pgPool) Acquire(ctx context.Context) (Conn, error) {
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgConn{conn: conn}, nil
+}
+
+// pgTx adapts pgx.Tx to Tx.
+type pgTx struct{ tx pgx.Tx }
+
+func (t *pgTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return t.tx.Query(ctx, sql, args...)
+}
+
+func (t *pgTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	return t.tx.QueryRow(ctx, sql, args...)
+}
+
+func (t *pgTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	return t.tx.Exec(ctx, sql, args...)
+}
+
+func (t *pgTx) Commit(ctx context.Context) error { return t.tx.Commit(ctx) }
+
+func (t *pgTx) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
+
+func (t *pgTx) Begin(ctx context.Context) (Tx, error) {
+	sp, err := t.tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgTx{tx: sp}, nil
+}
+
+func (t *pgTx) Closed() bool { return t.tx.Conn().IsClosed() }
+
+func (t *pgTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	return t.tx.CopyFrom(ctx, tableName, columnNames, rowSrc)
+}
+
+// pgConn adapts *pgxpool.Conn to Conn.
+type pgConn struct{ conn *pgxpool.Conn }
+
+func (c *pgConn) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return c.conn.Query(ctx, sql, args...)
+}
+
+func (c *pgConn) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	return c.conn.QueryRow(ctx, sql, args...)
+}
+
+func (c *pgConn) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	return c.conn.Exec(ctx, sql, args...)
+}
+
+func (c *pgConn) Release() { c.conn.Release() }
+
+func (c *pgConn) Conn() *pgx.Conn { return c.conn.Conn() }
 
 // maxLogSeq is the reader's starting high-water mark: everything at or
 // below it is served to lagging runners by direct log reads.

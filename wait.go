@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // A wait is how a loop says it is waiting on someone: what for, who is
@@ -158,7 +157,7 @@ func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, i
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		FOR UPDATE`,
 		c.reg.Service, aggregate, namespace, id).Scan(&raw, &parked, &acting)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return nil
 	}
 	if err != nil {
