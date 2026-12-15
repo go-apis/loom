@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -154,6 +155,45 @@ func askPayload(service string, mine generation, theirs leaseGen) string {
 		return service + " " + strconv.FormatInt(max(mine.n, theirs.n+1), 10)
 	}
 	return service + " g" + strconv.FormatInt(mine.n, 10)
+}
+
+// sqliteGenerationRefused is Client.Start's refusal for Config.SQLitePath
+// paired with a generation — Config.Generation, LOOM_GENERATION, or a
+// Cloud Run deploy that would look one up (generation.go). A generation
+// exists to order this instance against a second one, read from the
+// store: instances.go's loom_instances row, or lead's (above)
+// leaseChannel LISTEN for a newer follower's ask. Both assume a second
+// instance can be heard through the store, which a single SQLite file
+// never can; worse, lead reaches a *pgx.Conn through Conn(), which
+// sqliteConn always answers nil (sqlite.go), so the first LISTEN with a
+// generation set would panic rather than simply do nothing. A SQLite
+// deployment is always one instance — say so with a negative
+// Config.Generation (or LOOM_GENERATION), which turns the election off.
+type sqliteGenerationRefused struct {
+	source string // genFromConfig, genFromEnv, or "" for a pending Cloud Run lookup
+	n      int64
+}
+
+func (e *sqliteGenerationRefused) Error() string {
+	if e.source == "" {
+		return "loom: Config.SQLitePath on Cloud Run (K_SERVICE and K_REVISION are set, with no Config.Generation or LOOM_GENERATION): the election would look up a generation and start ordering instances and LISTENing for a lease hand-off that a single SQLite file has no second instance to speak with — set a negative Config.Generation to run as one instance"
+	}
+	return fmt.Sprintf("loom: Config.SQLitePath with a generation (%s=%d): the process election and instance liveness it drives assume a second instance is reachable through the store, which a single SQLite file never is — set a negative Config.Generation (or LOOM_GENERATION) to run as one instance", e.source, e.n)
+}
+
+// refuseMultiInstanceSQLite is Client.Start's check, before any runner
+// starts: see sqliteGenerationRefused.
+func (c *Client) refuseMultiInstanceSQLite() error {
+	if c.pool != nil {
+		return nil
+	}
+	if c.gen.n > 0 {
+		return &sqliteGenerationRefused{source: c.gen.source, n: c.gen.n}
+	}
+	if c.gen.lookup {
+		return &sqliteGenerationRefused{}
+	}
+	return nil
 }
 
 // runElection keeps trying for the lease; while held, keeps the
