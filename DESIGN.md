@@ -884,6 +884,43 @@ generated switches, folds from generated assignments.
   a lost wake the other instances' poll recovers. A
   gRPC transport can be added from the same registry later if a genuine
   internal-RPC need appears.
+- **Storage is behind an interface; SQLite is the one-process backend**
+  (`db.go`'s `Storage`/`Tx`/`Conn`/`ScanRow`/`Rows`/`CommandTag`, reached
+  by every other file in the package instead of `pgx` types directly).
+  Postgres (`pgPool`/`pgTx`/`pgConn`) is the default; `Config.SQLitePath`
+  (mutually exclusive with `Config.DB`) runs the same interface against
+  one pure-Go SQLite file (`sqliteStorage`/`sqliteTx`/`sqliteConn`,
+  `modernc.org/sqlite`, no cgo, no server, no pool) — the deployment for
+  a service that is one process. Every connection opens
+  `journal_mode=WAL` plus `synchronous=FULL`, so a crash or restart on
+  the same file leaves the log, the outbox, and whatever was
+  mid-processing intact. The rest of the package still writes one
+  dialect of SQL, Postgres'; `translateSQL` rewrites it for SQLite at
+  the driver boundary (placeholders, `FOR UPDATE`/`SKIP LOCKED`/
+  `CONCURRENTLY` dropped, an advisory lock becomes the literal a
+  try-lock reports when it always succeeds, interval/cast syntax
+  rewritten), and the handful of call sites with no shared statement at
+  all (claiming a due timer, schedule, or look; pruning stale schedules;
+  the migration lock) branch on `c.pool == nil` instead. `Client.Start`
+  refuses `Config.SQLitePath` paired with a generation —
+  `Config.Generation`, `LOOM_GENERATION`, or a pending Cloud Run
+  lookup — naming the source: nothing is reachable to order a second
+  instance against on a single file, and `election.go`'s lead reaching
+  for a `*pgx.Conn` a SQLite connection always answers `nil` for would
+  otherwise panic rather than do nothing; a negative generation still
+  turns the election off and runs as one instance, as it always could.
+  `loom generate` likewise refuses, at generate time, a declared index
+  naming a jsonb-backed column (array, map, named type, file, or bytes
+  field) for a `sqlite` target (`gen.Config.Target`, wired through
+  `loom.yml`'s `target:` key): that column wants Postgres' GIN/
+  containment index, which SQLite has no equivalent for, and a plain
+  index over the serialized text would not match what the column means.
+  `Config.Retention` (SQLite only; zero disables it) runs an hourly
+  sweep that deletes an ended `@loop` instance's events, snapshot,
+  waits, timers, and journal rows once its look is done for good and its
+  last event is older than the window, so repeated add-and-remove
+  rounds stop growing the one file instead of only ever adding to it
+  ([ADR 0020](docs/adr/0020-a-sqlite-store-for-one-process.md)).
 
 ## Parent–child (1-*) across aggregates
 
