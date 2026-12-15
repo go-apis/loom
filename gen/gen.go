@@ -50,6 +50,16 @@ type Config struct {
 	// that wires implementations into the registry by convention, one
 	// file per declaration (wire.go). It needs Layout "folders".
 	Wire string
+	// Target picks the SQL dialect for tables_gen.sql and the DDL text
+	// every @table entity, series, and TableDef/TableIndex carries: ""
+	// or "postgres" (default), or "sqlite". A SQLite target drops
+	// CREATE INDEX's CONCURRENTLY (SQLite has no concurrent index
+	// build to need it) and refuses, at generate time, a declared index
+	// naming a jsonb-backed column (an array, map, named type, file, or
+	// bytes field) — the GIN/containment index that column would want on
+	// Postgres has no SQLite equivalent, and a plain index over the
+	// serialized text would not match what the column means.
+	Target string
 }
 
 type Result struct {
@@ -72,6 +82,12 @@ func prepare(s *schema.Schema, cfg Config) (*generator, error) {
 	}
 	if cfg.Module == "" {
 		return nil, fmt.Errorf("gen: Config.Module is required (the service module path)")
+	}
+	if cfg.Target == "" {
+		cfg.Target = "postgres"
+	}
+	if cfg.Target != "postgres" && cfg.Target != "sqlite" {
+		return nil, fmt.Errorf("gen: Config.Target must be postgres or sqlite, got %q", cfg.Target)
 	}
 	return &generator{s: s, cfg: cfg, genPkg: filepath.Base(cfg.GenDir)}, nil
 }
@@ -111,7 +127,11 @@ func (g *generator) render() (map[string][]byte, error) {
 	for _, sc := range g.schedules() {
 		files[filepath.Join(genDir, sc.file)] = g.scheduleFile(sc)
 	}
-	if sql := g.tablesSQL(); sql != "" {
+	sql, err := g.tablesSQL()
+	if err != nil {
+		return nil, err
+	}
+	if sql != "" {
 		files[filepath.Join(genDir, "tables_gen.sql")] = sql
 	}
 	out := make(map[string][]byte, len(files))
@@ -1539,7 +1559,16 @@ func (g *generator) tableDDL(name string, pl *schema.Payload) string {
 	for _, col := range g.tableColumns(pl) {
 		fmt.Fprintf(&b, "\t%q %s,\n", col.Name, col.Type)
 	}
-	b.WriteString("\tupdated_at timestamptz NOT NULL DEFAULT now(),\n\tPRIMARY KEY (service, namespace, id)\n);")
+	// Postgres accepts a bare function call as a column DEFAULT; SQLite's
+	// grammar does not — it wants a literal, a signed number, or a
+	// parenthesized expression — so a SQLite target wraps now() in its
+	// own parens. Either way the default is never actually read: every
+	// upsert supplies updated_at explicitly (tableUpsert/tableUpsertBatch).
+	now := "now()"
+	if g.cfg.Target == "sqlite" {
+		now = "(now())"
+	}
+	fmt.Fprintf(&b, "\tupdated_at timestamptz NOT NULL DEFAULT %s,\n\tPRIMARY KEY (service, namespace, id)\n);", now)
 	return b.String()
 }
 
@@ -1578,9 +1607,16 @@ func (g *generator) tablePayloads() []struct {
 	return out
 }
 
-// indexDDL renders the full CREATE INDEX CONCURRENTLY statement for one
-// declared index. CONCURRENTLY cannot run inside a transaction, so Migrate
-// (item 3) issues it on its own connection after the migration commits.
+// indexDDL renders the full CREATE INDEX statement for one declared index.
+// On Postgres (the default) it is CREATE INDEX CONCURRENTLY: CONCURRENTLY
+// cannot run inside a transaction, so Migrate (item 3) issues it on its own
+// connection after the migration commits. SQLite has no concurrent index
+// build — nothing else in a single process holds the table open against
+// it — so a SQLite target drops CONCURRENTLY, the one piece of this
+// statement SQLite's parser rejects outright. SQLite's CREATE INDEX also
+// rejects any explicit NULLS FIRST/LAST (its parser calls it "unsupported
+// use of NULLS LAST" even when it only restates a column's own default
+// null order), so a SQLite target drops that too, keeping ASC/DESC.
 func (g *generator) indexDDL(tableName string, idx *schema.Index) string {
 	cols := make([]string, len(idx.Columns))
 	for i, c := range idx.Columns {
@@ -1588,20 +1624,44 @@ func (g *generator) indexDDL(tableName string, idx *schema.Index) string {
 		if c.Desc {
 			col += " DESC"
 		}
-		switch c.Nulls {
-		case "first":
-			col += " NULLS FIRST"
-		case "last":
-			col += " NULLS LAST"
+		if g.cfg.Target != "sqlite" {
+			switch c.Nulls {
+			case "first":
+				col += " NULLS FIRST"
+			case "last":
+				col += " NULLS LAST"
+			}
 		}
 		cols[i] = col
 	}
-	return fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s (%s);", idx.Name, tableName, strings.Join(cols, ", "))
+	concurrently := " CONCURRENTLY"
+	if g.cfg.Target == "sqlite" {
+		concurrently = ""
+	}
+	return fmt.Sprintf("CREATE INDEX%s IF NOT EXISTS %s ON %s (%s);", concurrently, idx.Name, tableName, strings.Join(cols, ", "))
+}
+
+// sqliteRefusedIndex reports the jsonb-backed column (if any) of idx that
+// a SQLite target cannot index: an array, map, named type, file, or bytes
+// field, which only means anything to a query as a GIN/containment index
+// on Postgres (ADR 0011's declared indexes are otherwise plain btree).
+// SQLite has no such index, and a plain one over the serialized text would
+// not match what the column means, so generate refuses rather than build
+// something that errors — or silently does the wrong thing — at run time.
+func sqliteRefusedIndex(colType map[string]string, idx *schema.Index) (col, typ string, bad bool) {
+	for _, c := range idx.Columns {
+		if t := colType[c.Name]; t == "jsonb" {
+			return c.Name, t, true
+		}
+	}
+	return "", "", false
 }
 
 // tablesSQL renders the reviewable DDL artifact (loomgen/tables_gen.sql) —
-// the same statements Migrate executes.
-func (g *generator) tablesSQL() string {
+// the same statements Migrate executes. For a SQLite target it refuses a
+// schema declaring an index on a jsonb-backed column (sqliteRefusedIndex)
+// before writing anything, naming the table and the index.
+func (g *generator) tablesSQL() (string, error) {
 	var b strings.Builder
 	writeHeader := func() {
 		if b.Len() == 0 {
@@ -1612,7 +1672,16 @@ func (g *generator) tablesSQL() string {
 		writeHeader()
 		b.WriteString(g.tableDDL(t.Name, t.State))
 		b.WriteString("\n\n")
+		colType := map[string]string{"service": "text", "namespace": "text", "id": "uuid", "updated_at": "timestamptz"}
+		for _, col := range g.tableColumns(t.State) {
+			colType[col.Name] = col.Type
+		}
 		for _, idx := range t.Indexes {
+			if g.cfg.Target == "sqlite" {
+				if col, _, bad := sqliteRefusedIndex(colType, idx); bad {
+					return "", fmt.Errorf("gen: table %s index %s indexes %q, a jsonb column — SQLite has no GIN/jsonb-operator index for it; drop the index or the field from it", g.tableName(t.Name), idx.Name, col)
+				}
+			}
 			if idx.Supersedes != "" {
 				fmt.Fprintf(&b, "-- %s is superseded by %s: its declared `query` now prepends service, namespace\n-- to its filter columns (ADR 0011, amended 2026-12-01), which changed this index's\n-- default name. Migrate only ever creates what is declared, so a database migrated\n-- before the amendment still carries the old index, unused — drop it by hand once\n-- nothing needs it.\n", idx.Supersedes, idx.Name)
 			}
@@ -1630,7 +1699,7 @@ func (g *generator) tablesSQL() string {
 			b.WriteString("\n\n")
 		}
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // --- series tables ---
