@@ -303,41 +303,49 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 	// flush. The outer select reads the rows as they stood before the
 	// update, so a written row reads its new value from the update's own
 	// answer
-	rows, err := c.db.Query(ctx, `
-		WITH v AS (
-			SELECT * FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS v(runner, from_seq, to_seq)
-		), l AS (
-			SELECT c.runner FROM loom_checkpoints c JOIN v ON v.runner = c.runner AND c.global_seq = v.from_seq
-			WHERE c.service = $1
-			ORDER BY c.runner
-			FOR UPDATE OF c SKIP LOCKED
-		), u AS (
-			UPDATE loom_checkpoints c SET global_seq = v.to_seq, updated_at = now(),
-				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
-			FROM v, l
-			WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq
-			RETURNING c.runner, c.global_seq
-		)
-		SELECT c.runner, coalesce(u.global_seq, c.global_seq)
-		FROM loom_checkpoints c LEFT JOIN u ON u.runner = c.runner
-		WHERE c.service = $1`,
-		c.reg.Service, runners, froms, tos)
-	if err != nil {
-		return err
-	}
-	stored := map[string]int64{}
-	for rows.Next() {
-		var runner string
-		var seq int64
-		if err := rows.Scan(&runner, &seq); err != nil {
-			rows.Close()
+	var stored map[string]int64
+	if c.pool == nil {
+		var err error
+		if stored, err = c.flushCheckpointsSQLite(ctx, runners, froms, tos); err != nil {
 			return err
 		}
-		stored[runner] = seq
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+	} else {
+		rows, err := c.db.Query(ctx, `
+			WITH v AS (
+				SELECT * FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS v(runner, from_seq, to_seq)
+			), l AS (
+				SELECT c.runner FROM loom_checkpoints c JOIN v ON v.runner = c.runner AND c.global_seq = v.from_seq
+				WHERE c.service = $1
+				ORDER BY c.runner
+				FOR UPDATE OF c SKIP LOCKED
+			), u AS (
+				UPDATE loom_checkpoints c SET global_seq = v.to_seq, updated_at = now(),
+					failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
+				FROM v, l
+				WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq
+				RETURNING c.runner, c.global_seq
+			)
+			SELECT c.runner, coalesce(u.global_seq, c.global_seq)
+			FROM loom_checkpoints c LEFT JOIN u ON u.runner = c.runner
+			WHERE c.service = $1`,
+			c.reg.Service, runners, froms, tos)
+		if err != nil {
+			return err
+		}
+		stored = map[string]int64{}
+		for rows.Next() {
+			var runner string
+			var seq int64
+			if err := rows.Scan(&runner, &seq); err != nil {
+				rows.Close()
+				return err
+			}
+			stored[runner] = seq
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
 	for _, p := range held {
 		seq, exists := stored[p.runner]
@@ -355,4 +363,36 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// flushCheckpointsSQLite is flushCheckpoints' write+reread on SQLite,
+// where the Postgres statement's unnest and UPDATE...FROM...RETURNING
+// alias mixing have no equivalent: a single process has nothing to
+// race a checkpoint write against, so a plain per-runner UPDATE
+// followed by one reread is the same outcome without either.
+func (c *Client) flushCheckpointsSQLite(ctx context.Context, runners []string, froms, tos []int64) (map[string]int64, error) {
+	for i, r := range runners {
+		if _, err := c.db.Exec(ctx, `
+			UPDATE loom_checkpoints SET global_seq = $4, updated_at = now(),
+				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
+			WHERE service = $1 AND runner = $2 AND global_seq = $3`,
+			c.reg.Service, r, froms[i], tos[i]); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := c.db.Query(ctx, `SELECT runner, global_seq FROM loom_checkpoints WHERE service = $1`, c.reg.Service)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stored := map[string]int64{}
+	for rows.Next() {
+		var runner string
+		var seq int64
+		if err := rows.Scan(&runner, &seq); err != nil {
+			return nil, err
+		}
+		stored[runner] = seq
+	}
+	return stored, rows.Err()
 }

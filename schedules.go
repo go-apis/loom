@@ -118,11 +118,52 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 			return err
 		}
 	}
+	if c.pool == nil {
+		return c.pruneSchedulesSQLite(ctx, keys)
+	}
 	_, err := c.db.Exec(ctx, `
 		DELETE FROM loom_timers
 		WHERE service=$1 AND key LIKE $2 AND NOT (key = ANY($3))`,
 		c.reg.Service, scheduleKeyPrefix+"%", keys)
 	return err
+}
+
+// pruneSchedulesSQLite is ensureSchedules' trailing DELETE on SQLite,
+// where database/sql has nothing to bind a []string to (pgx's native
+// array support, which "= ANY($3)" above rides, is Postgres-only): read
+// the schedule rows' own keys and delete, one statement each, those
+// keys no longer declares.
+func (c *Client) pruneSchedulesSQLite(ctx context.Context, keys []string) error {
+	declared := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		declared[k] = true
+	}
+	rows, err := c.db.Query(ctx, `SELECT key FROM loom_timers WHERE service=$1 AND key LIKE $2`,
+		c.reg.Service, scheduleKeyPrefix+"%")
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return err
+		}
+		if !declared[key] {
+			stale = append(stale, key)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, key := range stale {
+		if _, err := c.db.Exec(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2`, c.reg.Service, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // fireSchedule fires one claimed schedule row and moves it on. The

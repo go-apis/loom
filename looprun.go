@@ -175,47 +175,55 @@ type dueLook struct {
 // lookDue claims up to limit due looks and makes each. It answers how
 // many it claimed.
 func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
-	rows, err := c.db.Query(ctx, `
-		UPDATE loom_loop_due d SET leased_until = now() + $3 * interval '1 second'
-		FROM (
-			SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
-			WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now())
-			ORDER BY next_look
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
-		) due
-		WHERE d.service=$1 AND d.aggregate_type=due.aggregate_type AND d.namespace=due.namespace AND d.aggregate_id=due.aggregate_id
-		RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes`,
-		c.reg.Service, limit, int(loopLease.Seconds()))
-	if err != nil {
-		return 0, err
-	}
 	var due []dueLook
-	for rows.Next() {
-		var (
-			l             dueLook
-			looked, event *time.Time
-			waits, fired  []byte
-			notes         []byte
-		)
-		if err := rows.Scan(&l.aggregate, &l.namespace, &l.id, &looked, &event, &waits, &fired, &notes); err != nil {
-			rows.Close()
+	if c.pool == nil {
+		d, err := c.lookDueSQLite(ctx, limit)
+		if err != nil {
 			return 0, err
 		}
-		if looked != nil {
-			l.state.Looked = *looked
+		due = d
+	} else {
+		rows, err := c.db.Query(ctx, `
+			UPDATE loom_loop_due d SET leased_until = now() + $3 * interval '1 second'
+			FROM (
+				SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
+				WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now())
+				ORDER BY next_look
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			) due
+			WHERE d.service=$1 AND d.aggregate_type=due.aggregate_type AND d.namespace=due.namespace AND d.aggregate_id=due.aggregate_id
+			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes`,
+			c.reg.Service, limit, int(loopLease.Seconds()))
+		if err != nil {
+			return 0, err
 		}
-		if event != nil {
-			l.state.Event = *event
+		for rows.Next() {
+			var (
+				l             dueLook
+				looked, event *time.Time
+				waits, fired  []byte
+				notes         []byte
+			)
+			if err := rows.Scan(&l.aggregate, &l.namespace, &l.id, &looked, &event, &waits, &fired, &notes); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			if looked != nil {
+				l.state.Looked = *looked
+			}
+			if event != nil {
+				l.state.Event = *event
+			}
+			_ = json.Unmarshal(waits, &l.state.Waits)
+			_ = json.Unmarshal(fired, &l.fired)
+			_ = json.Unmarshal(notes, &l.notes)
+			due = append(due, l)
 		}
-		_ = json.Unmarshal(waits, &l.state.Waits)
-		_ = json.Unmarshal(fired, &l.fired)
-		_ = json.Unmarshal(notes, &l.notes)
-		due = append(due, l)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
 	}
 	for _, l := range due {
 		if err := c.look(ctx, l); err != nil {
@@ -228,6 +236,81 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 	return len(due), nil
 }
 
+// lookDueSQLite is lookDue's claim on SQLite, where UPDATE cannot both
+// join a FOR UPDATE SKIP LOCKED-claimed subquery and RETURNING the
+// row's pre-update value (claimDueTimersSQLite, timers.go). A single
+// process has no other claimant to skip past, so claiming each
+// candidate row with the same not-already-leased condition the read
+// just saw, re-checked at update time, is enough.
+func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error) {
+	rows, err := c.db.Query(ctx, `
+		SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
+		WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now())
+		ORDER BY next_look
+		LIMIT $2`, c.reg.Service, limit)
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		aggregate, namespace string
+		id                   uuid.UUID
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var cand candidate
+		if err := rows.Scan(&cand.aggregate, &cand.namespace, &cand.id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, cand)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	leaseTo := nowUTC().Add(loopLease)
+	var due []dueLook
+	for _, cand := range candidates {
+		tag, err := c.db.Exec(ctx, `
+			UPDATE loom_loop_due SET leased_until = $5
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
+			  AND (leased_until IS NULL OR leased_until < now())`,
+			c.reg.Service, cand.aggregate, cand.namespace, cand.id, leaseTo)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() == 0 {
+			continue // claimed, or looked at and unleashed, since the read above
+		}
+		var (
+			l             dueLook
+			looked, event *time.Time
+			waits, fired  []byte
+			notes         []byte
+		)
+		l.aggregate, l.namespace, l.id = cand.aggregate, cand.namespace, cand.id
+		if err := c.db.QueryRow(ctx, `
+			SELECT looked_at, event_at, waits, deadlines_fired, child_notes FROM loom_loop_due
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+			c.reg.Service, cand.aggregate, cand.namespace, cand.id).
+			Scan(&looked, &event, &waits, &fired, &notes); err != nil {
+			return nil, err
+		}
+		if looked != nil {
+			l.state.Looked = *looked
+		}
+		if event != nil {
+			l.state.Event = *event
+		}
+		_ = json.Unmarshal(waits, &l.state.Waits)
+		_ = json.Unmarshal(fired, &l.fired)
+		_ = json.Unmarshal(notes, &l.notes)
+		due = append(due, l)
+	}
+	return due, nil
+}
+
 // look makes one claimed look and writes when the next is. A look that
 // fails, panics, or whose commands are refused, is noted as made and
 // counted: the instance is looked at again after LoopBackoff of its
@@ -238,7 +321,12 @@ func (c *Client) look(ctx context.Context, l dueLook) error {
 	// the look is of the instant it starts: an event that lands while
 	// it runs, its own commands' included, has arrived since
 	var start time.Time
-	if err := c.db.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&start); err != nil {
+	if c.pool == nil {
+		var err error
+		if start, err = sqliteNow(ctx, c.db); err != nil {
+			return err
+		}
+	} else if err := c.db.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&start); err != nil {
 		return err
 	}
 	if def == nil {

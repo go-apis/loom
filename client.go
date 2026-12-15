@@ -19,7 +19,15 @@ import (
 )
 
 type Config struct {
-	DB       *pgxpool.Pool
+	// DB is the Postgres pool to store against. Exactly one of DB and
+	// SQLitePath is required.
+	DB *pgxpool.Pool
+
+	// SQLitePath stores the service in a single SQLite file instead of
+	// Postgres: no server, no pool, the right deployment for one process.
+	// Exactly one of DB and SQLitePath is required.
+	SQLitePath string
+
 	Bus      Bus
 	Registry *Registry
 	Logger   *slog.Logger
@@ -249,8 +257,11 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
-	if cfg.DB == nil || cfg.Registry == nil {
-		return nil, fmt.Errorf("loom: Config.DB and Config.Registry are required")
+	if (cfg.DB == nil) == (cfg.SQLitePath == "") {
+		return nil, fmt.Errorf("loom: exactly one of Config.DB and Config.SQLitePath is required")
+	}
+	if cfg.Registry == nil {
+		return nil, fmt.Errorf("loom: Config.Registry is required")
 	}
 	if cfg.Bus == nil {
 		cfg.Bus = NewMemoryBus()
@@ -268,9 +279,12 @@ func New(cfg Config) (*Client, error) {
 		cfg.CheckpointEvery = checkpointEvery
 	}
 	if cfg.StepConcurrency <= 0 {
-		cfg.StepConcurrency = int(cfg.DB.Config().MaxConns) / 2
-		if cfg.StepConcurrency < 2 {
-			cfg.StepConcurrency = 2
+		cfg.StepConcurrency = 2
+		if cfg.DB != nil {
+			cfg.StepConcurrency = int(cfg.DB.Config().MaxConns) / 2
+			if cfg.StepConcurrency < 2 {
+				cfg.StepConcurrency = 2
+			}
 		}
 	}
 	if cfg.Registry.hasPII() && cfg.Keys == nil {
@@ -284,8 +298,18 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("loom: Config.Reconcile names effect %q, which no process declares", name)
 		}
 	}
+	var db Storage
+	if cfg.DB != nil {
+		db = &pgPool{pool: cfg.DB}
+	} else {
+		sdb, err := openSQLite(cfg.SQLitePath)
+		if err != nil {
+			return nil, fmt.Errorf("loom: open sqlite: %w", err)
+		}
+		db = &sqliteStorage{db: sdb}
+	}
 	c := &Client{
-		db:              &pgPool{pool: cfg.DB},
+		db:              db,
 		pool:            cfg.DB,
 		bus:             cfg.Bus,
 		reg:             cfg.Registry,

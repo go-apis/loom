@@ -1,0 +1,61 @@
+service solo
+
+// A minimal single-service fixture combining the three things a
+// SQLite-backed, single-process deployment must keep working across a
+// restart: a `@loop` aggregate, a `loom.After` timer, and a journaled
+// effect inside a local-event process reaction.
+
+/// A lamp, looked at on a loop until it is checked.
+aggregate Lamp @loop {
+  state {
+    lit: bool
+    checks: int
+  }
+
+  /// Light the lamp.
+  command LightLamp -> LampLit
+
+  /// Record that the loop checked the lamp.
+  command CheckLamp -> LampChecked
+
+  event LampLit {
+    lit: bool!
+  }
+
+  event LampChecked {
+    checks: int!
+  }
+}
+
+/// A job that schedules its own completion after a delay, and whose
+/// completion runs a journaled effect.
+aggregate Job {
+  state {
+    status: string
+  }
+
+  command StartJob -> JobStarted
+  command FinishJob -> JobFinished
+
+  event JobStarted {
+    status: string!
+  }
+
+  event JobFinished {
+    status: string!
+  }
+}
+
+// starting a job arms a one-shot loom.After timer for its own finish
+policy scheduleFinish {
+  on JobStarted -> FinishJob
+}
+
+// a job's own finish is a local event: recordOnFinish runs the effect
+// journal through election, exactly like billing.captureOnPaid.
+// @retry arms a durable timer on exhaustion, so a scripted failure
+// outlives a restart and the second process picks the retry back up.
+process recordOnFinish @retry(10, 50ms..100ms) {
+  on JobFinished
+  effect record_finish
+}

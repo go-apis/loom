@@ -200,7 +200,12 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 		return nil, fmt.Errorf("loom: %s %s has no approval %q", aggregate, id, name)
 	}
 	var now time.Time
-	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+	if c.pool == nil {
+		var err error
+		if now, err = sqliteNow(ctx, tx); err != nil {
+			return nil, err
+		}
+	} else if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return nil, err
 	}
 	answered, err := rec.Answer(MetaFrom(ctx).Actor, answer, now)

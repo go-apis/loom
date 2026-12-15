@@ -58,7 +58,11 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) error {
 	c.startTimerRunner(ctx, poll)
 	c.startBatchRunner(ctx, poll)
 	c.startLoopRunner(ctx)
-	go c.listenLoop(ctx)
+	// LISTEN/NOTIFY tells other instances of this service the log moved;
+	// a single SQLite process has none to tell
+	if c.pool != nil {
+		go c.listenLoop(ctx)
+	}
 
 	// The fan-out reader starts at the current head; anything older is
 	// served to lagging runners by their direct-read fallback.
