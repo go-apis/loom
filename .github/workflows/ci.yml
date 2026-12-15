@@ -69,3 +69,23 @@ jobs:
 
       - name: go test
         run: go test ./... -count=1
+
+  test-sqlite:
+    name: go test (sqlite)
+    runs-on: ubuntu-latest
+
+    # No Postgres service here: tests that need one (loomtest.Postgres,
+    # checkpointPG, and the rest of internal/e2e's testDB-driven suite)
+    # skip with "no postgres available" rather than fail, so this job
+    # only exercises what Config.SQLitePath already covers.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: go test
+        env:
+          LOOM_TEST_STORE: sqlite
+        run: go test ./... -count=1

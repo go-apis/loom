@@ -3,11 +3,16 @@
 # validation replaces duplicate CI) and ADR 013 (validation runs from
 # this declared config).
 #
-# ci.yml has one job, `test` ("go test"): it starts a postgres:16
-# service (declared for the sandbox in .mesh/services.yml, in the same
-# shape the job's own `services:` block already used), waits for it on
-# the DSN internal/e2e's tests default to, then runs the command below.
-# The job carries no path filter, so this suite does not either.
+# ci.yml has two jobs:
+#   `test` ("go test"): starts a postgres:16 service (declared for the
+#   sandbox in .mesh/services.yml, in the same shape the job's own
+#   `services:` block already used), waits for it on the DSN
+#   internal/e2e's tests default to, then runs the command below.
+#   `test-sqlite` ("go test (sqlite)"): no Postgres service; runs the
+#   same command with LOOM_TEST_STORE=sqlite so the suite exercises
+#   Config.SQLitePath instead, and anything that still needs Postgres
+#   (loomtest.Postgres, checkpointPG, ...) skips rather than fails.
+# Neither job carries a path filter, so neither suite does either.
 #
 # .github/workflows/tag-on-merge.yml (release tagging on a merged pull
 # request, needs contents:write) is not a validation step and stays on
@@ -17,3 +22,8 @@ suites:
     kind: integration   # needs Postgres, not a plain unit run
     command: go test ./... -count=1
     jobs: [go test]     # the CI check name (ci.yml job `test`'s own `name:`) this suite stands in for
+
+  - name: test-sqlite
+    kind: unit          # no external service: a SQLite file of the run's own
+    command: LOOM_TEST_STORE=sqlite go test ./... -count=1
+    jobs: [go test (sqlite)]   # the CI check name (ci.yml job `test-sqlite`'s own `name:`) this suite stands in for
