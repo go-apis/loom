@@ -28,6 +28,17 @@ type Config struct {
 	// Exactly one of DB and SQLitePath is required.
 	SQLitePath string
 
+	// Retention is how long an ended @loop instance's events, snapshot,
+	// waits, timers and journal rows are kept before a background sweep
+	// (retention.go) removes them, bounding the file a long-running
+	// single-process SQLite deployment never otherwise shrinks. An
+	// instance counts as ended once its look has finished for good
+	// (looprun.go deletes its loom_loop_due row) and its last event is
+	// older than Retention; a live or merely-parked instance keeps its
+	// loom_loop_due row and is never touched. SQLite only; zero
+	// (default) disables the sweep. Ignored on Postgres.
+	Retention time.Duration
+
 	Bus      Bus
 	Registry *Registry
 	Logger   *slog.Logger
@@ -250,6 +261,7 @@ type Client struct {
 	seriesAhead int           // Config.SeriesPartitionAhead
 	logLockWait time.Duration // Config.LogLockWait
 	seriesFuncs atomic.Bool   // the series partition functions exist (seriesfuncs.go)
+	retention   time.Duration // Config.Retention; SQLite only
 
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
@@ -345,6 +357,7 @@ func New(cfg Config) (*Client, error) {
 		seriesAhead:     cfg.SeriesPartitionAhead,
 		gen:             generationFrom(cfg.Generation, cfg.Revision),
 		release:         releaseFrom(cfg.Release),
+		retention:       cfg.Retention,
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold
