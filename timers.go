@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -226,6 +227,9 @@ func (c *Client) fireDueTimers(ctx context.Context, limit int) (int, error) {
 // the claim, and the pushed-out fire_at keeps them apart afterwards, with
 // no lock held.
 func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, error) {
+	if c.pool == nil {
+		return c.claimDueTimersSQLite(ctx, limit)
+	}
 	rows, err := c.db.Query(ctx, `
 		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3)
 		FROM (
@@ -252,6 +256,73 @@ func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, err
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	sort.SliceStable(batch, func(i, j int) bool { return batch[i].dueAt.Before(batch[j].dueAt) })
+	return batch, nil
+}
+
+// claimDueTimersSQLite is claimDueTimers on SQLite, where UPDATE cannot
+// both join a FOR UPDATE SKIP LOCKED-claimed subquery and RETURNING the
+// row's pre-update value. A single process has no other claimant to
+// skip past, so the CAS on fire_at — update only if it still reads what
+// this read just saw — is enough: a row that changed between the two
+// (another poller, in theory, or the row firing twice) is simply
+// skipped, exactly as a lost SKIP LOCKED race would be.
+func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTimer, error) {
+	rows, err := c.db.Query(ctx, `
+		SELECT service, key, fire_at FROM loom_timers
+		WHERE service = $1 AND fire_at <= now()
+		ORDER BY fire_at ASC
+		LIMIT $2`, c.reg.Service, limit)
+	if err != nil {
+		return nil, err
+	}
+	type seen struct {
+		service, key string
+		fireAt       time.Time
+	}
+	var dues []seen
+	for rows.Next() {
+		var s seen
+		if err := rows.Scan(&s.service, &s.key, &s.fireAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		dues = append(dues, s)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	leaseTo := nowUTC().Add(timerLease)
+	var batch []dueTimer
+	for _, s := range dues {
+		tag, err := c.db.Exec(ctx, `
+			UPDATE loom_timers SET fire_at = $4
+			WHERE service = $1 AND key = $2 AND fire_at = $3`,
+			s.service, s.key, s.fireAt, leaseTo)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() == 0 {
+			continue // claimed, deleted or rearmed since the read above
+		}
+		var d dueTimer
+		d.key = s.key
+		d.dueAt = s.fireAt
+		d.leasedAt = leaseTo
+		if err := c.db.QueryRow(ctx, `
+			SELECT command_type, command_version, command, meta FROM loom_timers
+			WHERE service = $1 AND key = $2`, s.service, s.key).
+			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta); err != nil {
+			if errors.Is(err, ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		batch = append(batch, d)
 	}
 	sort.SliceStable(batch, func(i, j int) bool { return batch[i].dueAt.Before(batch[j].dueAt) })
 	return batch, nil

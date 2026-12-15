@@ -67,6 +67,9 @@ func (c *Client) broadcastLog() {
 // is a lost wake: the other instances' runners find the events on their
 // poll.
 func (c *Client) notifyLog() {
+	if c.pool == nil {
+		return // single SQLite process: no other instance to tell
+	}
 	c.notifyOnce.Do(func() { go c.runNotifier() })
 	select {
 	case c.notifyNudge <- struct{}{}:

@@ -362,7 +362,11 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	if _, err := c.db.Exec(ctx, ddl); err != nil {
+	schema := ddl
+	if c.pool == nil {
+		schema = sqliteDDL
+	}
+	if _, err := c.db.Exec(ctx, schema); err != nil {
 		return err
 	}
 	if err := c.seedFloors(ctx); err != nil {
@@ -407,6 +411,12 @@ func (c *Client) migrateLock(ctx context.Context) (func(), error) {
 	case turn <- struct{}{}:
 	case <-ctx.Done():
 		return nil, fmt.Errorf("loom: migrate lock: %w", ctx.Err())
+	}
+	if c.pool == nil {
+		// single SQLite process, nothing else to lock against; every
+		// SQLite Client in this process shares turn, keyed by the same
+		// nil pool, which already serializes their migrations
+		return func() { <-turn }, nil
 	}
 	if c.pool.Config().MaxConns < 2 {
 		return func() { <-turn }, nil

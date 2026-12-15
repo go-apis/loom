@@ -1152,6 +1152,15 @@ cli, _ := loom.New(loom.Config{DB: pool, Registry: NewRegistry(), Release: 5})
 _ = cli.Migrate(ctx)
 ```
 
+`loomtest.SQLitePath(t)` is the single-process counterpart: a fresh
+SQLite file of the test's own, in a directory the test framework removes
+when the test ends, with no server to reach or database to drop.
+
+```go
+cli, _ := loom.New(loom.Config{SQLitePath: loomtest.SQLitePath(t), Registry: NewRegistry()})
+_ = cli.Migrate(ctx)
+```
+
 ## Testing: the access contract
 
 A rule that holds for the principals someone thought to test and is
@@ -1810,13 +1819,13 @@ default is still `slog.Default()`.
 
 ## Storage (schema v2)
 
-Postgres via pgx, hand-written SQL, no ORM. Events carry a global sequence
-(the backbone for catch-up readers), correlation/causation ids, and a
-schema version. Optimistic concurrency is a typed `ConflictError` with
-automatic dispatch retry. Published events go through a transactional
-outbox (advisory-lock relay, SKIP LOCKED, ordering keys) to a pluggable
-`Bus`: in-memory for tests and single binaries, Google Cloud Pub/Sub for
-production:
+Postgres via pgx, hand-written SQL, no ORM, is the default store. Events
+carry a global sequence (the backbone for catch-up readers),
+correlation/causation ids, and a schema version. Optimistic concurrency is
+a typed `ConflictError` with automatic dispatch retry. Published events go
+through a transactional outbox (advisory-lock relay, SKIP LOCKED, ordering
+keys) to a pluggable `Bus`: in-memory for tests and single binaries,
+Google Cloud Pub/Sub for production:
 
 ```go
 bus, _ := gpub.New(ctx, gpub.Config{ProjectID: "my-project"})
@@ -1827,6 +1836,27 @@ One shared topic, a durable subscription per consumer group, ordering keys
 per aggregate, nack-for-redelivery (loom's dedup and parking absorb
 at-least-once). Runs against the Pub/Sub emulator with ordering disabled —
 the emulator's ordered backlog is broken.
+
+`Config.SQLitePath` runs the same Storage interface against a single
+SQLite file instead — no server, no pool, pure Go (modernc.org/sqlite, no
+cgo), the deployment for a service that is one process:
+
+```go
+cli, _ := loom.New(loom.Config{SQLitePath: "./loom.db", Registry: reg})
+```
+
+Exactly one of `Config.DB` and `Config.SQLitePath` is required. Every
+connection opens with `journal_mode=WAL` and `synchronous=FULL`, so a
+crash or restart on the same file leaves the log, the outbox and the
+schedules it was mid-processing intact. The handful of call sites whose
+SQL has no SQLite equivalent (claiming a due timer or schedule, the
+migration lock) branch on the backend instead of sharing one statement;
+the rest of the package writes Postgres SQL once, and it is rewritten
+for SQLite underneath — an advisory lock becomes the literal that a
+try-lock reports when it always succeeds (nothing else in the one
+process can hold it), and `FOR UPDATE`/`SKIP LOCKED` are dropped for the
+same reason. There is no cross-instance LISTEN/NOTIFY on this path —
+a single process has no other instance to tell.
 
 ## Status
 
