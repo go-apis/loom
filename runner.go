@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -491,7 +490,7 @@ func anySubscribed(events []*Event, subscribed []string) bool {
 	return ignoredRun(events, subscribed) < len(events)
 }
 
-func (c *Client) tryRunnerLock(ctx context.Context, tx pgx.Tx, runner string) (bool, error) {
+func (c *Client) tryRunnerLock(ctx context.Context, tx Tx, runner string) (bool, error) {
 	var locked bool
 	err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtext('loom_' || $1 || '_' || $2))`, c.reg.Service, runner).Scan(&locked)
 	return locked, err
@@ -500,7 +499,7 @@ func (c *Client) tryRunnerLock(ctx context.Context, tx pgx.Tx, runner string) (b
 // foldEvents folds the projection's subscribed events of a batch into
 // the read model inside tx. On failure it returns the index of the event
 // that failed alongside the error.
-func (c *Client) foldEvents(ctx context.Context, tx pgx.Tx, p *ProjectionDef, events []*Event) (int, error) {
+func (c *Client) foldEvents(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event) (int, error) {
 	table := c.tables[p.Entity] // @table: typed columns, not the doc store
 	if table == nil {
 		return c.foldEventsBatched(ctx, tx, p, events)
@@ -515,7 +514,7 @@ func (c *Client) foldEvents(ctx context.Context, tx pgx.Tx, p *ProjectionDef, ev
 // its event's index with nothing written, as the per-event fold did; a
 // write that fails answers 0, the batch's first event, since one
 // statement wrote them all.
-func (c *Client) foldEventsBatched(ctx context.Context, tx pgx.Tx, p *ProjectionDef, events []*Event) (int, error) {
+func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event) (int, error) {
 	type key struct {
 		ns string
 		id uuid.UUID
@@ -639,7 +638,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx pgx.Tx, p *Projection
 // with nothing written, as the per-event fold did; a write that fails
 // answers the batch's first folded event, since one statement wrote them
 // all.
-func (c *Client) foldTableEventsBatched(ctx context.Context, tx pgx.Tx, p *ProjectionDef, table *tableSQL, events []*Event) (int, error) {
+func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef, table *tableSQL, events []*Event) (int, error) {
 	type key struct {
 		ns string
 		id uuid.UUID
@@ -889,7 +888,7 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		SELECT failing_seq, attempts, last_error FROM loom_checkpoints
 		WHERE service=$1 AND runner=$2`,
 		c.reg.Service, runner).Scan(&failingSeq, &attempts, &lastError)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && failingSeq == 0) {
+	if errors.Is(err, ErrNoRows) || (err == nil && failingSeq == 0) {
 		return 0, fmt.Errorf("%w: %s", ErrNotStalled, runner)
 	}
 	if err != nil {
@@ -1131,7 +1130,7 @@ func (c *Client) alreadyProcessed(ctx context.Context, process, key string) (boo
 	if err == nil {
 		return true, nil
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return false, nil
 	}
 	return false, err
@@ -1261,7 +1260,7 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 	err := c.db.QueryRow(ctx, `
 		SELECT runner, envelope FROM loom_dead_letters WHERE service=$1 AND id=$2`,
 		c.reg.Service, id).Scan(&runner, &raw)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return fmt.Errorf("loom: no dead letter %d", id)
 	}
 	if err != nil {
@@ -1339,7 +1338,7 @@ func checkpointRow(ctx context.Context, q querier, service, runner string) (int6
 	err := q.QueryRow(ctx, `
 		SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$2`,
 		service, runner).Scan(&seq)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return 0, false, nil
 	}
 	if err != nil {

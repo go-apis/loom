@@ -178,7 +178,11 @@ type Config struct {
 }
 
 type Client struct {
-	db *pgxpool.Pool
+	db Storage
+	// pool is the raw pool db wraps, kept for the one piece of Postgres
+	// session machinery (migrateLock) that must key and operate on the
+	// pool's own identity, shared as it is by every Client wrapping it.
+	pool *pgxpool.Pool
 	// seriesTimescale records what migrateSeries found: with the extension,
 	// retention is a hypertable policy and partition upkeep is a no-op.
 	seriesTimescale bool
@@ -281,7 +285,8 @@ func New(cfg Config) (*Client, error) {
 		}
 	}
 	c := &Client{
-		db:              cfg.DB,
+		db:              &pgPool{pool: cfg.DB},
+		pool:            cfg.DB,
 		bus:             cfg.Bus,
 		reg:             cfg.Registry,
 		log:             cfg.Logger.With("service", cfg.Registry.Service),
@@ -452,7 +457,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command) error {
 // each event, and the commands the policies answer with handled in turn,
 // to maxPolicyDepth. Dispatch commits what it wrote; a plan (plans.go)
 // passes the scope it records under and rolls it back.
-func (c *Client) runUnit(ctx context.Context, tx pgx.Tx, cmds []Command, meta Metadata, plan *planScope) (published, batched bool, err error) {
+func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metadata, plan *planScope) (published, batched bool, err error) {
 	type queued struct {
 		cmd   Command
 		cause string
@@ -535,7 +540,7 @@ func (c *Client) runUnit(ctx context.Context, tx pgx.Tx, cmds []Command, meta Me
 	return published, batched, nil
 }
 
-func (c *Client) handleCommand(ctx context.Context, tx pgx.Tx, cmd Command, meta Metadata) ([]*Event, error) {
+func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Metadata) ([]*Event, error) {
 	cmdName := cmd.LoomCommand()
 	agg, def := c.reg.aggregateForCommand(cmdName)
 	if def == nil {
@@ -637,7 +642,7 @@ func (c *Client) handleCommand(ctx context.Context, tx pgx.Tx, cmd Command, meta
 // row (not the log) is the source of truth. The row lock serializes
 // writers; emitted events land in the log as announcements with the
 // record's stream identity.
-func (c *Client) handleRecordCommand(ctx context.Context, tx pgx.Tx, rec *RecordDef, def *RecordCommandDef, cmd Command, meta Metadata) ([]*Event, error) {
+func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef, def *RecordCommandDef, cmd Command, meta Metadata) ([]*Event, error) {
 	namespace, id := cmd.CommandTarget()
 	if namespace == "" {
 		return nil, fmt.Errorf("loom: command %s has no namespace", def.Name)
@@ -848,7 +853,7 @@ func (c *Client) Entities(ctx context.Context, entity, namespace string, ids []u
 	if proj == nil {
 		return nil, fmt.Errorf("loom: no projection maintains entity %s", entity)
 	}
-	var rows pgx.Rows
+	var rows Rows
 	var err error
 	if table := c.tables[entity]; table != nil {
 		rows, err = c.db.Query(ctx, fmt.Sprintf(

@@ -124,6 +124,21 @@ func (c *Client) callHook(ctx context.Context, name string, fn func()) {
 	fn()
 }
 
+// collectRows reads every row of a query result with scan, closing rows
+// whether it read to the end or stopped on an error.
+func collectRows[T any](rows Rows, scan func(ScanRow) (T, error)) ([]T, error) {
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		v, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // redriveDue redrives the letters whose ladder step is due. A failure
 // takes the next step, or — the ladder spent, or the error Persistent —
 // leaves the letter for notifyDeadLetters.
@@ -142,7 +157,7 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		id       int64
 		redrives int
 	}
-	letters, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (due, error) {
+	letters, err := collectRows(rows, func(r ScanRow) (due, error) {
 		var d due
 		return d, r.Scan(&d.id, &d.redrives)
 	})
@@ -187,7 +202,7 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	letters, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (DeadLetter, error) {
+	letters, err := collectRows(rows, func(r ScanRow) (DeadLetter, error) {
 		var d DeadLetter
 		return d, r.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt)
 	})
@@ -307,7 +322,7 @@ func (c *Client) notifyInDoubt(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	effects, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (EffectRecord, error) {
+	effects, err := collectRows(rows, func(r ScanRow) (EffectRecord, error) {
 		var e EffectRecord
 		return e, r.Scan(&e.Scope, &e.Key, &e.Status, &e.Result, &e.Error, &e.Attempts, &e.StartedAt, &e.SettledAt)
 	})

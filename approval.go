@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // An approval is a wait on a person's yes or no. It belongs to one
@@ -263,10 +262,10 @@ func (c *Client) settleAtDeadline(ctx context.Context, aggregate, namespace stri
 
 const approvalColumns = `aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline, status, answered_by, reason, asked_at, answered_at`
 
-func scanApproval(row pgx.Row) (*ApprovalRecord, error) {
+func scanApproval(row ScanRow) (*ApprovalRecord, error) {
 	var r ApprovalRecord
 	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.What, &r.Role, &r.Deadline, &r.AtDeadline, &r.Status, &r.AnsweredBy, &r.Reason, &r.AskedAt, &r.AnsweredAt)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {

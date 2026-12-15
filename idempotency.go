@@ -3,8 +3,6 @@ package loom
 import (
 	"context"
 	"fmt"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // A caller that does not hear back — a dropped connection, a timeout,
@@ -48,7 +46,7 @@ func WithIdempotencyKey(ctx context.Context, key string) (keyed context.Context,
 
 // claimIdempotency records the dispatch's key in its transaction and
 // reports whether the dispatch should run. No key on ctx: it runs.
-func (c *Client) claimIdempotency(ctx context.Context, tx pgx.Tx, cmds []Command) (run bool, err error) {
+func (c *Client) claimIdempotency(ctx context.Context, tx Tx, cmds []Command) (run bool, err error) {
 	i, ok := ctx.Value(idempotencyKey{}).(*idempotency)
 	if !ok || len(cmds) == 0 {
 		return true, nil

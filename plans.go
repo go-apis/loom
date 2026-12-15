@@ -317,7 +317,7 @@ func (r *planRun) planned() []PlannedEvent {
 // A real process runs after the commit, beside the others; here each
 // runs alone, on the plan's transaction, seeing what the plan has
 // written so far.
-func (r *planRun) processes(ctx context.Context, tx pgx.Tx) {
+func (r *planRun) processes(ctx context.Context, tx Tx) {
 	deadline := time.Now().Add(planBudget)
 	for i := 0; i < len(r.events); i++ {
 		e := r.events[i]
@@ -344,14 +344,14 @@ func (r *planRun) processes(ctx context.Context, tx pgx.Tx) {
 // process runs one process on one planned event under a savepoint, so a
 // reaction that fails, or whose commands are refused, leaves nothing of
 // itself in what the reactions after it read.
-func (r *planRun) process(ctx context.Context, tx pgx.Tx, deadline time.Time, e *plannedEvent, p *ReactorDef, pr *PlannedReaction) {
+func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *plannedEvent, p *ReactorDef, pr *PlannedReaction) {
 	c := r.c
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	// lost reports a transaction that can run nothing more: the plan
 	// keeps what it has and follows no further
 	lost := func(err error) bool {
-		if ctx.Err() == nil && !tx.Conn().IsClosed() {
+		if ctx.Err() == nil && !tx.Closed() {
 			return false
 		}
 		r.spent = fmt.Sprintf("the plan ran processes for %s and stopped at %s", planBudget, p.Name)

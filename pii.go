@@ -157,7 +157,7 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 			c.reg.Service, namespace, id, w).Scan(&wrapped)
 		switch {
 		case err == nil:
-			_, uncommitted = q.(pgx.Tx)
+			_, uncommitted = q.(Tx)
 		case errors.Is(err, pgx.ErrNoRows):
 			if err := q.QueryRow(ctx, `
 				SELECT wrapped_dek FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,

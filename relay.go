@@ -15,7 +15,7 @@ import (
 // transaction, a single active relay per service via an advisory lock,
 // claims with SKIP LOCKED, drained in insert order.
 
-func (c *Client) enqueueOutbox(ctx context.Context, tx pgx.Tx, evt *Event) error {
+func (c *Client) enqueueOutbox(ctx context.Context, tx Tx, evt *Event) error {
 	data, err := json.Marshal(evt.Data)
 	if err != nil {
 		return err

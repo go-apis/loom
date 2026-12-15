@@ -94,7 +94,7 @@ func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Comm
 	return id, nil
 }
 
-func (c *Client) enqueueBatchTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, namespace string, cmds []Command) error {
+func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namespace string, cmds []Command) error {
 	// keyed batches converge: a redelivered reaction re-enqueueing the same
 	// id is a no-op rather than a duplicate fan-out
 	tag, err := tx.Exec(ctx, `

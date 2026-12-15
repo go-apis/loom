@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -75,7 +74,7 @@ func timerKey(cmd Command, explicit string) string {
 	return cmd.LoomCommand() + "/" + ns + "/" + id.String()
 }
 
-func (c *Client) writeTimer(ctx context.Context, tx pgx.Tx, sc *scheduledCommand, meta Metadata) error {
+func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, meta Metadata) error {
 	data, err := json.Marshal(sc.Command)
 	if err != nil {
 		return err
@@ -97,7 +96,7 @@ func (c *Client) writeTimer(ctx context.Context, tx pgx.Tx, sc *scheduledCommand
 	return err
 }
 
-func (c *Client) deleteTimer(ctx context.Context, tx pgx.Tx, ct *cancelTimer) error {
+func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error {
 	_, err := tx.Exec(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2`,
 		c.reg.Service, timerKey(ct.Command, ct.key))
 	return err

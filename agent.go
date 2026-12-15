@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/go-apis/loom/mesh"
 )
@@ -241,13 +240,13 @@ type AgentAsked struct {
 
 const agentColumns = `aggregate_type, namespace, aggregate_id, name, kind, attempt, ask, job_id, status, deadline, asked_at, ended_at, outcome`
 
-func scanAgent(row pgx.Row) (*AgentRecord, error) {
+func scanAgent(row ScanRow) (*AgentRecord, error) {
 	var (
 		r            AgentRecord
 		ask, outcome []byte
 	)
 	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.Kind, &r.Attempt, &ask, &r.JobID, &r.Status, &r.Deadline, &r.AskedAt, &r.EndedAt, &outcome)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -311,7 +310,7 @@ func (c *Client) openAgents(ctx context.Context, aggregate, namespace string, id
 			WHERE loom_agents.status <> 'requested'
 			RETURNING attempt`,
 			c.reg.Service, aggregate, namespace, id, a.def.Name, a.def.Kind, ask, deadline, start).Scan(&attempt)
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, ErrNoRows) {
 			continue // still open: the ask is already in hand
 		}
 		if err != nil {
@@ -381,7 +380,7 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 			  AND status='requested' AND deadline <= clock_timestamp()
 			RETURNING job_id`,
 			c.reg.Service, aggregate, namespace, id, name).Scan(&jobID)
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, ErrNoRows) {
 			continue
 		}
 		if err != nil {
@@ -444,7 +443,7 @@ func (c *Client) agentOpen(ctx context.Context, ref agentRef) (bool, error) {
 	err := c.db.QueryRow(ctx, `SELECT status='requested' FROM loom_agents
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6`,
 		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, ref.Agent, ref.Attempt).Scan(&open)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return false, nil
 	}
 	return open, err

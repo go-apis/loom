@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // Event floors. A build that predates an event type cannot decode it, so
@@ -104,7 +102,7 @@ func (c *Client) floorsKept(ctx context.Context, q querier) (bool, error) {
 // none, on the transaction appending them: the floor commits with the
 // type's first event or not at all. The first write wins, so a later
 // release appending the same type changes nothing.
-func (c *Client) recordFloors(ctx context.Context, tx pgx.Tx, evts []*Event) error {
+func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 	var fresh []string
 	c.floors.mu.Lock()
 	for _, e := range evts {
@@ -164,7 +162,7 @@ func (c *Client) checkFloor(ctx context.Context) error {
 		ORDER BY release DESC, event_type
 		LIMIT 1`,
 		c.reg.Service, c.release).Scan(&fe.EventType, &fe.Floor, &ahead)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return nil
 	}
 	if err != nil {
