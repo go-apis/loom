@@ -235,6 +235,9 @@ type config struct {
 	// package that wires implementations into the registry by
 	// convention, one file per declaration (`wire: wire`).
 	Wire string `yaml:"wire,omitempty"`
+	// Target picks the SQL dialect tables_gen.sql is generated for:
+	// "postgres" (default) or "sqlite".
+	Target string `yaml:"target,omitempty"`
 }
 
 func runInit(args []string) error {
@@ -495,6 +498,9 @@ func runGenerate(args []string, out io.Writer) error {
 	if cfg.Layout != "" && cfg.Layout != "flat" && cfg.Layout != "folders" {
 		return fmt.Errorf("loom.yml: layout must be flat or folders, got %q", cfg.Layout)
 	}
+	if cfg.Target != "" && cfg.Target != "postgres" && cfg.Target != "sqlite" {
+		return fmt.Errorf("loom.yml: target must be postgres or sqlite, got %q", cfg.Target)
+	}
 	gcfg := gen.Config{
 		Dir:     *dir,
 		Package: cfg.Package,
@@ -502,6 +508,7 @@ func runGenerate(args []string, out io.Writer) error {
 		Module:  cfg.Module,
 		Layout:  cfg.Layout,
 		Wire:    cfg.Wire,
+		Target:  cfg.Target,
 	}
 	if *check {
 		stale, missing, err := gen.Check(s, gcfg)
