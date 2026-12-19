@@ -27,8 +27,8 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 	solo.FinishAfter = 30 * time.Millisecond
 	t.Cleanup(func() { solo.FinishAfter = origFinishAfter })
 	solo.Recorder.Reset()
-	solo.SetFailReactAfterRecord(0)
-	t.Cleanup(func() { solo.SetFailReactAfterRecord(0) })
+	solo.ResetReactions()
+	t.Cleanup(solo.ResetReactions)
 
 	lamp := loom.CommandBase{Namespace: "default", AggregateID: uuid.New()}
 	job := loom.CommandBase{Namespace: "default", AggregateID: uuid.New()}

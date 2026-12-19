@@ -93,3 +93,37 @@ three repeated race-enabled runs before the final successful suite.
 Test outputs are under `/tmp/loom-review-fixes/`. The temporary Postgres
 container was removed after validation. No production resources, commits,
 pushes or PRs were created.
+
+
+## Integration with current main
+
+Before PR preparation these changes were rebased onto `3f140eb`, which
+introduced Storage and the single-process SQLite backend. The port keeps
+SQLite's early generation refusal and no-LISTEN/no-remote-notification
+behavior, adapts raw-Postgres test call sites to the Storage interface, and
+adds a SQLite startup/local-watch regression.
+
+The combined backend run exposed a clean-cancellation restart issue:
+known loop claims could remain leased after a look's context was cancelled.
+A deterministic test failed before the fix and now covers active/remaining
+batch cleanup and preserving a replacement lease on both backends. The
+release uses a short background context and compares the original lease
+expiry token; process crashes or unknown/unread claims still fall back to
+lease expiry. Repeated restart testing also found a stale receipt in the
+new SQLite test fixture; its script and receipt are now reset together.
+
+PR-preparation validation outputs are under `/tmp/loom-pr-validation/`.
+The Postgres suite uses an isolated real Postgres 16 server. The SQLite
+suite deliberately supplies a nonexistent Unix-socket DSN for Postgres-only
+helpers, matching the no-Postgres CI job; SQLite startup, durability,
+retention and restart scenarios execute, while Postgres-only tests skip.
+Local passing runs do not substitute for the repository's signed node
+attestation / merge gate.
+
+
+The targeted Storage integration review found no blocking integration
+regressions. Its two non-blocking coverage gaps were then covered explicitly:
+cancellation after one look's bookkeeping commit but before the next look,
+and a SQLite claim whose read-back fails after its lease update. Both leave
+no abandoned known claims; the replacement-lease test still proves cleanup
+cannot clear a newer owner's token.

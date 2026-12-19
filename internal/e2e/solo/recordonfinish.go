@@ -43,6 +43,13 @@ var (
 // record call — retries must replay the journaled receipt.
 func SetFailReactAfterRecord(n int) { stateMu.Lock(); failReactAfterRecord = n; stateMu.Unlock() }
 
+// ResetReactions clears the scripted state between independent test runs.
+func ResetReactions() {
+	stateMu.Lock()
+	failReactAfterRecord, lastReceipt = 0, ""
+	stateMu.Unlock()
+}
+
 // LastReceipt is what the reaction last saw.
 func LastReceipt() string { stateMu.Lock(); defer stateMu.Unlock(); return lastReceipt }
 
