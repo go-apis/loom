@@ -124,6 +124,7 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 	}
 	cacheKey := namespace + "/" + id.String()
 	c.dekMu.Lock()
+	epoch := c.dekEpoch
 	if k, ok := c.deks[cacheKey]; ok {
 		c.dekMu.Unlock()
 		return k, nil
@@ -182,13 +183,16 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 	if len(c.deks) > 16384 { // crude cap; keys re-fetch cheaply
 		c.deks = map[string][]byte{}
 	}
-	c.deks[cacheKey] = dek
+	if epoch == c.dekEpoch {
+		c.deks[cacheKey] = dek
+	}
 	c.dekMu.Unlock()
 	return dek, nil
 }
 
 func (c *Client) dropDEK(namespace, id string) {
 	c.dekMu.Lock()
+	c.dekEpoch++
 	delete(c.deks, namespace+"/"+id)
 	delete(c.keyHomes, namespace+"/"+id)
 	c.dekMu.Unlock()
@@ -209,6 +213,7 @@ func (c *Client) dropDEK(namespace, id string) {
 func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uuid.UUID) (string, error) {
 	cacheKey := namespace + "/" + id.String()
 	c.dekMu.Lock()
+	epoch := c.dekEpoch
 	home, ok := c.keyHomes[cacheKey]
 	c.dekMu.Unlock()
 	if ok {
@@ -230,7 +235,9 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 	if len(c.keyHomes) > 16384 {
 		c.keyHomes = map[string]string{}
 	}
-	c.keyHomes[cacheKey] = home
+	if epoch == c.dekEpoch {
+		c.keyHomes[cacheKey] = home
+	}
 	c.dekMu.Unlock()
 	return home, nil
 }

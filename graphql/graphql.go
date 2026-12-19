@@ -1702,7 +1702,10 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) serveSSE(w http.ResponseWriter, r *http.Request, params gql.Params) {
-	f, ok := w.(http.Flusher)
+	ctx, cancel := context.WithCancel(params.Context)
+	defer cancel()
+	params.Context = ctx
+	_, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, `{"errors":[{"message":"streaming unsupported"}]}`, http.StatusInternalServerError)
 		return
@@ -1711,9 +1714,23 @@ func (h *handler) serveSSE(w http.ResponseWriter, r *http.Request, params gql.Pa
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	f.Flush()
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
 
 	results := gql.Subscribe(params)
+	defer func() {
+		cancel()
+		// graphql-go v0.8.1 forwards results with an unguarded send. Consume
+		// a result already pending when an HTTP write failed so its forwarding
+		// goroutine can observe cancellation and exit.
+		// A user resolver can ignore cancellation. Do not hold the HTTP
+		// connection or Server.Shutdown hostage while waiting for it.
+		go func() {
+			for range results {
+			}
+		}()
+	}()
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	for {
@@ -1721,20 +1738,30 @@ func (h *handler) serveSSE(w http.ResponseWriter, r *http.Request, params gql.Pa
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			fmt.Fprint(w, ": ping\n\n")
-			f.Flush()
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
 		case res, more := <-results:
 			if !more {
-				fmt.Fprint(w, "event: complete\ndata:\n\n")
-				f.Flush()
+				if _, err := fmt.Fprint(w, "event: complete\ndata:\n\n"); err != nil {
+					return
+				}
+				_ = http.NewResponseController(w).Flush()
 				return
 			}
 			raw, err := json.Marshal(res)
 			if err != nil {
 				raw = []byte(`{"errors":[{"message":"unencodable result"}]}`)
 			}
-			fmt.Fprintf(w, "event: next\ndata: %s\n\n", raw)
-			f.Flush()
+			if _, err := fmt.Fprintf(w, "event: next\ndata: %s\n\n", raw); err != nil {
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
 		}
 	}
 }

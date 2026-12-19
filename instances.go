@@ -57,8 +57,12 @@ func instanceBeat(poll time.Duration) time.Duration {
 }
 
 // instanceAlive is how long after its last beat an instance still
-// counts: four beats, so one slow beat retires nobody's elders.
-func instanceAlive(beat time.Duration) time.Duration { return 4 * beat }
+// counts. Keep a 30s floor independent of a low-latency event poll: pool
+// acquisition and a remote database round trip can exceed one fast poll.
+func instanceAlive(beat time.Duration) time.Duration { return max(4*beat, 30*time.Second) }
+
+// instanceBeatTimeout is a database budget, not the event polling interval.
+const instanceBeatTimeout = 5 * time.Second
 
 // runInstances keeps this instance's row fresh and c.superseded true
 // while a newer generation is alive. It closes ready after the first
@@ -72,9 +76,11 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 	}
 	id := uuid.New()
 	every := instanceBeat(poll)
-	alive := instanceAlive(every).Seconds()
+	c.beatFreshFor = instanceAlive(every)
+	alive := c.beatFreshFor.Seconds()
 	beat := func() {
-		look, cancel := context.WithTimeout(ctx, every)
+		checkedAt := time.Now()
+		look, cancel := context.WithTimeout(ctx, instanceBeatTimeout)
 		defer cancel()
 		var newest int64
 		err := c.db.QueryRow(look, `
@@ -90,25 +96,33 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 			c.reg.Service, id, c.gen.n, c.gen.revision, alive).Scan(&newest)
 		if err != nil {
 			if ctx.Err() == nil {
-				// not knowing is not being superseded: keep the last answer
+				// Keep the last answer, but newest stops trusting it once
+				// it is older than the instance liveness window.
 				c.log.WarnContext(ctx, "instance beat", "error", err)
 			}
 			return
 		}
 		was := c.superseded.Swap(newest > c.gen.n)
+		// The answer describes the query's start, not when a paused process
+		// finally got CPU to receive it. Never renew freshness with an old answer.
+		priorBeat := c.beatAt.Swap(&checkedAt)
+		recovered := priorBeat == nil || checkedAt.Sub(*priorBeat) >= c.beatFreshFor || c.beatStale.Load()
 		switch now := newest > c.gen.n; {
 		case now && !was:
 			c.log.InfoContext(ctx, "a newer generation is alive: this instance leaves timers, batches and projections to it",
 				append(c.genAttrs(), "newer_generation", newest)...)
 		case was && !now:
 			c.log.InfoContext(ctx, "no newer generation is alive: this instance takes timers, batches and projections up again", c.genAttrs()...)
-			// its projection runners may be asleep on a long idle poll
-			// (Config.RunnerIdlePoll): the work is theirs again now
+		}
+		if newest <= c.gen.n && (was || recovered) {
+			// A superseded or stale runner may be asleep on a long idle poll.
+			// The successful refresh restores its work now, not at that poll.
 			c.fan.wakeAll()
 		}
 	}
 	beat()
 	close(ready)
+	c.fan.wakeAll() // runners that reached the first-beat barrier can step now
 	// tell the instances already running, so an older build stands down
 	// now rather than at its next beat: the gap between a new build's
 	// first event and an old build's last fold is the one this closes
@@ -143,16 +157,56 @@ var ErrSuperseded = errors.New("loom: this instance is superseded by a newer gen
 
 // newest reports whether this instance may do the work the newest build
 // alive is to do: its first beat is in, and no newer generation was
-// alive at its last. An instance never started has no beat to wait for.
+// alive at its last. With generations, that beat must have succeeded and
+// still be within the liveness window. A CPU-throttled instance resumed
+// after a long pause must learn where it stands before it runs old work.
+// An instance never started has no beat to wait for.
+func (c *Client) beatReady() chan struct{} {
+	if p := c.beaten.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (c *Client) setBeatReady(ready chan struct{}) { c.beaten.Store(&ready) }
+
 func (c *Client) newest() bool {
-	if c.beaten != nil {
-		select {
-		case <-c.beaten:
-		default:
-			return false
+	ready := c.beatReady()
+	if ready == nil {
+		return !c.started.Load() && !c.superseded.Load()
+	}
+	select {
+	case <-ready:
+	default:
+		return false
+	}
+	if c.generationStale() {
+		if !c.beatStale.Swap(true) && c.log != nil {
+			c.log.Error("generation check stale: background work paused until a successful refresh", "fresh_for", c.beatFreshFor.String())
 		}
+		return false
+	}
+	if c.beatStale.Swap(false) && c.log != nil {
+		c.log.Info("generation check refreshed: background work may resume")
 	}
 	return !c.superseded.Load()
+}
+
+func (c *Client) generationStale() bool {
+	ready := c.beatReady()
+	if ready == nil {
+		return false
+	}
+	select {
+	case <-ready:
+	default:
+		return false
+	}
+	if c.beatFreshFor <= 0 {
+		return false
+	}
+	at := c.beatAt.Load()
+	return at == nil || time.Since(*at) >= c.beatFreshFor
 }
 
 // InstanceStatus is the live instances of one build.

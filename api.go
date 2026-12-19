@@ -166,10 +166,12 @@ func (c *Client) apiBatchStream(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	sse, ok := newSSE(w)
-	if !ok {
-		apiError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
+	sse, streamErr := newSSE(w)
+	if streamErr != nil {
+		if errors.Is(streamErr, errStreamingUnsupported) {
+			apiError(w, http.StatusInternalServerError, "streaming unsupported")
+		}
+		return // a failed initial flush has already committed the headers
 	}
 	var last []byte
 	c.streamLoop(r.Context(), sse, func() error {

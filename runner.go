@@ -34,11 +34,27 @@ const (
 	processRetries = 3
 )
 
-// Start launches the relay and every runner, returning immediately. Safe on
-// every instance: advisory locks elect active workers per service.
-func (c *Client) Start(ctx context.Context, poll time.Duration) error {
-	// a generation exists to order this instance against a second one;
-	// a single SQLite file has none to order against (election.go)
+// ErrStarted means Start is in progress or has already succeeded on this client.
+var ErrStarted = errors.New("loom: client start in progress or already started")
+
+// Start launches the relay and every runner after initialization succeeds.
+// Safe on every instance: advisory locks elect active workers per service.
+// Call once per client with an application-lifetime context, not a request
+// context. Cancel that context to stop work; use a new client to restart.
+func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
+	if !c.started.CompareAndSwap(false, true) {
+		return ErrStarted
+	}
+	defer func() {
+		if err != nil {
+			c.started.Store(false)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// SQLite is single-process and must reject deploy generations before
+	// any initialization or worker can run.
 	if err := c.refuseMultiInstanceSQLite(); err != nil {
 		return err
 	}
@@ -50,24 +66,6 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) error {
 	if err := c.checkFloor(ctx); err != nil {
 		return err
 	}
-	// the work a build's code decides — timers, batches, projections,
-	// the relay's publishing — waits for the instance's first beat: one
-	// superseded by a newer generation learns so before it does any of
-	// it (instances.go). The channels exist before anything that reads
-	// them starts: a relay started first read a nil beaten as "no beat
-	// to wait for", and raced with its write.
-	c.beaten = make(chan struct{})
-	c.beatNudge = make(chan struct{}, 1)
-	c.StartRelay(ctx, poll)
-	go c.runInstances(ctx, poll, c.beaten)
-	c.startTimerRunner(ctx, poll)
-	c.startBatchRunner(ctx, poll)
-	c.startLoopRunner(ctx)
-	// LISTEN/NOTIFY tells other instances of this service the log moved;
-	// a single SQLite process has none to tell
-	if c.pool != nil {
-		go c.listenLoop(ctx)
-	}
 
 	// The fan-out reader starts at the current head; anything older is
 	// served to lagging runners by their direct-read fallback.
@@ -75,6 +73,50 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) error {
 	if err != nil {
 		return err
 	}
+	// Subscriptions may partially register before a later one fails. Cancel
+	// their lifetime on failure, even when the caller's context stays alive.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
+	initialized := make(chan struct{})
+	for _, p := range c.reg.Processes {
+		local, foreign := c.splitSubscriptions(p)
+		if len(local) > 0 {
+			if err := c.seedProcessCheckpoint(ctx, p, head); err != nil {
+				return err
+			}
+		}
+		if len(foreign) > 0 {
+			if err := c.subscribeForeignWhenReady(runCtx, p, foreign, initialized); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.setBeatReady(make(chan struct{}))
+	c.beatNudge = make(chan struct{}, 1)
+	close(initialized) // publish worker state only after initialization succeeds
+	ctx = runCtx
+	// the work a build's code decides — timers, batches, projections,
+	// the relay's publishing — waits for the instance's first beat: one
+	// superseded by a newer generation learns so before it does any of
+	// it (instances.go). The channels exist before anything that reads
+	// them starts: a relay started first read a nil beaten as "no beat
+	// to wait for", and raced with its write.
+	c.StartRelay(ctx, poll)
+	go c.runInstances(ctx, poll, c.beatReady())
+	c.startTimerRunner(ctx, poll)
+	c.startBatchRunner(ctx, poll)
+	c.startLoopRunner(ctx)
+	if c.pool != nil {
+		go c.listenLoop(ctx)
+	}
+
 	c.fan.setHead(head)
 	go c.runReader(ctx, poll)
 	if c.hasRetainedSeries() {
@@ -95,21 +137,13 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) error {
 	}
 	var localProcesses bool
 	for _, p := range c.reg.Processes {
-		local, foreign := c.splitSubscriptions(p)
+		local, _ := c.splitSubscriptions(p)
 		if len(local) > 0 {
 			localProcesses = true
-			if err := c.seedProcessCheckpoint(ctx, p, head); err != nil {
-				return err
-			}
 			runner := "process:" + p.Name
 			rw := c.fan.register(runner, local)
 			pos := c.track(newRunnerPos(runner, rw))
 			go c.runLogLoop(ctx, runner, poll, rw, c.processStep(p, local, pos))
-		}
-		if len(foreign) > 0 {
-			if err := c.subscribeForeign(ctx, p, foreign); err != nil {
-				return err
-			}
 		}
 	}
 	// the positions runners reach by passing events they do not
@@ -336,7 +370,8 @@ func (c *Client) runReader(ctx context.Context, poll time.Duration) {
 	defer t.Stop()
 	for {
 		for {
-			events, err := c.readLog(ctx, c.db, c.fan.headSeq(), logBatch)
+			after, epoch := c.fan.readPosition()
+			events, err := c.readLog(ctx, c.db, after, logBatch)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -347,7 +382,11 @@ func (c *Client) runReader(ctx context.Context, poll time.Duration) {
 			if len(events) == 0 {
 				break
 			}
-			c.fan.wake(c.fan.ingest(events))
+			types, accepted := c.fan.ingestRead(events, epoch)
+			if !accepted {
+				continue
+			} // a flush invalidated this in-flight read
+			c.fan.wake(types)
 			if len(events) < logBatch {
 				break
 			}
@@ -955,9 +994,9 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		defer c.procSteps.Add(-1)
 		pos.mu.Lock()
 		defer pos.mu.Unlock()
-		if !c.leading() {
+		if !c.leading() || !c.newest() {
 			pos.forget()
-			return 0, nil // a follower: the leader advances the checkpoint
+			return 0, nil // a follower or stale generation: leave the checkpoint
 		}
 		pos.begin()
 		if ok, err := c.lookCheckpoint(ctx, pos, false); !ok || err != nil {
@@ -981,7 +1020,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		}()
 		n, err = processWalk{
 			subscribed: local,
-			leading:    c.leading,
+			leading:    func() bool { return c.leading() && c.newest() },
 			handle: func(ctx context.Context, evt *Event) error {
 				// same as the projection: decode this process's own types
 				// only, and into a copy of the shared event
@@ -1024,6 +1063,9 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event) error {
 	var err error
 	for attempt := 0; attempt < processRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err = c.react(ctx, p, evt)
 		if err == nil {
 			return nil
@@ -1037,9 +1079,12 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event) 
 		if IsPersistent(err) {
 			return err
 		}
+		if attempt+1 == processRetries {
+			break
+		}
 		select {
 		case <-ctx.Done():
-			return err
+			return ctx.Err()
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
@@ -1068,8 +1113,26 @@ func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 // dedup, react with retries, park (or durably retry, under @retry) on
 // exhaustion.
 func (c *Client) subscribeForeign(ctx context.Context, p *ReactorDef, foreign []string) error {
+	return c.subscribeForeignWhenReady(ctx, p, foreign, nil)
+}
+
+func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, foreign []string, ready <-chan struct{}) error {
 	group := c.reg.Service + "." + p.Name
+	lifetime := ctx
 	return c.bus.Subscribe(ctx, group, func(ctx context.Context, env *Envelope) (retErr error) {
+		if err := lifetime.Err(); err != nil {
+			return err
+		}
+		if ready != nil {
+			select {
+			case <-ready:
+			default:
+				return ErrSuperseded
+			}
+		}
+		// The transport owns the active delivery's context and bounded drain.
+		// Cancelling Start refuses new deliveries, not the bookkeeping of one
+		// already in flight (especially markProcessed after Dispatch commits).
 		// an older build hands the event back before it looks at it: it
 		// would ack a type only the newer build subscribes to as not
 		// its own, park one it cannot decode, or react with old code.

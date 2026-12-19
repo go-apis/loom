@@ -12,7 +12,38 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ## [Unreleased]
 
+### Added
+
+- `gpub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
+  push/pull delivery drain and accepted publishes, and closes resources.
+  `Close` remains the abort-and-wait path; `Shutdown` returns at its caller's
+  deadline even if a handler ignores cancellation.
+- Background status now exposes `here_generation_stale` and
+  `here_last_beat` (and their GraphQL counterparts), distinguishing a
+  paused generation check from a known newer deployment.
+
 ### Fixed
+
+- LISTEN reconnects refresh watchers and invalidate key/alias/decrypted-log
+  caches. Listener sessions close before returning to the request pool and
+  idle sessions have bounded probes. In-flight reads cannot refill caches
+  invalidated while those reads were running.
+- Failed startup no longer leaves local workers or partially registered
+  subscriptions running; startup readiness is safe to read concurrently.
+  REST/GraphQL streams release subscriptions after disconnects, including
+  pending graphql-go forwarding sends, without holding HTTP shutdown open.
+- The shared log tail avoids a full-window copy per append, covers gaps in
+  global sequence numbers, and capacity-limits borrowed slices.
+- Pub/Sub push reconciliation preserves server/operator-owned settings and
+  existing authentication when Loom does not configure an identity. Push
+  validation checks the configured verified service account as well as the
+  audience. Cancelled subscriptions stop accepting work; active Pub/Sub
+  deliveries can finish within a five-second drain, and graceful publisher
+  shutdown does not manufacture an avoidable retry.
+- Clean loop cancellation makes a best-effort release of its known active
+  and remaining batch claims, conditional on the original lease token, so
+  a restart need not wait for those leases to expire and newer claims are
+  not cleared. The cleanup is shared by Postgres and SQLite.
 
 - **An append resolves its DEK before taking the log lock, not while
   holding it.** `appendEvents` sealed each event's `@pii` fields (minting
@@ -30,6 +61,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   writes the already-sealed bytes (`writeSnapshot`) after.
 
 ### Changed
+
+- `Client.Start` is one successful call per client; concurrent or repeated
+  calls return `ErrStarted`. Failed initialization is retryable. Create a
+  new client to restart workers after cancelling their lifetime context.
+- Generation-aware workers require a successful recent beat, using a 5s
+  query budget independent of the poll and a minimum 30s freshness/peer
+  liveness window. Stale episodes are logged once at ERROR. An older build
+  can consequently wait at least 30s after an unclean newer-instance crash
+  before resuming; clean shutdown removes the instance row immediately.
+- Quick reaction/timer attempts wait only between attempts (100/200ms),
+  not after the final failure. MemoryBus explicitly remains non-durable:
+  cancelled/no subscribers do not retain messages for future delivery.
 
 - **Two unused indexes on loom's own tables are gone.** `Migrate` no
   longer makes them, and drops them where an older release did, with

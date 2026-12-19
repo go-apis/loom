@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Streaming is one-directional by design (server → client) and rides plain
@@ -68,27 +72,38 @@ func (c *Client) broadcastLog() {
 // poll.
 func (c *Client) notifyLog() {
 	if c.pool == nil {
-		return // single SQLite process: no other instance to tell
+		return // SQLite has no other instance to notify.
 	}
-	c.notifyOnce.Do(func() { go c.runNotifier() })
-	select {
-	case c.notifyNudge <- struct{}{}:
-	default: // one is already pending; it carries this append too
+	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
+	if c.notifying {
+		c.notifyPending = true
+		return
 	}
+	c.notifying = true
+	go c.runNotifier()
 }
 
 func (c *Client) runNotifier() {
 	channel := "loom_" + c.reg.Service
-	for range c.notifyNudge {
+	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_, err := c.db.Exec(ctx, `SELECT pg_notify($1, '')`, channel)
 		cancel()
-		if err != nil && strings.Contains(err.Error(), "closed pool") {
-			return // the client's pool is closed: nothing is left to tell
-		}
 		if err != nil {
 			c.log.Warn("log notify failed: other instances wait for their poll", "error", err)
 		}
+		c.notifyMu.Lock()
+		if c.notifyPending {
+			c.notifyPending = false
+			c.notifyMu.Unlock()
+			continue
+		}
+		// No goroutine remains asleep for the lifetime of a short-lived client.
+		// Holding notifyMu makes this hand-back atomic with the next append.
+		c.notifying = false
+		c.notifyMu.Unlock()
+		return
 	}
 }
 
@@ -114,11 +129,32 @@ func (c *Client) listenOnce(ctx context.Context, channel string) error {
 		return err
 	}
 	defer conn.Release()
+	// A LISTEN session must never be returned to the request pool still
+	// subscribed. Close rather than reset: this also drops queued notices.
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = conn.Conn().Close(closeCtx)
+	}()
 	if _, err := conn.Exec(ctx, "LISTEN "+pgIdent(channel)); err != nil {
 		return err
 	}
+	// Notifications may have been lost while disconnected (including key
+	// shreds and fork aliases). Re-read data and refresh watchers after LISTEN
+	// is active, so the refresh cannot fall into another subscription gap.
+	c.dekMu.Lock()
+	c.dekEpoch++
+	c.deks = map[string][]byte{}
+	c.keyHomes = map[string]string{}
+	c.dekMu.Unlock()
+	c.fan.flush()
+	c.broadcastLog()
+	select {
+	case c.beatNudge <- struct{}{}:
+	default:
+	}
 	for {
-		n, err := conn.Conn().WaitForNotification(ctx)
+		n, err := waitLogNotification(ctx, conn.Conn())
 		if err != nil {
 			return err
 		}
@@ -151,8 +187,42 @@ func (c *Client) listenOnce(ctx context.Context, channel string) error {
 	}
 }
 
+// notificationSession lets the liveness rule run under synctest's clock
+// without a network socket. pgx.Conn is the production implementation.
+type notificationSession interface {
+	WaitForNotification(context.Context) (*pgconn.Notification, error)
+	Ping(context.Context) error
+}
+
+func waitLogNotification(ctx context.Context, conn notificationSession) (*pgconn.Notification, error) {
+	return waitLogNotificationEvery(ctx, conn, 30*time.Second)
+}
+
+// A per-call interval lets real-socket tests exercise the timeout/ping path
+// without a mutable process-wide timer setting or a 30-second sleep.
+func waitLogNotificationEvery(ctx context.Context, conn notificationSession, every time.Duration) (*pgconn.Notification, error) {
+	for {
+		// A half-open idle socket must not hide lost notifications indefinitely.
+		wait, cancel := context.WithTimeout(ctx, every)
+		n, err := conn.WaitForNotification(wait)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return n, err
+		}
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = conn.Ping(probe)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 func pgIdent(s string) string {
-	return `"` + s + `"`
+	return pgx.Identifier{s}.Sanitize()
 }
 
 // --- SSE plumbing ---
@@ -161,20 +231,23 @@ const streamHeartbeat = 15 * time.Second
 
 type sseWriter struct {
 	w http.ResponseWriter
-	f http.Flusher
 }
 
-func newSSE(w http.ResponseWriter) (*sseWriter, bool) {
-	f, ok := w.(http.Flusher)
+var errStreamingUnsupported = errors.New("loom: streaming unsupported")
+
+func newSSE(w http.ResponseWriter) (*sseWriter, error) {
+	_, ok := w.(http.Flusher)
 	if !ok {
-		return nil, false
+		return nil, errStreamingUnsupported
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	f.Flush()
-	return &sseWriter{w: w, f: f}, true
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return nil, err
+	}
+	return &sseWriter{w: w}, nil
 }
 
 func (s *sseWriter) event(id, event string, data any) error {
@@ -182,20 +255,25 @@ func (s *sseWriter) event(id, event string, data any) error {
 	if err != nil {
 		return err
 	}
+	var frame strings.Builder
 	if id != "" {
-		fmt.Fprintf(s.w, "id: %s\n", id)
+		fmt.Fprintf(&frame, "id: %s\n", id)
 	}
 	if event != "" {
-		fmt.Fprintf(s.w, "event: %s\n", event)
+		fmt.Fprintf(&frame, "event: %s\n", event)
 	}
-	fmt.Fprintf(s.w, "data: %s\n\n", raw)
-	s.f.Flush()
-	return nil
+	fmt.Fprintf(&frame, "data: %s\n\n", raw)
+	if _, err := io.WriteString(s.w, frame.String()); err != nil {
+		return err
+	}
+	return http.NewResponseController(s.w).Flush()
 }
 
-func (s *sseWriter) ping() {
-	fmt.Fprint(s.w, ": ping\n\n")
-	s.f.Flush()
+func (s *sseWriter) ping() error {
+	if _, err := io.WriteString(s.w, ": ping\n\n"); err != nil {
+		return err
+	}
+	return http.NewResponseController(s.w).Flush()
 }
 
 // streamLoop runs the shared wait/step cycle: step on every log wake-up,
@@ -219,7 +297,9 @@ func (c *Client) streamLoop(ctx context.Context, sse *sseWriter, step func() err
 		case <-wake:
 		case <-poll.C:
 		case <-heartbeat.C:
-			sse.ping()
+			if err := sse.ping(); err != nil {
+				return
+			}
 			continue
 		}
 		if err := step(); err != nil {
@@ -255,10 +335,12 @@ func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sse, ok := newSSE(w)
-	if !ok {
-		apiError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
+	sse, streamErr := newSSE(w)
+	if streamErr != nil {
+		if errors.Is(streamErr, errStreamingUnsupported) {
+			apiError(w, http.StatusInternalServerError, "streaming unsupported")
+		}
+		return // a failed initial flush has already committed the headers
 	}
 	c.streamLoop(r.Context(), sse, func() error {
 		for {
@@ -315,10 +397,12 @@ func (c *Client) docStream(w http.ResponseWriter, r *http.Request, load func(ns 
 		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	sse, ok := newSSE(w)
-	if !ok {
-		apiError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
+	sse, streamErr := newSSE(w)
+	if streamErr != nil {
+		if errors.Is(streamErr, errStreamingUnsupported) {
+			apiError(w, http.StatusInternalServerError, "streaming unsupported")
+		}
+		return // a failed initial flush has already committed the headers
 	}
 	var last []byte
 	c.streamLoop(r.Context(), sse, func() error {
