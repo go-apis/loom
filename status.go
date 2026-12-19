@@ -29,6 +29,10 @@ type Status struct {
 	// instance once it has learned of the deploy, and from then it
 	// leaves timers, batches and projections to the newer build.
 	HereNewest bool `json:"here_newest"`
+	// HereGenerationStale means work is paused for an expired/missing
+	// successful generation check, not because a newer build was observed.
+	HereGenerationStale bool       `json:"here_generation_stale"`
+	HereLastBeat        *time.Time `json:"here_last_beat,omitempty"`
 	// Runners is every projection and process with its position.
 	Runners []RunnerStatus `json:"runners"`
 	// Behind counts the runners with events still to handle, and Stalled
@@ -177,7 +181,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	st := &Status{Service: c.reg.Service, Latest: latest, Runners: runners, HereNewest: !c.superseded.Load()}
+	st := &Status{Service: c.reg.Service, Latest: latest, Runners: runners, HereNewest: c.newest(), HereGenerationStale: c.generationStale(), HereLastBeat: c.beatAt.Load()}
 	if st.Instances, err = c.instances(ctx); err != nil {
 		return nil, err
 	}

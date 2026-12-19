@@ -131,7 +131,7 @@ func (c *Client) startLoopRunner(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-c.beaten:
+		case <-c.beatReady():
 		}
 		t := time.NewTicker(loopPoll)
 		defer t.Stop()
@@ -165,6 +165,7 @@ type dueLook struct {
 	aggregate, namespace string
 	id                   uuid.UUID
 	state                LoopState
+	leaseTo              time.Time // this claim's token; cleanup never clears a newer lease
 	// fired is the declared deadlines that expired and have held since
 	fired []string
 	// notes is what happened to the instance's children since its last
@@ -179,6 +180,7 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 	if c.pool == nil {
 		d, err := c.lookDueSQLite(ctx, limit)
 		if err != nil {
+			c.releaseLooks(d)
 			return 0, err
 		}
 		due = d
@@ -193,7 +195,7 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 				FOR UPDATE SKIP LOCKED
 			) due
 			WHERE d.service=$1 AND d.aggregate_type=due.aggregate_type AND d.namespace=due.namespace AND d.aggregate_id=due.aggregate_id
-			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes`,
+			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes, d.leased_until`,
 			c.reg.Service, limit, int(loopLease.Seconds()))
 		if err != nil {
 			return 0, err
@@ -205,7 +207,7 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 				waits, fired  []byte
 				notes         []byte
 			)
-			if err := rows.Scan(&l.aggregate, &l.namespace, &l.id, &looked, &event, &waits, &fired, &notes); err != nil {
+			if err := rows.Scan(&l.aggregate, &l.namespace, &l.id, &looked, &event, &waits, &fired, &notes, &l.leaseTo); err != nil {
 				rows.Close()
 				return 0, err
 			}
@@ -225,15 +227,34 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 			return 0, err
 		}
 	}
-	for _, l := range due {
+	for i, l := range due {
 		if err := c.look(ctx, l); err != nil {
 			if ctx.Err() != nil {
+				c.releaseLooks(due[i:])
 				return len(due), err
 			}
 			c.log.ErrorContext(ctx, "look failed: it is looked at again after a backoff, and parked for its operators past the failure limit", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id, "error", err)
 		}
 	}
 	return len(due), nil
+}
+
+// releaseLooks returns a cancelled runner's uncompleted claims, rather
+// than making a clean restart wait for loopLease. A newer claimant may
+// already own an expired item, so cleanup is conditional on our token.
+func (c *Client) releaseLooks(due []dueLook) {
+	if len(due) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, l := range due {
+		if _, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=NULL
+   WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND leased_until=$5`,
+			c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo); err != nil {
+			c.log.WarnContext(ctx, "loop claim release failed; lease will expire", "aggregate", l.aggregate, "id", l.id, "error", err)
+		}
+	}
 }
 
 // lookDueSQLite is lookDue's claim on SQLite, where UPDATE cannot both
@@ -243,13 +264,14 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 // candidate row with the same not-already-leased condition the read
 // just saw, re-checked at update time, is enough.
 func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error) {
+	var due []dueLook
 	rows, err := c.db.Query(ctx, `
 		SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
 		WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now())
 		ORDER BY next_look
 		LIMIT $2`, c.reg.Service, limit)
 	if err != nil {
-		return nil, err
+		return due, err
 	}
 	type candidate struct {
 		aggregate, namespace string
@@ -260,17 +282,16 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 		var cand candidate
 		if err := rows.Scan(&cand.aggregate, &cand.namespace, &cand.id); err != nil {
 			rows.Close()
-			return nil, err
+			return due, err
 		}
 		candidates = append(candidates, cand)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return due, err
 	}
 
 	leaseTo := nowUTC().Add(loopLease)
-	var due []dueLook
 	for _, cand := range candidates {
 		tag, err := c.db.Exec(ctx, `
 			UPDATE loom_loop_due SET leased_until = $5
@@ -278,7 +299,7 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 			  AND (leased_until IS NULL OR leased_until < now())`,
 			c.reg.Service, cand.aggregate, cand.namespace, cand.id, leaseTo)
 		if err != nil {
-			return nil, err
+			return append(due, dueLook{aggregate: cand.aggregate, namespace: cand.namespace, id: cand.id, leaseTo: leaseTo}), err
 		}
 		if tag.RowsAffected() == 0 {
 			continue // claimed, or looked at and unleashed, since the read above
@@ -289,13 +310,13 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 			waits, fired  []byte
 			notes         []byte
 		)
-		l.aggregate, l.namespace, l.id = cand.aggregate, cand.namespace, cand.id
+		l.aggregate, l.namespace, l.id, l.leaseTo = cand.aggregate, cand.namespace, cand.id, leaseTo
 		if err := c.db.QueryRow(ctx, `
 			SELECT looked_at, event_at, waits, deadlines_fired, child_notes FROM loom_loop_due
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 			c.reg.Service, cand.aggregate, cand.namespace, cand.id).
 			Scan(&looked, &event, &waits, &fired, &notes); err != nil {
-			return nil, err
+			return append(due, l), err
 		}
 		if looked != nil {
 			l.state.Looked = *looked

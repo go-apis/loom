@@ -50,6 +50,8 @@ type logFanout struct {
 	mu      sync.Mutex
 	buf     []*Event // ascending global_seq; decrypted; treated read-only
 	head    int64    // highest seq the reader has ingested
+	epoch   uint64   // invalidates reads already in flight during flush/reset
+	base    int64    // all service events after base through head are buffered
 	runners []*runnerWake
 }
 
@@ -75,24 +77,48 @@ func (f *logFanout) headSeq() int64 {
 
 func (f *logFanout) setHead(seq int64) {
 	f.mu.Lock()
-	f.head = seq
+	f.head, f.base, f.buf = seq, seq, nil
+	f.epoch++
 	f.mu.Unlock()
 }
 
 // ingest appends freshly-read events and returns their distinct types.
-func (f *logFanout) ingest(events []*Event) map[string]bool {
-	types := make(map[string]bool)
+func (f *logFanout) readPosition() (int64, uint64) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.head, f.epoch
+}
+
+func (f *logFanout) ingestRead(events []*Event, epoch uint64) (map[string]bool, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if epoch != f.epoch {
+		return nil, false
+	}
+	return f.ingestLocked(events), true
+}
+
+func (f *logFanout) ingest(events []*Event) map[string]bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ingestLocked(events)
+}
+
+func (f *logFanout) ingestLocked(events []*Event) map[string]bool {
+	types := make(map[string]bool)
 	for _, e := range events {
 		f.buf = append(f.buf, e)
 		f.head = e.GlobalSeq
 		types[e.Type] = true
 	}
 	if n := len(f.buf) - fanoutBufCap; n > 0 {
-		// reallocate so the trimmed prefix is actually collectable
-		f.buf = append(f.buf[:0:0], f.buf[n:]...)
+		// Slide the window without copying it on every append. Appends
+		// eventually exhaust the remaining capacity and copy the live tail
+		// to a new allocation, releasing the old prefix. Never clear or
+		// overwrite that prefix: a runner may still hold a tail from it.
+		f.base = f.buf[n-1].GlobalSeq
+		f.buf = f.buf[n:]
 	}
-	f.mu.Unlock()
 	return types
 }
 
@@ -149,7 +175,8 @@ func (f *logFanout) kickRunner(name string) {
 // not out-live it (folds and rebuilds would resurrect it).
 func (f *logFanout) flush() {
 	f.mu.Lock()
-	f.buf = nil
+	f.buf, f.base = nil, f.head
+	f.epoch++
 	f.mu.Unlock()
 }
 
@@ -164,7 +191,7 @@ func (f *logFanout) tail(afterSeq int64, limit int) ([]*Event, bool) {
 		// head has nothing to read; anyone behind goes to the log.
 		return nil, afterSeq >= f.head
 	}
-	if afterSeq < f.buf[0].GlobalSeq-1 {
+	if afterSeq < f.base {
 		return nil, false
 	}
 	lo, hi := 0, len(f.buf)
@@ -176,9 +203,6 @@ func (f *logFanout) tail(afterSeq int64, limit int) ([]*Event, bool) {
 			hi = mid
 		}
 	}
-	out := f.buf[lo:]
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, true
+	end := min(len(f.buf), lo+limit)
+	return f.buf[lo:end:end], true
 }

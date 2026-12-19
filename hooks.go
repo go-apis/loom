@@ -101,7 +101,7 @@ func (c *Client) runWatchdog(ctx context.Context, poll time.Duration) {
 			return
 		case <-t.C:
 		}
-		if !c.leading() {
+		if !c.leading() || !c.newest() {
 			continue
 		}
 		for _, sweep := range []func(context.Context) error{

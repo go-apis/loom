@@ -356,8 +356,14 @@ that states none is never refused, and the floors it writes are zero,
 which hold no build back. `Client.EventFloors` lists them. See
 [ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md).
 
-Budget the pool for that: a started client parks one connection on
-`LISTEN` for its whole life, plus the lease connection while it leads, and
+**On Cloud Run:** background runners need instance-based CPU allocation
+and a live instance; Pub/Sub push alone does not wake local timers or an
+unpublished outbox. See [the deployment and watch checklist](docs/cloud-run.md)
+and [the runtime review/benchmarks](docs/measurements/background-runtime-review.md).
+
+Budget the pool for the listener and process lease: a started client
+holds one connection per active `LISTEN` session (closed and replaced on
+reconnect), plus the lease connection while it leads, and
 everything else — `Dispatch`, `Load`, the readers, the relay — queues
 behind what is left. `pgxpool` defaults to `max(NumCPU, 4)` connections,
 so two services sharing one pool on a four-core host park all four and
@@ -379,7 +385,8 @@ process backfillTaxIds @from(origin) {   // @from(head) is the default
 Only a brand-new process is affected: a process that has checkpointed
 before — a redeploy, a rolling restart — keeps the position it had.
 
-A reaction that fails is retried three times in-process (100/200/300ms),
+A reaction that fails gets up to three in-process attempts (100/200ms
+between attempts),
 then parked to dead letters. That covers a blip, not a gateway that is
 down for minutes. Declare `@retry` to keep trying durably first:
 

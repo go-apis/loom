@@ -111,7 +111,7 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-c.beaten:
+		case <-c.beatReady():
 		}
 		t := time.NewTicker(poll)
 		defer t.Stop()
@@ -401,13 +401,19 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 	meta.CausationID = "timer:" + key
 	var lastErr error
 	for attempt := 0; attempt < processRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		lastErr = c.Dispatch(WithMeta(ctx, meta), cmd)
 		if lastErr == nil {
 			return nil
 		}
+		if attempt+1 == processRetries {
+			break
+		}
 		select {
 		case <-ctx.Done():
-			return lastErr
+			return ctx.Err()
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}

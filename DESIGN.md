@@ -589,7 +589,7 @@ generated switches, folds from generated assignments.
   with consumer-side dedup (`loom_dedup`). Retries with backoff, then loud
   parking to `loom_dead_letters`. Silent drops are structurally impossible.
 - **Durable retries** (`@retry(max, min..max)`, `retry.go`): the fixed
-  in-process attempts (three, 100/200/300ms) cover a blip, not an outage
+  in-process attempts (three, 100/200ms between attempts) cover a blip, not an outage
   of minutes. A process declaring `@retry` does not park when they run
   out: the reaction is written to `loom_timers` as a retry row —
   `command_type = 'loom:retry'`, key

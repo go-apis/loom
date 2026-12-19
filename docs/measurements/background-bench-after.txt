@@ -1,0 +1,33 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkFanoutIngest/batch=1-32         	10130450	       119.6 ns/op	     280 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=1-32         	10551427	       120.2 ns/op	     280 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=1-32         	 9801045	       123.0 ns/op	     280 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=20-32        	 3159942	       398.7 ns/op	     747 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=20-32        	 2990503	       403.7 ns/op	     747 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=20-32        	 2932080	       404.0 ns/op	     747 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=200-32       	  428946	      3056 ns/op	    4778 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=200-32       	  366534	      3000 ns/op	    4778 B/op	       2 allocs/op
+BenchmarkFanoutIngest/batch=200-32       	  367538	      3224 ns/op	    4778 B/op	       2 allocs/op
+BenchmarkFanoutWake/runners=1-32         	19184270	        64.95 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=1-32         	18172664	        67.33 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=1-32         	19316814	        68.13 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=20-32        	 1000000	      1094 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=20-32        	 1000000	      1048 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=20-32        	 1256193	      1012 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=100-32       	  238940	      5077 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=100-32       	  240075	      5207 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFanoutWake/runners=100-32       	  219259	      5309 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=1-32    	22451101	        61.22 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=1-32    	22311866	        62.56 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=1-32    	21695595	        59.60 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=20-32   	 2001895	       634.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=20-32   	 1807876	       642.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=20-32   	 1794301	       658.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=100-32  	  389366	      2936 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=100-32  	  353217	      3091 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWatchBroadcast/watchers=100-32  	  355890	      2968 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/go-apis/loom	38.048s
