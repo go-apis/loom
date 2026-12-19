@@ -102,7 +102,7 @@ func TestInvalidatedKeyCannotRepopulateCacheFromInflightUnwrap(t *testing.T) {
 	var release sync.Once
 	defer release.Do(func() { close(keys.release) })
 	done := make(chan error, 1)
-	go func() { _, err := c.dek(ctx, pool, "ns", id, false); done <- err }()
+	go func() { _, err := c.dek(ctx, c.db, "ns", id, false); done <- err }()
 	select {
 	case <-keys.entered:
 	case <-ctx.Done():
@@ -138,7 +138,7 @@ func TestInvalidatedAliasCannotRepopulateCacheFromInflightRead(t *testing.T) {
 	var release sync.Once
 	defer release.Do(func() { close(trace.release) })
 	done := make(chan error, 1)
-	go func() { _, err := c.keyHome(ctx, pool, "fork", id); done <- err }()
+	go func() { _, err := c.keyHome(ctx, c.db, "fork", id); done <- err }()
 	select {
 	case <-trace.read:
 	case <-ctx.Done():

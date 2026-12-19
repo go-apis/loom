@@ -72,8 +72,8 @@ func (c *Client) broadcastLog() {
 // poll.
 func (c *Client) notifyLog() {
 	if c.pool == nil {
-		return
-	} // SQLite has no other instance to notify.
+		return // SQLite has no other instance to notify.
+	}
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()
 	if c.notifying {

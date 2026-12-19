@@ -133,7 +133,7 @@ func TestProcessStopsBetweenEventsWhenGenerationExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendSpread(t, ctx, pool, 10, 12, 0)
-	events, err := c.readLog(ctx, pool, 0, logBatch)
+	events, err := c.readLog(ctx, c.db, 0, logBatch)
 	if err != nil {
 		t.Fatal(err)
 	}
