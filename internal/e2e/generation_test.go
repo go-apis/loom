@@ -23,6 +23,13 @@ import (
 // are numbered as Cloud Run numbered latchkey's on 2026-11-01: the later
 // deploy has the lower number.
 
+const billingLeaseNameSQL = `
+ SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+ WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+ AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+ AND l.classid = ((hashtext('loom_processes_billing')::bigint >> 32) & 4294967295)::oid
+ AND l.objid = (hashtext('loom_processes_billing')::bigint & 4294967295)::oid`
+
 const genPoll = 100 * time.Millisecond
 
 // Deploy generations: the earlier deploy and the later one.
@@ -148,9 +155,7 @@ func TestANewerGenerationTakesTheProcessLease(t *testing.T) {
 		t.Fatal("revision 355 lost the lease")
 	}
 	var app string
-	if err := pool.QueryRow(ctx, `
-		SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-		WHERE l.locktype = 'advisory' AND l.granted AND l.objid = (hashtext('loom_processes_billing')::bigint & 4294967295)::oid`).Scan(&app); err != nil {
+	if err := pool.QueryRow(ctx, billingLeaseNameSQL).Scan(&app); err != nil {
 		t.Fatal(err)
 	}
 	if app != "loom lease g1793453000 billing-00355-7rg" {
@@ -273,9 +278,7 @@ func TestNoGenerationIsTheElectionAsItWas(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	var app string
-	if err := pool.QueryRow(ctx, `
-		SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-		WHERE l.locktype = 'advisory' AND l.granted AND l.objid = (hashtext('loom_processes_billing')::bigint & 4294967295)::oid`).Scan(&app); err != nil {
+	if err := pool.QueryRow(ctx, billingLeaseNameSQL).Scan(&app); err != nil {
 		t.Fatal(err)
 	}
 	if app != "" {
@@ -389,4 +392,34 @@ func holdLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, app string
 		t.Fatalf("taking the lease: %v %v", got, err)
 	}
 	return conn
+}
+
+// Advisory locks with the same key are independent across databases, but
+// pg_locks lists all of them. Concurrent suites must not observe one another.
+func TestGenerationLeaseLookupIsDatabaseScoped(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	other := testDB(t, ctx)
+	own := testDB(t, ctx)
+	holdLease(t, ctx, other, "unrelated-test-lease")
+	holdLease(t, ctx, own, "expected-test-lease")
+	rows, err := own.Query(ctx, billingLeaseNameSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var apps []string
+	for rows.Next() {
+		var app string
+		if err := rows.Scan(&app); err != nil {
+			t.Fatal(err)
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(apps) != 1 || apps[0] != "expected-test-lease" {
+		t.Fatalf("lease lookup crossed database boundaries: %v", apps)
+	}
 }

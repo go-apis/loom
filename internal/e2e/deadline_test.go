@@ -69,9 +69,10 @@ func TestALoopKeepsItsDeclaredDeadline(t *testing.T) {
 	dispatch(&clockgen.HeatOven{CommandBase: oven})
 	waitFor(t, ctx, "a new overheat wait", func() bool { _, ok := held(); return ok })
 	waitFor(t, ctx, "the look to be told the deadline expired", func() bool { return expiredTold() == 1 })
-	if _, ok := held(); ok {
-		t.Error("the expired wait is still held")
-	}
+	// The look records what it was told before its bookkeeping transaction
+	// commits. Seeing the callback is not evidence that the wait row has
+	// been updated yet (especially under a loaded/race-enabled test run).
+	waitFor(t, ctx, "the expired wait to be committed as ended", func() bool { _, ok := held(); return !ok })
 	// still heating, and looked at again for an event: no new wait, not told again
 	dispatch(&clockgen.HeatOven{CommandBase: oven})
 	looks := len(clock.OvenToldOf(oven.AggregateID.String()))

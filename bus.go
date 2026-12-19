@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 )
 
@@ -36,28 +37,41 @@ type Bus interface {
 	Publish(ctx context.Context, env *Envelope) error
 	// Subscribe registers a durable consumer group for one service. The
 	// handler's error triggers redelivery per the implementation's policy.
+	// ctx is the subscription lifetime: cancellation stops new deliveries.
 	Subscribe(ctx context.Context, group string, handler func(ctx context.Context, env *Envelope) error) error
 }
 
 // MemoryBus is the in-process transport for tests and single-binary setups:
 // synchronous fan-out, one redelivery attempt burden on the caller (the
-// process runner owns retries and parking).
+// process runner owns retries and parking). It is not a durable queue:
+// Publish succeeds when no active subscribers exist, and later subscribers
+// do not receive those past messages. Use a durable Bus across deployments.
 type MemoryBus struct {
 	mu   sync.RWMutex
-	subs []func(ctx context.Context, env *Envelope) error
+	subs []*memorySubscription
 }
 
 func NewMemoryBus() *MemoryBus {
 	return &MemoryBus{}
 }
 
+type memorySubscription struct {
+	ctx     context.Context
+	handler func(context.Context, *Envelope) error
+}
+
 func (b *MemoryBus) Publish(ctx context.Context, env *Envelope) error {
 	b.mu.RLock()
-	subs := make([]func(ctx context.Context, env *Envelope) error, len(b.subs))
-	copy(subs, b.subs)
+	subs := append([]*memorySubscription(nil), b.subs...)
 	b.mu.RUnlock()
-	for _, h := range subs {
-		if err := h(ctx, env); err != nil {
+	for _, sub := range subs {
+		if sub.ctx.Err() != nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := sub.handler(ctx, env); err != nil {
 			return err
 		}
 	}
@@ -65,8 +79,22 @@ func (b *MemoryBus) Publish(ctx context.Context, env *Envelope) error {
 }
 
 func (b *MemoryBus) Subscribe(ctx context.Context, group string, handler func(ctx context.Context, env *Envelope) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sub := &memorySubscription{ctx: ctx, handler: handler}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.subs = append(b.subs, handler)
+	b.subs = append(b.subs, sub)
+	b.mu.Unlock()
+	context.AfterFunc(ctx, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for i, s := range b.subs {
+			if s == sub {
+				b.subs = slices.Delete(b.subs, i, i+1)
+				return
+			}
+		}
+	})
 	return nil
 }

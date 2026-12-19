@@ -78,3 +78,81 @@ func TestFanoutTrim(t *testing.T) {
 		t.Fatalf("in-window tail: ok=%v n=%d", ok, len(evts))
 	}
 }
+
+// tail slices are deliberately shared: runners may use them outside the fan's
+// lock, even while the reader appends or evicts the entire old window.
+func TestFanoutOldTailIsImmutableAcrossTrimming(t *testing.T) {
+	f := &logFanout{}
+	for i := 1; i <= fanoutBufCap; i++ {
+		f.ingest([]*Event{fanEvent(int64(i), "old")})
+	}
+	tail, ok := f.tail(0, fanoutBufCap)
+	if !ok {
+		t.Fatal("initial tail not covered")
+	}
+	for i := fanoutBufCap + 1; i <= 10*fanoutBufCap; i++ {
+		f.ingest([]*Event{fanEvent(int64(i), "new")})
+		if len(f.buf) != fanoutBufCap {
+			t.Fatalf("window grew: %d", len(f.buf))
+		}
+	}
+	for i, e := range tail {
+		if e.GlobalSeq != int64(i+1) || e.Type != "old" {
+			t.Fatal("reader's borrowed tail was overwritten")
+		}
+	}
+	if _, ok := f.tail(fanoutBufCap, 10); ok {
+		t.Fatal("evicted tail still covered")
+	}
+}
+
+// global_seq is shared by services, not contiguous within one service.
+// A gap is not missing data when the reader started from our checkpoint.
+func TestFanoutCoversSparseGlobalSequences(t *testing.T) {
+	f := &logFanout{}
+	f.setHead(10)
+	f.ingest([]*Event{fanEvent(1000, "A"), fanEvent(2000, "B")})
+	if evts, ok := f.tail(10, 10); !ok || len(evts) != 2 {
+		t.Fatalf("gap needlessly fell back to SQL: covered=%v n=%d", ok, len(evts))
+	}
+	if _, ok := f.tail(9, 10); ok {
+		t.Fatal("covered history from before the reader started")
+	}
+	// Evict exactly the first event. A checkpoint at that event is still
+	// covered, including the gap up to the new first event.
+	for i := 2; i <= fanoutBufCap; i++ {
+		f.ingest([]*Event{fanEvent(int64(i+1)*1000, "A")})
+	}
+	if evts, ok := f.tail(1000, 1); !ok || len(evts) != 1 || evts[0].GlobalSeq != 2000 {
+		t.Fatalf("sparse trim boundary: covered=%v events=%v", ok, evts)
+	}
+	if _, ok := f.tail(999, 1); ok {
+		t.Fatal("covered an evicted event")
+	}
+	f.flush()
+	head := f.headSeq()
+	f.ingest([]*Event{fanEvent(head+1000, "A")})
+	if _, ok := f.tail(head-1, 1); ok {
+		t.Fatal("flush lost the direct-read boundary")
+	}
+	if evts, ok := f.tail(head, 1); !ok || len(evts) != 1 {
+		t.Fatal("gap after flush not covered")
+	}
+}
+
+func TestFanoutTailCannotAppendIntoSharedStorage(t *testing.T) {
+	f := &logFanout{}
+	f.ingest([]*Event{fanEvent(1, "A"), fanEvent(2, "B"), fanEvent(3, "C")})
+	tail, ok := f.tail(0, 1)
+	if !ok {
+		t.Fatal("not covered")
+	}
+	if cap(tail) != len(tail) {
+		t.Errorf("borrowed tail exposes spare capacity: len=%d cap=%d", len(tail), cap(tail))
+	}
+	_ = append(tail, fanEvent(99, "corrupt"))
+	next, _ := f.tail(1, 1)
+	if next[0].GlobalSeq != 2 {
+		t.Fatal("append to borrowed tail corrupted the shared buffer")
+	}
+}

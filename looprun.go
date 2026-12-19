@@ -131,7 +131,7 @@ func (c *Client) startLoopRunner(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-c.beaten:
+		case <-c.beatReady():
 		}
 		t := time.NewTicker(loopPoll)
 		defer t.Stop()
