@@ -171,7 +171,7 @@ func (c *Client) ExportEvents(ctx context.Context, w io.Writer, opts ExportOptio
 	for {
 		rows, err := c.db.Query(ctx, `
 			SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at,
-			       correlation_id, causation_id, actor, data::text
+			       correlation_id, causation_id, actor, `+eventPayloadSQL+`
 			FROM loom_events
 			WHERE service=$1 AND global_seq > $2 AND ($3 = '' OR namespace = $3) AND ($4 = 0 OR global_seq <= $4)
 			ORDER BY global_seq
@@ -184,10 +184,16 @@ func (c *Client) ExportEvents(ctx context.Context, w io.Writer, opts ExportOptio
 		for rows.Next() {
 			var (
 				e    ExportedEvent
-				data string
+				data []byte
 			)
+			var packed []byte
 			if err := rows.Scan(&e.Seq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At,
-				&e.CorrelationID, &e.CausationID, &e.Actor, &data); err != nil {
+				&e.CorrelationID, &e.CausationID, &e.Actor, &data, &packed); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			data, err = eventPayload(data, packed)
+			if err != nil {
 				rows.Close()
 				return nil, err
 			}

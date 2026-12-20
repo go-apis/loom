@@ -154,7 +154,7 @@ func (c *Client) readReplay(ctx context.Context, types []string, opts ReplayOpti
 	}
 	args = append(args, afterSeq, limit)
 	return c.queryEvents(ctx, c.db, `
-		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data
+		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, `+eventPayloadSQL+`
 		FROM loom_events
 		WHERE `+match+` AND `+keep+fmt.Sprintf(` AND global_seq > $%d
 		ORDER BY global_seq ASC

@@ -1,22 +1,36 @@
 package loom
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"time"
-
-	"github.com/google/uuid"
 )
 
-// retentionSweepEvery is how often runRetention looks for ended
-// instances past Config.Retention. A single SQLite process has no
-// scale to justify a shorter tick, and a longer one just leaves an
-// ended instance's rows around a little longer.
 const retentionSweepEvery = time.Hour
 
-// runRetention sweeps ended @loop instances past Config.Retention until
-// ctx ends. Every instance would run it (idempotent: a swept instance
-// just answers no rows the next tick), but Start only starts it on
-// SQLite, where one process is the whole deployment.
+func (c *Client) archiveAge(a *AggregateDef) time.Duration {
+	if a.ArchiveDays > 0 {
+		return time.Duration(a.ArchiveDays) * 24 * time.Hour
+	}
+	if a.Look != nil && c.retention > 0 {
+		return c.retention
+	}
+	return 0
+}
+
+func (c *Client) hasRetention() bool {
+	if c.retentionDryRun {
+		return false
+	}
+	for _, a := range c.reg.Aggregates {
+		if c.archiveAge(a) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) runRetention(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -32,117 +46,162 @@ func (c *Client) runRetention(ctx context.Context, every time.Duration) {
 	}
 }
 
-// sweepRetention removes every @loop instance whose look has finished
-// for good (no loom_loop_due row left) and whose last event is older
-// than Config.Retention: its events, snapshot, waits (loom_approvals,
-// loom_agents), timers and journal (loom_effects) rows. A live or
-// parked instance keeps its loom_loop_due row and is never found here.
-// A zero Config.Retention is a no-op — called directly by a test, not
-// just gated at Start, so it stays safe to call regardless.
-func (c *Client) sweepRetention(ctx context.Context) error {
-	if c.retention <= 0 {
-		return nil
+// Ordinary streams age one event at a time. A workflow must have finished
+// and its LAST event must have aged out. The due row includes parked loops.
+// Share the exact predicate between the dry run and the row-locking worker.
+func eligibleSQL(a *AggregateDef) string {
+	s := `e.service=$1 AND e.aggregate_type=$2 AND e.archive_state=0 AND e.at<$3`
+	if a.Look != nil {
+		s += ` AND NOT EXISTS (SELECT 1 FROM loom_loop_due d WHERE d.service=e.service AND d.namespace=e.namespace AND d.aggregate_type=e.aggregate_type AND d.aggregate_id=e.aggregate_id)
+ AND NOT EXISTS (SELECT 1 FROM loom_events n WHERE n.service=e.service AND n.namespace=e.namespace AND n.aggregate_type=e.aggregate_type AND n.aggregate_id=e.aggregate_id AND n.at>=$3)`
 	}
-	cutoff := nowUTC().Add(-c.retention)
-	for _, agg := range c.reg.Aggregates {
-		if agg.Look == nil {
+	return s
+}
+
+func (c *Client) sweepRetention(ctx context.Context) error {
+	for _, a := range c.reg.Aggregates {
+		if c.archiveAge(a) == 0 {
 			continue
 		}
-		ended, err := c.endedInstances(ctx, agg.Name, cutoff)
-		if err != nil {
+		if _, err := c.ArchiveEvents(ctx, a.Name); err != nil {
 			return err
-		}
-		for _, in := range ended {
-			if err := c.removeEndedInstance(ctx, in.aggregate, in.namespace, in.id); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
 }
 
-// endedInstances finds every instance of aggType with events logged but
-// no loom_loop_due row left (its look is done for good — looprun.go
-// deletes the row once nothing is left to act on) whose last event is
-// older than cutoff.
-func (c *Client) endedInstances(ctx context.Context, aggType string, cutoff time.Time) ([]loopInstance, error) {
-	rows, err := c.db.Query(ctx, `
-		SELECT e.namespace, e.aggregate_id
-		FROM loom_events e
-		WHERE e.service=$1 AND e.aggregate_type=$2
-		AND NOT EXISTS (
-			SELECT 1 FROM loom_loop_due d
-			WHERE d.service=e.service AND d.aggregate_type=e.aggregate_type
-			AND d.namespace=e.namespace AND d.aggregate_id=e.aggregate_id
-		)
-		GROUP BY e.namespace, e.aggregate_id
-		HAVING max(e.at) < $3`,
-		c.reg.Service, aggType, cutoff)
+// ArchiveEvents applies just this aggregate's configured policy. Earlier
+// batches remain committed on error; retrying skips already archived rows.
+func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, error) {
+	if c.retentionDryRun {
+		return 0, fmt.Errorf("loom: retention is in dry-run mode")
+	}
+	a := c.reg.aggregateDef(aggregate)
+	if a == nil || c.archiveAge(a) == 0 {
+		return 0, fmt.Errorf("loom: no archive policy for %q", aggregate)
+	}
+	cutoff := nowUTC().Add(-c.archiveAge(a))
+	var after int64
+	total := 0
+	for {
+		n, last, err := c.archiveBatch(ctx, a, cutoff, after)
+		if err != nil || n == 0 {
+			return total, err
+		}
+		total += n
+		after = last
+	}
+}
+
+func (c *Client) archiveBatch(ctx context.Context, a *AggregateDef, cutoff time.Time, after int64) (int, int64, error) {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback(ctx)
+	if c.pool != nil {
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`, "loom:archive:"+c.reg.Service+":"+a.Name).Scan(&ok); err != nil || !ok {
+			return 0, 0, err
+		}
+	}
+	batch, err := readArchiveRows(ctx, tx, `SELECT e.global_seq,e.data::text FROM loom_events e WHERE `+eligibleSQL(a)+` AND e.global_seq>$4 ORDER BY e.global_seq LIMIT 250 FOR UPDATE OF e`, c.reg.Service, a.Name, cutoff, after)
+	if err != nil || len(batch) == 0 {
+		return 0, 0, err
+	}
+	for _, r := range batch {
+		packed, err := packEvent(r.payload)
+		if err != nil {
+			return 0, 0, err
+		}
+		var stored []byte
+		if err := tx.QueryRow(ctx, `INSERT INTO loom_event_archive(seq,packed,raw_bytes) VALUES ($1,$2,$3) RETURNING packed`, r.seq, packed, len(r.payload)).Scan(&stored); err != nil {
+			return 0, 0, err
+		}
+		verified, err := eventPayload(nil, stored)
+		if err != nil || !bytes.Equal(verified, r.payload) {
+			return 0, 0, fmt.Errorf("loom: archive verification failed at %d", r.seq)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE loom_events SET data='null',archive_state=1 WHERE global_seq=$1`, r.seq); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, err
+	}
+	return len(batch), batch[len(batch)-1].seq, nil
+}
+
+// RetentionPreview reports logical payload sizes (not physical disk space).
+type RetentionPreview struct {
+	Aggregate     string     `json:"aggregate"`
+	Policy        string     `json:"policy"`
+	Hot           int64      `json:"hot"`
+	HotBytes      int64      `json:"hot_bytes"`
+	Archived      int64      `json:"archived"`
+	ArchiveBytes  int64      `json:"archive_bytes"`
+	Pinned        int64      `json:"pinned"`
+	Eligible      int64      `json:"eligible"`
+	EligibleBytes int64      `json:"eligible_bytes"`
+	LastDay       int64      `json:"last_day"`
+	Oldest        *time.Time `json:"oldest,omitempty"`
+}
+
+// PreviewRetention is read-only. Counts are live estimates; execution
+// rechecks age, workflow status and restoration pins under the row lock.
+func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, error) {
+	now := nowUTC()
+	size := `octet_length(e.data::text)`
+	if c.pool == nil {
+		size = `length(CAST(e.data AS blob))`
+	}
+	rows, err := c.db.Query(ctx, `SELECT e.aggregate_type,
+ count(*) FILTER (WHERE archive_state<>1),coalesce(sum(`+size+`) FILTER (WHERE archive_state<>1),0),
+ count(*) FILTER (WHERE archive_state=1),coalesce(sum(length(a.packed)),0),
+ count(*) FILTER (WHERE archive_state=2),count(*) FILTER (WHERE e.at>=$2),min(e.at)
+ FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1 GROUP BY e.aggregate_type`, c.reg.Service, now.Add(-24*time.Hour))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []loopInstance
+	stats := map[string]RetentionPreview{}
 	for rows.Next() {
-		var in loopInstance
-		in.aggregate = aggType
-		if err := rows.Scan(&in.namespace, &in.id); err != nil {
+		var p RetentionPreview
+		var oldest any
+		if err := rows.Scan(&p.Aggregate, &p.Hot, &p.HotBytes, &p.Archived, &p.ArchiveBytes, &p.Pinned, &p.LastDay, &oldest); err != nil {
 			return nil, err
 		}
-		out = append(out, in)
+		switch v := oldest.(type) {
+		case time.Time:
+			p.Oldest = &v
+		case int64:
+			t := time.UnixMicro(v).UTC()
+			p.Oldest = &t
+		}
+		stats[p.Aggregate] = p
 	}
-	return out, rows.Err()
-}
-
-// removeEndedInstance deletes one ended instance's rows across the
-// store, in one transaction. The journal (loom_effects) is deleted
-// first: its rows are found by joining through the instance's own
-// loom_events (a journal row's scope carries the triggering event's
-// global_seq, not the instance directly — effects.go's
-// withEffectScope), which must still be there to find them.
-func (c *Client) removeEndedInstance(ctx context.Context, aggType, namespace string, id uuid.UUID) error {
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
-		return err
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM loom_effects
-		WHERE service=$1 AND EXISTS (
-			SELECT 1 FROM loom_events e
-			WHERE e.service=$1 AND e.namespace=$2 AND e.aggregate_type=$3 AND e.aggregate_id=$4
-			AND loom_effects.scope LIKE '%:' || e.global_seq::text
-		)`,
-		c.reg.Service, namespace, aggType, id); err != nil {
-		return err
+	rows.Close()
+	out := make([]RetentionPreview, 0, len(c.reg.Aggregates))
+	for _, a := range c.reg.Aggregates {
+		p := stats[a.Name]
+		p.Aggregate = a.Name
+		p.Policy = "Keep"
+		if age := c.archiveAge(a); age > 0 {
+			p.Policy = "Archive after " + age.String()
+			if age%(24*time.Hour) == 0 {
+				p.Policy = fmt.Sprintf("Archive after %dd", age/(24*time.Hour))
+			}
+			if a.Look != nil {
+				p.Policy += " (ended only)"
+			}
+			if err := c.db.QueryRow(ctx, `SELECT count(*),coalesce(sum(`+size+`),0) FROM loom_events e WHERE `+eligibleSQL(a), c.reg.Service, a.Name, now.Add(-age)).Scan(&p.Eligible, &p.EligibleBytes); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, p)
 	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM loom_agents WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-		c.reg.Service, aggType, namespace, id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM loom_approvals WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-		c.reg.Service, aggType, namespace, id); err != nil {
-		return err
-	}
-	// a timer's key has no aggregate_type column of its own — only the
-	// default format timers.go's timerKey writes, command/namespace/id —
-	// so a timer set with a custom WithKey key is not found here
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM loom_timers WHERE service=$1 AND key LIKE '%/' || $2 || '/' || $3`,
-		c.reg.Service, namespace, id.String()); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM loom_snapshots WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-		c.reg.Service, aggType, namespace, id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM loom_events WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-		c.reg.Service, aggType, namespace, id); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return out, nil
 }

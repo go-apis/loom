@@ -146,6 +146,33 @@ type Aggregate struct {
 	// ReadAllow (@allow) gates the same generated reads by rule — see
 	// Rule. A list read is narrowed to the rows the caller's rule owns.
 	ReadAllow []*Rule `yaml:"read_allow,omitempty" json:"read_allow,omitempty"`
+	// ArchiveDays (@archive) sets a minimum event age in whole days. Zero
+	// means no explicit policy. A @loop must have completed and its last
+	// event must also be old enough. Archiving never deletes history: the instance's events stay restorable.
+	ArchiveDays int `yaml:"archive_days,omitempty" json:"archive_days,omitempty"`
+}
+
+// MaxArchiveDays is the longest @archive duration: the most whole days a
+// time.Duration can hold (106751).
+const MaxArchiveDays = int(time.Duration(1<<63-1) / (24 * time.Hour))
+
+// ParseArchive reads an @archive duration: a whole, positive number of
+// days with a d suffix ("90d"), at most MaxArchiveDays. Unlike
+// ParseRetain it takes no weeks, hours or bare counts.
+func ParseArchive(s string) (int, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	num, ok := strings.CutSuffix(s, "d")
+	if !ok || num == "" || strings.Trim(num, "0123456789") != "" {
+		return 0, fmt.Errorf("@archive: bad duration %q (want whole days, e.g. 90d)", s)
+	}
+	n, err := strconv.Atoi(num)
+	if err != nil || n > MaxArchiveDays {
+		return 0, fmt.Errorf("@archive: duration %q is too long (at most %dd)", s, MaxArchiveDays)
+	}
+	if n < 1 {
+		return 0, fmt.Errorf("@archive: duration %q must be at least 1d", s)
+	}
+	return n, nil
 }
 
 // Upload declares a resumable file upload whose lifecycle dispatches the
@@ -1017,6 +1044,9 @@ func (s *Schema) Validate() error {
 		}
 	}
 	for _, a := range s.Aggregates {
+		if a.ArchiveDays < 0 || a.ArchiveDays > MaxArchiveDays {
+			fail("aggregate %s: @archive must be between 1d and %dd, got %dd", a.Name, MaxArchiveDays, a.ArchiveDays)
+		}
 		checkFieldAllow("aggregate", a.Name, a.State, true)
 		for _, c := range a.Commands {
 			checkFieldAllow("command", c.Name, c.Payload, false)

@@ -2,7 +2,6 @@ package loom
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -117,8 +116,7 @@ func endLook(t *testing.T, ctx context.Context, c *Client, namespace string, id 
 
 // addInstanceRows gives namespace/id one wait of each kind, one timer,
 // one journal row tied to seq (its Started event's global_seq) and a
-// snapshot — the whole surface removeEndedInstance must clear for an
-// ended instance, and must leave alone for anything else.
+// snapshot — the whole surface that must survive an archive sweep.
 func addInstanceRows(t *testing.T, ctx context.Context, c *Client, namespace string, id uuid.UUID, seq int64) {
 	t.Helper()
 	future := nowUTC().Add(time.Hour)
@@ -170,17 +168,10 @@ func countRows(t *testing.T, ctx context.Context, c *Client, table, where string
 	return n
 }
 
-// TestSQLiteRetentionRemovesOnlyEndedInstances is acceptance check 7:
-// with Config.Retention set, an ended-before-the-window instance is
-// gone — its events, snapshot, waits and journal rows — while one
-// ended within the window and one still live keep every row; a
-// restart and a projection rebuild both still work afterward; with no
-// Config.Retention set, the sweep removes nothing; and repeated
-// add-and-remove rounds stop growing the file.
-func TestSQLiteRetentionRemovesOnlyEndedInstances(t *testing.T) {
+func TestSQLiteRetentionArchivesOnlyEndedInstances(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("sweep removes only what ended before the window", func(t *testing.T) {
+	t.Run("sweep archives only what ended before the window", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "loom.db")
 		c := newRetentionTestClient(t, path, 24*time.Hour)
 
@@ -216,8 +207,8 @@ func TestSQLiteRetentionRemovesOnlyEndedInstances(t *testing.T) {
 				where = "service=$1 AND aggregate_type='Workflow' AND namespace='default' AND aggregate_id=$2"
 				args = []any{c.reg.Service, oldID}
 			}
-			if n := countRows(t, ctx, c, tbl, where, args...); n != 0 {
-				t.Errorf("ended-before-window instance: %s has %d rows, want 0", tbl, n)
+			if n := countRows(t, ctx, c, tbl, where, args...); n != 1 {
+				t.Errorf("ended-before-window instance: %s has %d rows, want 1", tbl, n)
 			}
 		}
 
@@ -242,34 +233,26 @@ func TestSQLiteRetentionRemovesOnlyEndedInstances(t *testing.T) {
 			t.Errorf("still-live instance: loom_loop_due has %d rows, want 1", n)
 		}
 
-		t.Run("a restart still sees the retained instances", func(t *testing.T) {
-			c2 := newRetentionTestClient(t, path, 24*time.Hour)
-			if n := countRows(t, ctx, c2, "loom_events", "service=$1", c.reg.Service); n != 2 {
-				t.Fatalf("after restart: loom_events has %d rows, want 2 (recent + live)", n)
+		if n := countRows(t, ctx, c, "loom_event_archive", "seq=$1", oldSeq); n != 1 {
+			t.Fatal("missing old payload")
+		}
+		if n := countRows(t, ctx, c, "loom_event_archive", "1=1"); n != 1 {
+			t.Fatal("unexpected archive count")
+		}
+		if err := c.db.(*sqliteStorage).db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c2 := newRetentionTestClient(t, path, 24*time.Hour)
+		defer c2.db.(*sqliteStorage).db.Close()
+		if err := c2.RebuildOnline(ctx, "Workflows", nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []uuid.UUID{oldID, recentID, liveID} {
+			state, err := c2.Entity(ctx, "Workflow", "default", id)
+			if err != nil || state == nil || !state.(*retentionEntityState).Started {
+				t.Fatalf("restart & replay %s: %v %v", id, state, err)
 			}
-		})
-
-		t.Run("a projection rebuild still works", func(t *testing.T) {
-			// Rebuild's own job (runner.go: "checkpoint to zero and its
-			// read model emptied") must still succeed with the removed
-			// instance's events gone from the log it will refold on the
-			// runner's next pass — that refold is Start's job, exercised
-			// by TestAServiceRestartsOnItsSQLiteFile, not Rebuild's.
-			if err := c.Rebuild(ctx, "Workflows"); err != nil {
-				t.Fatalf("Rebuild: %v", err)
-			}
-			if n := countRows(t, ctx, c, "loom_entities", "service=$1 AND entity_type='Workflow'", c.reg.Service); n != 0 {
-				t.Fatalf("after rebuild: loom_entities has %d rows, want 0 (emptied)", n)
-			}
-			var seq int64
-			if err := c.db.QueryRow(ctx, `SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$2`,
-				c.reg.Service, "projection:Workflows").Scan(&seq); err != nil {
-				t.Fatalf("read checkpoint: %v", err)
-			}
-			if seq != 0 {
-				t.Fatalf("after rebuild: checkpoint at %d, want 0", seq)
-			}
-		})
+		}
 	})
 
 	t.Run("with no retention set, nothing is removed", func(t *testing.T) {
@@ -282,46 +265,12 @@ func TestSQLiteRetentionRemovesOnlyEndedInstances(t *testing.T) {
 		if err := c.sweepRetention(ctx); err != nil {
 			t.Fatalf("sweepRetention: %v", err)
 		}
+		if n := countRows(t, ctx, c, "loom_event_archive", "1=1"); n != 0 {
+			t.Fatal("zero retention archived history")
+		}
 		if n := countRows(t, ctx, c, "loom_events", "service=$1 AND aggregate_id=$2", c.reg.Service, id); n != 1 {
 			t.Fatalf("Retention=0: loom_events has %d rows, want 1 (untouched)", n)
 		}
 	})
 
-	t.Run("repeated add-and-remove rounds stop growing the file", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "loom.db")
-		c := newRetentionTestClient(t, path, time.Hour)
-
-		round := func() {
-			for i := 0; i < 15; i++ {
-				id, seq := startWorkflow(t, ctx, c, "default", nowUTC().Add(-2*time.Hour))
-				addInstanceRows(t, ctx, c, "default", id, seq)
-				endLook(t, ctx, c, "default", id)
-			}
-			if err := c.sweepRetention(ctx); err != nil {
-				t.Fatalf("sweepRetention: %v", err)
-			}
-			if _, err := c.db.Exec(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-				t.Fatalf("checkpoint: %v", err)
-			}
-		}
-
-		var sizes []int64
-		for i := 0; i < 5; i++ {
-			round()
-			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatalf("stat: %v", err)
-			}
-			sizes = append(sizes, info.Size())
-		}
-
-		if n := countRows(t, ctx, c, "loom_events", "service=$1", c.reg.Service); n != 0 {
-			t.Fatalf("after the last round's sweep: loom_events has %d rows, want 0", n)
-		}
-
-		last, prev := sizes[len(sizes)-1], sizes[len(sizes)-2]
-		if last > prev {
-			t.Fatalf("file size kept growing: %v (round %d size %d bytes > round %d size %d bytes)", sizes, len(sizes)-1, last, len(sizes)-2, prev)
-		}
-	})
 }

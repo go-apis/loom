@@ -1,0 +1,46 @@
+loom console retention-demo
+Overview
+Design
+Data
+Events
+Issues
+Performance
+Retention
+EVENT RETENTION retention-demo
+
+Preview only. Counts cover all namespaces of this service. Sizes are payload bytes, not space reclaimed. Archives stay in this database and remain readable during replay. Restoring a stream pins its archived events in hot storage.
+
+Refresh preview
+AGGREGATE	POLICY	OLDEST	NEW (24H)	HOT / BYTES	PINNED	ARCHIVE / BYTES	ELIGIBLE / BYTES	ACTIONS
+ProxyRequest	Archive after 90d	2026-06-23	20	80 / 103,360 B	0	0 / 0 B	60 / 77,520 B	Archive Restore stream
+Workflow	Archive after 30d (ended only)	2026-06-23	15	15 / 19,380 B	0	45 / 4,095 B	0 / 0 B	Archive Restore stream
+Order	Keep	2026-06-23	10	40 / 51,680 B	0	0 / 0 B	0 / 0 B	Archive Restore stream
+auto-refreshes every 5s · loom
+archive: 60 events moved
+{
+  aggregate: 'ProxyRequest',
+  policy: 'Archive after 90d',
+  hot: 20,
+  hot_bytes: 25840,
+  archived: 60,
+  archive_bytes: 5460,
+  pinned: 0,
+  eligible: 0,
+  eligible_bytes: 0,
+  last_day: 20,
+  oldest: '2026-06-23T17:07:27.455149+10:00'
+}
+restore: 1 event moved
+{
+  aggregate: 'ProxyRequest',
+  policy: 'Archive after 90d',
+  hot: 21,
+  hot_bytes: 27132,
+  archived: 59,
+  archive_bytes: 5369,
+  pinned: 1,
+  eligible: 0,
+  eligible_bytes: 0,
+  last_day: 20,
+  oldest: '2026-06-23T17:07:27.455149+10:00'
+}

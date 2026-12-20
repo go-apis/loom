@@ -101,7 +101,7 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		upTo = math.MaxInt32 // versions are int4
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT global_seq, version, type, schema_version, at, correlation_id, causation_id, actor, data, command
+		SELECT global_seq, version, type, schema_version, at, correlation_id, causation_id, actor, `+eventPayloadSQL+`, command
 		FROM loom_events
 		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version <= $5
 		ORDER BY version`,
@@ -121,7 +121,13 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 			cause string
 			data  []byte
 		)
-		if err := rows.Scan(&seq, &e.Version, &e.Type, &e.SchemaVersion, &at, &e.Meta.CorrelationID, &cause, &e.Meta.Actor, &data, &e.Command); err != nil {
+		var packed []byte
+		if err := rows.Scan(&seq, &e.Version, &e.Type, &e.SchemaVersion, &at, &e.Meta.CorrelationID, &cause, &e.Meta.Actor, &data, &packed, &e.Command); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		data, err = eventPayload(data, packed)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -167,9 +173,9 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		suffix := "/" + c.reg.Service + ":" + strconv.FormatInt(old, 10)
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO loom_effects (service, scope, key, status, result, error, attempts, started_at, settled_at)
-			SELECT service, left(scope, length(scope) - length($2)) || $3, key, status, result, error, attempts, started_at, settled_at
+			SELECT service, substr(scope, 1, length(scope) - length($2)) || $3, key, status, result, error, attempts, started_at, settled_at
 			FROM loom_effects
-			WHERE service=$1 AND status='done' AND scope LIKE 'process:%' AND right(scope, length($2)) = $2
+			WHERE service=$1 AND status='done' AND scope LIKE 'process:%' AND length(scope) >= length($2) AND substr(scope, length(scope) - length($2) + 1) = $2
 			ON CONFLICT DO NOTHING`,
 			c.reg.Service, suffix, "/"+c.reg.Service+":"+strconv.FormatInt(seq, 10))
 		if err != nil {

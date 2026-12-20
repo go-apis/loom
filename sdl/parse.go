@@ -395,8 +395,8 @@ func (p *parser) aggregate() error {
 	}
 	agg := &schema.Aggregate{Name: name, Doc: doc, ReadAllow: p.allows}
 	for d := range dirs {
-		if d != "snapshot" && d != "table" && d != "role" && d != "allow" && d != "loop" && d != "supervised_by" {
-			return fmt.Errorf("aggregate %s: unknown directive @%s (aggregates take @snapshot, @table, @role, @loop, @supervised_by)", name, d)
+		if d != "snapshot" && d != "table" && d != "role" && d != "allow" && d != "loop" && d != "supervised_by" && d != "archive" {
+			return fmt.Errorf("aggregate %s: unknown directive @%s (aggregates take @snapshot, @table, @role, @loop, @supervised_by, @archive)", name, d)
 		}
 	}
 	// @role on the block gates the aggregate's generated READS (get +
@@ -419,6 +419,16 @@ func (p *parser) aggregate() error {
 	}
 	if _, ok := dirs["loop"]; ok {
 		agg.Loop = true
+	}
+	if args, ok := dirs["archive"]; ok {
+		if len(args) != 1 {
+			return fmt.Errorf("aggregate %s: @archive wants one duration in whole days, e.g. @archive(90d)", name)
+		}
+		days, err := schema.ParseArchive(args[0])
+		if err != nil {
+			return fmt.Errorf("aggregate %s: %w", name, err)
+		}
+		agg.ArchiveDays = days
 	}
 	if args, ok := dirs["supervised_by"]; ok {
 		if !agg.Loop {

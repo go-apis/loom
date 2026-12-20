@@ -490,6 +490,15 @@ Note `Migrate` is per service once `@table` is in play: the shared
 tables ride its own registry — deployments that share one database must
 call `Migrate` on every service's client, not just one.
 
+## Restorable event archives
+
+`aggregate Order @archive(365d)` archives older event payloads without
+removing the log or breaking replay. `Config.Retention` now archives
+completed loops on SQLite **and** PostgreSQL. Run `Client.Migrate`, upgrade
+all readers and preview with `RetentionDryRun: true` before enabling it.
+See [rollout, dry runs and restore](docs/notes/retention.md). This does
+not affect time-series expiration.
+
 ## Series: time-series observations
 
 Facts you record about the world — price ticks, readings, scraped sales

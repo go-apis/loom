@@ -150,6 +150,7 @@ tr.click.on td { background:var(--accent-soft); }
     <button data-tab="events">Events</button>
     <button data-tab="issues">Issues</button>
     <button data-tab="perf">Performance</button>
+    <button data-tab="retention">Retention</button>
   </nav>
 </header>
 <main>
@@ -241,6 +242,12 @@ tr.click.on td { background:var(--accent-soft); }
     </div>
   </section>
 
+  <section id="retention">
+    <h2>Event retention <span id="retMode" class="flow"></span></h2>
+    <p class="note">Preview only. Counts cover all namespaces of this service. Sizes are payload bytes, not space reclaimed. Archives stay in this database and remain readable during replay. Restoring a stream pins its archived events in hot storage.</p>
+    <div class="filters"><button class="act" id="retRefresh">Refresh preview</button><span class="flow" id="retMessage" role="status"></span></div>
+    <div id="retRows"></div>
+  </section>
   <section id="perf">
     <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
       <pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -876,6 +883,38 @@ async function loadPerf() {
 }
 $("pWindow").onchange = loadPerf;
 
+// --- event archive: preview only on demand (this scans history) ---
+async function loadRetention() {
+  const el = $("retRows");
+  el.textContent = "Reading policies and event sizes…";
+  try {
+    const d = await get("retention");
+    $("retMode").textContent = d.service + (d.dry_run ? " · dry run only" : "");
+    const counts = (n, b) => `${n.toLocaleString()} / ${b.toLocaleString()} B`;
+    el.innerHTML = table(["Aggregate", "Policy", "Oldest", "New (24h)", "Hot / bytes", "Pinned", "Archive / bytes", "Eligible / bytes", "Actions"],
+      d.aggregates.map((r,i) => `<tr><td>${esc(r.aggregate)}</td><td>${esc(r.policy)}</td><td>${r.oldest ? esc(r.oldest.slice(0,10)) : "—"}</td><td>${r.last_day}</td>
+        <td>${counts(r.hot,r.hot_bytes)}</td><td>${r.pinned}</td><td>${counts(r.archived,r.archive_bytes)}</td><td>${counts(r.eligible,r.eligible_bytes)}</td>
+        <td><button class="act" data-i="${i}" data-action="archive" ${!r.eligible||d.dry_run?'disabled':''}>Archive</button>
+        <button class="act" data-i="${i}" data-action="restore" ${!r.archived||d.dry_run?'disabled':''}>Restore stream</button></td></tr>`),"No registered aggregates");
+    el.querySelectorAll("button").forEach(b => b.onclick = async () => {
+      const action = b.dataset.action, body = {aggregate:d.aggregates[b.dataset.i].aggregate};
+      if (action === "restore") {
+        body.namespace = prompt("Stream namespace"); if (!body.namespace) return;
+        body.id = prompt("Stream UUID"); if (!body.id) return;
+      }
+      body.confirm = prompt(`Type ${d.service} to ${action} ${body.aggregate} ${action === "archive" ? "across all namespaces under the current policy" : body.namespace+"/"+body.id}`);
+      if (body.confirm !== d.service) return;
+      b.disabled = true;
+      try {
+        const out = await post("retention/" + action, body);
+        $("retMessage").textContent = `${action}: ${out.events} event${out.events === 1 ? "" : "s"} moved`;
+      } catch(e) { $("retMessage").textContent = e.message; }
+      await loadRetention();
+    });
+  } catch (e) { el.textContent = e.message; }
+}
+$("retRefresh").onclick = loadRetention;
+
 // --- refresh loop ---
 async function refresh() {
   try {
@@ -886,6 +925,7 @@ async function refresh() {
     if (tab === "events" && !$("eventList").innerHTML) await loadEvents();
     if (tab === "issues") await loadIssues();
     if (tab === "perf") await loadPerf();
+    if (tab === "retention") await loadRetention();
   } catch (e) {
     console.error(e);
   }

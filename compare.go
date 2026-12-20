@@ -133,7 +133,7 @@ func (c *Client) stepsAfter(ctx context.Context, aggType, namespace string, id u
 	}
 	defer conn.Release()
 	rows, err := conn.Query(ctx, `
-		SELECT version, command, type, causation_id, data FROM loom_events
+		SELECT version, command, type, causation_id, `+eventPayloadSQL+` FROM loom_events
 		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
 		ORDER BY version`,
 		c.reg.Service, namespace, aggType, id, from)
@@ -148,7 +148,13 @@ func (c *Client) stepsAfter(ctx context.Context, aggType, namespace string, id u
 	for rows.Next() {
 		var r row
 		var cause string
-		if err := rows.Scan(&r.s.Version, &r.s.Command, &r.s.Event, &cause, &r.data); err != nil {
+		var packed []byte
+		if err := rows.Scan(&r.s.Version, &r.s.Command, &r.s.Event, &cause, &r.data, &packed); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.data, err = eventPayload(r.data, packed)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}

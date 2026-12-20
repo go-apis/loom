@@ -42,6 +42,8 @@ import (
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery
 //	POST /shred                         delete a stream's @pii data key and files (body: namespace, id) — irreversible
 //	GET /dedup                           receipt and replay-guard counts
+//	GET /retention                       preview event archival (read only)
+//	POST /retention/{action}             archive by policy or restore a stream
 //	GET /perf                            recent throughput, fold time and lag
 //	POST /projections/{name}/rebuild    refold one read model; ?online=true streams NDJSON progress
 //	POST /runners/{name}/skip           park a stalled projection's failing event to dead letters and advance past it
@@ -97,6 +99,8 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /registry", c.apiRegistry)
 	mux.HandleFunc("GET /runners", c.apiRunners)
 	mux.HandleFunc("GET /perf", c.apiPerf)
+	mux.HandleFunc("GET /retention", c.apiRetention)
+	mux.HandleFunc("POST /retention/{action}", c.apiRetentionAction)
 	mux.HandleFunc("GET /timers", c.apiTimers)
 	mux.HandleFunc("GET /batches", c.apiBatches)
 	mux.HandleFunc("POST /batches", c.apiEnqueueBatch)
@@ -1030,4 +1034,46 @@ func orEmpty[T any](in []T) []T {
 		return []T{}
 	}
 	return in
+}
+
+func (c *Client) apiRetention(w http.ResponseWriter, r *http.Request) {
+	rows, err := c.PreviewRetention(r.Context())
+	if err != nil {
+		apiError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"service": c.reg.Service, "dry_run": c.retentionDryRun, "aggregates": rows})
+}
+
+func (c *Client) apiRetentionAction(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Confirm   string    `json:"confirm"`
+		Aggregate string    `json:"aggregate"`
+		Namespace string    `json:"namespace"`
+		ID        uuid.UUID `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Confirm == "" || req.Confirm != c.reg.Service || c.reg.aggregateDef(req.Aggregate) == nil {
+		apiError(w, 400, "confirm the service and specify a known aggregate")
+		return
+	}
+	var n int
+	var err error
+	switch r.PathValue("action") {
+	case "archive":
+		n, err = c.ArchiveEvents(r.Context(), req.Aggregate)
+	case "restore":
+		if req.ID == uuid.Nil || req.Namespace == "" {
+			apiError(w, 400, "restore requires a namespace and stream id")
+			return
+		}
+		n, err = c.RestoreStream(r.Context(), req.Aggregate, req.Namespace, req.ID)
+	default:
+		apiError(w, 404, "unknown retention action")
+		return
+	}
+	if err != nil {
+		apiError(w, 422, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]int{"events": n})
 }

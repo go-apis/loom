@@ -1123,6 +1123,9 @@ var (
 	fmt.Fprintf(&b, "\treturn &loom.%s{\n\t\tName: %q,\n", defType, o.name)
 	if o.agg != nil {
 		fmt.Fprintf(&b, "\t\tSnapshotEvery: %d,\n", o.agg.Snapshot)
+		if o.agg.ArchiveDays > 0 {
+			fmt.Fprintf(&b, "\t\tArchiveDays: %d,\n", o.agg.ArchiveDays)
+		}
 	}
 	if pii := state.PIIFields(); len(pii) > 0 {
 		fmt.Fprintf(&b, "\t\tStatePII: %s,\n", stringSlice(pii))
