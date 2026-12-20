@@ -454,7 +454,7 @@ func (b *builder) service(cli *loom.Client) error {
 		}
 		aggGate := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow}
 		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
-		if err := b.addQuery(lowerFirst(agg.Name), b.described(aggregateGet(cli, agg.Name, agg.StateSecret, aggGate, obj), "One "+agg.Name+" by id.", agg.Name)); err != nil {
+		if err := b.addQuery(lowerFirst(agg.Name), b.described(aggregateGet(cli, agg, aggGate, obj), "One "+agg.Name+" by id.", agg.Name)); err != nil {
 			return err
 		}
 		name, secrets := agg.Name, agg.StateSecret
@@ -498,7 +498,7 @@ func (b *builder) service(cli *loom.Client) error {
 		recSecrets := rec.StateSecret
 		recGate := gate{roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow}
 		b.gated("query", recGate, true, lowerFirst(rec.Name), lowerFirst(rec.Name)+"s")
-		if err := b.addQuery(lowerFirst(rec.Name), b.described(docGet(obj, recGate, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+		if err := b.addQuery(lowerFirst(rec.Name), b.described(docGet(obj, recGate, len(rec.StatePII)+len(recSecrets) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
 			state, err := cli.Record(ctx, rec.Name, ns, id)
 			if err != nil || state == nil {
 				return state, err
@@ -544,7 +544,7 @@ func (b *builder) service(cli *loom.Client) error {
 		}
 		entGate := gate{roles: p.EntityReadRoles, rules: p.EntityReadAllow, fields: p.EntityFieldAllow}
 		b.gated("query", entGate, true, lowerFirst(entity), lowerFirst(entity)+"s")
-		if err := b.addQuery(lowerFirst(entity), b.described(docGet(obj, entGate, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+		if err := b.addQuery(lowerFirst(entity), b.described(docGet(obj, entGate, len(p.PII) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
 			state, err := cli.Entity(ctx, entity, ns, id)
 			if state == nil {
 				return nil, err
@@ -1036,28 +1036,20 @@ func parseNsID(p gql.ResolveParams, g gate, load stateLoader) (string, uuid.UUID
 	return ns, id, nil
 }
 
-func aggregateGet(cli *loom.Client, name string, secrets []string, g gate, obj *gql.Object) *gql.Field {
-	stored := aggregateState(cli, name)
-	return &gql.Field{
-		Type: obj,
-		Args: nsIDArgs(),
-		Resolve: func(p gql.ResolveParams) (any, error) {
-			ns, id, err := parseNsID(p, g, stored)
-			if err != nil {
-				return nil, err
-			}
-			state, version, err := cli.Load(p.Context, name, ns, id)
-			if err != nil || version == 0 {
-				return nil, err
-			}
-			// in-process Load sees plaintext; the write-only contract
-			// holds on the gateway exactly as on the HTTP API
-			return toDoc(loom.RedactSecrets(state, secrets), ns, id.String())
-		},
-	}
+func aggregateGet(cli *loom.Client, agg *loom.AggregateDef, g gate, obj *gql.Object) *gql.Field {
+	// Keep the unredacted rule target separate from the public read.
+	return rootGet(obj, g, len(agg.StatePII)+len(agg.StateSecret) == 0, aggregateState(cli, agg.Name), func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+		state, version, err := cli.Load(ctx, agg.Name, ns, id)
+		if err != nil || version == 0 {
+			return nil, err
+		}
+		return loom.RedactSecrets(state, agg.StateSecret), nil
+	})
 }
 
-func docGet(obj *gql.Object, g gate, load func(ctx context.Context, ns string, id uuid.UUID) (any, error)) *gql.Field {
+type rootRead func(context.Context, string, uuid.UUID) (any, error)
+
+func docGet(obj *gql.Object, g gate, plain bool, load rootRead) *gql.Field {
 	stored := func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
 		state, err := load(ctx, ns, id)
 		if err != nil || state == nil || reflect.ValueOf(state).IsNil() {
@@ -1065,21 +1057,34 @@ func docGet(obj *gql.Object, g gate, load func(ctx context.Context, ns string, i
 		}
 		return toDoc(state, ns, id.String())
 	}
-	return &gql.Field{
-		Type: obj,
-		Args: nsIDArgs(),
-		Resolve: func(p gql.ResolveParams) (any, error) {
-			ns, id, err := parseNsID(p, g, stored)
-			if err != nil {
-				return nil, err
-			}
-			state, err := load(p.Context, ns, id)
-			if err != nil || state == nil || reflect.ValueOf(state).IsNil() {
-				return nil, err
-			}
-			return toDoc(state, ns, id.String())
-		},
+	return rootGet(obj, g, plain, stored, load)
+}
+
+func rootGet(obj *gql.Object, g gate, plain bool, stored stateLoader, load rootRead) *gql.Field {
+	field := &gql.Field{Type: obj, Args: nsIDArgs()}
+	eligible := plain && len(g.rules) == 0 && len(g.fields) == 0
+	field.Resolve = func(p gql.ResolveParams) (any, error) {
+		ns, id, err := parseNsID(p, g, stored)
+		if err != nil {
+			return nil, err
+		}
+		// Gate every alias separately, even on a hit. Hand custom joins a
+		// fresh document, never a mutable map shared by sibling resolvers.
+		var state any
+		if l := loaderFrom(p.Context); l != nil && eligible && opKind(p) == "query" {
+			state, err = l.readRoot(p.Context, rootKey{field, ns, id}, load)
+		} else {
+			state, err = load(p.Context, ns, id)
+		}
+		if err != nil || state == nil {
+			return nil, err
+		}
+		if v := reflect.ValueOf(state); v.Kind() == reflect.Pointer && v.IsNil() {
+			return nil, nil
+		}
+		return toDoc(state, ns, id.String())
 	}
+	return field
 }
 
 func listArgs() gql.FieldConfigArgument {

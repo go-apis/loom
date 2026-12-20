@@ -34,6 +34,9 @@ type Config struct {
 	// Off by default; switching off does not drop installed indexes.
 	SQLiteListIndexes bool
 
+	// Cache enables version-validated reads for selected plain aggregate states.
+	Cache CacheConfig
+
 	// Retention archives the stored payloads of ended @loop instances
 	// once their last event is this old, on PostgreSQL and SQLite. Zero
 	// disables the fallback; @archive on an aggregate takes precedence.
@@ -214,7 +217,9 @@ type Config struct {
 }
 
 type Client struct {
-	db Storage
+	stateCache      byteCache
+	cacheAggregates map[string]bool
+	db              Storage
 	// pool is the raw pool db wraps, kept for the one piece of Postgres
 	// session machinery (migrateLock) that must key and operate on the
 	// pool's own identity, shared as it is by every Client wrapping it.
@@ -290,6 +295,7 @@ type Client struct {
 	archiveStore      ArchiveStore
 	archiveOffload    bool
 	archiveCache      blockCache
+	archiveDisk       *archiveDisk
 
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
@@ -307,6 +313,10 @@ func New(cfg Config) (*Client, error) {
 		if a.ArchiveDays < 0 || a.ArchiveDays > int((1<<63-1)/(24*time.Hour)) {
 			return nil, fmt.Errorf("loom: invalid ArchiveDays for %s", a.Name)
 		}
+	}
+	selected, err := cfg.Cache.validate(cfg.Registry)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.ArchiveOffload && cfg.ArchiveStore == nil {
 		return nil, fmt.Errorf("loom: ArchiveOffload requires Config.ArchiveStore")
@@ -349,6 +359,10 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("loom: Config.Reconcile names effect %q, which no process declares", name)
 		}
 	}
+	disk, err := openArchiveDisk(cfg.Cache.ArchiveDisk, cfg.ArchiveStore)
+	if err != nil {
+		return nil, err
+	}
 	var db Storage
 	if cfg.DB != nil {
 		db = &pgPool{pool: cfg.DB}
@@ -360,6 +374,7 @@ func New(cfg Config) (*Client, error) {
 		db = &sqliteStorage{db: sdb}
 	}
 	c := &Client{
+		archiveDisk:       disk,
 		db:                db,
 		pool:              cfg.DB,
 		bus:               cfg.Bus,
@@ -406,6 +421,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	if c.seriesAhead <= 0 {
 		c.seriesAhead = defaultSeriesPartitionAhead
+	}
+	if len(selected) > 0 {
+		c.cacheAggregates = selected
+		c.stateCache.init(cfg.Cache.MaxBytes, cfg.Cache.TTL)
 	}
 	c.logLockWait = cfg.LogLockWait
 	if c.logLockWait <= 0 {
@@ -862,6 +881,9 @@ func (c *Client) record(ctx context.Context, q querier, record, namespace string
 // Load folds and returns an aggregate's current state and version, outside
 // any unit of work (for queries and the console).
 func (c *Client) Load(ctx context.Context, aggregate, namespace string, id uuid.UUID) (AggregateState, int, error) {
+	if c.cacheAggregates[aggregate] {
+		return c.cachedLoad(ctx, c.reg.aggregateDef(aggregate), namespace, id)
+	}
 	return c.load(ctx, c.db, aggregate, namespace, id)
 }
 

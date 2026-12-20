@@ -21,21 +21,26 @@ type ArchiveCacheStats struct {
 }
 
 type blockCache struct {
-	mu       sync.Mutex
+	byteCache
 	requests singleflight.Group
-	ttl      time.Duration
-	byID     map[[32]byte]*list.Element
-	recent   list.List
-	stats    ArchiveCacheStats
 }
 
-type cachedArchive struct {
-	id         [32]byte
-	ciphertext []byte
-	expires    time.Time
+// Separate instances and budgets for archived data and plain snapshots.
+type byteCache struct {
+	mu     sync.Mutex
+	ttl    time.Duration
+	byID   map[[32]byte]*list.Element
+	recent list.List
+	stats  ArchiveCacheStats
 }
 
-func (b *blockCache) init(limit int64, ttl time.Duration) {
+type cachedBytes struct {
+	id      [32]byte
+	data    []byte
+	expires time.Time
+}
+
+func (b *byteCache) init(limit int64, ttl time.Duration) {
 	if limit == 0 {
 		limit = 32 << 20
 	}
@@ -49,7 +54,9 @@ func (b *blockCache) init(limit int64, ttl time.Duration) {
 
 // ArchiveCacheStats returns a consistent per-process snapshot.
 func (c *Client) ArchiveCacheStats() ArchiveCacheStats {
-	cache := &c.archiveCache
+	return c.archiveCache.snapshot()
+}
+func (cache *byteCache) snapshot() ArchiveCacheStats {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	return cache.stats
@@ -58,7 +65,9 @@ func (c *Client) ArchiveCacheStats() ArchiveCacheStats {
 // ClearArchiveCache evicts all retained blocks. Use before a cold-read
 // verification on a quiescent client. It doesn't cancel in-flight requests.
 func (c *Client) ClearArchiveCache() {
-	b := &c.archiveCache
+	c.archiveCache.clear()
+}
+func (b *byteCache) clear() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for b.recent.Len() != 0 {
@@ -66,36 +75,34 @@ func (c *Client) ClearArchiveCache() {
 	}
 }
 
-func (b *blockCache) remove(e *list.Element) {
-	entry := b.recent.Remove(e).(*cachedArchive)
+func (b *byteCache) remove(e *list.Element) {
+	entry := b.recent.Remove(e).(*cachedBytes)
 	delete(b.byID, entry.id)
 	b.stats.Evictions++
-	b.stats.Bytes -= int64(cap(entry.ciphertext))
+	b.stats.Bytes -= int64(cap(entry.data))
 }
 
-func (b *blockCache) get(id [32]byte, count bool) []byte {
+func (b *byteCache) get(id [32]byte, count bool) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if e := b.byID[id]; e != nil {
-		entry := e.Value.(*cachedArchive)
+		entry := e.Value.(*cachedBytes)
 		if time.Now().Before(entry.expires) {
 			b.recent.MoveToFront(e)
 			if count {
 				b.stats.Hits++
 			}
-			return entry.ciphertext
+			return entry.data
 		}
 		b.remove(e)
 	}
 	if count {
 		b.stats.Misses++
-	} else {
-		b.stats.Downloads++
 	}
 	return nil
 }
 
-func (b *blockCache) put(id [32]byte, block []byte) {
+func (b *byteCache) put(id [32]byte, block []byte) {
 	size := int64(len(block))
 	if size > b.stats.Limit {
 		return
@@ -109,10 +116,13 @@ func (b *blockCache) put(id [32]byte, block []byte) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if prev := b.byID[id]; prev != nil {
+		b.remove(prev)
+	}
 	for size+b.stats.Bytes > b.stats.Limit {
 		b.remove(b.recent.Back())
 	}
-	b.byID[id] = b.recent.PushFront(&cachedArchive{id, block, time.Now().Add(b.ttl)})
+	b.byID[id] = b.recent.PushFront(&cachedBytes{id, block, time.Now().Add(b.ttl)})
 	b.stats.Bytes += size
 }
 
@@ -130,10 +140,18 @@ func (c *Client) cachedBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 		if data := b.get(id, false); data != nil {
 			return data, nil
 		}
+		if data := c.archiveDisk.get(id); data != nil {
+			b.put(id, data)
+			return data, nil
+		}
+		b.mu.Lock()
+		b.stats.Downloads++
+		b.mu.Unlock()
 		data, err := c.readBlock(context.WithoutCancel(ctx), id)
 		if err != nil {
 			return nil, err
 		}
+		c.archiveDisk.put(id, data)
 		b.put(id, data)
 		return data, nil
 	})

@@ -1,0 +1,24 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkReadCache/events=1/cached=false-32         	    6082	     19382 ns/op	    2474 B/op	      63 allocs/op
+BenchmarkReadCache/events=1/cached=false-32         	    7021	     19255 ns/op	    2461 B/op	      63 allocs/op
+BenchmarkReadCache/events=1/cached=false-32         	    6300	     19043 ns/op	    2454 B/op	      63 allocs/op
+BenchmarkReadCache/events=1/cached=true-32          	    9428	     13264 ns/op	    1769 B/op	      47 allocs/op
+BenchmarkReadCache/events=1/cached=true-32          	    9848	     12930 ns/op	    1770 B/op	      47 allocs/op
+BenchmarkReadCache/events=1/cached=true-32          	    9580	     12185 ns/op	    1768 B/op	      47 allocs/op
+BenchmarkReadCache/events=100/cached=false-32       	     835	    135596 ns/op	   59814 B/op	    1259 allocs/op
+BenchmarkReadCache/events=100/cached=false-32       	     840	    136586 ns/op	   59811 B/op	    1259 allocs/op
+BenchmarkReadCache/events=100/cached=false-32       	     874	    142918 ns/op	   59822 B/op	    1259 allocs/op
+BenchmarkReadCache/events=100/cached=true-32        	   10000	     12824 ns/op	    1768 B/op	      48 allocs/op
+BenchmarkReadCache/events=100/cached=true-32        	   10000	     13329 ns/op	    1768 B/op	      48 allocs/op
+BenchmarkReadCache/events=100/cached=true-32        	   10000	     12583 ns/op	    1769 B/op	      48 allocs/op
+BenchmarkReadCache/events=1000/cached=false-32      	      98	   1131098 ns/op	  559931 B/op	   14453 allocs/op
+BenchmarkReadCache/events=1000/cached=false-32      	     105	   1046463 ns/op	  559924 B/op	   14453 allocs/op
+BenchmarkReadCache/events=1000/cached=false-32      	     110	   1046341 ns/op	  559923 B/op	   14453 allocs/op
+BenchmarkReadCache/events=1000/cached=true-32       	    9660	     12755 ns/op	    1784 B/op	      50 allocs/op
+BenchmarkReadCache/events=1000/cached=true-32       	    8818	     14294 ns/op	    1784 B/op	      50 allocs/op
+BenchmarkReadCache/events=1000/cached=true-32       	    7644	     13319 ns/op	    1784 B/op	      50 allocs/op
+PASS
+ok  	github.com/go-apis/loom	10.946s

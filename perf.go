@@ -205,6 +205,7 @@ type PerfRunner struct {
 
 // PerfDoc is GET /perf.
 type PerfDoc struct {
+	Caches  CacheReport  `json:"caches"`
 	Window  int64        `json:"window_s"`
 	Step    int64        `json:"step_s"`
 	Since   time.Time    `json:"since"` // this instance's telemetry starts here
@@ -437,6 +438,7 @@ func (c *Client) apiPerf(w http.ResponseWriter, r *http.Request) {
 	}
 	doc := p.window(win, q.Get("runner"), st)
 	doc.Sampled = sampled
+	doc.Caches = c.CacheStats()
 	if runner := q.Get("runner"); runner != "" {
 		kept := doc.Runners[:0]
 		for _, pr := range doc.Runners {

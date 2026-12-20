@@ -267,6 +267,7 @@ tr.click.on td { background:var(--accent-soft); }
       <span class="mono">loom.runner.step.duration</span>, <span class="mono">loom.events.appended</span>
       and <span class="mono">loom.runner.lag</span> via OpenTelemetry for durable, fleet-wide history.
     </p>
+    <h2>Read caches <span class="flow">— this client, since startup</span></h2><div id="pCaches"></div>
     <h2>Runners <span class="flow">— click a row to drill down</span></h2><div id="pRunners"></div>
     <div id="pDrill"></div>
   </section>
@@ -862,6 +863,8 @@ async function loadPerf() {
   $("pMeta").innerHTML = `${d.step_s}s buckets · this instance recording since ${esc(new Date(d.since).toLocaleTimeString())} (${ago(d.since)})`
     + (d.sampled ? "" : ` · <span class="bad">store read failed — lag not sampled</span>`);
   $("pCharts").innerHTML = perfCharts(all.buckets, all.step_s, win);
+  $("pCaches").innerHTML = table(["cache","hit rate","hits","misses","evictions","bytes","limit"],
+    Object.entries(d.caches || {}).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v.hits+v.misses ? (100*v.hits/(v.hits+v.misses)).toFixed(1)+"%" : "—"}</td><td>${v.hits}</td><td>${v.misses}</td><td>${v.evictions}</td><td>${num(v.bytes)}</td><td>${v.limit ? num(v.limit) : "off"}</td></tr>`));
   $("pRunners").innerHTML = table(["runner","kind","lag now","behind","lag trend","steps","events","fold avg","fold max","failed"],
     all.runners.map(r => `<tr class="click ${r.runner===perfDrill?"on":""}" data-runner="${esc(r.runner)}">
       <td class="mono">${esc(r.runner)}</td><td>${esc(r.kind)}${r.stalled?' <span class="tag pii">stalled</span>':""}</td>
