@@ -1,6 +1,6 @@
 # Incremental projection reads
 
-Use a page cursor to keep a local copy of a public document projection in sync. A scope is one service, projection name and exact namespace. PostgreSQL and SQLite support entity projections stored in `loom_entities`, including generated and hand-written folds. The projection must be the sole producer declared for its entity, with public input events and no declared PII, read roles, allow rules or field rules. Typed `@table` projections, aggregate mirrors, records and series are unsupported. Keep the entire document public for the lifetime of the registration. The Go API and CLI are trusted storage readers. Authenticate callers and authorize the requested scope before exposing results.
+Use a page cursor to keep a local copy of a public document projection in sync. A scope is one service, projection name and exact namespace. PostgreSQL and SQLite support entity projections stored in `loom_entities`, including generated and hand-written folds. The projection must be the sole producer declared for its entity, with public input events and no declared PII, read roles, allow rules or field rules. Typed `@table` projections, aggregate mirrors, records and series are unsupported. Each Go API read checks the client registry’s current declaration and compares its entity with the stored registration in the page query. Missing declarations, newly restricted models and changed entity mappings cause the read to fail. Deploy the current registry to every reader when changing policy. Authenticate callers and authorize the requested scope before exposing results.
 
 ## Enable a scope
 
@@ -56,11 +56,11 @@ Within a Loom unit of work, the page uses the injected transaction and sees its 
 
 ## CLI
 
-The command reads one JSON page from an enabled scope. Use the same selectors and pass the returned cursor to continue or poll. The SQLite command opens an existing file read-only. PostgreSQL uses the usual PG environment.
+The standalone CLI loads no application registry. Before passing the required `--trust-registration` flag, a storage operator must independently verify that the stored entity still matches the intended projection and the entire document and its inputs are public. The flag explicitly authorizes reading one JSON page using that stored mapping. The corresponding Go entry point for a service-only registry is `ReadTrustedProjectionPage`. Applications with a model registry should use `ReadProjectionPage`. Use the same selectors and pass the returned cursor to continue or poll. The SQLite command opens an existing file read-only. PostgreSQL uses the usual PG environment.
 
 ```sh
-loom paging --sqlite ./billing.db --service billing --projection invoiceSummary --namespace west --limit 25
-loom paging --postgres --service billing --projection invoiceSummary --namespace west --cursor "$cursor" --min-seq 87 --timeout 5s
+loom paging --trust-registration --sqlite ./billing.db --service billing --projection invoiceSummary --namespace west --limit 25
+loom paging --trust-registration --postgres --service billing --projection invoiceSummary --namespace west --cursor "$cursor" --min-seq 87 --timeout 5s
 ```
 
 ## Storage and operational limits
@@ -74,3 +74,5 @@ loom paging --postgres --service billing --projection invoiceSummary --namespace
 ## Benchmark
 
 `go test . -run '^$' -bench '^BenchmarkPagingSparse$' -benchmem` compares reading all 500 SQLite documents with reading the one change since a completed cursor. Both paths read the same database and return the current payload. The counters report documents and payload bytes returned per call. On the development sandbox, the full read returned 500 rows / 19,863 bytes and the incremental read returned 1 row / 13 bytes. This measures a sparse refresh with warm database pages. Initial indexing, writes and network latency are outside the timed loop.
+
+`go test . -run '^$' -bench '^BenchmarkPagingWrites$' -benchmem -cpu 4` compares concurrent single-row commits to one scope with tracking disabled and enabled. Each worker writes its own key. Setup is outside the timed loop. Results include commits per second and allocations on SQLite and, with a reachable test database, PostgreSQL.

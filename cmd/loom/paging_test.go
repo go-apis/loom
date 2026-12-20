@@ -56,6 +56,10 @@ func TestRoadmapPagingCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out bytes.Buffer
+			if err := runPaging(ctx, args, &out); err == nil || out.Len() != 0 {
+				t.Fatal("registry-free CLI read without explicit trust", err, out.String())
+			}
+			args = append(args, "--trust-registration")
 			if err := runPaging(ctx, args, &out); err != nil {
 				t.Fatal(err)
 			}

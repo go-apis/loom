@@ -18,6 +18,7 @@ func runPaging(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("paging", flag.ContinueOnError)
 	fs.SetOutput(out)
 	var r loom.ProjectionPageRequest
+	trust := fs.Bool("trust-registration", false, "trust the stored entity mapping after verifying the current model is public")
 	service := fs.String("service", "", "registered service")
 	sqlite := fs.String("sqlite", "", "existing SQLite file")
 	postgres := fs.Bool("postgres", false, "use PostgreSQL environment")
@@ -35,6 +36,9 @@ func runPaging(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if fs.NArg() != 0 || *service == "" || r.Namespace == "" || r.Projection == "" || (*sqlite != "") == *postgres || *timeout <= 0 {
 		return errors.New("paging requires --service, --namespace, --projection and one of --sqlite FILE or --postgres")
+	}
+	if !*trust {
+		return errors.New("paging has no application registry; verify the model is public and pass --trust-registration")
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -57,7 +61,7 @@ func runPaging(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	page, err := c.ReadProjectionPage(ctx, r)
+	page, err := c.ReadTrustedProjectionPage(ctx, r)
 	if err != nil {
 		return err
 	}

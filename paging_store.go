@@ -13,17 +13,11 @@ import (
 // EnableProjectionPaging indexes existing rows and starts tracking this exact
 // scope. Re-enabling rebuilds the index and invalidates its existing cursors.
 func (c *Client) EnableProjectionPaging(ctx context.Context, projection, namespace string) error {
-	var def *ProjectionDef
-	for _, p := range c.reg.Projections {
-		if p.Name == projection {
-			def = p
-		}
+	if namespace == "" || strings.ContainsRune(namespace, 0) || strings.ContainsRune(c.reg.Service, 0) {
+		return errors.New("loom: invalid paging namespace or service")
 	}
-	if namespace == "" || strings.ContainsRune(namespace, 0) || strings.ContainsRune(c.reg.Service, 0) || def == nil || def.Entity == "" || c.tables[def.Entity] != nil {
-		return errors.New("loom: paging requires a namespace and a document projection")
-	}
-	// Use the public-model checks used for cross-request entity reuse.
-	if _, err := selectCacheEntities(c.reg, []string{def.Entity}, c.pool == nil); err != nil {
+	entity, err := c.pagingEntity(projection)
+	if err != nil {
 		return err
 	}
 	tx, err := c.db.Begin(ctx)
@@ -53,7 +47,7 @@ func (c *Client) EnableProjectionPaging(ctx context.Context, projection, namespa
 	err = tx.QueryRow(ctx, `INSERT INTO loom_page_scopes(service,namespace,projection,entity,scope,epoch,revision)
 		VALUES ($1,$2,$3,$4,$5,$6,0) ON CONFLICT(service,namespace,projection)
 		DO UPDATE SET epoch=excluded.epoch, entity=excluded.entity, revision=0 RETURNING scope`,
-		c.reg.Service, namespace, projection, def.Entity, strings.ReplaceAll(uuid.NewString(), "-", ""), uuid.NewString()).Scan(&scope)
+		c.reg.Service, namespace, projection, entity, strings.ReplaceAll(uuid.NewString(), "-", ""), uuid.NewString()).Scan(&scope)
 	if err != nil {
 		return err
 	}
@@ -65,16 +59,36 @@ func (c *Client) EnableProjectionPaging(ctx context.Context, projection, namespa
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO loom_page_keys(scope,id,revision)
 		SELECT $1,id,row_number() OVER (ORDER BY id) FROM loom_entities
-		WHERE service=$2 AND namespace=$3 AND entity_type=$4`, scope, c.reg.Service, namespace, def.Entity); err != nil {
+		WHERE service=$2 AND namespace=$3 AND entity_type=$4`, scope, c.reg.Service, namespace, entity); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE loom_page_scopes SET revision=(SELECT count(*) FROM loom_page_keys WHERE scope=$1) WHERE scope=$1`, scope); err != nil {
 		return err
 	}
-	if err := c.installPageTriggers(ctx, tx, scope, namespace, def.Entity); err != nil {
+	if err := c.installPageTriggers(ctx, tx, scope, namespace, entity); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// Use the same public-model policy for installation and every registry-backed read.
+func (c *Client) pagingEntity(projection string) (string, error) {
+	var entity string
+	for _, p := range c.reg.Projections {
+		if p.Name == projection {
+			if entity != "" || p.Entity == "" {
+				return "", errors.New("loom: paging requires one declared document projection")
+			}
+			entity = p.Entity
+		}
+	}
+	if entity == "" || c.tables[entity] != nil {
+		return "", errors.New("loom: paging requires a declared document projection")
+	}
+	if _, err := selectCacheEntities(c.reg, []string{entity}, c.pool == nil); err != nil {
+		return "", err
+	}
+	return entity, nil
 }
 
 func (c *Client) installPageTriggers(ctx context.Context, tx Tx, scope, namespace, entity string) error {

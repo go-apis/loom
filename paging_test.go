@@ -267,14 +267,67 @@ func TestRoadmapPagingValidation(t *testing.T) {
 	if err := c.EnableProjectionPaging(ctx, "Notes", "private"); err == nil {
 		t.Fatal("accepted private projection")
 	}
-	var trigger string
-	if err := c.db.QueryRow(ctx, `SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'loom_page_%'`).Scan(&trigger); err != nil {
-		t.Fatal(err)
-	}
-	pagingExec(t, c.db, "DROP TRIGGER "+quoteIdent(trigger))
-	if _, err := c.ReadProjectionPage(ctx, r); err == nil {
-		t.Fatal("read despite missing trigger")
-	}
+}
+
+func TestRoadmapPagingTriggerValidation(t *testing.T) {
+	pagingStores(t, func(t *testing.T, c *Client) {
+		r := enablePaging(t, c, "default")
+		ctx := t.Context()
+		readPaging(t, c, r)
+		var trigger string
+		if c.pool == nil {
+			if err := c.db.QueryRow(ctx, `SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'loom_page_%'`).Scan(&trigger); err != nil {
+				t.Fatal(err)
+			}
+			pagingExec(t, c.db, "DROP TRIGGER "+quoteIdent(trigger))
+		} else {
+			if err := c.db.QueryRow(ctx, `SELECT 'loom_page_' || scope || '_ins' FROM loom_page_scopes WHERE service=$1 AND namespace=$2 AND projection=$3`, c.reg.Service, r.Namespace, r.Projection).Scan(&trigger); err != nil {
+				t.Fatal(err)
+			}
+			pagingExec(t, c.db, "ALTER TABLE loom_entities DISABLE TRIGGER "+quoteIdent(trigger))
+		}
+		if _, err := c.ReadProjectionPage(ctx, r); err == nil {
+			t.Fatal("read despite missing or disabled trigger")
+		}
+	})
+}
+
+func TestRoadmapPagingRegistryChanges(t *testing.T) {
+	pagingStores(t, func(t *testing.T, c *Client) {
+		r := enablePaging(t, c, "default")
+		id := uuid.New()
+		pagingExec(t, c.db, putPagingDoc, c.reg.Service, "default", id, `{"value":1}`)
+		if p := readPaging(t, c, r); len(p.Changes) != 1 || p.Changes[0].ID != id {
+			t.Fatal(p)
+		}
+		for _, tc := range []struct {
+			name   string
+			change func(*Registry)
+		}{
+			{"projectionPII", func(r *Registry) { r.Projections[0].PII = []string{"value"} }},
+			{"readRole", func(r *Registry) { r.Projections[0].EntityReadRoles = []string{"staff"} }},
+			{"readAllow", func(r *Registry) { r.Projections[0].EntityReadAllow = []Rule{{}} }},
+			{"fieldRule", func(r *Registry) { r.Projections[0].EntityFieldAllow = map[string][]Rule{"value": {{}}} }},
+			{"eventPII", func(r *Registry) { r.Events[0].PII = []string{"value"} }},
+			{"remapped", func(r *Registry) { r.Projections[0].Entity = "NewView" }},
+			{"undeclared", func(r *Registry) { r.Projections = nil }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				old := c.reg
+				c.reg = onlineRebuildRegistry(false)
+				defer func() { c.reg = old }()
+				tc.change(c.reg)
+				if tc.name != "undeclared" {
+					if p, err := c.ReadTrustedProjectionPage(t.Context(), r); err == nil || len(p.Changes) != 0 || p.Cursor != "" {
+						t.Fatal("trusted read ignored declared model", err)
+					}
+				}
+				if p, err := c.ReadProjectionPage(t.Context(), r); err == nil || len(p.Changes) != 0 || p.Cursor != "" {
+					t.Fatalf("read after registry change returned %d changes, cursor %q, err %v", len(p.Changes), p.Cursor, err)
+				}
+			})
+		}
+	})
 }
 
 func BenchmarkPagingSparse(b *testing.B) {
@@ -483,4 +536,47 @@ func TestRoadmapPagingServiceScopes(t *testing.T) {
 			t.Fatal(p)
 		}
 	})
+}
+
+// Each worker repeatedly commits a document upsert to its own key in the same scope.
+func BenchmarkPagingWrites(b *testing.B) {
+	for _, pg := range []bool{false, true} {
+		b.Run(map[bool]string{false: "SQLite", true: "Postgres"}[pg], func(b *testing.B) {
+			for _, tracked := range []bool{false, true} {
+				b.Run(map[bool]string{false: "disabled", true: "enabled"}[tracked], func(b *testing.B) {
+					cfg := plainCacheConfig(b)
+					cfg.Cache = CacheConfig{}
+					if pg {
+						cfg.DB = checkpointPG(b, nil)
+						cfg.SQLitePath = ""
+					}
+					c := cacheClient(b, cfg)
+					if tracked {
+						enablePaging(b, c, "default")
+					}
+					ctx := b.Context()
+					b.ReportAllocs()
+					b.ResetTimer()
+					b.RunParallel(func(pb *testing.PB) {
+						id := uuid.New()
+						payloads := [2]string{`{"count":0}`, `{"count":1}`}
+						for i := 0; pb.Next(); i++ {
+							if _, err := c.db.Exec(ctx, putPagingDoc, c.reg.Service, "default", id, payloads[i%2]); err != nil {
+								b.Error(err)
+								return
+							}
+						}
+					})
+					b.StopTimer()
+					b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "commits/s")
+					if tracked {
+						var revision int64
+						if err := c.db.QueryRow(ctx, `SELECT revision FROM loom_page_scopes WHERE service=$1 AND namespace='default' AND projection='Notes'`, c.reg.Service).Scan(&revision); err != nil || revision != int64(b.N) {
+							b.Fatalf("expected %d committed revisions, got %d: %v", b.N, revision, err)
+						}
+					}
+				})
+			}
+		})
+	}
 }
