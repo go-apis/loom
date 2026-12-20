@@ -1,0 +1,48 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSQLiteTranslate/uncached_read-4         	    9988	     21586 ns/op	    3795 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/uncached_read-4         	   11030	     21727 ns/op	    3783 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/uncached_read-4         	   10000	     20912 ns/op	    3795 B/op	      39 allocs/op
+PASS
+ok  	github.com/go-apis/loom	0.673s
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/gen
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSchemaPipeline/parse/files=1-4         	   24259	      9352 ns/op	   12784 B/op	     103 allocs/op
+BenchmarkSchemaPipeline/parse/files=1-4         	   27360	      8535 ns/op	   12784 B/op	     103 allocs/op
+BenchmarkSchemaPipeline/parse/files=1-4         	   25686	      8966 ns/op	   12784 B/op	     103 allocs/op
+BenchmarkSchemaPipeline/render/files=1-4        	     270	    903254 ns/op	  213760 B/op	    3954 allocs/op
+BenchmarkSchemaPipeline/render/files=1-4        	     268	    899828 ns/op	  213524 B/op	    3954 allocs/op
+BenchmarkSchemaPipeline/render/files=1-4        	     265	    856273 ns/op	  213653 B/op	    3954 allocs/op
+BenchmarkSchemaPipeline/parse/files=10-4        	    3201	     72994 ns/op	  140729 B/op	     607 allocs/op
+BenchmarkSchemaPipeline/parse/files=10-4        	    3118	     70433 ns/op	  140729 B/op	     607 allocs/op
+BenchmarkSchemaPipeline/parse/files=10-4        	    2961	     73347 ns/op	  140729 B/op	     607 allocs/op
+BenchmarkSchemaPipeline/render/files=10-4       	      64	   3848051 ns/op	  983339 B/op	   16821 allocs/op
+BenchmarkSchemaPipeline/render/files=10-4       	      81	   3801052 ns/op	  982282 B/op	   16821 allocs/op
+BenchmarkSchemaPipeline/render/files=10-4       	      54	   3921990 ns/op	  982462 B/op	   16821 allocs/op
+BenchmarkSchemaPipeline/parse/files=100-4       	     302	    799128 ns/op	 1504911 B/op	    5409 allocs/op
+BenchmarkSchemaPipeline/parse/files=100-4       	     310	    801781 ns/op	 1504911 B/op	    5409 allocs/op
+BenchmarkSchemaPipeline/parse/files=100-4       	     307	    774139 ns/op	 1504910 B/op	    5409 allocs/op
+BenchmarkSchemaPipeline/render/files=100-4      	       5	  44413997 ns/op	20516126 B/op	  219944 allocs/op
+BenchmarkSchemaPipeline/render/files=100-4      	       5	  43650434 ns/op	20523409 B/op	  219951 allocs/op
+BenchmarkSchemaPipeline/render/files=100-4      	       5	  45514427 ns/op	20520830 B/op	  219955 allocs/op
+PASS
+ok  	github.com/go-apis/loom/gen	4.261s
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/graphql
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkJoinLoader/distinct=1-4         	   63424	      3591 ns/op	         1.000 lookups/op	     872 B/op	       5 allocs/op
+BenchmarkJoinLoader/distinct=1-4         	   69465	      3450 ns/op	         1.000 lookups/op	     872 B/op	       5 allocs/op
+BenchmarkJoinLoader/distinct=1-4         	   68743	      3665 ns/op	         1.000 lookups/op	     872 B/op	       5 allocs/op
+BenchmarkJoinLoader/distinct=10-4        	   53654	      4305 ns/op	        10.00 lookups/op	    2320 B/op	       8 allocs/op
+BenchmarkJoinLoader/distinct=10-4        	   53466	      4311 ns/op	        10.00 lookups/op	    2320 B/op	       8 allocs/op
+BenchmarkJoinLoader/distinct=10-4        	   57489	      4371 ns/op	        10.00 lookups/op	    2320 B/op	       8 allocs/op
+BenchmarkJoinLoader/distinct=100-4       	   16650	     14709 ns/op	       100.0 lookups/op	   21360 B/op	      14 allocs/op
+BenchmarkJoinLoader/distinct=100-4       	   16398	     14683 ns/op	       100.0 lookups/op	   21360 B/op	      14 allocs/op
+BenchmarkJoinLoader/distinct=100-4       	   15314	     15331 ns/op	       100.0 lookups/op	   21360 B/op	      14 allocs/op
+PASS
+ok  	github.com/go-apis/loom/graphql	2.166s

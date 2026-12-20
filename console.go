@@ -13,8 +13,10 @@ import (
 // /console renders Overview, Design (the schema as the registry sees it,
 // including reaction dispatch contracts), Events (log browser), and
 // Issues (dead letters with redrive, in-doubt effects with resolve,
-// runner lag, overdue timers). It is a single embedded page speaking to
-// the sibling JSON endpoints — no build step, no external assets.
+// runner lag, overdue timers) and Performance (throughput, fold duration
+// and lag history with per-runner drill-down, perf.go). It is a single
+// embedded page speaking to the sibling JSON endpoints — no build step,
+// no external assets.
 
 //go:embed console.html
 var consoleHTML []byte
@@ -161,6 +163,9 @@ func (c *Client) apiRunners(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if p := c.perf(); p != nil && p.due() {
+		p.observe(latest, out) // a lag sample for the Performance tab
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"latest": latest, "runners": out})
 }

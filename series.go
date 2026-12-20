@@ -61,6 +61,9 @@ func (c *Client) migrateSeries(ctx context.Context) error {
 	if len(c.series) == 0 {
 		return nil
 	}
+	if c.pool == nil {
+		return c.sqliteSeriesMigrate(ctx) // series_sqlite.go
+	}
 	var timescale bool
 	if err := c.db.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb')`).Scan(&timescale); err != nil {
@@ -171,6 +174,9 @@ const defaultSeriesPartitionAhead = 7
 // past retention. The runner calls it hourly; Migrate calls it once. It
 // is a no-op on TimescaleDB, where the retention policy does the work.
 func (c *Client) MaintainSeries(ctx context.Context) error {
+	if c.pool == nil {
+		return c.sqliteSeriesExpire(ctx) // no partitions: expiry is a DELETE
+	}
 	if c.seriesTimescale {
 		return nil
 	}
@@ -545,6 +551,9 @@ func (c *Client) QuerySeries(ctx context.Context, series string, q SeriesQuery) 
 	if q.Limit > 10000 {
 		q.Limit = 10000
 	}
+	if c.pool == nil {
+		return c.sqliteSeriesQuery(ctx, ss, q)
+	}
 
 	var b strings.Builder
 	var args []any
@@ -708,6 +717,9 @@ func (c *Client) QuerySeriesBuckets(ctx context.Context, series string, q Series
 			return nil, fmt.Errorf("loom: percentile %v out of range (0, 100)", p)
 		}
 		fractions = append(fractions, p/100)
+	}
+	if c.pool == nil {
+		return c.sqliteSeriesBuckets(ctx, ss, q)
 	}
 
 	val, tcol := quoteIdent(q.Value), quoteIdent(ss.def.Time)

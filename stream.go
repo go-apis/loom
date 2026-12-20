@@ -142,11 +142,7 @@ func (c *Client) listenOnce(ctx context.Context, channel string) error {
 	// Notifications may have been lost while disconnected (including key
 	// shreds and fork aliases). Re-read data and refresh watchers after LISTEN
 	// is active, so the refresh cannot fall into another subscription gap.
-	c.dekMu.Lock()
-	c.dekEpoch++
-	c.deks = map[string][]byte{}
-	c.keyHomes = map[string]string{}
-	c.dekMu.Unlock()
+	c.clearKeyCache()
 	c.fan.flush()
 	c.broadcastLog()
 	select {
@@ -423,4 +419,12 @@ func (c *Client) docStream(w http.ResponseWriter, r *http.Request, load func(ns 
 		last = raw
 		return sse.event("", "change", json.RawMessage(raw))
 	})
+}
+
+func (c *Client) clearKeyCache() {
+	c.dekMu.Lock()
+	c.dekEpoch++
+	c.deks = map[string][]byte{}
+	c.keyHomes = map[string]string{}
+	c.dekMu.Unlock()
 }

@@ -62,7 +62,9 @@ type memorySubscription struct {
 
 func (b *MemoryBus) Publish(ctx context.Context, env *Envelope) error {
 	b.mu.RLock()
-	subs := append([]*memorySubscription(nil), b.subs...)
+	// Existing elements never change. Subscribe only appends and removal
+	// builds a new slice, so handlers can run unlocked on this snapshot.
+	subs := b.subs
 	b.mu.RUnlock()
 	for _, sub := range subs {
 		if sub.ctx.Err() != nil {
@@ -91,7 +93,7 @@ func (b *MemoryBus) Subscribe(ctx context.Context, group string, handler func(ct
 		defer b.mu.Unlock()
 		for i, s := range b.subs {
 			if s == sub {
-				b.subs = slices.Delete(b.subs, i, i+1)
+				b.subs = slices.Concat(b.subs[:i], b.subs[i+1:])
 				return
 			}
 		}

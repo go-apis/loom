@@ -14,6 +14,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- [December feature set](docs/notes/implemented-features.md): durable foreign
+  projection inbox, online rebuild with progress and cancellation, exact
+  receipt compaction, legacy replay parity gate, and console Performance tab.
+- SQLite batched reads and folds, typed tables, series, optional list indexes
+  and projection waits. GraphQL single and list joins now batch across parents;
+  gateway work budgets and per-tenant throttling are optional.
+- Range downloads and optional short-lived signed GET redirects for GCS/S3.
+
 - `gpub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.
   `Close` remains the abort-and-wait path; `Shutdown` returns at its caller's
@@ -24,6 +32,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- MemoryBus publishes no longer copy a stable subscriber list. SQLite
+  reuses translations of repeated parameterized statements in a bounded
+  cache. Both stores build wide document selections without per-field
+  temporary strings. See [benchmarks and tradeoffs](docs/measurements/runtime-performance.md).
 - Codex runs and reports tests/checks locally before merging. Signed node
   attestations are optional; no replacement GitHub PR CI gate is required.
   Existing push-to-main CI and automatic release tagging are unchanged.

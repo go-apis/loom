@@ -7,6 +7,7 @@ package s3blob
 // vectors, but that nothing goes out unsigned.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -123,7 +124,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "", http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write(b)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
 	case r.Method == http.MethodDelete:
 		delete(f.objects, key)
 		delete(f.meta, key)

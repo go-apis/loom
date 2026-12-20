@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,11 @@ type Config struct {
 	// Postgres: no server, no pool, the right deployment for one process.
 	// Exactly one of DB and SQLitePath is required.
 	SQLitePath string
+
+	// SQLiteListIndexes adds newest-first document list indexes for entities
+	// and records during Migrate. Improves paging at the cost of extra writes.
+	// Off by default; switching off does not drop installed indexes.
+	SQLiteListIndexes bool
 
 	// Retention is how long an ended @loop instance's events, snapshot,
 	// waits, timers and journal rows are kept before a background sweep
@@ -264,10 +270,11 @@ type Client struct {
 	ladder          []time.Duration
 	lagThreshold    time.Duration
 
-	seriesAhead int           // Config.SeriesPartitionAhead
-	logLockWait time.Duration // Config.LogLockWait
-	seriesFuncs atomic.Bool   // the series partition functions exist (seriesfuncs.go)
-	retention   time.Duration // Config.Retention; SQLite only
+	seriesAhead       int           // Config.SeriesPartitionAhead
+	logLockWait       time.Duration // Config.LogLockWait
+	seriesFuncs       atomic.Bool   // the series partition functions exist (seriesfuncs.go)
+	sqliteListIndexes bool
+	retention         time.Duration // Config.Retention; SQLite only
 
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
@@ -327,42 +334,43 @@ func New(cfg Config) (*Client, error) {
 		db = &sqliteStorage{db: sdb}
 	}
 	c := &Client{
-		db:              db,
-		pool:            cfg.DB,
-		bus:             cfg.Bus,
-		reg:             cfg.Registry,
-		log:             cfg.Logger.With("service", cfg.Registry.Service),
-		readerNudge:     make(chan struct{}, 1),
-		fan:             &logFanout{},
-		relayNudge:      make(chan struct{}, 1),
-		batchNudge:      make(chan struct{}, 1),
-		stepSem:         make(chan struct{}, cfg.StepConcurrency),
-		mesh:            cfg.Mesh,
-		meshTenant:      cfg.MeshTenant,
-		meshSecret:      cfg.MeshHookSecret,
-		runnerIdlePoll:  cfg.RunnerIdlePoll,
-		checkpointEvery: cfg.CheckpointEvery,
-		watchers:        map[chan struct{}]bool{},
-		keys:            cfg.Keys,
-		blobs:           cfg.Blobs,
-		deks:            map[string][]byte{},
-		keyHomes:        map[string]string{},
-		tables:          buildTables(cfg.Registry),
-		series:          buildSeries(cfg.Registry),
-		tel:             newTelemetry(cfg.Registry.Service),
-		retries:         cfg.ConflictRetries,
-		loopFails:       cfg.LoopFailureLimit,
-		reconcile:       cfg.Reconcile,
-		onDeadLetter:    cfg.OnDeadLetter,
-		onRunnerLag:     cfg.OnRunnerLag,
-		onEffectInDoubt: cfg.OnEffectInDoubt,
-		onLoopActing:    cfg.OnLoopActing,
-		ladder:          cfg.RedriveLadder,
-		lagThreshold:    cfg.RunnerLagThreshold,
-		seriesAhead:     cfg.SeriesPartitionAhead,
-		gen:             generationFrom(cfg.Generation, cfg.Revision),
-		release:         releaseFrom(cfg.Release),
-		retention:       cfg.Retention,
+		db:                db,
+		pool:              cfg.DB,
+		bus:               cfg.Bus,
+		reg:               cfg.Registry,
+		log:               cfg.Logger.With("service", cfg.Registry.Service),
+		readerNudge:       make(chan struct{}, 1),
+		fan:               &logFanout{},
+		relayNudge:        make(chan struct{}, 1),
+		batchNudge:        make(chan struct{}, 1),
+		stepSem:           make(chan struct{}, cfg.StepConcurrency),
+		mesh:              cfg.Mesh,
+		meshTenant:        cfg.MeshTenant,
+		meshSecret:        cfg.MeshHookSecret,
+		runnerIdlePoll:    cfg.RunnerIdlePoll,
+		checkpointEvery:   cfg.CheckpointEvery,
+		watchers:          map[chan struct{}]bool{},
+		keys:              cfg.Keys,
+		blobs:             cfg.Blobs,
+		deks:              map[string][]byte{},
+		keyHomes:          map[string]string{},
+		tables:            buildTables(cfg.Registry, cfg.DB == nil),
+		series:            buildSeries(cfg.Registry),
+		tel:               newTelemetry(cfg.Registry.Service),
+		retries:           cfg.ConflictRetries,
+		loopFails:         cfg.LoopFailureLimit,
+		reconcile:         cfg.Reconcile,
+		onDeadLetter:      cfg.OnDeadLetter,
+		onRunnerLag:       cfg.OnRunnerLag,
+		onEffectInDoubt:   cfg.OnEffectInDoubt,
+		onLoopActing:      cfg.OnLoopActing,
+		ladder:            cfg.RedriveLadder,
+		lagThreshold:      cfg.RunnerLagThreshold,
+		seriesAhead:       cfg.SeriesPartitionAhead,
+		gen:               generationFrom(cfg.Generation, cfg.Revision),
+		release:           releaseFrom(cfg.Release),
+		retention:         cfg.Retention,
+		sqliteListIndexes: cfg.SQLiteListIndexes,
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold
@@ -666,7 +674,10 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	// @table aggregate: mirror the folded state into the typed row in the
 	// same transaction — the read model can never lag the command
 	if ts := c.tables[agg.Name]; ts != nil {
-		args := append([]any{c.reg.Service, namespace, id}, ts.def.Values(state)...)
+		args, err := ts.upsertArgs(c.reg.Service, namespace, id, state)
+		if err != nil {
+			return nil, fmt.Errorf("loom: %s table mirror: %w", agg.Name, err)
+		}
 		if _, err := tx.Exec(ctx, ts.upsert, args...); err != nil {
 			return nil, fmt.Errorf("loom: %s table mirror: %w", agg.Name, err)
 		}
@@ -895,9 +906,36 @@ func (c *Client) Entities(ctx context.Context, entity, namespace string, ids []u
 	if proj == nil {
 		return nil, fmt.Errorf("loom: no projection maintains entity %s", entity)
 	}
+	out := make(map[uuid.UUID]EntityState)
+	size := len(ids)
+	if c.pool == nil {
+		size = 512
+	}
+	for batch := range slices.Chunk(ids, size) {
+		if err := c.entityBatch(ctx, proj, namespace, batch, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace string, ids []uuid.UUID, out map[uuid.UUID]EntityState) error {
+	entity := proj.Entity
 	var rows Rows
 	var err error
-	if table := c.tables[entity]; table != nil {
+	table := c.tables[entity]
+	if c.pool == nil {
+		data, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		if table != nil {
+			rows, err = c.db.Query(ctx, fmt.Sprintf(`SELECT id,%s FROM %s WHERE service=$1 AND namespace=$2 AND id IN (SELECT value FROM json_each($3))`, sqliteTableDoc(table.def), quoteIdent(table.def.Name)), c.reg.Service, namespace, string(data))
+		} else {
+			rows, err = c.db.Query(ctx, `SELECT id,data FROM loom_entities
+ WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id IN (SELECT value FROM json_each($4))`, c.reg.Service, namespace, entity, string(data))
+		}
+	} else if table != nil {
 		rows, err = c.db.Query(ctx, fmt.Sprintf(
 			`SELECT id, to_jsonb(t) - 'service' - 'namespace' - 'id' - 'updated_at' FROM %s t
 			 WHERE service=$1 AND namespace=$2 AND id = ANY($3)`, table.def.Name),
@@ -909,7 +947,7 @@ func (c *Client) Entities(ctx context.Context, entity, namespace string, ids []u
 			c.reg.Service, namespace, entity, ids)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 	type row struct {
@@ -920,31 +958,31 @@ func (c *Client) Entities(ctx context.Context, entity, namespace string, ids []u
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.id, &r.data); err != nil {
-			return nil, err
+			return err
 		}
 		found = append(found, r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	// decrypt with the rows closed: a key read with them open would take
 	// a second pooled connection while holding the first (see readLog)
 	rows.Close()
-	out := make(map[uuid.UUID]EntityState, len(found))
+
 	for _, r := range found {
 		data := r.data
 		if c.tables[entity] == nil { // @table excludes @pii by validation
 			if data, err = c.decryptFields(ctx, c.db, namespace, r.id, data, proj.PII); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		state := proj.NewState()
 		if err := json.Unmarshal(data, state); err != nil {
-			return nil, err
+			return err
 		}
 		out[r.id] = state
 	}
-	return out, nil
+	return nil
 }
 
 func (c *Client) eventNameOf(payload any) (string, int, error) {

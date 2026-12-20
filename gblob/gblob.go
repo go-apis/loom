@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/pubsub/v2"
 	"golang.org/x/oauth2"
@@ -57,6 +58,22 @@ type Config struct {
 	// HTTPClient bypasses auth entirely (tests against a fake endpoint).
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+
+	// DownloadTTL opts into signed downloads: when > 0, SignDownload
+	// mints V4 signed GET URLs valid this long (capped at
+	// loom.MaxDownloadTTL) and loom's ServeFile redirects authorized
+	// GETs to them. It requires SignerEmail and SignBytes. Zero (the
+	// default) streams bytes through the service.
+	DownloadTTL time.Duration
+	// SignerEmail is the service account the URLs are signed as; it
+	// needs read access to the bucket.
+	SignerEmail string
+	// SignBytes signs as SignerEmail (RSASigner for a key file, or an
+	// IAM signBlob call).
+	SignBytes SignBytesFunc
+	// DownloadEndpoint is the XML API base signed URLs point at.
+	// Default https://storage.googleapis.com.
+	DownloadEndpoint string
 }
 
 type Store struct {
@@ -65,6 +82,12 @@ type Store struct {
 	public   string
 	http     *http.Client
 	log      *slog.Logger
+
+	dlTTL       time.Duration
+	dlBase      *url.URL
+	signerEmail string
+	signBytes   SignBytesFunc
+	now         func() time.Time
 }
 
 func New(ctx context.Context, cfg Config) (*Store, error) {
@@ -76,6 +99,17 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	dlTTL := loom.ClampDownloadTTL(cfg.DownloadTTL)
+	if dlTTL > 0 && (cfg.SignerEmail == "" || cfg.SignBytes == nil) {
+		return nil, fmt.Errorf("gblob: DownloadTTL needs SignerEmail and SignBytes")
+	}
+	if cfg.DownloadEndpoint == "" {
+		cfg.DownloadEndpoint = "https://storage.googleapis.com"
+	}
+	dlBase, err := url.Parse(cfg.DownloadEndpoint)
+	if err != nil || dlBase.Host == "" {
+		return nil, fmt.Errorf("gblob: bad DownloadEndpoint %q", cfg.DownloadEndpoint)
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -90,7 +124,9 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 		client = oauth2.NewClient(ctx, ts)
 	}
 	return &Store{bucket: cfg.Bucket, endpoint: cfg.Endpoint,
-		public: strings.TrimSuffix(cfg.PublicBaseURL, "/"), http: client, log: cfg.Logger}, nil
+		public: strings.TrimSuffix(cfg.PublicBaseURL, "/"), http: client, log: cfg.Logger,
+		dlTTL: dlTTL, dlBase: dlBase, signerEmail: cfg.SignerEmail, signBytes: cfg.SignBytes,
+		now: time.Now}, nil
 }
 
 // PublicURL is the object's browser URL when the deployment made the

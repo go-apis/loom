@@ -6,9 +6,11 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -79,13 +81,41 @@ var registerSQLiteFuncs = sync.OnceFunc(func() {
 	}
 })
 
-// translateSQL rewrites one statement from the Postgres dialect every
+// Dispatch and polling repeatedly translate the same parameterized SQL.
+// Cache only statement text (never arguments or results). A fixed slot count
+// and size limit bound retention even for arbitrary list query shapes.
+// Collisions simply replace a slot; only an exact match can use its result.
+type sqliteTranslation struct{ source, sql string }
+
+var (
+	sqliteSQLSeed      = maphash.MakeSeed()
+	sqliteTranslations [256]atomic.Pointer[sqliteTranslation]
+)
+
+func translateSQL(s string) string {
+	const maxBytes = 4096
+	if len(s) > maxBytes {
+		return rewriteSQLiteSQL(s)
+	}
+	slot := &sqliteTranslations[maphash.String(sqliteSQLSeed, s)%uint64(len(sqliteTranslations))]
+	if hit := slot.Load(); hit != nil && hit.source == s {
+		return hit.sql
+	}
+	sql := rewriteSQLiteSQL(s)
+	if len(sql) <= maxBytes {
+		// A short input can itself be a slice of a much larger statement.
+		slot.Store(&sqliteTranslation{source: strings.Clone(s), sql: sql})
+	}
+	return sql
+}
+
+// rewriteSQLiteSQL rewrites one statement from the Postgres dialect every
 // other file in this package writes to what SQLite accepts. Order mostly
 // does not matter between these rules — they touch disjoint syntax — the
 // one exception is the cast strip, which must run last so it also cleans
 // up casts sitting inside text make_interval and the other rules just
 // substituted in.
-func translateSQL(s string) string {
+func rewriteSQLiteSQL(s string) string {
 	s = reDollarParam.ReplaceAllString(s, "?$1")
 	s = reForUpdate.ReplaceAllString(s, "")
 	s = reConcurrently.ReplaceAllString(s, "")
@@ -702,4 +732,9 @@ CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	notified_at timestamp
 );
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+`
+
+const sqliteListIndexDDL = `
+CREATE INDEX IF NOT EXISTS loom_entities_newest ON loom_entities(service,namespace,entity_type,updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace,record_type,updated_at DESC,id DESC);
 `

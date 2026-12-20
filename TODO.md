@@ -1,7 +1,9 @@
 # Loom — what's next
 
-The framework backlog, roughly ordered. Each item has enough context to
-pick up cold. Shipped so far (v0.24.0): runtime core, timers, records,
+See the [cross-repo feature review](docs/notes/feature-review.md) for
+priorities, reproduced gaps and acceptance checks.
+
+Historical highlights (not a complete release list): runtime core, timers, records,
 HTTP/SSE surface, OpenAPI/GraphQL emitters, batches (+AsBatchKeyed),
 effects journal, @pii (states/events/commands) + crypto-shred, gpub on
 pubsub/v2, folders layout, context-injected reads, console (Overview/
@@ -26,7 +28,7 @@ generated EventUpcasts interface + stub, raw JSON n → n+1 chained in
 decode(); contiguous-coverage validation; strict-when-declared:
 unliftable or newer-than-registry stored versions are loud UpcastErrors,
 no-upcast events keep permissive decode so additive changes stay free;
-events only — commands at rest have no stored version, see Parked),
+commands now also support versioning and upcasts; see docs/features.md),
 OTel (v0.22: API-only instrumentation, no-op without SDK providers —
 spans at every seam incl. loom.effect outcomes; W3C trace context rides
 Envelope.Trace so consumers join the producing dispatch's trace across
@@ -62,15 +64,10 @@ events — no projection, no lag; QueryEntities/gateway `<x>s` list +
 `<x>sChanged` sub serve it, @pii fields have no column and read null;
 a freshly created mirror backfills from the log on Migrate; kills the
 entity+projection boilerplate when the read model is just the state).
-M6 still owes the Performance tab (throughput, lag, fold times).
 
-## 1. Old-envelope compat codec for gpub
-
-`gpub.Codec` seam exists; implement the old eventsourcing Event JSON
-(service/namespace/aggregate_id/type/by/timestamp/data/metadata — no
-global_seq, so consumer dedup needs a service:aggregate:version fallback
-key). Only needed when the six-service inflow migration unparks (M5,
-parked in favor of ten99).
+See [December feature implementation](docs/notes/implemented-features.md)
+for the Performance tab, legacy manifest codec and replay gate, online and
+foreign-event projections, budgets, signed downloads and storage work.
 
 ## Parked / later
 
@@ -82,11 +79,6 @@ parked in favor of ten99).
 - Domain/integration event split as a language feature (today: the
   private/published pair convention, e.g. TaxDocRecorded /
   RecipientDocumented in ten99).
-- Projection Rebuild has no HTTP/console surface — the ten99 @table
-  cutover needed hand-SQL (truncate + delete checkpoint row). Add
-  POST /projections/{name}/rebuild + a console button.
-- Foreign-event projections (would collapse ten99's RecipientMirror
-  aggregate+process into a plain projection).
 - Series follow-ons: `@rollup` (continuous aggregates on TimescaleDB,
   scheduled rollup tables elsewhere), `@compress`, a console tab (row
   counts + latest observation per series), gateway list subscriptions
@@ -97,7 +89,7 @@ parked in favor of ten99).
   range + date_trunc bucket queries, HTTP + gateway surface) landed on
   the `series` branch.
 - TypeScript target for the schema (payloads are already JSON Schema).
-- Gateway auth follow-ons: rate limits, per-field read masking (@pii
+- Gateway auth follow-ons: per-field read masking (@pii
   fields for non-god callers?), playground header editor for tokens.
 - ~~Entity nullability inconsistency~~ FIXED v0.27.2: the runtime
   gateway no longer NonNulls row (entity/state) output fields — it now
@@ -121,8 +113,6 @@ parked in favor of ten99).
   uploader adapter keyed off `protocol` (Uppy @uppy/aws-s3 fits) —
   nothing in-repo speaks s3-multipart from a browser yet.
 
-- Signed download URLs on gblob (`GET /files` streams through the
-  service today — fine for docs, wrong for video-sized reads).
 - Upload progress SSE? The client knows its own progress; only needed
   if other sessions must watch an upload happen.
 

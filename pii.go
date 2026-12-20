@@ -92,6 +92,15 @@ func open(key, sealed []byte) ([]byte, error) {
 	return gcm.Open(nil, sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():], nil)
 }
 
+// SQLite has no xmin. Conservatively treat all key reads as uncommitted
+// there, so a rolled-back key or alias can never escape into the cache.
+func (c *Client) keyUncommittedSQL() string {
+	if c.pool == nil {
+		return "TRUE"
+	}
+	return `(xmin::text::bigint = txid_current_if_assigned() % 4294967296) IS TRUE`
+}
+
 // dek returns the stream's data key, minting one when create is set. A nil
 // key with no error means the stream was shredded (or never had PII).
 //
@@ -134,7 +143,7 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 	var wrapped []byte
 	var uncommitted bool // inserted by q's own still-open transaction
 	err = q.QueryRow(ctx, `
-		SELECT wrapped_dek, (xmin::text::bigint = txid_current_if_assigned() % 4294967296) IS TRUE
+		SELECT wrapped_dek, `+c.keyUncommittedSQL()+`
 		FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
 		c.reg.Service, namespace, id).Scan(&wrapped, &uncommitted)
 	switch {
@@ -222,7 +231,7 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 	home = namespace
 	var uncommitted bool
 	err := q.QueryRow(ctx, `
-		SELECT of_namespace, (xmin::text::bigint = txid_current_if_assigned() % 4294967296) IS TRUE
+		SELECT of_namespace, `+c.keyUncommittedSQL()+`
 		FROM loom_key_aliases WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
 		c.reg.Service, namespace, id).Scan(&home, &uncommitted)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -263,8 +272,14 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 	}
 	var dek []byte
 	touched := false
+	redacted := rebuildRedacted(ctx, namespace, id)
 	for _, f := range fields {
 		raw, ok := doc[f]
+		if redacted {
+			delete(doc, f)
+			touched = true
+			continue
+		}
 		if !ok || string(raw) == "null" || isSealed(raw) {
 			continue
 		}
@@ -322,6 +337,9 @@ func (c *Client) decryptFields(ctx context.Context, q querier, namespace string,
 			continue
 		}
 		if dek == nil { // shredded: redact
+			if m, ok := ctx.Value(rebuildRedactions{}).(map[string]bool); ok {
+				m[namespace+"/"+id.String()] = true
+			}
 			delete(doc, f)
 			continue
 		}
@@ -366,17 +384,35 @@ func (c *Client) Shred(ctx context.Context, namespace string, id uuid.UUID) erro
 			return fmt.Errorf("loom: shred %s/%s files: %w", namespace, id, err)
 		}
 	}
-	// a fork's alias goes too: the fork stops reading its source's key
-	if _, err := c.db.Exec(ctx, `
-		WITH a AS (DELETE FROM loom_key_aliases WHERE service=$1 AND namespace=$2 AND stream_id=$3)
-		DELETE FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
-		c.reg.Service, namespace, id); err != nil {
+	// Serialize erasure against each online rebuild batch. A durable epoch
+	// covers remote clients even if notifications are delayed or lost.
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO loom_shred_epochs(service,epoch) VALUES ($1,1)
+ ON CONFLICT(service) DO UPDATE SET epoch=loom_shred_epochs.epoch+1`, c.reg.Service); err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		`DELETE FROM loom_key_aliases WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
+		`DELETE FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
+	} {
+		if _, err := tx.Exec(ctx, stmt, c.reg.Service, namespace, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	c.dropDEK(namespace, id.String())
 	// buffered events were decrypted pre-shred; drop them so folds and
 	// rebuilds re-read (and re-decrypt to redacted) from the log
 	c.fan.flush()
+	if c.pool == nil {
+		return nil
+	}
 	// other instances drop their cached key via LISTEN/NOTIFY
 	_, _ = c.db.Exec(ctx, `SELECT pg_notify($1, $2)`, "loom_"+c.reg.Service, "shred:"+namespace+":"+id.String())
 	return nil

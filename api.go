@@ -41,7 +41,9 @@ import (
 //	GET  /dead_letters                  parked deliveries
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery
 //	POST /shred                         delete a stream's @pii data key and files (body: namespace, id) — irreversible
-//	POST /projections/{name}/rebuild    refold one read model from the event log
+//	GET /dedup                           receipt and replay-guard counts
+//	GET /perf                            recent throughput, fold time and lag
+//	POST /projections/{name}/rebuild    refold one read model; ?online=true streams NDJSON progress
 //	POST /runners/{name}/skip           park a stalled projection's failing event to dead letters and advance past it
 //	POST /processes/{name}/replay       hand a process events it has been past (body: types[], namespace, aggregate_id, latest_per_aggregate, dry_run)
 //	POST /streams/delete                delete streams outright (body: namespace, ids[], rebuild?, dry_run?) — the junk lever, irreversible; dry_run counts and deletes nothing
@@ -73,6 +75,14 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /entities/{name}/{id}/stream", c.apiEntityStream)
 	mux.HandleFunc("GET /aggregates/{name}/{id}/stream", c.apiAggregateStream)
 	mux.HandleFunc("GET /stats", c.apiStats)
+	mux.HandleFunc("GET /dedup", func(w http.ResponseWriter, r *http.Request) {
+		stats, err := c.DedupStats(r.Context())
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, stats)
+	})
 	mux.HandleFunc("GET /effects", c.apiEffects)
 	mux.HandleFunc("POST /effects/resolve", c.apiResolveEffect)
 	mux.HandleFunc("GET /dead_letters", c.apiDeadLetters)
@@ -86,6 +96,7 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /console", c.apiConsole)
 	mux.HandleFunc("GET /registry", c.apiRegistry)
 	mux.HandleFunc("GET /runners", c.apiRunners)
+	mux.HandleFunc("GET /perf", c.apiPerf)
 	mux.HandleFunc("GET /timers", c.apiTimers)
 	mux.HandleFunc("GET /batches", c.apiBatches)
 	mux.HandleFunc("POST /batches", c.apiEnqueueBatch)
@@ -274,10 +285,19 @@ func (c *Client) apiGetFile(w http.ResponseWriter, r *http.Request) {
 // ServeFile streams one stored file with its content type, length, and
 // original filename. It backs the service's GET /files and the
 // gateway's — services can stay private; the gateway reaches storage
-// through the same client. A later signed-URL upgrade can redirect from
-// here without changing callers.
+// through the same client, and callers authorize the key (namespace)
+// before calling.
+//
+// Byte ranges (Range / If-Range, 206 and 416) are honored for seekable
+// stores (DirBlobStore) and stores implementing RangeOpener (gblob,
+// s3blob), so large downloads can resume. When the store implements
+// DownloadSigner and is configured for it, a GET is answered with a 307
+// to a short-lived signed storage URL for this one key instead of
+// copying bytes through the service; HEAD is always served locally.
+// The object is Stat'ed first either way, so a shredded file is a 404,
+// never a freshly signed dead link.
 func (c *Client) ServeFile(w http.ResponseWriter, r *http.Request, key string) {
-	if c.blobs == nil || key == "" {
+	if c.blobs == nil || !cleanBlobKey(key) {
 		apiError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -290,19 +310,42 @@ func (c *Client) ServeFile(w http.ResponseWriter, r *http.Request, key string) {
 		apiError(w, http.StatusNotFound, "not found")
 		return
 	}
+	name := info.Metadata[metaName]
+	if ds, ok := c.blobs.(DownloadSigner); ok && r.Method == http.MethodGet {
+		u, err := ds.SignDownload(r.Context(), key, name)
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if u != "" {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, u, http.StatusTemporaryRedirect)
+			return
+		}
+	}
+	if info.ContentType != "" {
+		w.Header().Set("Content-Type", info.ContentType)
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	if name != "" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	}
+	if ro, ok := c.blobs.(RangeOpener); ok {
+		rr := newRangeReader(r.Context(), ro, key, info.Size, r.Header.Get("Range"))
+		defer rr.Close()
+		http.ServeContent(w, r, "", time.Time{}, rr)
+		return
+	}
 	body, err := c.blobs.Open(r.Context(), key)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer body.Close()
-	if info.ContentType != "" {
-		w.Header().Set("Content-Type", info.ContentType)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
-	if name := info.Metadata[metaName]; name != "" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	if seeker, ok := body.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, "", time.Time{}, seeker)
+		return
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
 	_, _ = io.Copy(w, body)
@@ -575,6 +618,37 @@ func (c *Client) apiShred(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Client) apiRebuild(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("online") == "true" {
+		// Keep this request open so disconnecting cancels staging. Before the
+		// first progress report, errors are regular HTTP errors. Afterwards the
+		// final record must be either a done progress report or an error.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		enc := json.NewEncoder(w)
+		sent := false
+		err := c.RebuildOnline(ctx, r.PathValue("name"), &RebuildOnlineOptions{Progress: func(p RebuildProgress) {
+			if !sent {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.Header().Set("Cache-Control", "no-store")
+				sent = true
+			}
+			if err := enc.Encode(p); err != nil {
+				cancel()
+				return
+			}
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}})
+		if err != nil {
+			if !sent {
+				apiError(w, http.StatusBadRequest, err.Error())
+			} else {
+				_ = enc.Encode(map[string]string{"error": err.Error()})
+			}
+		}
+		return
+	}
 	if err := c.Rebuild(r.Context(), r.PathValue("name")); err != nil {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return

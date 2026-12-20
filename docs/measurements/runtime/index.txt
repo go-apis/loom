@@ -1,0 +1,42 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSQLiteListIndex/indexed=false/first-4   	      91	   3542944 ns/op	  105333 B/op	     331 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-4   	      96	   3512250 ns/op	  104976 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-4   	      67	   3864799 ns/op	  104854 B/op	     331 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-4   	      80	   4324197 ns/op	  104811 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-4   	      79	   3939928 ns/op	  104774 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-4   	      93	   3724968 ns/op	  104778 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-4    	      91	   3312371 ns/op	  105590 B/op	     340 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-4    	      97	   3534905 ns/op	  105105 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-4    	      66	   3806332 ns/op	  105078 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-4    	      81	   3577916 ns/op	  105074 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-4    	      79	   3572599 ns/op	  105056 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-4    	      82	   3468678 ns/op	  105113 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-4  	   24116	     11838 ns/op	     538 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-4  	   23120	     12376 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-4  	   26833	     11060 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-4  	   26768	     11680 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-4  	   26984	     10797 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-4  	   24192	     12715 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-4    	    3013	     90140 ns/op	  104764 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-4    	    3300	     89930 ns/op	  104767 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-4    	    3314	     89825 ns/op	  104763 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-4    	    3592	     92940 ns/op	  104762 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-4    	    3418	     87300 ns/op	  104764 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-4    	    3027	     88830 ns/op	  104765 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-4     	    2948	     93793 ns/op	  105043 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-4     	    3470	    100987 ns/op	  105043 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-4     	    3493	     98104 ns/op	  105044 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-4     	    2673	     97973 ns/op	  105046 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-4     	    3693	     92663 ns/op	  105044 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-4     	    3194	    100496 ns/op	  105043 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-4   	   17940	     16940 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-4   	   18699	     16829 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-4   	   17876	     17237 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-4   	   17481	     17277 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-4   	   15972	     18194 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-4   	   18468	     16627 ns/op	     536 B/op	      16 allocs/op
+PASS
+ok  	github.com/go-apis/loom	11.535s

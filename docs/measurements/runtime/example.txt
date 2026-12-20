@@ -1,0 +1,17 @@
+ global_seq | service | namespace | aggregate_type | version |     type      | status
+------------+---------+-----------+----------------+---------+---------------+---------
+          1 | orders  | demo      | Order          |       1 | OrderPlaced   | placed
+          2 | billing | demo      | Invoice        |       1 | InvoiceRaised | raised
+          3 | billing | demo      | Invoice        |       2 | InvoicePaid   | paid
+          4 | orders  | demo      | Order          |       2 | OrderShipped  | shipped
+(4 rows)
+
+→ PlaceOrder 0b77478c-da7d-4fa8-929e-99ed62abceaf
+… waiting: billing raised the invoice (via the bus)
+  invoice: &{AmountCents:4000 Currency:USD CustomerId:2442070c-6708-44f8-8fa3-9329a6dc17b8 PaidAt:<nil> Status:raised}
+→ MarkInvoicePaid
+… waiting: orders shipped it (via the bus)
+  order: &{Currency:USD CustomerId:2442070c-6708-44f8-8fa3-9329a6dc17b8 Items:[{PriceCents:500 Quantity:3 Sku:widget} {PriceCents:2500 Quantity:1 Sku:gadget}] ShippedAt:2026-12-20 01:59:23.257429294 +0000 UTC Status:shipped TotalCents:4000}
+… waiting: the read model caught up
+  summary: &{Currency:USD CustomerId:2442070c-6708-44f8-8fa3-9329a6dc17b8 Status:shipped TotalCents:4000}
+done ✔

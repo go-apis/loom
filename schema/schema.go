@@ -1464,6 +1464,8 @@ func (s *Schema) Validate() error {
 			evt := s.FindEvent(sub.Event)
 			if evt == nil {
 				fail("projection %s subscribes to undeclared event %s", p.Name, sub.Event)
+			} else if evt.Service != "" && evt.Payload == nil {
+				fail("projection %s: declare consume %s.%s { ... } with the fields to store and replay, or use a process to emit a local event", p.Name, evt.Service, evt.Name)
 			} else if evt.Retired {
 				fail("projection %s subscribes to @retired event %s — a retired event is never produced again; drop the `on` and rebuild if the fold must forget it", p.Name, sub.Event)
 			}

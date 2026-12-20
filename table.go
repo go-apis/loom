@@ -21,11 +21,18 @@ type tableSQL struct {
 	selectDoc   string // one row, doc-shaped (Entity reads)
 	selectBatch string // every row a fold batch touches, doc-shaped, locked
 	upsertBatch string // every row a fold batch changed, one statement
+	// sqlite marks SQL built by buildSQLiteTable (table_sqlite.go): no
+	// upsertBatch, keys bound as JSON, values adapted by values().
+	sqlite bool
 }
 
-func buildTables(reg *Registry) map[string]*tableSQL {
+func buildTables(reg *Registry, sqlite bool) map[string]*tableSQL {
 	out := map[string]*tableSQL{}
 	for _, def := range reg.Tables {
+		if sqlite {
+			out[def.Entity] = buildSQLiteTable(def)
+			continue
+		}
 		out[def.Entity] = &tableSQL{
 			def:         def,
 			upsert:      tableUpsert(def),
@@ -113,6 +120,9 @@ func quoteIdent(name string) string {
 // deliberate opposite of AutoMigrate: projections are rebuildable, so the
 // remediation for incompatible drift is drop table, Migrate, Rebuild.
 func (c *Client) migrateTables(ctx context.Context) error {
+	if c.pool == nil {
+		return c.migrateSQLiteTables(ctx)
+	}
 	var drift []string
 	for _, ts := range sortedTables(c.tables) {
 		def := ts.def
@@ -168,6 +178,9 @@ const indexAttempts = 3
 // run inside a transaction block, so it runs autocommitted on its own
 // acquired connection, after migrateTables has committed the table DDL.
 func (c *Client) migrateIndexes(ctx context.Context) error {
+	if c.pool == nil {
+		return c.migrateSQLiteIndexes(ctx)
+	}
 	for _, ts := range sortedTables(c.tables) {
 		for _, idx := range ts.def.Indexes {
 			if err := c.createIndex(ctx, ts.def.Name, idx); err != nil {
@@ -315,7 +328,10 @@ func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error
 		if version == 0 {
 			continue
 		}
-		args := append([]any{c.reg.Service, s.ns, s.id}, ts.def.Values(state)...)
+		args, err := ts.upsertArgs(c.reg.Service, s.ns, s.id, state)
+		if err != nil {
+			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
+		}
 		if _, err := c.db.Exec(ctx, ts.upsert, args...); err != nil {
 			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
 		}
@@ -324,9 +340,13 @@ func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error
 }
 
 func (c *Client) liveColumns(ctx context.Context, table string) (map[string]string, error) {
-	rows, err := c.db.Query(ctx, `
+	query := `
 		SELECT column_name, data_type FROM information_schema.columns
-		WHERE table_schema = current_schema() AND table_name = $1`, table)
+		WHERE table_schema = current_schema() AND table_name = $1`
+	if c.pool == nil {
+		query = `SELECT name, lower(type) FROM pragma_table_info($1)`
+	}
+	rows, err := c.db.Query(ctx, query, table)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +384,11 @@ func sortedTables(tables map[string]*tableSQL) []*tableSQL {
 // queryTable is the typed-table twin of queryDocs: same Query in, same Row
 // out, but filters and ORDER BY compile to real columns — no jsonb casts.
 func (c *Client) queryTable(ctx context.Context, ts *tableSQL, q Query) ([]Row, error) {
-	query, args, err := tableListSQL(ts.def, c.reg.Service, q)
+	build := tableListSQL
+	if ts.sqlite {
+		build = sqliteTableListSQL
+	}
+	query, args, err := build(ts.def, c.reg.Service, q)
 	if err != nil {
 		return nil, err
 	}

@@ -134,8 +134,9 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 
 // readReplay is readLog narrowed to what a replay asks for.
 func (c *Client) readReplay(ctx context.Context, types []string, opts ReplayOptions, afterSeq int64, limit int) ([]*Event, error) {
-	where := []string{"service=$1", "type = ANY($2)"}
-	args := []any{c.reg.Service, types}
+	in, typesArg := c.typeIn("type", 2, types)
+	where := []string{"service=$1", in}
+	args := []any{c.reg.Service, typesArg}
 	if opts.Namespace != "" {
 		args = append(args, opts.Namespace)
 		where = append(where, fmt.Sprintf("namespace=$%d", len(args)))
