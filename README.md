@@ -1858,12 +1858,23 @@ crash or restart on the same file leaves the log, the outbox and the
 schedules it was mid-processing intact. The handful of call sites whose
 SQL has no SQLite equivalent (claiming a due timer or schedule, the
 migration lock) branch on the backend instead of sharing one statement;
-the rest of the package writes Postgres SQL once, and it is rewritten
-for SQLite underneath — an advisory lock becomes the literal that a
+most runtime SQL is written in Postgres form and rewritten for SQLite
+underneath — an advisory lock becomes the literal that a
 try-lock reports when it always succeeds (nothing else in the one
 process can hold it), and `FOR UPDATE`/`SKIP LOCKED` are dropped for the
 same reason. There is no cross-instance LISTEN/NOTIFY on this path —
 a single process has no other instance to tell.
+
+Document-backed entity/record list queries choose SQLite expressions
+explicitly for timestamp cursors, JSON field selection, and case-insensitive
+LIKE filters. SQLite folds Unicode without a locale; PostgreSQL ILIKE follows
+the database locale. Both retain SQL `%`/`_` wildcards and backslash escapes.
+Selected JSON is constructed only after the page has been limited.
+
+Typed-table and series migrations still depend on PostgreSQL catalogs and
+are **not covered by this SQLite document-query support**; see
+[#225](https://github.com/go-apis/loom/issues/225) and the
+[SQLite compatibility notes](docs/notes/sqlite-query-compatibility.md).
 
 ## Status
 

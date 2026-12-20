@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	modernsqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // SQLite is loom's storage for a single process: one service, one build,
@@ -44,7 +45,7 @@ func openSQLite(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// registerSQLiteFuncs registers now() and clock_timestamp() once, process
+// registerSQLiteFuncs registers the clock functions and loom_lower once, process
 // wide, before the first connection opens — RegisterScalarFunction only
 // reaches connections the "sqlite" driver opens afterward. Both return a
 // plain int64 microsecond count (time.Time round-trips through a custom
@@ -52,6 +53,21 @@ func openSQLite(path string) (*sql.DB, error) {
 // what a bound time.Time argument becomes under the DSN above, so
 // comparisons and arithmetic between the two are native integer ops.
 var registerSQLiteFuncs = sync.OnceFunc(func() {
+	// Locale-independent Unicode lowercasing for document LIKE filters.
+	// Native SQLite lower()/LIKE only fold ASCII. PostgreSQL ILIKE uses
+	// the database locale, so locale-specific rules are not promised here.
+	if err := modernsqlite.RegisterDeterministicScalarFunction("loom_lower", 1, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if args[0] == nil {
+			return nil, nil
+		}
+		text, ok := args[0].(string)
+		if !ok {
+			return nil, fmt.Errorf("loom_lower expects text, got %T", args[0])
+		}
+		return strings.ToLower(text), nil
+	}); err != nil {
+		panic("loom: register sqlite loom_lower(): " + err.Error())
+	}
 	now := func(*modernsqlite.FunctionContext, []driver.Value) (driver.Value, error) {
 		return time.Now().UnixMicro(), nil
 	}
@@ -129,18 +145,9 @@ func sqliteNow(ctx context.Context, q querier) (time.Time, error) {
 	return time.UnixMicro(us).UTC(), nil
 }
 
-// sqliteConstraint is SQLite's primary (non-extended) result code for any
-// constraint violation (unique, primary key, not null, ...); an extended
-// code like SQLITE_CONSTRAINT_UNIQUE (2067) or _PRIMARYKEY (1555) carries
-// it in its low byte.
-const sqliteConstraint = 19
-
-// translateSQLiteErr maps a *database/sql* error from the sqlite driver
-// to what the rest of this package already knows how to read: ErrNoRows
-// like pgx, and a unique/primary-key violation like a *pgconn.PgError
-// with Code "23505" — db.go's appendEvents and client.go's
-// handleRecordCommand both type-switch for exactly that, unchanged, on
-// either store.
+// translateSQLiteErr preserves SQLite diagnostics while exposing the SQLSTATE
+// categories the rest of the package understands. Only UNIQUE/PRIMARY KEY
+// errors are conflicts; NOT NULL, CHECK, and FOREIGN KEY errors are not.
 func translateSQLiteErr(err error) error {
 	if err == nil {
 		return nil
@@ -149,27 +156,41 @@ func translateSQLiteErr(err error) error {
 		return pgx.ErrNoRows
 	}
 	var se *modernsqlite.Error
-	if errors.As(err, &se) && se.Code()&0xff == sqliteConstraint {
-		return &pgconn.PgError{Code: "23505", ConstraintName: constraintNameFromMessage(se.Error())}
+	if !errors.As(err, &se) || se.Code()&0xff != sqlite3.SQLITE_CONSTRAINT {
+		return err
 	}
-	return err
+	code := "23000" // generic integrity constraint violation
+	constraint := ""
+	switch se.Code() {
+	case sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_ROWID:
+		code = "23505"
+		constraint = constraintNameFromMessage(se.Error())
+	case sqlite3.SQLITE_CONSTRAINT_NOTNULL:
+		code = "23502"
+	case sqlite3.SQLITE_CONSTRAINT_CHECK:
+		code = "23514"
+	case sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+		code = "23503"
+	}
+	return &pgconn.PgError{Severity: "ERROR", Code: code, Message: se.Error(), ConstraintName: constraint}
 }
 
-// constraintNameFromMessage reads the table a SQLite constraint message
-// names ("UNIQUE constraint failed: loom_events.service, ...") and
-// answers the Postgres constraint name db.go's appendEvents checks for
-// the one table that matters (loom_events_stream); every other table's
-// name is a reasonable guess a caller happens not to check.
+// SQLite names columns, not the constraint. Recognize only the exact stream
+// unique key appendEvents treats as an optimistic version conflict. In
+// particular loom_events.global_seq is NOT that key. modernc may prefix the
+// diagnostic with "constraint failed: " and append an extended result code.
 func constraintNameFromMessage(msg string) string {
-	_, rest, ok := strings.Cut(msg, ": ")
+	_, rest, ok := strings.Cut(msg, "UNIQUE constraint failed: ")
 	if !ok {
 		return ""
 	}
-	table, _, _ := strings.Cut(rest, ".")
-	if table == "loom_events" {
+	if i := strings.LastIndex(rest, " ("); i >= 0 {
+		rest = rest[:i]
+	}
+	if rest == "loom_events.service, loom_events.namespace, loom_events.aggregate_type, loom_events.aggregate_id, loom_events.version" {
 		return "loom_events_stream"
 	}
-	return table + "_pkey"
+	return ""
 }
 
 // sqlExecer is what *sql.DB, *sql.Tx and *sql.Conn share, enough to run a

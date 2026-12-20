@@ -117,12 +117,18 @@ func (r Row) Cursor(orderBy string) (Cursor, error) {
 // Index Cond. Otherwise the predicate is the NULLS-last-safe OR form,
 // unchanged from before, with NULLS always last.
 func keysetFilter(b *strings.Builder, args *[]any, orderExpr, idExpr string, desc, notNull bool, c Cursor) {
+	keysetFilterValue(b, args, orderExpr, idExpr, desc, notNull, c, c.Value)
+}
+
+// keysetFilterValue lets a store bind a typed cursor without changing the
+// public string cursor or the predicate/index shape used by PostgreSQL.
+func keysetFilterValue(b *strings.Builder, args *[]any, orderExpr, idExpr string, desc, notNull bool, c Cursor, value any) {
 	cmp := ">"
 	if desc {
 		cmp = "<"
 	}
 	if notNull {
-		*args = append(*args, c.Value, c.ID)
+		*args = append(*args, value, c.ID)
 		valArg, idArg := len(*args)-1, len(*args)
 		fmt.Fprintf(b, " AND (%s, %s) %s ($%d, $%d)", orderExpr, idExpr, cmp, valArg, idArg)
 		return
@@ -133,7 +139,7 @@ func keysetFilter(b *strings.Builder, args *[]any, orderExpr, idExpr string, des
 		fmt.Fprintf(b, " AND %s IS NULL AND %s %s $%d", orderExpr, idExpr, cmp, idArg)
 		return
 	}
-	*args = append(*args, c.Value)
+	*args = append(*args, value)
 	valArg := len(*args)
 	fmt.Fprintf(b, " AND (%s IS NULL OR %s %s $%d OR (%s = $%d AND %s %s $%d))",
 		orderExpr, orderExpr, cmp, valArg, orderExpr, valArg, idExpr, cmp, idArg)
@@ -174,7 +180,7 @@ func (c *Client) QueryRecords(ctx context.Context, record string, q Query) ([]Ro
 }
 
 func (c *Client) queryDocs(ctx context.Context, table, typeCol, typeName string, q Query) ([]Row, error) {
-	query, args, err := docsListSQL(table, typeCol, typeName, c.reg.Service, q)
+	query, args, err := docsListSQLForStore(table, typeCol, typeName, c.reg.Service, q, c.pool == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +190,12 @@ func (c *Client) queryDocs(ctx context.Context, table, typeCol, typeName string,
 // docsListSQL builds the jsonb-document list read. Pure, so the SQL shape
 // is unit-testable without Postgres.
 func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []any, error) {
+	return docsListSQLForStore(table, typeCol, typeName, service, q, false)
+}
+
+// docsListSQLForStore keeps dialect-specific expressions in the builder,
+// rather than rewriting SQL literals or PostgreSQL JSON concatenation.
+func docsListSQLForStore(table, typeCol, typeName, service string, q Query, sqlite bool) (string, []any, error) {
 	if q.Namespace == "" && !q.AllNamespaces {
 		return "", nil, fmt.Errorf("loom: query needs a namespace")
 	}
@@ -201,17 +213,28 @@ func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []a
 			}
 			pairs = append(pairs, fmt.Sprintf("'%s', data->'%s'", f, f))
 		}
-		doc = buildObjectSQL(pairs)
+		if sqlite {
+			doc = sqliteObjectSQL(pairs)
+		} else {
+			doc = buildObjectSQL(pairs)
+		}
 	}
 
+	// Materialize the bounded page before constructing selected JSON. Without
+	// this fence SQLite can evaluate a wide JSON expression for every row
+	// visited by the top-N sort, even when the caller asks for one small page.
+	selectDoc := doc
+	if sqlite && len(q.Fields) > 0 {
+		selectDoc = "data"
+	}
 	var b strings.Builder
 	var args []any
 	if q.AllNamespaces {
 		args = []any{service, typeName}
-		fmt.Fprintf(&b, `SELECT id, namespace, updated_at, %s FROM %s WHERE service=$1 AND %s=$2`, doc, table, typeCol)
+		fmt.Fprintf(&b, `SELECT id, namespace, updated_at, %s FROM %s WHERE service=$1 AND %s=$2`, selectDoc, table, typeCol)
 	} else {
 		args = []any{service, q.Namespace, typeName}
-		fmt.Fprintf(&b, `SELECT id, namespace, updated_at, %s FROM %s WHERE service=$1 AND namespace=$2 AND %s=$3`, doc, table, typeCol)
+		fmt.Fprintf(&b, `SELECT id, namespace, updated_at, %s FROM %s WHERE service=$1 AND namespace=$2 AND %s=$3`, selectDoc, table, typeCol)
 	}
 
 	for _, f := range q.Filters {
@@ -220,7 +243,13 @@ func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []a
 			return "", nil, err
 		}
 		args = append(args, arg)
-		fmt.Fprintf(&b, " AND %s$%d)", frag, len(args))
+		if sqlite && f.Op == "like" {
+			// SQLite LIKE only folds ASCII by itself. Fold Unicode text
+			// explicitly and retain PostgreSQL's backslash escape rule.
+			fmt.Fprintf(&b, ` AND (loom_lower(%s) LIKE loom_lower($%d) ESCAPE '\')`, sqliteDocText(f.Field), len(args))
+		} else {
+			fmt.Fprintf(&b, " AND %s$%d)", frag, len(args))
+		}
 	}
 
 	orderCol, desc, notNull := "updated_at", true, true
@@ -234,15 +263,35 @@ func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []a
 				return "", nil, fmt.Errorf("loom: bad order field %q", field)
 			}
 			orderCol = fmt.Sprintf("data->>'%s'", field)
+			if sqlite {
+				orderCol = sqliteDocText(field)
+			}
 			notNull = q.OrderNotNull
 		}
 	}
 
 	if q.After != nil {
-		keysetFilter(&b, &args, orderCol, "id", desc, notNull, *q.After)
+		var value any = q.After.Value
+		if sqlite && orderCol == "updated_at" {
+			if q.After.Null {
+				return "", nil, fmt.Errorf("loom: cursor: updated_at cannot be null")
+			}
+			at, err := time.Parse(time.RFC3339Nano, q.After.Value)
+			if err != nil {
+				return "", nil, fmt.Errorf("loom: cursor: invalid updated_at: %w", err)
+			}
+			// openSQLite binds time.Time as integer Unix microseconds,
+			// exactly like the stored timestamp, not RFC3339 TEXT.
+			value = at
+		}
+		keysetFilterValue(&b, &args, orderCol, "id", desc, notNull, *q.After, value)
 	}
 
 	dir, idDir := "ASC", "ASC"
+	if sqlite && !notNull {
+		// SQLite defaults ASC to NULLS FIRST; PostgreSQL uses LAST.
+		dir = "ASC NULLS LAST"
+	}
 	if desc {
 		dir, idDir = "DESC", "DESC"
 		if !notNull {
@@ -255,6 +304,11 @@ func docsListSQL(table, typeCol, typeName, service string, q Query) (string, []a
 		}
 	}
 	fmt.Fprintf(&b, " ORDER BY %s %s, id %s LIMIT %d", orderCol, dir, idDir, q.Limit)
+	if sqlite && len(q.Fields) > 0 {
+		// Repeat ORDER BY outside the CTE: materialization does not promise
+		// row order. Filters/order fields need not be among selected fields.
+		return fmt.Sprintf("WITH loom_page AS MATERIALIZED (%s) SELECT id, namespace, updated_at, %s FROM loom_page ORDER BY %s %s, id %s", b.String(), doc, orderCol, dir, idDir), args, nil
+	}
 	return b.String(), args, nil
 }
 
@@ -302,9 +356,13 @@ func (c *Client) scanRows(ctx context.Context, query string, args []any) ([]Row,
 	var out []Row
 	for rows.Next() {
 		var r Row
-		if err := rows.Scan(&r.ID, &r.Namespace, &r.UpdatedAt, &r.Data); err != nil {
+		// database/sql converts both SQLite TEXT expressions and stored
+		// BLOB JSON to []byte, but not to the named json.RawMessage type.
+		var data []byte
+		if err := rows.Scan(&r.ID, &r.Namespace, &r.UpdatedAt, &data); err != nil {
 			return nil, err
 		}
+		r.Data = data
 		out = append(out, r)
 	}
 	return out, rows.Err()

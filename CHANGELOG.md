@@ -22,8 +22,23 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `here_last_beat` (and their GraphQL counterparts), distinguishing a
   paused generation check from a known newer deployment.
 
+### Changed
+
+- Codex runs and reports tests/checks locally before merging. Signed node
+  attestations are optional; no replacement GitHub PR CI gate is required.
+  Existing push-to-main CI and automatic release tagging are unchanged.
+
 ### Fixed
 
+- SQLite document-backed entity/record queries now bind timestamp cursors
+  using the stored time representation, keep custom scalar pagination and
+  NULL ordering consistent, support Unicode case-insensitive LIKE filters,
+  and preserve JSON types in selected fields. Selected JSON is constructed
+  after LIMIT, avoiding per-candidate work on wide list reads. PostgreSQL
+  query shapes and the public cursor format are unchanged.
+- SQLite constraint errors retain their diagnostics and distinguish unique,
+  NOT NULL, CHECK, and foreign-key violations. Only the exact event stream
+  unique key becomes an optimistic `ConflictError`.
 - LISTEN reconnects refresh watchers and invalidate key/alias/decrypted-log
   caches. Listener sessions close before returning to the request pool and
   idle sessions have bounded probes. In-flight reads cannot refill caches
