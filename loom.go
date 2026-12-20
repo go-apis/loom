@@ -347,6 +347,9 @@ func (d *SeriesDef) IdentityColumns() []string {
 type AggregateDef struct {
 	Name          string
 	SnapshotEvery int // 0 = disabled
+	// VerifyReplay opts this aggregate into operator-initiated verification.
+	// Its state factory, folds, upcasters and JSON codecs must be pure.
+	VerifyReplay bool
 	// StatePII names state fields encrypted at rest in snapshots.
 	StatePII []string
 	// StateSecret names @secret state fields: sealed like StatePII, and
