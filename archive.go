@@ -120,8 +120,12 @@ func (r archiveInflateReader) Read(p []byte) (int, error) {
 }
 
 func (c *Client) archiveIdentity(seq int64, packed []byte) []byte {
+	return archiveIdentity(c.reg.Service, seq, packed)
+}
+
+func archiveIdentity(service string, seq int64, packed []byte) []byte {
 	h := sha256.New()
-	h.Write(c.archiveAAD(seq))
+	h.Write(binary.BigEndian.AppendUint64([]byte(service), uint64(seq)))
 	h.Write(packed)
 	return h.Sum(nil)
 }

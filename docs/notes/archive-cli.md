@@ -1,6 +1,6 @@
 # Inspecting and restoring archives with loom
 
-Use `loom archive` against an existing migrated database. All four commands
+Use `loom archive` against an existing migrated database. The status, preview, verify and restore commands
 require a deployment registry file and an exact service, namespace and
 aggregate. Choose the database explicitly with `--postgres` (standard PG
 environment variables) or `--sqlite FILE`. For a private GCS archive, pass
@@ -84,3 +84,65 @@ Dry run verifies cold payloads. It does not test write privileges, exercise
 the restore transaction, or prove application decoding or PII key recovery.
 For verification failure codes, legacy archives and concurrency limitations,
 see [cold archive verification](archive-verification.md).
+
+## Inventory orphan candidates across a database
+
+Use the live primary database and the private archive bucket used by **every
+service and namespace** in that database. Check the deployment history,
+including bucket migrations, before supplying `--confirm-single-bucket`.
+Loom v2 references contain a digest and omit the bucket name. A database
+with mixed or uncertain bucket assignments cannot establish the required
+scope. A matching digest alone cannot establish which bucket a writer used.
+
+```sh
+loom archive orphans --dry-run --postgres --bucket orders-private --confirm-single-bucket
+loom archive orphans --dry-run --sqlite ./orders.db --bucket orders-private --confirm-single-bucket --grace 72h
+```
+
+This command takes no registry, aggregate, service or namespace selector.
+Grant SELECT on both event and archive tables with unfiltered visibility,
+and GCS permission to list objects throughout the archive prefix. Use a
+bucket-wide listing identity without managed-folder or conditional visibility
+restrictions. This inventory needs no upload, delete or object-body access.
+
+The Go API accepts a dedicated read-only listing capability. For example,
+given a configured Loom client, the confirmed bucket name and a context:
+
+```go
+list, err := gblob.NewArchiveLister(ctx, gblob.Config{Bucket: bucket})
+if err != nil {
+    return err
+}
+report, err := client.PreviewArchiveOrphans(ctx, list, bucket, 72*time.Hour)
+if err != nil {
+    return err
+}
+return json.NewEncoder(out).Encode(report)
+```
+
+Each of two passes lists the live generations under `loom-archive/` (including
+every GCS page), then streams one database statement snapshot. Local v1
+archives are decoded and checked. Every v2 reference must fit a listed block.
+Invalid or missing rows, unknown formats, unexpected object keys, incomplete
+listings and scan errors invalidate the whole report. The command writes one
+JSON object only after both passes succeed. It reads metadata only from the
+bucket and never deletes objects. On large deployments, budget for two full
+listings, two SQL scans, local archive decompression and memory proportional
+to the number of live archive objects.
+
+A candidate has the same key, generation, creation time and byte size in both
+listings, lacks references in both snapshots, and predates the start of the
+scan by more than the grace period (default 24h, minimum 1m). Choose a grace
+longer than the maximum upload-to-commit delay and clock skew. The object and
+database inventories are independent snapshots. A stalled writer can publish
+a reference after the final scan. Historical generations, backups, replicas,
+other databases, other schemas and other buckets are outside this inventory.
+No result establishes that an object can be deleted.
+
+`candidate_bytes` sums the live ciphertext sizes in `candidates`. For an
+estimated monthly storage charge, divide by the pricing unit (e.g. 2³⁰
+bytes per GiB) and multiply by the applicable regional storage-class rate.
+Account separately for listing operations, minimum storage durations,
+retained versions and soft delete. Recovery requires both the exact encrypted
+block and the matching database reference with its event key. Keep database
+and bucket backups aligned throughout the recovery window.

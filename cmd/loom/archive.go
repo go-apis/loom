@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/gblob"
@@ -24,21 +25,25 @@ var errArchiveUsage = errors.New("archive: invalid arguments (see loom archive -
 var errArchiveIntegrity = errors.New("archive: integrity failures")
 
 type archiveCommand struct {
-	action    string
-	registry  string
-	service   string
-	namespace string
-	aggregate string
-	sqlite    string
-	bucket    string
-	stream    uuid.UUID
-	postgres  bool
-	execute   bool
-	page      loom.ArchiveVerifyPage
+	dryRun, singleBucket bool
+	grace                time.Duration
+	action               string
+	registry             string
+	service              string
+	namespace            string
+	aggregate            string
+	sqlite               string
+	bucket               string
+	stream               uuid.UUID
+	postgres             bool
+	execute              bool
+	page                 loom.ArchiveVerifyPage
 }
 
-const archiveHelp = `usage: loom archive <command> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres | --sqlite FILE)
+const archiveHelp = `usage: loom archive <status|preview|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres | --sqlite FILE)
 
+  orphans --dry-run --bucket NAME --confirm-single-bucket [--grace 24h] (--postgres | --sqlite FILE)
+                              Inventory candidates across the whole database (no registry or selectors)
   status                      Count hot, archived, offloaded and pinned events
   preview                     Estimate eligible events and logical bytes
   verify  [--after N] [--limit 1..250] [--bucket NAME]
@@ -75,6 +80,11 @@ func parseArchive(args []string) (archiveCommand, error) {
 	fs.BoolVar(&c.postgres, "postgres", false, "use PG environment")
 	var stream string
 	switch c.action {
+	case "orphans":
+		fs.BoolVar(&c.dryRun, "dry-run", false, "required read-only preview")
+		fs.BoolVar(&c.singleBucket, "confirm-single-bucket", false, "confirm all services in this database use this one archive bucket")
+		archiveSelector(fs, &c.bucket, "bucket", "single archive bucket")
+		fs.DurationVar(&c.grace, "grace", 24*time.Hour, "minimum object age")
 	case "status", "preview":
 	case "verify", "restore":
 		fs.StringVar(&c.bucket, "bucket", "", "private GCS bucket")
@@ -91,6 +101,12 @@ func parseArchive(args []string) (archiveCommand, error) {
 	parseErr := fs.Parse(args[1:])
 	if errors.Is(parseErr, flag.ErrHelp) {
 		return c, parseErr
+	}
+	if c.action == "orphans" {
+		if parseErr != nil || fs.NArg() != 0 || !c.dryRun || !c.singleBucket || c.bucket == "" || c.grace < time.Minute || (c.sqlite != "") == c.postgres || c.registry != "" || c.service != "" || c.aggregate != "" || c.namespace != "" {
+			return c, fmt.Errorf("%w: orphans requires --dry-run, --confirm-single-bucket, --bucket and exactly one database", errArchiveUsage)
+		}
+		return c, nil
 	}
 	if parseErr != nil || fs.NArg() != 0 || c.registry == "" || c.service == "" || c.aggregate == "" || c.namespace == "" || (c.sqlite != "") == c.postgres {
 		return c, fmt.Errorf("%w: supply --registry, --service, --namespace, --aggregate and one of --postgres or --sqlite FILE", errArchiveUsage)
@@ -109,6 +125,10 @@ func parseArchive(args []string) (archiveCommand, error) {
 }
 
 func runArchive(args []string, out io.Writer) error {
+	return runArchiveWithLister(args, out, gblob.NewArchiveLister)
+}
+
+func runArchiveWithLister(args []string, out io.Writer, newLister func(context.Context, gblob.Config) (loom.ArchiveLister, error)) error {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		_, err := io.WriteString(out, archiveHelp)
 		return err
@@ -121,23 +141,28 @@ func runArchive(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.Open(c.registry)
-	if err != nil {
-		return errors.New("archive: could not open deployment registry")
-	}
-	defer file.Close()
 	var m loom.ArchiveManifest
-	dec := json.NewDecoder(file)
-	dec.DisallowUnknownFields()
-	if dec.Decode(&m) != nil || dec.Decode(new(any)) != io.EOF || m.Version != 1 || m.Service != c.service {
-		return fmt.Errorf("%w: invalid registry or service mismatch", errArchiveUsage)
-	}
-	policy, ok := m.Aggregates[c.aggregate]
-	if !ok || policy.Age < 0 {
-		return fmt.Errorf("%w: aggregate missing or invalid in registry", errArchiveUsage)
-	}
-	if c.execute && !m.AllowRestore {
-		return errors.New("archive: deployment registry does not allow restore")
+	var policy loom.ArchivePolicy
+	if c.action != "orphans" {
+		file, err := os.Open(c.registry)
+		if err != nil {
+			return errors.New("archive: could not open deployment registry")
+		}
+		defer file.Close()
+
+		dec := json.NewDecoder(file)
+		dec.DisallowUnknownFields()
+		if dec.Decode(&m) != nil || dec.Decode(new(any)) != io.EOF || m.Version != 1 || m.Service != c.service {
+			return fmt.Errorf("%w: invalid registry or service mismatch", errArchiveUsage)
+		}
+		var ok bool
+		policy, ok = m.Aggregates[c.aggregate]
+		if !ok || policy.Age < 0 {
+			return fmt.Errorf("%w: aggregate missing or invalid in registry", errArchiveUsage)
+		}
+		if c.execute && !m.AllowRestore {
+			return errors.New("archive: deployment registry does not allow restore")
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -166,7 +191,7 @@ func runArchive(args []string, out io.Writer) error {
 		}
 		cfg.SQLitePath = (&url.URL{Scheme: "file", Path: path, RawQuery: mode}).String()
 	}
-	if c.bucket != "" {
+	if c.bucket != "" && c.action != "orphans" {
 		cfg.ArchiveStore, err = gblob.New(ctx, gblob.Config{Bucket: c.bucket})
 		if err != nil {
 			return errors.New("archive: could not configure GCS archive reader")
@@ -178,6 +203,16 @@ func runArchive(args []string, out io.Writer) error {
 	}
 	enc := json.NewEncoder(out)
 	switch c.action {
+	case "orphans":
+		list, err := newLister(ctx, gblob.Config{Bucket: c.bucket})
+		if err != nil {
+			return errors.New("archive: could not configure archive inventory")
+		}
+		r, err := client.PreviewArchiveOrphans(ctx, list, c.bucket, c.grace)
+		if err != nil {
+			return fmt.Errorf("archive: %w", err)
+		}
+		return enc.Encode(r)
 	case "status", "preview":
 		p, err := client.PreviewArchive(ctx, c.aggregate, c.namespace, policy)
 		if err != nil {
