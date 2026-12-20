@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"io"
 	"os"
 	"path/filepath"
@@ -632,5 +633,42 @@ func TestGenerateCheckStaleOnSupersededIndexComment(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "stale   loomgen/tables_gen.sql") {
 		t.Fatalf("want tables_gen.sql named stale, got:\n%s", out.String())
+	}
+}
+
+func TestRoadmapSqlite225RetainedSeriesDDL(t *testing.T) {
+	const schema = `
+service inventory
+series Price @time(at) @dim(sku) @retain(7d) {
+  at: timestamp!
+  sku: string!
+  cents: int
+}
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "schema.loom"), []byte(schema), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const cfg = "schema: schema.loom\npackage: inventory\nmodule: example.com/inventory\ntarget: sqlite\n"
+	if err := os.WriteFile(filepath.Join(dir, "loom.yml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGenerate([]string{"--dir", dir}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "loomgen", "tables_gen.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "prices.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), string(raw)); err != nil {
+		t.Fatalf("execute generated SQLite DDL: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO loom_s_inventory_price (service, namespace, at, sku, cents) VALUES ('inventory','shop',0,'a',50)"); err != nil {
+		t.Fatal(err)
 	}
 }

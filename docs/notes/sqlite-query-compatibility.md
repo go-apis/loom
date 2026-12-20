@@ -94,16 +94,55 @@ go test . -run '^$' -bench 'SQLiteDocumentQueries/projection_shape' -benchmem -b
 go test . -run '^$' -bench 'SQLiteDocument|DocumentQuerySQL' -benchmem
 ```
 
+## Generated typed tables and series on SQLite
+
+A single generated registry can register projections, aggregate mirrors and
+series together. Pass the registry and the same file path to a new client on
+restart and call `Migrate` again. This matrix tracks
+[#225](https://github.com/go-apis/loom/issues/225).
+
+| Operation | Typed tables (`@table`) | Series |
+| --- | --- | --- |
+| Fresh file and reopen | Creates projection and mirror tables. Backfills a newly added aggregate mirror from history. | Creates ordinary tables, including retained series, with a btree time index. |
+| Additive migration | Adds missing state columns and declared scalar indexes. Incompatible column types require an explicit migration or rebuild. | Adds missing value columns. Existing rows have NULL for a new value. Type drift requires hand migration because observations have no replay source. |
+| Indexes | Preserves declared column order and direction. Builds omit PostgreSQL's `CONCURRENTLY` and explicit null-placement clauses. SQLite-targeted generation rejects indexes on JSON-backed fields. | Primary key enforces observation identity within service and namespace. No BRIN indexes, partitions or hypertables. |
+| Writes and reads | Dispatch updates aggregate mirrors. Projections batch-load prior state and fold into typed columns. `Entity` and `Entities` return projection state. `QueryEntities` returns JSON, including nested fields. | `AppendSeries` and `RetractSeries` accept generated rows and deduplicate by identity. `QuerySeries` returns JSON observations. |
+| Filtering and pagination | Scalar comparisons, case-insensitive text patterns and selected fields. Use `Row.Cursor` and `Query.After` for keyset pages within a namespace. Include a custom sort field in the selected fields when building its cursor. | Scalar comparisons and case-insensitive text patterns. Use `Since` (inclusive), `Until` (exclusive), `Limit` and `Offset`. Rows with equal times have no specified relative order. |
+| Time and retention | Timestamps use Unix microseconds and render as RFC 3339 in JSON. | Same precision. Ordinary `Migrate` and `MaintainSeries` expire rows strictly before UTC midnight minus the retention days. |
+| Buckets and percentiles | No bucket API for entity queries. | Hour, day, Monday-based week, month, year and whole-range buckets. Supports count, avg, min, max, last and interpolated percentiles on numeric values. Percentiles outside the open interval (0, 100), including both endpoints, NaN and infinities, return a validation error even on an empty range. SQLite has no native `percentile_cont` here. The runtime holds the current bucket's numeric values in memory when computing percentiles. |
+
+For example, in a generated orders service with file uploads configured via
+`blobs`, migrate and read observations for SKUs containing a literal underscore. In a
+`like` filter, backslash escapes a wildcard, while unescaped `_` and `%`
+match one character and any number of characters, respectively.
+
+```go
+func readPrices(ctx context.Context, blobs loom.BlobStore) ([]loom.SeriesPoint, error) {
+    cli, err := loom.New(loom.Config{
+        SQLitePath: "orders.db", Registry: orders.NewRegistry(), Blobs: blobs,
+    })
+    if err != nil {
+        return nil, err
+    }
+    if err := cli.Migrate(ctx); err != nil {
+        return nil, err
+    }
+    return cli.QuerySeries(ctx, "SkuPrice", loom.SeriesQuery{
+        Namespace: "shop",
+        Filters:   []loom.Filter{{Field: "sku", Op: "like", Value: `kit\_25`}},
+        Ascending: true, Limit: 20,
+    })
+}
+```
+
+Set `target: sqlite` in `loom.yml` and run `loom generate` for a
+SQLite-compatible `loomgen/tables_gen.sql`, including schemas with
+`@retain`. Use `Client.Migrate` to install the registry and apply its
+additive changes. See the [typed table notes](typed.md) and
+[series notes](series.md) for storage details.
+
 ## Remaining SQLite boundaries
 
-- **Typed tables and series are a separate gap**, tracked in
-  [#225](https://github.com/go-apis/loom/issues/225). A fresh SQLite client
-  registering a typed table fails `Migrate` on `information_schema.columns`;
-  registering a series fails on `pg_extension`. These were reproduced,
-  rather than inferred from a string search. The generated SQLite DDL
-  test alone does not prove Client.Migrate or runtime query/batch support.
-  Typed/series `ILIKE`, `to_jsonb`, JSON constructors, batch SQL, and schema
-  introspection need an end-to-end port, not a blind SQL-text replacement.
 - Default document reads still sort candidates without a dedicated
   `(service, namespace, type, updated_at, id)` list index in `sqliteDDL`.
   Custom document ordering and substring LIKE also scan candidates. The
@@ -123,7 +162,7 @@ go test . -run '^$' -bench 'SQLiteDocument|DocumentQuerySQL' -benchmem
 
 - Real SQLite regressions for all four failures; preserve equivalent Postgres behavior.
 - Pagination tests cover complete traversal, no repeated/missing rows, ascending/descending timestamp order, ties, and invalid cursor input.
-- Filter and field-selection tests cover supported document queries, nested JSON/scalars/nulls and wide field selections; unsupported typed-table/series paths remain explicitly tracked in #225.
+- Filter and field-selection tests cover supported document queries, nested JSON/scalars/nulls and wide field selections; the matrix above covers the typed-table and series follow-up for #225.
 - Error tests distinguish UNIQUE/PRIMARY KEY, NOT NULL, CHECK and FK constraints and preserve messages.
 - Both declared suites (`test`, `test-sqlite`) plus relevant race checks pass.
 - Separate focused follow-up PR; do not re-open the already merged background-runtime PR for these pre-existing query gaps.
