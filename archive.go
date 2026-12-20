@@ -76,27 +76,54 @@ func eventPayload(hot, packed []byte) ([]byte, error) {
 	if hot != nil {
 		return hot, nil
 	}
+	raw, _, err := unpackEvent(context.Background(), packed)
+	return raw, err
+}
+
+// Older readers stop at the end of the zlib stream. New local archives
+// append a checksum binding the exact v1 bytes to their service and sequence.
+func unpackEvent(ctx context.Context, packed []byte) (raw, trailer []byte, err error) {
 	if len(packed) < archiveHeader || packed[0] != 1 {
-		return nil, errors.New("loom: missing or invalid event archive")
+		return nil, nil, errors.New("loom: missing or invalid event archive")
 	}
 	n := binary.BigEndian.Uint64(packed[1:9])
 	if n > 1<<30 {
-		return nil, errors.New("loom: oversized event archive")
+		return nil, nil, errors.New("loom: oversized event archive")
 	}
-	r, err := zlib.NewReader(bytes.NewReader(packed[archiveHeader:]))
+	src := bytes.NewReader(packed[archiveHeader:])
+	r, err := zlib.NewReader(src)
 	if err != nil {
-		return nil, fmt.Errorf("loom: opening archive: %w", err)
+		return nil, nil, fmt.Errorf("loom: opening archive: %w", err)
 	}
 	defer r.Close()
-	raw, err := io.ReadAll(io.LimitReader(r, int64(n)+1))
+	raw, err = io.ReadAll(io.LimitReader(archiveInflateReader{ctx, r}, int64(n)+1))
 	if err != nil {
-		return nil, fmt.Errorf("loom: reading archive: %w", err)
+		return nil, nil, fmt.Errorf("loom: reading archive: %w", err)
 	}
 	sum := sha256.Sum256(raw)
 	if len(raw) != int(n) || !bytes.Equal(sum[:], packed[9:archiveHeader]) {
-		return nil, errors.New("loom: event archive checksum or size mismatch")
+		return nil, nil, errors.New("loom: event archive checksum or size mismatch")
 	}
-	return raw, nil
+	return raw, packed[len(packed)-src.Len():], nil
+}
+
+type archiveInflateReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r archiveInflateReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func (c *Client) archiveIdentity(seq int64, packed []byte) []byte {
+	h := sha256.New()
+	h.Write(c.archiveAAD(seq))
+	h.Write(packed)
+	return h.Sum(nil)
 }
 
 type archiveRow struct {

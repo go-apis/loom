@@ -53,6 +53,8 @@ func (c *Client) archiveAAD(seq int64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(c.reg.Service), uint64(seq))
 }
 
+var errArchiveBlockChecksum = errors.New("loom: archive block size or checksum mismatch")
+
 func (c *Client) readBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
 	defer cancel()
@@ -66,7 +68,7 @@ func (c *Client) readBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 		return nil, fmt.Errorf("loom: download archive block: %w", err)
 	}
 	if len(block) > maxBlock || sha256.Sum256(block) != id {
-		return nil, errors.New("loom: archive block size or checksum mismatch")
+		return nil, errArchiveBlockChecksum
 	}
 	return block, nil
 }
@@ -105,6 +107,10 @@ func (c *Client) archiveCiphertext(ctx context.Context, ref archiveRef) ([]byte,
 	if err != nil {
 		return nil, err
 	}
+	return ref.ciphertext(block)
+}
+
+func (ref archiveRef) ciphertext(block []byte) ([]byte, error) {
 	end := uint64(ref.Offset) + uint64(ref.Length)
 	if end > uint64(len(block)) {
 		return nil, errors.New("loom: invalid archive block offset")
@@ -113,6 +119,14 @@ func (c *Client) archiveCiphertext(ctx context.Context, ref archiveRef) ([]byte,
 }
 
 func (c *Client) openArchiveEvent(seq int64, ref archiveRef, sealed []byte) ([]byte, error) {
+	local, err := c.openArchivePacked(seq, ref, sealed)
+	if err != nil {
+		return nil, err
+	}
+	return eventPayload(nil, local)
+}
+
+func (c *Client) openArchivePacked(seq int64, ref archiveRef, sealed []byte) ([]byte, error) {
 	aead, err := ref.aead()
 	if err != nil {
 		return nil, err
@@ -121,7 +135,7 @@ func (c *Client) openArchiveEvent(seq int64, ref archiveRef, sealed []byte) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("loom: authenticate archived event %d: %w", seq, err)
 	}
-	return eventPayload(nil, local)
+	return local, nil
 }
 
 // OffloadArchives moves existing local archives of one aggregate, including
