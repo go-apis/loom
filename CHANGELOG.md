@@ -22,6 +22,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `here_last_beat` (and their GraphQL counterparts), distinguishing a
   paused generation check from a known newer deployment.
 
+### Changed
+
+- GitHub Actions again runs PostgreSQL and SQLite checks on pull requests.
+  Signed node attestations are optional, not a prerequisite for merging.
+
 ### Fixed
 
 - SQLite document-backed entity/record queries now bind timestamp cursors

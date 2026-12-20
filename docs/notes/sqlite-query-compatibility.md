@@ -150,5 +150,9 @@ The follow-up implementation passed:
   `git diff --check`.
 
 These are local results, not a signed Runsheet/node attestation. PR
-[#226](https://github.com/go-apis/loom/pull/226) remains draft and unmerged:
-the Mesh session cannot refresh while its endpoint DNS lookup fails.
+[#226](https://github.com/go-apis/loom/pull/226) was initially left draft
+because the Mesh session could not refresh while its endpoint DNS lookup
+failed. At the maintainer's request, the signed-node prerequisite has since
+been removed: GitHub PR checks now run both suites, and merging waits for
+those checks instead. See the latest amendment to
+[ADR 0001](../adr/0001-ci-and-release-tagging.md). Node validation is optional.

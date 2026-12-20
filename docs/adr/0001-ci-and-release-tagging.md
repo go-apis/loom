@@ -2,7 +2,7 @@
 title: "ADR 0001 — CI gates every PR; every merge to main makes a tag"
 status: accepted
 date: 2026-09-24
-summary: CI runs go test ./... against Postgres on push to main (pull requests are judged by the node's attestation) and blocks red merges; every merge to main is tagged automatically, next MINOR by default, next PATCH when the PR is labelled `patch`.
+summary: GitHub Actions runs PostgreSQL and SQLite suites on pull requests and pushes to main; merge after both pass. Signed node attestations are optional. Every merge to main is tagged automatically, next MINOR by default, next PATCH when the PR is labelled `patch`.
 ---
 
 # ADR 0001 — CI gates every PR; every merge to main makes a tag
@@ -91,3 +91,25 @@ required on `main`, so a red run blocks the merge" no longer holds, because
 required-check rule must be replaced by a requirement on the node's
 attestation instead. That is a GitHub repository setting, which no PR can
 change — a person has to make that change by hand.
+
+## Amendment — GitHub PR checks replace required node attestation
+
+This supersedes the 2026-10-13 amendment. Signed node attestation is no
+longer a prerequisite for merging Loom pull requests. Mesh authentication,
+DNS, or node availability must not prevent an otherwise validated change
+from merging.
+
+`.github/workflows/ci.yml` again runs on every pull request to `main`, as
+well as on pushes to `main`. Both `go test` (PostgreSQL 16) and
+`go test (sqlite)` must pass before we merge. These are genuine GitHub
+Actions test runs, not statuses manufactured from local logs. Workflow
+permissions remain read-only; automatic release tagging is unchanged.
+
+`.runsheet/validate.yml` remains available for optional local/node runs of
+the same suites. An attestation can supply additional evidence, but is not
+a merge gate or a replacement for the GitHub PR checks.
+
+Repository rulesets and branch protection were inspected for this change:
+there were no rulesets and `main` was unprotected, so there was no enforced
+GitHub attestation rule to delete. This amendment changes the project policy
+and restores CI; it does not claim to configure server-enforced protection.
