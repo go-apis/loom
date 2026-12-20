@@ -56,6 +56,8 @@ conflict. `schema:` may also name a single file or a glob, and
 `loom check schema/` checks a directory without generating.
 Use `loom graph` to trace event dependencies across services offline.
 [Examples and report formats](docs/notes/event-dependency-graph.md).
+Compare two versions with `loom compat --old PATH --new PATH`.
+[Compatibility rules and CI usage](docs/notes/schema-compatibility.md).
 
 Open every file with the service header. The first file *by path* must
 start with `service orders` — and that is not necessarily the file you

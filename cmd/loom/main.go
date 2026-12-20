@@ -54,6 +54,8 @@ func main() {
 		err = runInit(os.Args[2:])
 	case "generate":
 		err = runGenerate(os.Args[2:], os.Stdout)
+	case "compat":
+		os.Exit(runCompat(os.Args[2:], os.Stdout, os.Stderr))
 	case "graph":
 		err = runGraph(os.Args[2:], os.Stdout)
 	case "check":
@@ -98,10 +100,12 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
 	fmt.Fprintln(os.Stderr, "       loom generate [--dir <service dir>] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom check <schema.loom|schema dir ...>")
+	fmt.Fprintln(os.Stderr, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")
 	fmt.Fprintln(os.Stderr, "       loom graph [--format human|json|mermaid] [--impact service.Event] [project|schema dir|file ...]")
 	fmt.Fprintln(os.Stderr, "       loom skill [--root <repo root>] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom adopt [--root <repo root>] [--json]")
 	fmt.Fprintln(os.Stderr, "       loom openapi [--dir <service dir>] [--out openapi.json] [--check]")
+	fmt.Fprintln(os.Stderr, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")
 	fmt.Fprintln(os.Stderr, "       loom graphql [--dir <service dir>] [--out <service>.graphqls] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom access [--dir <service dir>] [--out access.md] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom rewrap --db <dsn> (--from-local <hex>|--from-kms <key>) (--to-local <hex>|--to-kms <key>)")
