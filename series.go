@@ -718,7 +718,7 @@ func (c *Client) QuerySeriesBuckets(ctx context.Context, series string, q Series
 	}
 	fractions := make([]float64, 0, len(q.Percentiles))
 	for _, p := range q.Percentiles {
-		if p <= 0 || p >= 100 {
+		if !(p > 0 && p < 100) {
 			return nil, fmt.Errorf("loom: percentile %v out of range (0, 100)", p)
 		}
 		fractions = append(fractions, p/100)

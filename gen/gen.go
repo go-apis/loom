@@ -1695,7 +1695,7 @@ func (g *generator) tablesSQL() (string, error) {
 		writeHeader()
 		b.WriteString(g.seriesDDL(sr))
 		b.WriteString("\n\n")
-		if sr.RetainDays > 0 {
+		if sr.RetainDays > 0 && g.cfg.Target != "sqlite" {
 			fmt.Fprintf(&b, "-- @retain(%dd): on plain Postgres Migrate creates the partitioned form instead and drops day partitions past retention;\n-- on TimescaleDB it adds a retention policy to the hypertable.\n", sr.RetainDays)
 			b.WriteString(g.seriesDDLForm(sr, true))
 			b.WriteString("\n\n")
