@@ -13,15 +13,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// CacheConfig selects public, deterministic, JSON-round-trippable aggregate
-// states for Load. This never caches dispatch, transaction or replay reads.
-// MaxBytes bounds retained encoded states (default 32 MiB); TTL is the
-// maximum reuse interval (default 5 minutes), not a freshness guarantee.
+// CacheConfig opts public read models into revision-validated reuse.
+// MaxBytes bounds the encoded bytes retained by each enabled in-memory
+// state cache independently (default 32 MiB). TTL defaults to five minutes.
 type CacheConfig struct {
 	ArchiveDisk ArchiveDiskConfig
-	Aggregates  []string
-	MaxBytes    int64
-	TTL         time.Duration
+	// Aggregates selects deterministic, JSON-round-trippable states for Load.
+	Aggregates []string
+	// Entities selects entity names for Entity and Entities. Migrate installs
+	// revision tracking for their document or typed projection tables.
+	Entities []string
+	MaxBytes int64
+	TTL      time.Duration
 }
 
 func (p CacheConfig) validate(r *Registry) (map[string]bool, error) {
@@ -46,6 +49,7 @@ func (p CacheConfig) validate(r *Registry) (map[string]bool, error) {
 }
 
 type CacheReport struct {
+	Entities   ArchiveCacheStats `json:"entities"`
 	Disk       ArchiveCacheStats `json:"disk"`
 	Archives   ArchiveCacheStats `json:"archives"`
 	Aggregates ArchiveCacheStats `json:"aggregates"`
@@ -53,7 +57,7 @@ type CacheReport struct {
 
 // CacheStats returns client-local totals without identifiers or state data.
 func (c *Client) CacheStats() CacheReport {
-	return CacheReport{Disk: c.archiveDisk.snapshot(), Archives: c.ArchiveCacheStats(), Aggregates: c.stateCache.snapshot()}
+	return CacheReport{Entities: c.entityCache.snapshot(), Disk: c.archiveDisk.snapshot(), Archives: c.ArchiveCacheStats(), Aggregates: c.stateCache.snapshot()}
 }
 
 // ClearAggregateCache drops the retained states. In-flight loads may refill it.
