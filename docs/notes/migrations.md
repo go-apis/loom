@@ -20,7 +20,15 @@ for _, limitation := range plan.Limitations {
 }
 ```
 
-For the standalone CLI, export the registration from the deployment build. In a service subcommand with the application's actual `reg *loom.Registry`, write the manifest to stdout:
+With a generated project, point the pinned tool at the directory containing `loom.yml`. It reads the configured schema file, directory or glob and uses the generator's storage declarations and target dialect.
+
+```sh
+go tool loom migrate status --dir . --sqlite ./orders.db
+go tool loom migrate plan --dir . --sqlite ./orders.db
+go tool loom migrate verify --dir . --sqlite ./orders.db
+```
+
+For runtime customizations or a partial registry, export the exact registration from the deployment build. In a service subcommand with the application's actual `reg *loom.Registry`, write the manifest to stdout:
 
 ```go
 return json.NewEncoder(os.Stdout).Encode(reg.MigrationSchema())
@@ -38,7 +46,9 @@ go tool loom migrate plan --registry orders-registry.json
 
 Pass `--sqlite-list-indexes` when the target client sets `Config.SQLiteListIndexes`. Disabling this option leaves installed indexes alone. The equivalent Go entry point for an operator with a registry but no serving client is `reg.MigrationSchema().Plan(ctx, pool, "", false)` for PostgreSQL or `reg.MigrationSchema().Plan(ctx, nil, path, listIndexes)` for SQLite. Use an existing file-backed SQLite database and the PostgreSQL schema that the deployment role will use.
 
-Both CLI commands print JSON. Status includes the number of changes and the limitations. Plan includes each finding. A successful inspection exits zero for every status. An invalid manifest, unreadable catalog, unsupported declaration or connection failure returns an error.
+Each successful inspection writes one JSON object to stdout. All reports have `service`, `engine`, `status`, `changes` and `limitations`. For `status`, `changes` is an integer. For `plan` and `verify`, it is an ordered array of objects with `object`, `action` and `detail` fields. A current plan has an empty array. Use the status and action fields in scripts. Detail and limitation strings are for operators.
+
+`status` and `plan` exit zero when inspection succeeds, including when they find changes. **Use `verify` as the deployment gate.** It prints the full plan and exits 1 for pending objects or review findings. Invalid input, missing registry declarations, unsupported plans and database errors also exit 1. An inspection failure produces a diagnostic on stderr and no catalog report.
 
 | Status | How to interpret it |
 | --- | --- |
@@ -47,6 +57,64 @@ Both CLI commands print JSON. Status includes the number of changes and the limi
 | `review` | At least one difference needs operator review. Other pending objects are still listed. |
 
 For example, on an existing typed table, a newly declared nullable field produces `add_column loom_t_orders_order_summary.reason`. A missing core column from the original CREATE TABLE produces `review` because rerunning CREATE TABLE cannot add it. A matching explicit ADD COLUMN migration, such as the archive-state upgrade, produces `add_column loom_events.archive_state`. PostgreSQL and SQLite have different core upgrade paths.
+
+## Bind apply to the deployment build
+
+Apply requires the application's real client. Its registry supplies event and command versions, upcasts, typed values and any aggregate mirror backfill code. The standalone tool can inspect schema files and JSON manifests. A manifest cannot supply these application bindings.
+
+Build a deployment command with the same registry constructor and configuration as the release. For example, a flat generated service with module `example.com/ledger`, using PostgreSQL and requiring no external adapters, can use this `cmd/deploy/main.go`:
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "os"
+
+    ledger "example.com/ledger"
+    "github.com/go-apis/loom"
+    "github.com/go-apis/loom/migratecli"
+    "github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+    if len(os.Args) < 2 || os.Args[1] != "migrate" {
+        fmt.Fprintln(os.Stderr, "usage: deploy migrate <status|plan|verify|apply>")
+        os.Exit(2)
+    }
+    ctx := context.Background()
+    pool, err := pgxpool.New(ctx, "") // deployment's PG environment
+    if err != nil {
+        fmt.Fprintln(os.Stderr, "invalid PostgreSQL configuration")
+        os.Exit(1)
+    }
+    client, err := loom.New(loom.Config{DB: pool, Registry: ledger.NewRegistry()})
+    if err != nil {
+        pool.Close()
+        fmt.Fprintln(os.Stderr, "invalid deployment client configuration")
+        os.Exit(1)
+    }
+    err = migratecli.Run(ctx, client, os.Args[2:], os.Stdout)
+    pool.Close()
+    if err != nil {
+        fmt.Fprintln(os.Stderr, err)
+        os.Exit(1)
+    }
+}
+```
+
+For wired projects pass the deployment dependencies to the generated registry constructor. Configure the service's key and blob adapters when required. For SQLite supply the existing file in `Config.SQLitePath` and the service's `SQLiteListIndexes` setting. The bound command takes its database and registry exclusively from the client. Keep credentials in deployment configuration.
+
+```sh
+./deploy migrate plan
+./deploy migrate apply --confirm
+./deploy migrate verify
+```
+
+An unconfirmed apply exits nonzero before inspection. A confirmed apply first inspects the target. Review findings produce the full plan and a nonzero exit before any migration. A pending or current catalog runs `Client.Migrate(ctx)` exactly once, including its stored-data compatibility checks. Success triggers a fresh catalog inspection on the same target. Apply prints that plan and succeeds only if it is current. A migration or post-apply inspection error exits nonzero. Earlier steps may already have committed. Reinspect before retrying.
+
+The CLI executes no SQL from manifests or plans and performs no drift repair. Apply runs configured backfills and provisions partitions. For this call it skips immediate series expiry and index removal, preserving existing rows and old partitions. The application’s scheduled maintenance and TimescaleDB retention policies still enforce configured retention. Direct calls to `Client.Migrate(ctx)` keep their existing maintenance behavior. Keep this command separate from service startup.
 
 ## Catalog coverage
 

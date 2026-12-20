@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/schema"
 )
 
@@ -1499,10 +1500,8 @@ func (g *generator) goTypeCore(pl *schema.Payload) string {
 // arrays, maps, named types, files, and bytes ride jsonb. All data columns
 // are nullable — upserts always write every column, so NOT NULL would only
 // buy ADD COLUMN pain on shape changes.
-type tableColumn struct{ Name, Type string }
-
-func (g *generator) tableColumns(pl *schema.Payload) []tableColumn {
-	var out []tableColumn
+func (g *generator) tableColumns(pl *schema.Payload) []loom.TableColumn {
+	var out []loom.TableColumn
 	if pl == nil {
 		return out
 	}
@@ -1516,7 +1515,7 @@ func (g *generator) tableColumns(pl *schema.Payload) []tableColumn {
 		if pii[field] {
 			continue
 		}
-		out = append(out, tableColumn{Name: field, Type: g.sqlType(pl.Properties[field])})
+		out = append(out, loom.TableColumn{Name: field, Type: g.sqlType(pl.Properties[field])})
 	}
 	return out
 }

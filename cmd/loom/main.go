@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,6 +29,7 @@ import (
 	"github.com/go-apis/loom/adopt"
 	"github.com/go-apis/loom/gen"
 	"github.com/go-apis/loom/gkms"
+	"github.com/go-apis/loom/internal/project"
 	"github.com/go-apis/loom/schema"
 	"github.com/go-apis/loom/sdl"
 	"github.com/go-apis/loom/skill"
@@ -95,7 +95,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       loom archive <status|preview|cost|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres|--sqlite FILE) [--stream UUID --execute]")
 	fmt.Fprintln(os.Stderr, "       loom archive orphans --dry-run --bucket NAME --confirm-single-bucket (--postgres|--sqlite FILE) [--grace 24h]")
 	fmt.Fprintln(os.Stderr, "       loom verify-archives --service <name> [--sqlite <file>] [--bucket <bucket>] [--after <seq>] [--limit <n>] [--aggregate <name> --namespace <ns> --id <uuid>]")
-	fmt.Fprintln(os.Stderr, "       loom migrate <status|plan> --registry <file> [--sqlite <file> [--sqlite-list-indexes]]")
+	fmt.Fprintln(os.Stderr, "       loom migrate <status|plan|verify> (--registry <file> | --dir <project>) [--sqlite <file> [--sqlite-list-indexes]]")
+	fmt.Fprintln(os.Stderr, "       loom migrate apply --confirm (application-bound deployment command)")
 	fmt.Fprintln(os.Stderr, "       loom verify-export --key <ed25519 public key, base64, or a file holding it> <export file>")
 	os.Exit(2)
 }
@@ -570,22 +571,7 @@ func runGenerate(args []string, out io.Writer) error {
 // at any depth), a single file, or a glob. However many files it names,
 // they are parsed as one schema, in path order.
 func loadSchemas(dir, spec string) (*schema.Schema, error) {
-	p := filepath.Join(dir, spec)
-	if info, err := os.Stat(p); err == nil {
-		if info.IsDir() {
-			return sdl.ParseDir(p)
-		}
-		return sdl.ParsePaths([]string{p})
-	}
-	paths, err := filepath.Glob(p)
-	if err != nil {
-		return nil, err
-	}
-	if len(paths) == 0 {
-		return nil, fmt.Errorf("no schema files match %s", spec)
-	}
-	sort.Slice(paths, func(i, j int) bool { return filepath.ToSlash(paths[i]) < filepath.ToSlash(paths[j]) })
-	return sdl.ParsePaths(paths)
+	return project.LoadSchema(dir, spec)
 }
 
 func modulePath(dir string) (string, error) {

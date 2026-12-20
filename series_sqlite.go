@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/migrationmode"
 )
 
 // Series on SQLite (Config.SQLitePath). The declaration, append and
@@ -64,6 +66,9 @@ func (c *Client) sqliteSeriesMigrate(ctx context.Context) error {
 		return fmt.Errorf(
 			"loom: incompatible series drift (series data is NOT rebuildable — migrate the column by hand):\n  - %s",
 			strings.Join(drift, "\n  - "))
+	}
+	if migrationmode.PreservingExisting(ctx) {
+		return nil
 	}
 	return c.sqliteSeriesExpire(ctx)
 }

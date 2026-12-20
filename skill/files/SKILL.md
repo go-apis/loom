@@ -14,9 +14,13 @@ write the stubs it leaves you. This skill is written by `loom skill` from
 the loom version this repo pins ({{LOOM_VERSION}}); `go tool loom skill
 --check` says when it is stale.
 
-Run `Client.MigrationPlan(ctx)` against each registered service before running
-`Client.Migrate(ctx)` as a deployment step. Keep migration out of application
-boot. See the [migration guide](https://github.com/go-apis/loom/blob/main/docs/notes/migrations.md)
+Inspect each service with `go tool loom migrate plan --dir .` (PostgreSQL
+environment) or add `--sqlite ./service.db`. Use `--registry FILE` for an
+export of the deployment's actual registry. Use `verify` to fail a deployment
+check on missing objects or drift. Bind the service's deployment command to
+its real client with `migratecli.Run`; `migrate apply --confirm` calls
+`Client.Migrate(ctx)` once, preserves existing rows and indexes during apply, and verifies the
+result. Keep migration out of boot. See the [migration guide](https://github.com/go-apis/loom/blob/main/docs/notes/migrations.md)
 for CLI examples, drift handling and limits of catalog inspection.
 
 ## The loop

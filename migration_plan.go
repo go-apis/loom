@@ -217,7 +217,7 @@ func (expected migrationModel) compare(p MigrationPlan, cat migrationCatalog, sq
 				want.required = true
 			}
 			if !defaultMatches(want, got.defaultSQL, sqlite) {
-				p.change(object, "review", fmt.Sprintf("default differs: expected %q, catalog reports %q", want.defaultSQL, got.defaultSQL))
+				p.change(object, "review", "column default differs")
 			}
 			if (got.typ != typ && (want.alt == "" || got.typ != want.alt)) || got.required != want.required || got.special || got.identity != want.identity {
 				p.change(object, "review", fmt.Sprintf("expected %s (not null %t), catalog reports %s (not null %t); check column definition", typ, want.required, got.typ, got.required))
