@@ -263,9 +263,12 @@ func TestAnAgentThatNeverAnswersExpires(t *testing.T) {
 	if _, ok := fake.Cancelled(rec.JobID); !ok {
 		t.Error("the expired agent's job was not cancelled")
 	}
-	if _, ok := agentWait(t, ctx, cli, ticket, "sweep"); ok {
-		t.Error("the expired wait is still held")
-	}
+	// The callback records expired before it returns. The runner only
+	// persists the shortened wait list after that return (Client.looked).
+	waitFor(t, ctx, "the expired sweep wait to be removed", func() bool {
+		_, held := agentWait(t, ctx, cli, ticket, "sweep")
+		return !held
+	})
 	// a late answer is not read
 	if err := fake.Finish(ctx, rec.JobID, json.RawMessage(`{}`)); err != nil {
 		t.Fatal(err)
@@ -274,10 +277,10 @@ func TestAnAgentThatNeverAnswersExpires(t *testing.T) {
 		t.Errorf("a late answer changed the request to %s", late.Status)
 	}
 	// told once: a look for an event later is not told again
+	looks := len(clock.TicketToldOf(ticket.AggregateID.String()))
 	if err := cli.Dispatch(ctx, &clockgen.OpenTicket{CommandBase: ticket}); err != nil {
 		t.Fatal(err)
 	}
-	looks := len(clock.TicketToldOf(ticket.AggregateID.String()))
 	waitFor(t, ctx, "a look for the event", func() bool { return len(clock.TicketToldOf(ticket.AggregateID.String())) > looks })
 	mu.Lock()
 	n := len(expired)
