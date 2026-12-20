@@ -1,0 +1,21 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/gblob
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkArchivePage/disabled-32         	      10	  57944006 ns/op	       100.0 GET/page	   1515200 body-B/page	 9124194 B/op	   14382 allocs/op
+BenchmarkArchivePage/disabled-32         	      10	  69684658 ns/op	       100.0 GET/page	   1514500 body-B/page	 9111342 B/op	   14358 allocs/op
+BenchmarkArchivePage/disabled-32         	      10	  65740597 ns/op	       100.0 GET/page	   1514900 body-B/page	 9094340 B/op	   14329 allocs/op
+BenchmarkArchivePage/disabled-32         	      10	  69367996 ns/op	       100.0 GET/page	   1516100 body-B/page	 9082312 B/op	   14305 allocs/op
+BenchmarkArchivePage/disabled-32         	      10	  61137733 ns/op	       100.0 GET/page	   1515900 body-B/page	 9077466 B/op	   14301 allocs/op
+BenchmarkArchivePage/cold-32             	      10	   4085230 ns/op	         1.000 GET/page	     15145 body-B/page	 4475173 B/op	    3294 allocs/op
+BenchmarkArchivePage/cold-32             	      10	   2508960 ns/op	         1.000 GET/page	     15160 body-B/page	 4476153 B/op	    3293 allocs/op
+BenchmarkArchivePage/cold-32             	      10	   4341070 ns/op	         1.000 GET/page	     15150 body-B/page	 4477072 B/op	    3297 allocs/op
+BenchmarkArchivePage/cold-32             	      10	   2541773 ns/op	         1.000 GET/page	     15159 body-B/page	 4476664 B/op	    3295 allocs/op
+BenchmarkArchivePage/cold-32             	      10	   2432296 ns/op	         1.000 GET/page	     15170 body-B/page	 4475899 B/op	    3296 allocs/op
+BenchmarkArchivePage/warm-32             	      10	   1947211 ns/op	         0 GET/page	         0 body-B/page	 4398252 B/op	    3169 allocs/op
+BenchmarkArchivePage/warm-32             	      10	   1784241 ns/op	         0 GET/page	         0 body-B/page	 4397753 B/op	    3168 allocs/op
+BenchmarkArchivePage/warm-32             	      10	   1825788 ns/op	         0 GET/page	         0 body-B/page	 4398223 B/op	    3169 allocs/op
+BenchmarkArchivePage/warm-32             	      10	   1769246 ns/op	         0 GET/page	         0 body-B/page	 4398244 B/op	    3169 allocs/op
+BenchmarkArchivePage/warm-32             	      10	   3126796 ns/op	         0 GET/page	         0 body-B/page	 4398271 B/op	    3169 allocs/op
+PASS
+ok  	github.com/go-apis/loom/gblob	10.735s

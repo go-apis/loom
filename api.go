@@ -1042,7 +1042,10 @@ func (c *Client) apiRetention(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"service": c.reg.Service, "dry_run": c.retentionDryRun, "aggregates": rows})
+	writeJSON(w, 200, map[string]any{
+		"service": c.reg.Service, "dry_run": c.retentionDryRun, "aggregates": rows,
+		"remote": c.archiveStore != nil, "auto_offload": c.archiveOffload, "cache": c.ArchiveCacheStats(),
+	})
 }
 
 func (c *Client) apiRetentionAction(w http.ResponseWriter, r *http.Request) {

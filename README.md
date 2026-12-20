@@ -496,7 +496,8 @@ call `Migrate` on every service's client, not just one.
 removing the log or breaking replay. `Config.Retention` now archives
 completed loops on SQLite **and** PostgreSQL. Run `Client.Migrate`, upgrade
 all readers and preview with `RetentionDryRun: true` before enabling it.
-See [rollout, dry runs and restore](docs/notes/retention.md). This does
+See [rollout, dry runs and restore](docs/notes/retention.md) and the
+optional [private GCS archive and read cache](docs/notes/gcs-archive.md). This does
 not affect time-series expiration.
 
 ## Series: time-series observations

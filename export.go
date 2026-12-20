@@ -192,7 +192,7 @@ func (c *Client) ExportEvents(ctx context.Context, w io.Writer, opts ExportOptio
 				rows.Close()
 				return nil, err
 			}
-			data, err = eventPayload(data, packed)
+			data, err = c.payload(ctx, e.Seq, data, packed)
 			if err != nil {
 				rows.Close()
 				return nil, err

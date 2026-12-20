@@ -141,6 +141,56 @@ func (s *Store) PublicURL(key string) string {
 // Put writes an object in one multipart-related request — metadata
 // (content type, cache control, loom metadata) and media land together.
 func (s *Store) Put(ctx context.Context, init loom.UploadInit, body io.Reader) error {
+	return s.put(ctx, init, body, false)
+}
+
+// CreateArchive implements loom.ArchiveStore. Unlike regular file uploads,
+// the GCS write must never replace an existing generation. Configure a
+// separate private bucket without public URLs, signers or upload triggers.
+func (s *Store) CreateArchive(ctx context.Context, key string, data []byte) error {
+	if s.public != "" || s.dlTTL > 0 {
+		return errors.New("gblob: archives require a private store without signed downloads")
+	}
+	if err := s.checkArchiveBucket(ctx); err != nil {
+		return err
+	}
+	return s.put(ctx, loom.UploadInit{Key: key, ContentType: "application/octet-stream", CacheControl: "private, no-store"}, bytes.NewReader(data), true)
+}
+
+func (s *Store) checkArchiveBucket(ctx context.Context) error {
+	// Fail closed on absent/inherited IAM settings. A blank PublicBaseURL
+	// alone says nothing about the actual bucket or its legacy object ACLs.
+	u := s.endpoint + "/storage/v1/b/" + url.PathEscape(s.bucket) + "?fields=iamConfiguration"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer drain(resp)
+	if resp.StatusCode != http.StatusOK {
+		return apiErr("archive bucket", resp)
+	}
+	var bucket struct {
+		IAM struct {
+			Prevention string `json:"publicAccessPrevention"`
+			Uniform    struct {
+				Enabled bool `json:"enabled"`
+			} `json:"uniformBucketLevelAccess"`
+		} `json:"iamConfiguration"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&bucket); err != nil {
+		return fmt.Errorf("gblob: archive bucket metadata: %w", err)
+	}
+	if bucket.IAM.Prevention != "enforced" || !bucket.IAM.Uniform.Enabled {
+		return errors.New("gblob: archive bucket needs enforced public access prevention and uniform bucket-level access")
+	}
+	return nil
+}
+
+func (s *Store) put(ctx context.Context, init loom.UploadInit, body io.Reader, createOnly bool) error {
 	meta := map[string]any{
 		"name":        init.Key,
 		"contentType": init.ContentType,
@@ -177,6 +227,9 @@ func (s *Store) Put(ctx context.Context, init loom.UploadInit, body io.Reader) e
 		return err
 	}
 	u := fmt.Sprintf("%s/upload/storage/v1/b/%s/o?uploadType=multipart", s.endpoint, url.PathEscape(s.bucket))
+	if createOnly {
+		u += "&ifGenerationMatch=0"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, &buf)
 	if err != nil {
 		return err

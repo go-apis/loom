@@ -535,7 +535,7 @@ func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
 		if err := rows.Scan(&e.GlobalSeq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At, &e.CorrelationID, &e.CausationID, &e.Actor, &hot, &packed); err != nil {
 			return nil, err
 		}
-		e.Data, err = eventPayload(hot, packed)
+		e.Data, err = c.payload(ctx, e.GlobalSeq, hot, packed)
 		if err != nil {
 			return nil, err
 		}
