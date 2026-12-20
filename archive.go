@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
-	"github.com/google/uuid"
 )
 
 // archive_state: 0 = hot, 1 = archived, 2 = explicitly restored (pinned).
@@ -106,8 +104,8 @@ type archiveRow struct {
 	payload []byte
 }
 
-func readArchiveRows(ctx context.Context, tx Tx, sql string, args ...any) ([]archiveRow, error) {
-	rows, err := tx.Query(ctx, sql, args...)
+func readArchiveRows(ctx context.Context, q querier, sql string, args ...any) ([]archiveRow, error) {
+	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -121,47 +119,4 @@ func readArchiveRows(ctx context.Context, tx Tx, sql string, args ...any) ([]arc
 		batch = append(batch, r)
 	}
 	return batch, rows.Err()
-}
-
-// RestoreStream atomically puts all archived payloads of this stream back
-// in the hot log. Pin those events so the next sweep won't undo the restore.
-// Newly appended versions remain subject to the configured age policy.
-func (c *Client) RestoreStream(ctx context.Context, aggregate, namespace string, id uuid.UUID) (int, error) {
-	if c.retentionDryRun {
-		return 0, fmt.Errorf("loom: retention is in dry-run mode")
-	}
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	total := 0
-	for {
-		batch, err := readArchiveRows(ctx, tx, `SELECT global_seq,(SELECT packed FROM loom_event_archive WHERE seq=global_seq)
-   FROM loom_events WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND archive_state=1
-   ORDER BY global_seq LIMIT 250 FOR UPDATE`, c.reg.Service, aggregate, namespace, id)
-		if err != nil {
-			return 0, err
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			raw, err := c.payload(ctx, r.seq, nil, r.payload)
-			if err != nil {
-				return 0, err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE loom_events SET data=$1::jsonb,archive_state=2 WHERE global_seq=$2`, string(raw), r.seq); err != nil {
-				return 0, err
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM loom_event_archive WHERE seq=$1`, r.seq); err != nil {
-				return 0, err
-			}
-			total++
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return total, nil
 }

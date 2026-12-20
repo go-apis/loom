@@ -87,3 +87,31 @@ Confirm there are no archived rows left, then verify a signed export and
 projection rebuild. Do not drop the archive table to roll back.
 
 ![Live console on a synthetic PostgreSQL service](../measurements/runtime/retention.png)
+
+## Restoring an offloaded stream
+
+For example, restore one Order from a shell through the service's existing
+operator endpoint (supply the service name, namespace and stream UUID):
+
+```sh
+curl --fail-with-body "$LOOM_URL/retention/restore" \
+  -H 'Content-Type: application/json' \
+  -d '{"confirm":"orders","aggregate":"Order","namespace":"default","id":"2fdb539c-efcc-43b8-96c8-be5dc507c47c"}'
+```
+
+Restore checks the stream in sequence order, releases SQL connections for
+remote reads, and authenticates each offloaded event before starting the
+write transaction. Set the service's temporary directory (`TMPDIR` on Unix)
+on a filesystem with room for the selected events' combined ciphertext.
+Each concurrent restore uses its own private file, removed when the call
+returns. Local-only streams need no spool. The file contains only encrypted
+event slices. The archive keys stay in SQL and process memory.
+
+The final transaction rechecks stream membership, archive state and packed
+bytes, then commits all pins together. A concurrent append, archive,
+replacement or deletion that changes the snapshot causes the restore to
+fail with zero pins committed. Retry against the current stream after
+writers settle. Corrupt data, cancellation during staging and insufficient
+spool space also leave SQL unchanged. PostgreSQL holds the service log lock
+during the final transaction, and SQLite serializes writes. A large stream
+can therefore delay writers during local verification and publication.
