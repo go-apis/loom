@@ -1,0 +1,222 @@
+package loom
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+)
+
+// ArchiveStore holds immutable, encrypted blocks. Use a private gblob.Store
+// separate from uploads. CreateArchive must refuse to replace an object.
+type ArchiveStore interface {
+	CreateArchive(ctx context.Context, key string, data []byte) error
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+}
+
+const (
+	remoteVersion  = 2
+	archiveTimeout = 30 * time.Second
+	blockTarget    = 4 << 20
+	maxBlock       = 32 << 20
+	maxBlockEvents = 250
+)
+
+// The database holds either the original v1 packed event or a fixed-size v2
+// reference. The random key is unique to ONE event, never stored in GCS, a
+// URL or the block cache. Deleting a reference cannot strand a shared key.
+// All readers must understand v2 before offload is enabled.
+type archiveRef struct {
+	Version        uint8
+	Digest         [sha256.Size]byte
+	Offset, Length uint32
+	Key            [32]byte
+}
+
+func (r *archiveRef) aead() (cipher.AEAD, error) {
+	block, err := aes.NewCipher(r.Key[:])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+func blockKey(id [32]byte) string { return fmt.Sprintf("loom-archive/v1/%x", id) }
+func (c *Client) archiveAAD(seq int64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(c.reg.Service), uint64(seq))
+}
+
+func (c *Client) readBlock(ctx context.Context, id [32]byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
+	defer cancel()
+	r, err := c.archiveStore.Open(ctx, blockKey(id))
+	if err != nil {
+		return nil, fmt.Errorf("loom: read archive block: %w", err)
+	}
+	defer r.Close()
+	block, err := io.ReadAll(io.LimitReader(r, maxBlock+1))
+	if err != nil {
+		return nil, fmt.Errorf("loom: download archive block: %w", err)
+	}
+	if len(block) > maxBlock || sha256.Sum256(block) != id {
+		return nil, errors.New("loom: archive block size or checksum mismatch")
+	}
+	return block, nil
+}
+
+// payload handles all readers (log, fold, replay, export, comparison, fork
+// and restore). GCS never sees the uncompressed bytes or a stream name.
+func (c *Client) payload(ctx context.Context, seq int64, hot, packed []byte) ([]byte, error) {
+	if hot != nil || len(packed) == 0 || packed[0] != remoteVersion {
+		return eventPayload(hot, packed)
+	}
+	if c.archiveStore == nil {
+		return nil, errors.New("loom: reading an offloaded event requires Config.ArchiveStore")
+	}
+	var ref archiveRef
+	if len(packed) != binary.Size(ref) {
+		return nil, errors.New("loom: malformed archive reference")
+	}
+	if _, err := binary.Decode(packed, binary.BigEndian, &ref); err != nil {
+		return nil, err
+	}
+	block, err := c.cachedBlock(ctx, ref.Digest)
+	if err != nil {
+		return nil, err
+	}
+	end := uint64(ref.Offset) + uint64(ref.Length)
+	if end > uint64(len(block)) {
+		return nil, errors.New("loom: invalid archive block offset")
+	}
+	aead, err := ref.aead()
+	if err != nil {
+		return nil, err
+	}
+	local, err := aead.Open(nil, nil, block[ref.Offset:end], c.archiveAAD(seq))
+	if err != nil {
+		return nil, fmt.Errorf("loom: authenticate archived event %d: %w", seq, err)
+	}
+	return eventPayload(nil, local)
+}
+
+// OffloadArchives moves existing local archives of one aggregate, including
+// those written by v0.152. No hot or restored event is eligible. Each block
+// is verified independently. A retry skips all committed references.
+func (c *Client) OffloadArchives(ctx context.Context, aggregate string) (int, error) {
+	if c.retentionDryRun {
+		return 0, errors.New("loom: retention is in dry-run mode")
+	}
+	if c.archiveStore == nil {
+		return 0, errors.New("loom: offload requires Config.ArchiveStore")
+	}
+	if c.reg.aggregateDef(aggregate) == nil {
+		return 0, fmt.Errorf("loom: unknown aggregate %q", aggregate)
+	}
+	var after int64
+	total := 0
+	for {
+		batch, err := c.localArchives(ctx, aggregate, after)
+		if err != nil || len(batch) == 0 {
+			return total, err
+		}
+		n, err := c.offloadBlock(ctx, aggregate, batch)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		after = batch[len(batch)-1].seq
+	}
+}
+
+func (c *Client) localArchives(ctx context.Context, aggregate string, after int64) ([]archiveRow, error) {
+	rows, err := c.db.Query(ctx, `SELECT a.seq,a.packed FROM loom_event_archive a JOIN loom_events e ON a.seq=e.global_seq
+ WHERE e.service=$1 AND e.aggregate_type=$2 AND e.archive_state=1 AND a.seq>$3 AND substr(a.packed,1,1)=$4
+ ORDER BY a.seq LIMIT $5`, c.reg.Service, aggregate, after, []byte{1}, maxBlockEvents)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var batch []archiveRow
+	size := 0
+	for rows.Next() {
+		var r archiveRow
+		if err := rows.Scan(&r.seq, &r.payload); err != nil {
+			return nil, err
+		}
+		size += len(r.payload) + 28 // GCM nonce and tag
+		if size > blockTarget && len(batch) > 0 {
+			break
+		}
+		if size > maxBlock {
+			return nil, fmt.Errorf("loom: archived event %d exceeds offload size limit", r.seq)
+		}
+		batch = append(batch, r)
+	}
+	return batch, rows.Err()
+}
+
+// No database connection, row lock or transaction is retained across cloud
+// writes or readback. If restore/delete/another uploader won the race, the
+// compare-and-swap cannot publish stale bytes. Orphans contain no keys.
+func (c *Client) offloadBlock(ctx context.Context, aggregate string, batch []archiveRow) (int, error) {
+	refs := make([]archiveRef, len(batch))
+	var block []byte
+	for i, r := range batch {
+		if _, err := eventPayload(nil, r.payload); err != nil {
+			return 0, fmt.Errorf("loom: invalid local archive at %d: %w", r.seq, err)
+		}
+		ref := &refs[i]
+		ref.Version = remoteVersion
+		if _, err := rand.Read(ref.Key[:]); err != nil {
+			return 0, err
+		}
+		aead, err := ref.aead()
+		if err != nil {
+			return 0, err
+		}
+		ref.Offset = uint32(len(block))
+		block = aead.Seal(block, nil, r.payload, c.archiveAAD(r.seq))
+		ref.Length = uint32(len(block)) - ref.Offset
+	}
+	digest := sha256.Sum256(block)
+	upload, cancel := context.WithTimeout(ctx, archiveTimeout)
+	err := c.archiveStore.CreateArchive(upload, blockKey(digest), block)
+	cancel()
+	if err != nil {
+		return 0, fmt.Errorf("loom: create archive block: %w", err)
+	}
+	// Always bypass the cache for readback. Digest covers every byte, including
+	// the nonce and authentication tag of every event in this block.
+	if _, err := c.readBlock(ctx, digest); err != nil {
+		return 0, fmt.Errorf("loom: verify archive upload: %w", err)
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	n := 0
+	for i, r := range batch {
+		refs[i].Digest = digest
+		ref, err := binary.Append(nil, binary.BigEndian, refs[i])
+		if err != nil {
+			return 0, err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE loom_event_archive SET packed=$1 WHERE seq=$2 AND packed=$3
+    AND EXISTS(SELECT 1 FROM loom_events WHERE global_seq=$2 AND service=$4 AND aggregate_type=$5 AND archive_state=1)`, ref, r.seq, r.payload, c.reg.Service, aggregate)
+		if err != nil {
+			return 0, err
+		}
+		n += int(tag.RowsAffected())
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return n, nil
+}

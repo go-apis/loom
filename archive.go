@@ -147,7 +147,7 @@ func (c *Client) RestoreStream(ctx context.Context, aggregate, namespace string,
 			break
 		}
 		for _, r := range batch {
-			raw, err := eventPayload(nil, r.payload)
+			raw, err := c.payload(ctx, r.seq, nil, r.payload)
 			if err != nil {
 				return 0, err
 			}

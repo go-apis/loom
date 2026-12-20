@@ -6,6 +6,10 @@ TTL, a backup, or a mechanism for deleting projection rows. Time-series
 filter on the specific audit classes in the owning service instead of setting
 an age on every event of the aggregate.
 
+By default the archive stays local. For optional remote storage, follow
+[GCS offload, cache tuning and recovery](gcs-archive.md) **after** these
+migration steps. Older archive readers cannot read remote references.
+
 ## Rollout checklist
 
 1. Back up the entire database, including stream keys. Disable old SQLite

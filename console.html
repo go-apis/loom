@@ -244,8 +244,9 @@ tr.click.on td { background:var(--accent-soft); }
 
   <section id="retention">
     <h2>Event retention <span id="retMode" class="flow"></span></h2>
-    <p class="note">Preview only. Counts cover all namespaces of this service. Sizes are payload bytes, not space reclaimed. Archives stay in this database and remain readable during replay. Restoring a stream pins its archived events in hot storage.</p>
+    <p class="note">Preview only. Counts cover all namespaces of this service. Sizes are database payload and reference bytes, not disk savings. Remote events are included in archived counts. Restoring a stream pins its archived events in hot storage.</p>
     <div class="filters"><button class="act" id="retRefresh">Refresh preview</button><span class="flow" id="retMessage" role="status"></span></div>
+    <p id="retCache" class="note"></p>
     <div id="retRows"></div>
   </section>
   <section id="perf">
@@ -890,10 +891,14 @@ async function loadRetention() {
   try {
     const d = await get("retention");
     $("retMode").textContent = d.service + (d.dry_run ? " · dry run only" : "");
+    const k = d.cache;
+    $("retCache").textContent = d.remote ?
+      `${d.auto_offload && !d.dry_run ? "Automatic offload" : "Remote store configured"} · Encrypted block cache: ${k.bytes.toLocaleString()} / ${k.limit.toLocaleString()} B · ${k.hits} hits · ${k.misses} misses · ${k.downloads} downloads · ${k.evictions} evictions` :
+      (d.aggregates.some(r => r.offloaded) ? "Remote archives found, but no archive store is configured." : "Database archive only");
     const counts = (n, b) => `${n.toLocaleString()} / ${b.toLocaleString()} B`;
-    el.innerHTML = table(["Aggregate", "Policy", "Oldest", "New (24h)", "Hot / bytes", "Pinned", "Archive / bytes", "Eligible / bytes", "Actions"],
+    el.innerHTML = table(["Aggregate", "Policy", "Oldest", "New (24h)", "Hot / bytes", "Pinned", "Archived / DB bytes", "Remote", "Eligible / bytes", "Actions"],
       d.aggregates.map((r,i) => `<tr><td>${esc(r.aggregate)}</td><td>${esc(r.policy)}</td><td>${r.oldest ? esc(r.oldest.slice(0,10)) : "—"}</td><td>${r.last_day}</td>
-        <td>${counts(r.hot,r.hot_bytes)}</td><td>${r.pinned}</td><td>${counts(r.archived,r.archive_bytes)}</td><td>${counts(r.eligible,r.eligible_bytes)}</td>
+        <td>${counts(r.hot,r.hot_bytes)}</td><td>${r.pinned}</td><td>${counts(r.archived,r.archive_bytes)}</td><td>${r.offloaded}</td><td>${counts(r.eligible,r.eligible_bytes)}</td>
         <td><button class="act" data-i="${i}" data-action="archive" ${!r.eligible||d.dry_run?'disabled':''}>Archive</button>
         <button class="act" data-i="${i}" data-action="restore" ${!r.archived||d.dry_run?'disabled':''}>Restore stream</button></td></tr>`),"No registered aggregates");
     el.querySelectorAll("button").forEach(b => b.onclick = async () => {

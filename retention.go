@@ -85,7 +85,13 @@ func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, erro
 	total := 0
 	for {
 		n, last, err := c.archiveBatch(ctx, a, cutoff, after)
-		if err != nil || n == 0 {
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			if c.archiveOffload {
+				_, err = c.OffloadArchives(ctx, aggregate)
+			}
 			return total, err
 		}
 		total += n
@@ -139,7 +145,8 @@ type RetentionPreview struct {
 	Hot           int64      `json:"hot"`
 	HotBytes      int64      `json:"hot_bytes"`
 	Archived      int64      `json:"archived"`
-	ArchiveBytes  int64      `json:"archive_bytes"`
+	ArchiveBytes  int64      `json:"archive_bytes"` // local payloads and remote references
+	Offloaded     int64      `json:"offloaded"`     // subset of Archived
 	Pinned        int64      `json:"pinned"`
 	Eligible      int64      `json:"eligible"`
 	EligibleBytes int64      `json:"eligible_bytes"`
@@ -157,9 +164,9 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 	}
 	rows, err := c.db.Query(ctx, `SELECT e.aggregate_type,
  count(*) FILTER (WHERE archive_state<>1),coalesce(sum(`+size+`) FILTER (WHERE archive_state<>1),0),
- count(*) FILTER (WHERE archive_state=1),coalesce(sum(length(a.packed)),0),
+ count(*) FILTER (WHERE archive_state=1),coalesce(sum(length(a.packed)),0),count(*) FILTER (WHERE substr(a.packed,1,1)=$3),
  count(*) FILTER (WHERE archive_state=2),count(*) FILTER (WHERE e.at>=$2),min(e.at)
- FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1 GROUP BY e.aggregate_type`, c.reg.Service, now.Add(-24*time.Hour))
+ FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1 GROUP BY e.aggregate_type`, c.reg.Service, now.Add(-24*time.Hour), []byte{remoteVersion})
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +175,7 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 	for rows.Next() {
 		var p RetentionPreview
 		var oldest any
-		if err := rows.Scan(&p.Aggregate, &p.Hot, &p.HotBytes, &p.Archived, &p.ArchiveBytes, &p.Pinned, &p.LastDay, &oldest); err != nil {
+		if err := rows.Scan(&p.Aggregate, &p.Hot, &p.HotBytes, &p.Archived, &p.ArchiveBytes, &p.Offloaded, &p.Pinned, &p.LastDay, &oldest); err != nil {
 			return nil, err
 		}
 		switch v := oldest.(type) {

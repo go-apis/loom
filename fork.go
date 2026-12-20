@@ -126,7 +126,7 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 			rows.Close()
 			return nil, err
 		}
-		data, err = eventPayload(data, packed)
+		data, err = c.payload(ctx, seq, data, packed)
 		if err != nil {
 			rows.Close()
 			return nil, err

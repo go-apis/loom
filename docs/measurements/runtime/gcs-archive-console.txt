@@ -1,0 +1,36 @@
+loom console gcs-verified
+Overview
+Design
+Data
+Events
+Issues
+Performance
+Retention
+EVENT RETENTION gcs-verified
+
+Preview only. Counts cover all namespaces of this service. Sizes are database payload and reference bytes, not disk savings. Remote events are included in archived counts. Restoring a stream pins its archived events in hot storage.
+
+Refresh preview
+
+Automatic offload · Encrypted block cache: 12,495 / 33,554,432 B · 208 hits · 2 misses · 2 downloads · 0 evictions
+
+AGGREGATE	POLICY	OLDEST	NEW (24H)	HOT / BYTES	PINNED	ARCHIVED / DB BYTES	REMOTE	ELIGIBLE / BYTES	ACTIONS
+ProxyRequest	Archive after 90d	2026-06-23	20	20 / 25,840 B	0	60 / 4,380 B	60	0 / 0 B	Archive Restore stream
+Workflow	Archive after 30d (ended only)	2026-06-23	15	15 / 19,380 B	0	45 / 3,285 B	45	0 / 0 B	Archive Restore stream
+Order	Keep	2026-06-23	10	40 / 51,680 B	0	0 / 0 B	0	0 / 0 B	Archive Restore stream
+auto-refreshes every 5s · loom
+restore: 1 event moved
+{
+  aggregate: 'ProxyRequest',
+  policy: 'Archive after 90d',
+  hot: 21,
+  hot_bytes: 27132,
+  archived: 59,
+  archive_bytes: 4307,
+  offloaded: 59,
+  pinned: 1,
+  eligible: 0,
+  eligible_bytes: 0,
+  last_day: 20,
+  oldest: '2026-06-23T20:47:05.152206+10:00'
+}

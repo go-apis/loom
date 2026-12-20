@@ -644,6 +644,7 @@ func (c *Client) logLockHolder() LockHolder {
 		SELECT a.pid, a.state, a.xact_start, left(a.query, 200)
 		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
 		WHERE l.locktype = 'advisory' AND l.granted
+		  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
 		  AND l.objid = (hashtext('loom_log_' || $1)::bigint & 4294967295)::oid
 		  AND l.classid = ((hashtext('loom_log_' || $1)::bigint >> 32) & 4294967295)::oid
 		  AND l.objsubid = 1
@@ -698,7 +699,7 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 	}
 
 	rows, err := q.Query(ctx, `
-		SELECT version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
+		SELECT global_seq, version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
 		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
 		ORDER BY version ASC`,
 		c.reg.Service, namespace, agg.Name, id, version,
@@ -716,10 +717,11 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 	for rows.Next() {
 		var e stored
 		var packed []byte
-		if err := rows.Scan(&e.v, &e.typ, &e.sv, &e.data, &packed); err != nil {
+		var seq int64
+		if err := rows.Scan(&seq, &e.v, &e.typ, &e.sv, &e.data, &packed); err != nil {
 			return nil, 0, err
 		}
-		e.data, err = eventPayload(e.data, packed)
+		e.data, err = c.payload(ctx, seq, e.data, packed)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -863,7 +865,7 @@ func (c *Client) queryEvents(ctx context.Context, q querier, sql string, args ..
 		if err := rows.Scan(&e.GlobalSeq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At, &e.Meta.CorrelationID, &e.Meta.CausationID, &e.Meta.Actor, &e.raw, &packed); err != nil {
 			return nil, err
 		}
-		e.raw, err = eventPayload(e.raw, packed)
+		e.raw, err = c.payload(ctx, e.GlobalSeq, e.raw, packed)
 		if err != nil {
 			return nil, err
 		}

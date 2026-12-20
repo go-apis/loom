@@ -44,6 +44,18 @@ type Config struct {
 	// PreviewRetention to inspect a rollout before allowing any moves.
 	RetentionDryRun bool
 
+	// ArchiveStore enables reading remote archives. Use a dedicated private
+	// gblob.Store. Set this on every reader before enabling ArchiveOffload.
+	ArchiveStore ArchiveStore
+	// ArchiveOffload moves local archives to ArchiveStore after each policy
+	// sweep. False still allows manual OffloadArchives and remote reads.
+	ArchiveOffload bool
+	// ArchiveCacheBytes bounds the per-client ciphertext LRU. Zero uses 32 MiB;
+	// a negative value disables the cache. Concurrent reads still coalesce.
+	ArchiveCacheBytes int64
+	// ArchiveCacheTTL limits reuse to five minutes by default.
+	ArchiveCacheTTL time.Duration
+
 	Bus      Bus
 	Registry *Registry
 	Logger   *slog.Logger
@@ -275,6 +287,9 @@ type Client struct {
 	sqliteListIndexes bool
 	retention         time.Duration // Config.Retention
 	retentionDryRun   bool
+	archiveStore      ArchiveStore
+	archiveOffload    bool
+	archiveCache      blockCache
 
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
@@ -292,6 +307,12 @@ func New(cfg Config) (*Client, error) {
 		if a.ArchiveDays < 0 || a.ArchiveDays > int((1<<63-1)/(24*time.Hour)) {
 			return nil, fmt.Errorf("loom: invalid ArchiveDays for %s", a.Name)
 		}
+	}
+	if cfg.ArchiveOffload && cfg.ArchiveStore == nil {
+		return nil, fmt.Errorf("loom: ArchiveOffload requires Config.ArchiveStore")
+	}
+	if cfg.ArchiveCacheTTL < 0 {
+		return nil, fmt.Errorf("loom: negative ArchiveCacheTTL")
 	}
 	if cfg.Bus == nil {
 		cfg.Bus = NewMemoryBus()
@@ -376,6 +397,8 @@ func New(cfg Config) (*Client, error) {
 		release:           releaseFrom(cfg.Release),
 		retention:         cfg.Retention,
 		retentionDryRun:   cfg.RetentionDryRun,
+		archiveStore:      cfg.ArchiveStore,
+		archiveOffload:    cfg.ArchiveOffload,
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 	}
 	if c.lagThreshold <= 0 {
@@ -389,6 +412,9 @@ func New(cfg Config) (*Client, error) {
 		c.logLockWait = defaultLogLockWait
 	}
 	c.registerGauges()
+	if cfg.ArchiveStore != nil {
+		c.archiveCache.init(cfg.ArchiveCacheBytes, cfg.ArchiveCacheTTL)
+	}
 	// the dev store signals finalized uploads in-process; production
 	// stores are wired to FinalizeUpload in the deployment (gblob.Watch)
 	if n, ok := cfg.Blobs.(UploadNotifier); ok {
