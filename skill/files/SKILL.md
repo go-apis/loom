@@ -14,6 +14,11 @@ write the stubs it leaves you. This skill is written by `loom skill` from
 the loom version this repo pins ({{LOOM_VERSION}}); `go tool loom skill
 --check` says when it is stale.
 
+Run `Client.MigrationPlan(ctx)` against each registered service before running
+`Client.Migrate(ctx)` as a deployment step. Keep migration out of application
+boot. See the [migration guide](https://github.com/go-apis/loom/blob/main/docs/notes/migrations.md)
+for CLI examples, drift handling and limits of catalog inspection.
+
 ## The loop
 
 1. Edit the schema. It is a directory (`schema:` in `loom.yml`), one file

@@ -289,6 +289,7 @@ type Client struct {
 	seriesAhead       int           // Config.SeriesPartitionAhead
 	logLockWait       time.Duration // Config.LogLockWait
 	seriesFuncs       atomic.Bool   // the series partition functions exist (seriesfuncs.go)
+	sqlitePath        string
 	sqliteListIndexes bool
 	retention         time.Duration // Config.Retention
 	retentionDryRun   bool
@@ -417,6 +418,7 @@ func New(cfg Config) (*Client, error) {
 		archiveOffload:    cfg.ArchiveOffload,
 		maxPackedBytes:    maxBlock - archiveSealOverhead,
 		sqliteListIndexes: cfg.SQLiteListIndexes,
+		sqlitePath:        cfg.SQLitePath,
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold
