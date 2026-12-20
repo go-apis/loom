@@ -1789,6 +1789,53 @@ The SSE id is the global sequence, so EventSource's automatic
 Last-Event-ID reconnect resumes exactly where it left off. Instances wake
 each other through pg LISTEN/NOTIFY.
 
+### Workload advice
+
+Open `/console#perf` or query the same running instance from the CLI.
+
+```sh
+loom perf --url http://localhost:8080/perf --window 5m
+loom perf --url http://localhost:8080/perf --window 1h --json
+```
+
+`GET /perf?window=15m` reports up to one hour of client-local history in
+10-second recorder slots. Each slot contributes once, by its start time.
+Restarts clear history. Poll the same instance for a continuous series.
+The endpoint reads runner status and returns advice without changing schema,
+snapshots, cache entries or checkpoints.
+
+- **Aggregate workload.** The top-level `buckets[].workload` groups all
+  aggregate types. `aggregates[]` gives selected-window totals by registered
+  type. `loads` and `load_ms_total` measure successful public `Client.Load`
+  calls, including cache hits and empty streams. `replays`, `events_folded`
+  and `replay_ms_total` cover successful nonempty aggregate replay loops,
+  including command and transactional loads. They measure decryption, decoding
+  and folding of the actual tail after any snapshot. Row fetch, archive reads
+  and snapshot decoding precede this timer. Load and replay times overlap.
+  A missing workload bucket predates recording. A zero sample count gives
+  an unknown mean. No stream IDs, namespaces, payloads or errors are labels.
+- **Snapshot interval.** At least five replays averaging at least 50 events
+  and 10 ms qualify. The suggested interval is the number of events estimated
+  to replay in 5 ms, rounded down with a minimum of one. For example, five
+  replays totaling 500 events and 100 ms suggest `@snapshot(25)`. Configured
+  aggregate read caches and existing intervals already within target suppress
+  the suggestion. This heuristic assumes similar future event costs. It does
+  not measure snapshot write cost or distinguish skew between streams.
+- **Cache activity.** The caches table shows lifetime hits, misses, evictions
+  and retained bytes for the aggregate, archive memory and archive disk caches.
+  Hit rate is hits divided by hits plus misses, unknown before the first
+  lookup. Evictions can include expiration, replacement and explicit clears.
+- **Runner catch-up.** For each checkpointed runner, `catchup` uses the last
+  observation in each sampled slot. Net positions per second equal checkpoint
+  advance minus log-head advance, divided by elapsed seconds. A gap over 30
+  seconds or a backwards position starts a new series. At least three samples
+  spanning 20 seconds, a fresh observation and a positive net rate are required.
+  For example, a gap of 80 positions closing at 4 positions/s gives 20 seconds.
+  Stalled runners, bus consumers and unavailable estimates show unknown
+  (`seconds: null`). Confidence is limited at three samples and moderate at
+  six. These labels describe sample coverage. Sequence gaps and changing
+  traffic limit how well a past rate predicts the next minute.
+
 ## Observability
 
 Loom instruments with the OpenTelemetry **API only**: no exporters, no

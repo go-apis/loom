@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -41,6 +42,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "perf":
+		err = runPerf(context.Background(), os.Args[2:], os.Stdout, http.DefaultClient)
 	case "migrate":
 		err = runMigrations(context.Background(), os.Args[2:], os.Stdout)
 	case "init":
@@ -84,6 +87,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: loom init <service>")
+	fmt.Fprintln(os.Stderr, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
 	fmt.Fprintln(os.Stderr, "       loom generate [--dir <service dir>] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom check <schema.loom|schema dir ...>")
 	fmt.Fprintln(os.Stderr, "       loom skill [--root <repo root>] [--check]")

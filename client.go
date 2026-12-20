@@ -884,11 +884,25 @@ func (c *Client) record(ctx context.Context, q querier, record, namespace string
 
 // Load folds and returns an aggregate's current state and version, outside
 // any unit of work (for queries and the console).
-func (c *Client) Load(ctx context.Context, aggregate, namespace string, id uuid.UUID) (AggregateState, int, error) {
-	if c.cacheAggregates[aggregate] {
-		return c.cachedLoad(ctx, c.reg.aggregateDef(aggregate), namespace, id)
+func (c *Client) Load(ctx context.Context, aggregate, namespace string, id uuid.UUID) (state AggregateState, version int, err error) {
+	agg := c.reg.aggregateDef(aggregate)
+	if agg == nil {
+		return nil, 0, fmt.Errorf("loom: unknown aggregate %s", aggregate)
 	}
-	return c.load(ctx, c.db, aggregate, namespace, id)
+	p := c.perf()
+	var start time.Time
+	if p != nil {
+		start = time.Now()
+	}
+	if c.cacheAggregates[agg.Name] {
+		state, version, err = c.cachedLoad(ctx, agg, namespace, id)
+	} else {
+		state, version, err = c.loadState(ctx, c.db, agg, namespace, id)
+	}
+	if p != nil && err == nil {
+		p.workload(agg.Name, PerfWorkload{Loads: 1, LoadMS: float64(time.Since(start)) / float64(time.Millisecond)})
+	}
+	return state, version, err
 }
 
 // load is Load on q: the pool, or a unit of work's transaction.

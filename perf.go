@@ -47,13 +47,15 @@ type perfRunnerSlot struct {
 	durSum, durMax        float64 // seconds
 	lag                   int64   // max sampled lag (events) in the slot
 	behind                float64 // max sampled age of oldest unhandled event, seconds
+	position              positionSample
 	sampled               bool
 }
 
 type perfSlotData struct {
-	idx      int64 // unix time / perfSlot; 0 = never used
-	appended int64
-	runners  map[string]*perfRunnerSlot
+	workloads map[string]PerfWorkload
+	idx       int64 // unix time / perfSlot; 0 = never used
+	appended  int64
+	runners   map[string]*perfRunnerSlot
 }
 
 type perfHeadSample struct {
@@ -135,7 +137,9 @@ func (p *perfRecorder) observe(head int64, runners []RunnerStatus) {
 	defer p.mu.Unlock()
 	now := p.now()
 	p.sampled = now
-	p.heads = append(p.heads, perfHeadSample{at: now, head: head})
+	if len(p.heads) == 0 || now.Sub(p.heads[len(p.heads)-1].at) >= perfMinSample {
+		p.heads = append(p.heads, perfHeadSample{at: now, head: head})
+	}
 	cut := now.Add(-perfSlots * perfSlot)
 	i := 0
 	for i < len(p.heads) && p.heads[i].at.Before(cut) {
@@ -148,6 +152,7 @@ func (p *perfRecorder) observe(head int64, runners []RunnerStatus) {
 			continue // bus consumers have no checkpoint, so no lag
 		}
 		r := s.runner(st.Runner)
+		r.position = positionSample{at: now, seq: st.Seq, head: head}
 		r.sampled = true
 		if st.Lag > r.lag {
 			r.lag = st.Lag
@@ -176,20 +181,22 @@ func (p *perfRecorder) due() bool {
 // the bucket has no data of that kind: before this instance started
 // (counted fields) or with no observation (sampled fields). Zero is zero.
 type PerfBucket struct {
-	At       time.Time `json:"t"`
-	Appended *int64    `json:"appended"` // events this instance appended
-	LogRate  *float64  `json:"log_rate"` // events/s across the service, from sampled log heads
-	Steps    *int64    `json:"steps"`
-	Events   *int64    `json:"events"` // events handled by runner steps
-	Errors   *int64    `json:"errors"`
-	FoldAvg  *float64  `json:"fold_ms_avg"`
-	FoldMax  *float64  `json:"fold_ms_max"`
-	Lag      *int64    `json:"lag"`      // max sampled lag, events
-	BehindS  *float64  `json:"behind_s"` // max sampled age of the oldest unhandled event
+	Workload *PerfWorkload `json:"workload,omitempty"`
+	At       time.Time     `json:"t"`
+	Appended *int64        `json:"appended"` // events this instance appended
+	LogRate  *float64      `json:"log_rate"` // events/s across the service, from sampled log heads
+	Steps    *int64        `json:"steps"`
+	Events   *int64        `json:"events"` // events handled by runner steps
+	Errors   *int64        `json:"errors"`
+	FoldAvg  *float64      `json:"fold_ms_avg"`
+	FoldMax  *float64      `json:"fold_ms_max"`
+	Lag      *int64        `json:"lag"`      // max sampled lag, events
+	BehindS  *float64      `json:"behind_s"` // max sampled age of the oldest unhandled event
 }
 
 // PerfRunner is one runner's window: totals, current lag, and buckets.
 type PerfRunner struct {
+	Catchup PerfCatchup  `json:"catchup"`
 	Runner  string       `json:"runner"`
 	Kind    string       `json:"kind"`
 	Lag     int64        `json:"lag"`
@@ -205,24 +212,30 @@ type PerfRunner struct {
 
 // PerfDoc is GET /perf.
 type PerfDoc struct {
-	Caches  CacheReport  `json:"caches"`
-	Window  int64        `json:"window_s"`
-	Step    int64        `json:"step_s"`
-	Since   time.Time    `json:"since"` // this instance's telemetry starts here
-	Now     time.Time    `json:"now"`
-	Head    int64        `json:"head"`
-	Sampled bool         `json:"sampled"` // false: the store read failed, lag is stale
-	Buckets []PerfBucket `json:"buckets"`
-	Runners []PerfRunner `json:"runners"`
+	Aggregates []PerfAggregate `json:"aggregates"`
+	Caches     CacheReport     `json:"caches"`
+	Window     int64           `json:"window_s"`
+	Step       int64           `json:"step_s"`
+	Since      time.Time       `json:"since"` // this instance's telemetry starts here
+	Now        time.Time       `json:"now"`
+	Head       int64           `json:"head"`
+	Sampled    bool            `json:"sampled"` // false: the store read failed, lag is stale
+	Buckets    []PerfBucket    `json:"buckets"`
+	Runners    []PerfRunner    `json:"runners"`
 }
 
 var perfWindows = map[string]time.Duration{
 	"5m": 5 * time.Minute, "15m": 15 * time.Minute, "1h": time.Hour,
 }
 
+type perfWindow struct {
+	PerfDoc
+	workloadTotals map[string]PerfWorkload
+}
+
 // window renders the last w as perfBuckets buckets; runner, if set,
 // limits per-runner buckets to that one runner.
-func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStatus) PerfDoc {
+func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStatus) perfWindow {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -234,9 +247,13 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 	// align to slot boundaries so a slot falls in exactly one bucket
 	end := time.Unix(0, (now.UnixNano()/int64(perfSlot)+1)*int64(perfSlot))
 	start := end.Add(-time.Duration(n) * step)
-	doc := PerfDoc{Window: int64(w / time.Second), Step: int64(step / time.Second), Since: p.started, Now: now}
+	doc := perfWindow{
+		PerfDoc:        PerfDoc{Window: int64(w / time.Second), Step: int64(step / time.Second), Since: p.started, Now: now},
+		workloadTotals: make(map[string]PerfWorkload),
+	}
 	startedSlot := p.started.UnixNano() / int64(perfSlot)
 
+	rates := make(map[string]rateHistory)
 	type acc struct {
 		steps, events, errors int64
 		durSum, durMax        float64
@@ -286,7 +303,12 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 		var all acc
 		var appended int64
 		counted := false
-		for t := bs; t.Before(be); t = t.Add(perfSlot) {
+		var workload PerfWorkload
+		first := bs.Truncate(perfSlot)
+		if first.Before(bs) {
+			first = first.Add(perfSlot)
+		}
+		for t := first; t.Before(be); t = t.Add(perfSlot) {
 			idx := t.UnixNano() / int64(perfSlot)
 			if idx >= startedSlot {
 				counted = true
@@ -295,8 +317,19 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 			if s.idx != idx {
 				continue
 			}
+			for name, w := range s.workloads {
+				workload.add(w)
+				total := doc.workloadTotals[name]
+				total.add(w)
+				doc.workloadTotals[name] = total
+			}
 			appended += s.appended
 			for name, r := range s.runners {
+				if r.sampled {
+					h := rates[name]
+					h.add(r.position)
+					rates[name] = h
+				}
 				merge(&all, r)
 				if _, ok := names[name]; !ok {
 					names[name] = ""
@@ -311,6 +344,7 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 		}
 		b := PerfBucket{At: bs.UTC()}
 		if counted {
+			b.Workload = &workload
 			b.Appended = ptr(appended)
 		}
 		fill(&b, all, counted)
@@ -328,8 +362,9 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 		byName[st.Runner] = st
 	}
 	for name, kind := range names {
-		pr := PerfRunner{Runner: name, Kind: kind}
+		pr := PerfRunner{Runner: name, Kind: kind, Catchup: PerfCatchup{Confidence: "unknown"}}
 		if st, ok := byName[name]; ok {
+			pr.Catchup = rates[name].estimate(st, now)
 			pr.Lag, pr.Stalled = st.Lag, st.Stalled
 			if st.BehindSince != nil {
 				pr.BehindS = ptr(now.Sub(*st.BehindSince).Seconds())
@@ -439,6 +474,11 @@ func (c *Client) apiPerf(w http.ResponseWriter, r *http.Request) {
 	doc := p.window(win, q.Get("runner"), st)
 	doc.Sampled = sampled
 	doc.Caches = c.CacheStats()
+	doc.Aggregates = make([]PerfAggregate, 0, len(c.reg.Aggregates))
+	for _, a := range c.reg.Aggregates {
+		doc.Aggregates = append(doc.Aggregates, snapshotAdvice(a.Name, doc.workloadTotals[a.Name], a.SnapshotEvery, c.cacheAggregates[a.Name]))
+	}
+	sort.Slice(doc.Aggregates, func(i, j int) bool { return doc.Aggregates[i].Name < doc.Aggregates[j].Name })
 	if runner := q.Get("runner"); runner != "" {
 		kept := doc.Runners[:0]
 		for _, pr := range doc.Runners {
@@ -451,5 +491,5 @@ func (c *Client) apiPerf(w http.ResponseWriter, r *http.Request) {
 	if doc.Runners == nil {
 		doc.Runners = []PerfRunner{}
 	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, doc.PerfDoc)
 }
