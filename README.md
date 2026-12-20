@@ -488,7 +488,9 @@ tie-breaker, then rides the same `tables_gen.sql`/`Migrate` pipeline as
 Note `Migrate` is per service once `@table` is in play: the shared
 `loom_*` DDL is identical from any client, but each service's typed
 tables ride its own registry — deployments that share one database must
-call `Migrate` on every service's client, not just one.
+call `Migrate` on every service's client, not just one. Inspect the catalog
+with `Client.MigrationPlan` before the deployment step. See the
+[migration guide](docs/notes/migrations.md) for CLI examples and limits.
 
 ## Restorable event archives
 
@@ -1883,10 +1885,9 @@ LIKE filters. SQLite folds Unicode without a locale; PostgreSQL ILIKE follows
 the database locale. Both retain SQL `%`/`_` wildcards and backslash escapes.
 Selected JSON is constructed only after the page has been limited.
 
-Typed-table and series migrations still depend on PostgreSQL catalogs and
-are **not covered by this SQLite document-query support**; see
-[#225](https://github.com/go-apis/loom/issues/225) and the
-[SQLite compatibility notes](docs/notes/sqlite-query-compatibility.md).
+SQLite typed tables and series have engine-specific migration paths. See the
+[migration guide](docs/notes/migrations.md) and the
+[SQLite query compatibility notes](docs/notes/sqlite-query-compatibility.md).
 
 ## Status
 

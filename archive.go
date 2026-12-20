@@ -25,12 +25,16 @@ CREATE TABLE IF NOT EXISTS loom_event_archive (
  packed bytea NOT NULL, raw_bytes bigint NOT NULL, archived_at timestamptz NOT NULL DEFAULT now()
 );`
 
+const sqliteArchiveColumnDDL = `ALTER TABLE loom_events ADD COLUMN archive_state integer NOT NULL DEFAULT 0`
+
 // SQLite doesn't enforce foreign keys by default. Use a trigger for stream
 // deletion even for installations created before the archive migration.
-const sqliteArchiveDDL = `
+const sqliteArchiveTableDDL = `
 CREATE TABLE IF NOT EXISTS loom_event_archive (
  seq INTEGER PRIMARY KEY, packed blob NOT NULL, raw_bytes integer NOT NULL, archived_at timestamp NOT NULL DEFAULT (now())
-);
+);`
+
+const sqliteArchiveDDL = sqliteArchiveTableDDL + `
 CREATE TRIGGER IF NOT EXISTS loom_archive_delete AFTER DELETE ON loom_events
 BEGIN DELETE FROM loom_event_archive WHERE seq=OLD.global_seq; END;`
 
@@ -44,7 +48,7 @@ func (c *Client) migrateArchive(ctx context.Context) error {
 		return err
 	}
 	if !exists {
-		if _, err := c.db.Exec(ctx, `ALTER TABLE loom_events ADD COLUMN archive_state integer NOT NULL DEFAULT 0`); err != nil {
+		if _, err := c.db.Exec(ctx, sqliteArchiveColumnDDL); err != nil {
 			return err
 		}
 	}

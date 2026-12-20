@@ -41,6 +41,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "migrate":
+		err = runMigrations(context.Background(), os.Args[2:], os.Stdout)
 	case "init":
 		err = runInit(os.Args[2:])
 	case "generate":
@@ -93,6 +95,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       loom archive <status|preview|cost|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres|--sqlite FILE) [--stream UUID --execute]")
 	fmt.Fprintln(os.Stderr, "       loom archive orphans --dry-run --bucket NAME --confirm-single-bucket (--postgres|--sqlite FILE) [--grace 24h]")
 	fmt.Fprintln(os.Stderr, "       loom verify-archives --service <name> [--sqlite <file>] [--bucket <bucket>] [--after <seq>] [--limit <n>] [--aggregate <name> --namespace <ns> --id <uuid>]")
+	fmt.Fprintln(os.Stderr, "       loom migrate <status|plan> --registry <file> [--sqlite <file> [--sqlite-list-indexes]]")
 	fmt.Fprintln(os.Stderr, "       loom verify-export --key <ed25519 public key, base64, or a file holding it> <export file>")
 	os.Exit(2)
 }

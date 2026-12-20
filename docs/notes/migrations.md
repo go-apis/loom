@@ -1,0 +1,66 @@
+# Database migrations
+
+Run `Client.Migrate(ctx)` as a **deployment step, once per registered service**. Use the build and registry you intend to deploy. Services on one database share Loom's core tables, but each registry contributes its own aggregate mirrors, entity tables, series and indexes. Keep migration out of application boot. The serving role can have different privileges from the deployment role.
+
+## Inspect a deployment
+
+Call `MigrationPlan` on the client you would migrate. It reads the catalog in one transaction and returns a deterministic report. PostgreSQL uses a read-only repeatable-read snapshot. SQLite opens the existing file separately in read-only mode. An empty database can be inspected; a missing SQLite file returns an error. Inspection never runs DDL, invokes handlers, scans event data, takes the migration lock or starts a service.
+
+```go
+plan, err := client.MigrationPlan(ctx)
+if err != nil {
+    return err
+}
+fmt.Println(plan.Service, plan.Engine, plan.Status)
+for _, change := range plan.Changes {
+    fmt.Println(change.Action, change.Object, change.Detail)
+}
+for _, limitation := range plan.Limitations {
+    fmt.Println(limitation)
+}
+```
+
+For the standalone CLI, export the registration from the deployment build. In a service subcommand with the application's actual `reg *loom.Registry`, write the manifest to stdout:
+
+```go
+return json.NewEncoder(os.Stdout).Encode(reg.MigrationSchema())
+```
+
+Save that output as `orders-registry.json`. Use the same Loom tool version as the service. The manifest contains storage declarations. The tool reads them as data. It does not compile or load service code. A stale manifest or a different partial registry describes a different deployment.
+
+```sh
+go tool loom migrate status --registry orders-registry.json --sqlite ./orders.db
+go tool loom migrate plan --registry orders-registry.json --sqlite ./orders.db
+
+# PostgreSQL uses the usual PG connection environment and its search path.
+go tool loom migrate plan --registry orders-registry.json
+```
+
+Pass `--sqlite-list-indexes` when the target client sets `Config.SQLiteListIndexes`. Disabling this option leaves installed indexes alone. The equivalent Go entry point for an operator with a registry but no serving client is `reg.MigrationSchema().Plan(ctx, pool, "", false)` for PostgreSQL or `reg.MigrationSchema().Plan(ctx, nil, path, listIndexes)` for SQLite. Use an existing file-backed SQLite database and the PostgreSQL schema that the deployment role will use.
+
+Both CLI commands print JSON. Status includes the number of changes and the limitations. Plan includes each finding. A successful inspection exits zero for every status. An invalid manifest, unreadable catalog, unsupported declaration or connection failure returns an error.
+
+| Status | How to interpret it |
+| --- | --- |
+| `current` | The checked objects match in this snapshot. Read the limitations before deploying. |
+| `pending` | The report found missing tables, additive columns or indexes. It lists them even when a prerequisite table is also missing. |
+| `review` | At least one difference needs operator review. Other pending objects are still listed. |
+
+For example, on an existing typed table, a newly declared nullable field produces `add_column loom_t_orders_order_summary.reason`. A missing core column from the original CREATE TABLE produces `review` because rerunning CREATE TABLE cannot add it. A matching explicit ADD COLUMN migration, such as the archive-state upgrade, produces `add_column loom_events.archive_state`. PostgreSQL and SQLite have different core upgrade paths.
+
+## Catalog coverage
+
+- The planner checks core tables, archive storage, dedup blocks, shred epochs, configured indexes, typed tables and series. It compares column names, declared types, nullability, defaults, primary-key order and the event stream uniqueness constraint. SQLite typed tables accept the runtime and generated SQL type spellings. An extra column on a managed table is reported for review. Unrelated tables and undeclared indexes are left alone.
+- It checks declared index ownership, access method, keys, sort order, partial predicates and PostgreSQL validity. A same-named index on another service's table needs review. PostgreSQL creates declared typed-table indexes concurrently and can retry an invalid one. Both engines may keep a valid same-named index whose definition differs. Superseded application indexes remain in place. Loom's explicitly retired index names are flagged because Migrate attempts to drop them.
+- A missing aggregate mirror may be populated from stored streams. Projection data may need a separate rebuild. **Series data can be the only copy.** Adding a nullable observation field differs from changing identity, converting an existing heap to a retained partitioned table, or changing a field's type. Plan a data-preserving migration for incompatible changes. Review retained series on either engine because Migrate can expire data.
+- A registry and a catalog contain no rename history. An added and an extra column may represent a rename. The planner never suggests dropping data, rewriting a column or executing a generated SQL script.
+
+## What a current report leaves open
+
+Catalog inspection cannot establish that Migrate will succeed or that a rollout is safe. It does not validate stored command versions, historical event types, event floors, data/backfill outcomes, privileges, lock waits, disk space or runtime cost. It checks ordinary tables and explicit indexes in the target schema. Triggers, other unique, foreign-key and check constraints, collations on columns, SQLite rowid/autoincrement details and physical storage settings are outside its coverage. Unrecognized or differently rendered index definitions may require review even when equivalent. PostgreSQL identifiers exceeding its 63-byte limit need manual comparison.
+
+On plain PostgreSQL the planner checks partitioned parents, their range key and expected series BRIN indexes. Partition bounds, children and maintenance functions require separate inspection. With TimescaleDB it leaves hypertable conversion and retention policies unverified. SQLite uses a time index and row expiry. None of these checks estimates affected rows.
+
+If Migrate stopped partway through a deployment, inspect again. Earlier steps may already have committed. A table that exists after a failed backfill can have the correct shape and incomplete data. Check its contents separately before resuming.
+
+Review the plan for **each service**, rehearse Migrate on a restorable copy, and run the existing deployment migration under the intended role. Migrate still performs its normal locking, schema changes, backfills, index maintenance, series maintenance and stored-data compatibility checks. A plan is a snapshot. Another deployment can change the database before execution.
