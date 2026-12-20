@@ -20,6 +20,9 @@ import (
 )
 
 type Config struct {
+	// StorageHealth controls on-demand logical event storage measurements.
+	StorageHealth StorageHealthConfig
+
 	// DB is the Postgres pool to store against. Exactly one of DB and
 	// SQLitePath is required.
 	DB *pgxpool.Pool
@@ -217,6 +220,7 @@ type Config struct {
 }
 
 type Client struct {
+	storageHealth   storageHealthSampler
 	stateCache      byteCache
 	cacheAggregates map[string]bool
 	db              Storage
@@ -316,6 +320,10 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("loom: invalid ArchiveDays for %s", a.Name)
 		}
 	}
+	healthConfig, err := cfg.StorageHealth.validate(cfg.Registry)
+	if err != nil {
+		return nil, err
+	}
 	selected, err := cfg.Cache.validate(cfg.Registry)
 	if err != nil {
 		return nil, err
@@ -376,6 +384,7 @@ func New(cfg Config) (*Client, error) {
 		db = &sqliteStorage{db: sdb}
 	}
 	c := &Client{
+		storageHealth:     storageHealthSampler{config: healthConfig},
 		archiveDisk:       disk,
 		db:                db,
 		pool:              cfg.DB,
