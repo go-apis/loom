@@ -86,3 +86,40 @@ func TestRoadmapCompatProject(t *testing.T) {
 		t.Fatalf("parse failure status %d, stdout %q, stderr %q", status, &out, &diag)
 	}
 }
+
+func TestRoadmapCompatUsage(t *testing.T) {
+	var out bytes.Buffer
+	writeUsage(&out)
+	var entries []string
+	for line := range strings.SplitSeq(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "loom compat ") {
+			entries = append(entries, line)
+		}
+	}
+	const want = "loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)"
+	if len(entries) != 1 || entries[0] != want {
+		t.Fatalf("compat usage entries = %q, want one entry %q", entries, want)
+	}
+}
+
+func TestRoadmapCompatBreakingJSON(t *testing.T) {
+	root := filepath.Join("..", "..", "compat", "testdata")
+	old := filepath.Join(root, "before", "sales")
+	next := filepath.Join(root, "after", "sales")
+	shipping := filepath.Join(root, "shipping")
+	want, err := os.ReadFile(filepath.Join(root, "breaking.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"--old", old, "--old", shipping, "--new", next, "--new", shipping},
+		{"--new", shipping, "--old", shipping, "--new", next, "--old", old},
+	} {
+		var out, diag bytes.Buffer
+		status := runCompat(append(args, "--format", "json"), &out, &diag)
+		if status != 1 || diag.Len() != 0 || !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("status %d, stderr %q, report:\n%s", status, &diag, &out)
+		}
+	}
+}

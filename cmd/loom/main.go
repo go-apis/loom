@@ -94,28 +94,31 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: loom init <service>")
-	fmt.Fprintln(os.Stderr, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
-	fmt.Fprintln(os.Stderr, "       loom health --url URL [--json]")
-	fmt.Fprintln(os.Stderr, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
-	fmt.Fprintln(os.Stderr, "       loom generate [--dir <service dir>] [--check]")
-	fmt.Fprintln(os.Stderr, "       loom check <schema.loom|schema dir ...>")
-	fmt.Fprintln(os.Stderr, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")
-	fmt.Fprintln(os.Stderr, "       loom graph [--format human|json|mermaid] [--impact service.Event] [project|schema dir|file ...]")
-	fmt.Fprintln(os.Stderr, "       loom skill [--root <repo root>] [--check]")
-	fmt.Fprintln(os.Stderr, "       loom adopt [--root <repo root>] [--json]")
-	fmt.Fprintln(os.Stderr, "       loom openapi [--dir <service dir>] [--out openapi.json] [--check]")
-	fmt.Fprintln(os.Stderr, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")
-	fmt.Fprintln(os.Stderr, "       loom graphql [--dir <service dir>] [--out <service>.graphqls] [--check]")
-	fmt.Fprintln(os.Stderr, "       loom access [--dir <service dir>] [--out access.md] [--check]")
-	fmt.Fprintln(os.Stderr, "       loom rewrap --db <dsn> (--from-local <hex>|--from-kms <key>) (--to-local <hex>|--to-kms <key>)")
-	fmt.Fprintln(os.Stderr, "       loom archive <status|preview|cost|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres|--sqlite FILE) [--stream UUID --execute]")
-	fmt.Fprintln(os.Stderr, "       loom archive orphans --dry-run --bucket NAME --confirm-single-bucket (--postgres|--sqlite FILE) [--grace 24h]")
-	fmt.Fprintln(os.Stderr, "       loom verify-archives --service <name> [--sqlite <file>] [--bucket <bucket>] [--after <seq>] [--limit <n>] [--aggregate <name> --namespace <ns> --id <uuid>]")
-	fmt.Fprintln(os.Stderr, "       loom migrate <status|plan|verify> (--registry <file> | --dir <project>) [--sqlite <file> [--sqlite-list-indexes]]")
-	fmt.Fprintln(os.Stderr, "       loom migrate apply --confirm (application-bound deployment command)")
-	fmt.Fprintln(os.Stderr, "       loom verify-export --key <ed25519 public key, base64, or a file holding it> <export file>")
+	writeUsage(os.Stderr)
 	os.Exit(2)
+}
+
+func writeUsage(out io.Writer) {
+	fmt.Fprintln(out, "usage: loom init <service>")
+	fmt.Fprintln(out, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
+	fmt.Fprintln(out, "       loom health --url URL [--json]")
+	fmt.Fprintln(out, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
+	fmt.Fprintln(out, "       loom generate [--dir <service dir>] [--check]")
+	fmt.Fprintln(out, "       loom check <schema.loom|schema dir ...>")
+	fmt.Fprintln(out, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")
+	fmt.Fprintln(out, "       loom graph [--format human|json|mermaid] [--impact service.Event] [project|schema dir|file ...]")
+	fmt.Fprintln(out, "       loom skill [--root <repo root>] [--check]")
+	fmt.Fprintln(out, "       loom adopt [--root <repo root>] [--json]")
+	fmt.Fprintln(out, "       loom openapi [--dir <service dir>] [--out openapi.json] [--check]")
+	fmt.Fprintln(out, "       loom graphql [--dir <service dir>] [--out <service>.graphqls] [--check]")
+	fmt.Fprintln(out, "       loom access [--dir <service dir>] [--out access.md] [--check]")
+	fmt.Fprintln(out, "       loom rewrap --db <dsn> (--from-local <hex>|--from-kms <key>) (--to-local <hex>|--to-kms <key>)")
+	fmt.Fprintln(out, "       loom archive <status|preview|cost|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres|--sqlite FILE) [--stream UUID --execute]")
+	fmt.Fprintln(out, "       loom archive orphans --dry-run --bucket NAME --confirm-single-bucket (--postgres|--sqlite FILE) [--grace 24h]")
+	fmt.Fprintln(out, "       loom verify-archives --service <name> [--sqlite <file>] [--bucket <bucket>] [--after <seq>] [--limit <n>] [--aggregate <name> --namespace <ns> --id <uuid>]")
+	fmt.Fprintln(out, "       loom migrate <status|plan|verify> (--registry <file> | --dir <project>) [--sqlite <file> [--sqlite-list-indexes]]")
+	fmt.Fprintln(out, "       loom migrate apply --confirm (application-bound deployment command)")
+	fmt.Fprintln(out, "       loom verify-export --key <ed25519 public key, base64, or a file holding it> <export file>")
 }
 
 // runRewrap re-wraps loom_keys rows from one KeyWrapper to another —

@@ -1,0 +1,153 @@
+{
+  "breaking": true,
+  "changes": [
+    {
+      "declaration": "command sales.Order.Cancel",
+      "severity": "breaking",
+      "rule": "declaration_removed",
+      "impact": [
+        "aggregate sales.Order",
+        "event sales.Cancelled"
+      ]
+    },
+    {
+      "declaration": "command sales.Order.Place",
+      "severity": "documentation",
+      "rule": "doc_changed",
+      "impact": [
+        "aggregate sales.Order",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "command sales.Order.Place",
+      "path": "note",
+      "severity": "breaking",
+      "rule": "null_disallowed",
+      "impact": [
+        "aggregate sales.Order",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "command sales.Order.Place",
+      "path": "priority",
+      "severity": "breaking",
+      "rule": "field_required",
+      "impact": [
+        "aggregate sales.Order",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "enum sales.Priority",
+      "severity": "additive",
+      "rule": "enum_value_added",
+      "after": "urgent",
+      "impact": [
+        "aggregate sales.Order",
+        "command sales.Order.Place",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "enum sales.Priority",
+      "severity": "breaking",
+      "rule": "enum_value_removed",
+      "before": "rush",
+      "impact": [
+        "aggregate sales.Order",
+        "command sales.Order.Place",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "event sales.Cancelled",
+      "severity": "breaking",
+      "rule": "declaration_removed",
+      "impact": [
+        "aggregate sales.Order"
+      ]
+    },
+    {
+      "declaration": "event sales.Confirmed",
+      "severity": "additive",
+      "rule": "declaration_added",
+      "impact": [
+        "aggregate sales.Order"
+      ]
+    },
+    {
+      "declaration": "event sales.Placed",
+      "path": "memo",
+      "severity": "additive",
+      "rule": "optional_field_added",
+      "after": "string",
+      "impact": [
+        "aggregate sales.Order",
+        "entity shipping.Shipment",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "event sales.Placed",
+      "path": "number",
+      "severity": "breaking",
+      "rule": "type_changed",
+      "before": "integer",
+      "after": "string",
+      "impact": [
+        "aggregate sales.Order",
+        "entity shipping.Shipment",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "type sales.Details",
+      "path": "code",
+      "severity": "breaking",
+      "rule": "required_field_added",
+      "after": "integer",
+      "impact": [
+        "aggregate sales.Order",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    },
+    {
+      "declaration": "type sales.Line",
+      "path": "sku",
+      "severity": "breaking",
+      "rule": "type_changed",
+      "before": "string",
+      "after": "string(uuid)",
+      "impact": [
+        "aggregate sales.Order",
+        "command sales.Order.Place",
+        "entity shipping.Shipment",
+        "event sales.Placed",
+        "projection shipping.shipments",
+        "service shipping"
+      ]
+    }
+  ]
+}

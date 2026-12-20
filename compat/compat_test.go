@@ -121,6 +121,7 @@ func TestRoadmapCompatBoundaries(t *testing.T) {
 		{"enum extension", "enum Mode { a }", "enum Mode { a b }", compat.Additive, "", "enum_value_added"},
 		{"unpublish", "event E @publish", "event E", compat.Breaking, "", "event_unpublished"},
 		{"retire", "event E", "event E @retired", compat.Breaking, "", "event_retired"},
+		{"reactivate", "event E @retired", "event E", compat.Additive, "", "event_reactivated"},
 		{"record command", "record Order { state { x: int } command Place -> E } event E", "record Order { state { x: int } } event E", compat.Breaking, "", "declaration_removed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,4 +182,31 @@ func TestRoadmapCompatImpactUsesSeparateSnapshots(t *testing.T) {
 		}
 	}
 	t.Fatal("missing removed event finding")
+}
+
+func TestRoadmapCompatEmissions(t *testing.T) {
+	const prefix = "service sales\nevent Placed\nrecord Order { state { x: int } command Place"
+	with := []*schema.Schema{parse(t, prefix+" -> Placed }")}
+	without := []*schema.Schema{parse(t, prefix+" }")}
+	for _, tc := range []struct {
+		old, next     []*schema.Schema
+		rule          string
+		level         compat.Severity
+		before, after string
+	}{
+		{without, with, "emission_added", compat.Additive, "", "Placed"},
+		{with, without, "emission_removed", compat.Breaking, "Placed", ""},
+	} {
+		t.Run(tc.rule, func(t *testing.T) {
+			r := compare(t, tc.old, tc.next)
+			if r.Breaking != (tc.level == compat.Breaking) || len(r.Changes) != 1 {
+				t.Fatalf("unexpected report %+v", r)
+			}
+			c := r.Changes[0]
+			if c.Declaration != "command sales.Order.Place" || c.Rule != tc.rule || c.Severity != tc.level ||
+				c.Before != tc.before || c.After != tc.after || !slices.Equal(c.Impact, []string{"event sales.Placed"}) {
+				t.Errorf("unexpected emission change %+v", c)
+			}
+		})
+	}
 }
