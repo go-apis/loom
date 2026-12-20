@@ -202,7 +202,7 @@ func (c *Client) migrateSeriesRollup(ctx context.Context, def *SeriesDef, unit s
 	hash := rollupHash(def, unit)
 	if exists && *comment != hash {
 		if migrationmode.PreservingExisting(ctx) {
-			return fmt.Errorf("loom: rollup %s needs replacement by Migrate", view)
+			return fmt.Errorf("loom: %s: %w", view, migrationmode.ErrRollupReplacement)
 		}
 		if _, err := tx.Exec(ctx, `DROP MATERIALIZED VIEW `+view); err != nil {
 			return fmt.Errorf("loom: replace rollup %s: %w", view, err)

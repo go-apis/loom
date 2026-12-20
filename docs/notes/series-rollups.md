@@ -37,15 +37,19 @@ buckets, err := client.QuerySeriesBuckets(ctx, "Price", q)
   Editing the age moves the existing job. Removing the directive leaves
   compression and its job in place. Backfills into compressed chunks may
   decompress batches to check for duplicates.
+- Both directives require dimension-based identity. Compression orders rows
+  by the dimensions and time, and rollups rely on those columns to identify
+  a single closing observation. A series with an explicit `@key` can use
+  `@retain` and raw bucket queries. Schema validation rejects `@compress`
+  and `@rollup` on that series.
 - Each rollup groups by service, namespace, bucket, and every dimension.
   It stores counts, time bounds, and per-value sums, non-null counts,
   extrema, and closing values. A coarser average is weighted by the number
   of non-null values. Floating-point sums can differ by rounding.
 - A UTC session uses the coarsest declared, available hour or day rollup
   that fits the requested bucket and both range boundaries. Percentiles,
-  non-dimension filters, numeric dimension values, and series with an
-  explicit identity (`@key`) read raw rows. Equal closing timestamps
-  break ties on dimensions in declaration order, then namespace.
+  non-dimension filters, and numeric dimension values read raw rows. Equal
+  closing timestamps break ties on dimensions in declaration order, then namespace.
 - Real-time aggregates include appends beyond the materialization watermark.
   Historical inserts, corrections and retractions behind it become visible
   after refresh. Set `q.Raw = true` for immediate source values. Each

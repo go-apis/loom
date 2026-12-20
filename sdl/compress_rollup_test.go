@@ -68,3 +68,25 @@ series Plain @time(at) @dim(k) {
 		}
 	}
 }
+
+func TestSeriesCompressAndRollupExplicitKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, directives, want string
+	}{
+		{"key alone", "@key(sample_id)", ""},
+		{"key and retention", "@key(sample_id) @retain(30d)", ""},
+		{"key and rollup", "@key(sample_id) @rollup(day)", "@rollup cannot be used with @key"},
+		{"compress and key", "@compress(7d) @key(sample_id)", "@compress cannot be used with @key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse("service metrics\nseries Sample @time(at) @dim(route) " + tc.directives + " { route: string! sample_id: int! at: timestamp! }")
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Parse() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

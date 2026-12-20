@@ -1486,6 +1486,12 @@ func (s *Schema) Validate() error {
 		}
 		checkIdent("dim", sr.Dims)
 		checkIdent("key", sr.Keys)
+		if len(sr.Keys) > 0 && sr.CompressDays > 0 {
+			fail("series %s: @compress cannot be used with @key", sr.Name)
+		}
+		if len(sr.Keys) > 0 && len(sr.Rollups) > 0 {
+			fail("series %s: @rollup cannot be used with @key", sr.Name)
+		}
 		if sr.CompressDays < 0 {
 			fail("series %s: negative @compress age", sr.Name)
 		}

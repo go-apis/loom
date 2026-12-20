@@ -316,10 +316,10 @@ type SeriesDef struct {
 	// RetainDays (@retain) is how long rows are kept; 0 is forever.
 	RetainDays int
 	// CompressDays (@compress) is the chunk age past which TimescaleDB
-	// compresses the series. Zero leaves compression unmanaged.
+	// compresses the series. Requires empty Keys. Zero leaves compression unmanaged.
 	CompressDays int
 	// Rollups (@rollup) are the bucket units ("hour", "day") kept as
-	// continuous aggregates on TimescaleDB. Other engines read raw rows.
+	// continuous aggregates on TimescaleDB. Requires empty Keys. Other engines read raw rows.
 	Rollups []string
 	// PartitionDDL is the CREATE TABLE in its range-partitioned form,
 	// the one Migrate uses on plain Postgres when RetainDays > 0.

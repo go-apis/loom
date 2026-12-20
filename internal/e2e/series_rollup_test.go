@@ -300,6 +300,13 @@ func TestSeriesCompressAndRollup(t *testing.T) {
 	if _, err := pool.Exec(ctx, `COMMENT ON VIEW `+hourView+` IS 'loom:stale'`); err != nil {
 		t.Fatal(err)
 	}
+	var report bytes.Buffer
+	if err := migratecli.Run(ctx, newClient(orders.NewRegistry()), []string{"apply", "--confirm"}, &report); err == nil || !strings.Contains(err.Error(), "run Client.Migrate") {
+		t.Fatalf("apply with a stale rollup: %v, report %s", err, &report)
+	}
+	if viewOID(hourView) != hourOID {
+		t.Fatal("apply replaced the stale rollup")
+	}
 	if _, err := pool.Exec(ctx, `SELECT alter_job(job_id, config => config || '{"compress_after": "30 days"}')
 		FROM timescaledb_information.jobs WHERE proc_name = 'policy_compression' AND hypertable_name = $1`, table); err != nil {
 		t.Fatal(err)
@@ -453,6 +460,31 @@ func TestSeriesCompressAndRollupOrdinaryStores(t *testing.T) {
 			}
 			if count != 0 {
 				t.Fatalf("unexpected rollup relations: %d", count)
+			}
+		})
+	}
+}
+
+// Applications can pass a customized or previously generated registry to New.
+func TestSeriesCompressAndRollupExplicitKeyRegistry(t *testing.T) {
+	for _, directive := range []string{"@compress", "@rollup"} {
+		t.Run(directive, func(t *testing.T) {
+			reg := orders.NewRegistry()
+			for _, def := range reg.Series {
+				if def.Name == "ReqSample" {
+					if directive == "@compress" {
+						def.CompressDays = 7
+					} else {
+						def.Rollups = []string{"hour"}
+					}
+				}
+			}
+			_, err := loom.New(loom.Config{Registry: reg, SQLitePath: loomtest.SQLitePath(t), Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")})
+			if err == nil {
+				t.Fatalf("New accepted ReqSample with @key and %s", directive)
+			}
+			if !strings.Contains(err.Error(), directive+" cannot be used with @key") {
+				t.Fatalf("New returned %v", err)
 			}
 		})
 	}
