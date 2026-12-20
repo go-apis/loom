@@ -54,6 +54,8 @@ joined in path order and parsed once, so an aggregate in
 two features adding aggregates never edit the same file, so they never
 conflict. `schema:` may also name a single file or a glob, and
 `loom check schema/` checks a directory without generating.
+Use `loom graph` to trace event dependencies across services offline.
+[Examples and report formats](docs/notes/event-dependency-graph.md).
 
 Open every file with the service header. The first file *by path* must
 start with `service orders` — and that is not necessarily the file you
