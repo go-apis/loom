@@ -68,7 +68,13 @@ for _, p := range preview {
 
 - Group up to 250 events per immutable block, targeting 4 MiB. A single
   packed event may use a larger block, up to 32 MiB including GCM overhead.
-  A larger one fails the move and stays in SQL. GCS names are
+  Both manual and automatic offload skip v1 payloads larger than 32 MiB
+  minus the 28-byte nonce and tag. These events stay intact and replayable
+  in SQL. Offload continues with later events, and the retention sweep
+  continues with later aggregates. `PreviewRetention`, the retention API
+  and **Console → Retention** report the current count per aggregate
+  (`offload_oversize`) and the reason when nonzero (`offload_oversize_reason`).
+  GCS names are
   `loom-archive/v1/<SHA-256 of ciphertext>`. Creation is conditional on
   absence (`ifGenerationMatch=0`). The uploader reads every object back
   without caching and verifies its checksum **before** publishing references.

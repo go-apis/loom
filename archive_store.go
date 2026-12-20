@@ -21,11 +21,12 @@ type ArchiveStore interface {
 }
 
 const (
-	remoteVersion  = 2
-	archiveTimeout = 30 * time.Second
-	blockTarget    = 4 << 20
-	maxBlock       = 32 << 20
-	maxBlockEvents = 250
+	remoteVersion       = 2
+	archiveTimeout      = 30 * time.Second
+	blockTarget         = 4 << 20
+	maxBlock            = 32 << 20
+	maxBlockEvents      = 250
+	archiveSealOverhead = 12 + 16 // GCM nonce and authentication tag
 )
 
 // The database holds either the original v1 packed event or a fixed-size v2
@@ -106,7 +107,8 @@ func (c *Client) payload(ctx context.Context, seq int64, hot, packed []byte) ([]
 }
 
 // OffloadArchives moves existing local archives of one aggregate, including
-// those written by v0.152. No hot or restored event is eligible. Each block
+// those written by v0.152. Oversize v1 events remain local and are counted
+// by PreviewRetention. No hot or restored event is eligible. Each block
 // is verified independently. A retry skips all committed references.
 func (c *Client) OffloadArchives(ctx context.Context, aggregate string) (int, error) {
 	if c.retentionDryRun {
@@ -136,8 +138,9 @@ func (c *Client) OffloadArchives(ctx context.Context, aggregate string) (int, er
 
 func (c *Client) localArchives(ctx context.Context, aggregate string, after int64) ([]archiveRow, error) {
 	rows, err := c.db.Query(ctx, `SELECT a.seq,a.packed FROM loom_event_archive a JOIN loom_events e ON a.seq=e.global_seq
- WHERE e.service=$1 AND e.aggregate_type=$2 AND e.archive_state=1 AND a.seq>$3 AND substr(a.packed,1,1)=$4
- ORDER BY a.seq LIMIT $5`, c.reg.Service, aggregate, after, []byte{1}, maxBlockEvents)
+ WHERE e.service=$1 AND e.aggregate_type=$2 AND e.archive_state=1 AND a.seq>$3
+ AND length(a.packed)<=$4 AND substr(a.packed,1,1)=$5
+ ORDER BY a.seq LIMIT $6`, c.reg.Service, aggregate, after, c.maxPackedBytes, []byte{1}, maxBlockEvents)
 	if err != nil {
 		return nil, err
 	}
@@ -149,12 +152,9 @@ func (c *Client) localArchives(ctx context.Context, aggregate string, after int6
 		if err := rows.Scan(&r.seq, &r.payload); err != nil {
 			return nil, err
 		}
-		size += len(r.payload) + 28 // GCM nonce and tag
+		size += len(r.payload) + archiveSealOverhead
 		if size > blockTarget && len(batch) > 0 {
 			break
-		}
-		if size > maxBlock {
-			return nil, fmt.Errorf("loom: archived event %d exceeds offload size limit", r.seq)
 		}
 		batch = append(batch, r)
 	}

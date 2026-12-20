@@ -901,7 +901,7 @@ async function loadRetention() {
     const counts = (n, b) => `${n.toLocaleString()} / ${b.toLocaleString()} B`;
     el.innerHTML = table(["Aggregate", "Policy", "Oldest", "New (24h)", "Hot / bytes", "Pinned", "Archived / DB bytes", "Remote", "Eligible / bytes", "Actions"],
       d.aggregates.map((r,i) => `<tr><td>${esc(r.aggregate)}</td><td>${esc(r.policy)}</td><td>${r.oldest ? esc(r.oldest.slice(0,10)) : "—"}</td><td>${r.last_day}</td>
-        <td>${counts(r.hot,r.hot_bytes)}</td><td>${r.pinned}</td><td>${counts(r.archived,r.archive_bytes)}</td><td>${r.offloaded}</td><td>${counts(r.eligible,r.eligible_bytes)}</td>
+        <td>${counts(r.hot,r.hot_bytes)}</td><td>${r.pinned}</td><td>${counts(r.archived,r.archive_bytes)}</td><td>${r.offloaded}${r.offload_oversize ? `<br>${r.offload_oversize} skipped. ${esc(r.offload_oversize_reason)}` : ""}</td><td>${counts(r.eligible,r.eligible_bytes)}</td>
         <td><button class="act" data-i="${i}" data-action="archive" ${!r.eligible||d.dry_run?'disabled':''}>Archive</button>
         <button class="act" data-i="${i}" data-action="restore" ${!r.archived||d.dry_run?'disabled':''}>Restore stream</button></td></tr>`),"No registered aggregates");
     el.querySelectorAll("button").forEach(b => b.onclick = async () => {
