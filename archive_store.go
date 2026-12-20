@@ -77,15 +77,29 @@ func (c *Client) payload(ctx context.Context, seq int64, hot, packed []byte) ([]
 	if hot != nil || len(packed) == 0 || packed[0] != remoteVersion {
 		return eventPayload(hot, packed)
 	}
-	if c.archiveStore == nil {
-		return nil, errors.New("loom: reading an offloaded event requires Config.ArchiveStore")
+	ref, err := decodeArchiveRef(packed)
+	if err != nil {
+		return nil, err
 	}
+	sealed, err := c.archiveCiphertext(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return c.openArchiveEvent(seq, ref, sealed)
+}
+
+func decodeArchiveRef(packed []byte) (archiveRef, error) {
 	var ref archiveRef
 	if len(packed) != binary.Size(ref) {
-		return nil, errors.New("loom: malformed archive reference")
+		return ref, errors.New("loom: malformed archive reference")
 	}
-	if _, err := binary.Decode(packed, binary.BigEndian, &ref); err != nil {
-		return nil, err
+	_, err := binary.Decode(packed, binary.BigEndian, &ref)
+	return ref, err
+}
+
+func (c *Client) archiveCiphertext(ctx context.Context, ref archiveRef) ([]byte, error) {
+	if c.archiveStore == nil {
+		return nil, errors.New("loom: reading an offloaded event requires Config.ArchiveStore")
 	}
 	block, err := c.cachedBlock(ctx, ref.Digest)
 	if err != nil {
@@ -95,11 +109,15 @@ func (c *Client) payload(ctx context.Context, seq int64, hot, packed []byte) ([]
 	if end > uint64(len(block)) {
 		return nil, errors.New("loom: invalid archive block offset")
 	}
+	return block[ref.Offset:end], nil
+}
+
+func (c *Client) openArchiveEvent(seq int64, ref archiveRef, sealed []byte) ([]byte, error) {
 	aead, err := ref.aead()
 	if err != nil {
 		return nil, err
 	}
-	local, err := aead.Open(nil, nil, block[ref.Offset:end], c.archiveAAD(seq))
+	local, err := aead.Open(nil, nil, sealed, c.archiveAAD(seq))
 	if err != nil {
 		return nil, fmt.Errorf("loom: authenticate archived event %d: %w", seq, err)
 	}
