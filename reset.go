@@ -3,17 +3,19 @@ package loom
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 )
 
-// Reset factory-resets the store: DELETE every row of every loom_* table
+// Reset factory-resets the store: clear the data in every loom_* table
 // in the current schema — events, snapshots, entities, records, checkpoints,
 // dedup, outbox, timers, batches, effects, dead letters, and the
 // per-stream data keys. Generated @table mirrors (loom_t_*) ride the
 // same sweep; a hand-named TableDef gets a service-scoped DELETE. All
 // one transaction, then this instance's unwrapped-key cache drops. The
-// returned list names what was emptied.
+// returned list names the reset tables. Paging scopes retain their opt-in
+// registration, with fresh cursor epochs and an empty index.
 // Tables are emptied with DELETE, never truncated or dropped: the schema
 // and every index survive — loom's own and a @table's declared ones
 // (TableDef.Indexes, built CONCURRENTLY by Migrate and slow to rebuild on
@@ -67,11 +69,21 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 	}
+	// Fence direct and older writers too: a document must not survive
+	// deletion while its newly committed paging index entry is cleared.
+	if c.pool != nil && slices.Contains(tables, "loom_entities") {
+		if _, err := tx.Exec(ctx, "LOCK TABLE loom_entities IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+			return nil, err
+		}
+	}
 	// no loom table references another, so the order is free; a
 	// partitioned series parent's DELETE also empties its partitions
 	var resetRevisions bool
 	for _, t := range tables {
 		// Row triggers can recreate projection revision records during this sweep.
+		if t == "loom_page_scopes" || t == "loom_page_keys" {
+			continue
+		}
 		if t == "loom_entity_revisions" {
 			resetRevisions = true
 			continue
@@ -95,6 +107,19 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		tables = append(tables, ts.def.Name)
+	}
+	// First-time enablement may have completed after the catalog scan.
+	var paging bool
+	if err := tx.QueryRow(ctx, "SELECT to_regclass('loom_page_scopes') IS NOT NULL").Scan(&paging); err != nil {
+		return nil, err
+	}
+	if paging {
+		if _, err := tx.Exec(ctx, "UPDATE loom_page_scopes SET revision=0, epoch="+c.pageEpochSQL()); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM loom_page_keys"); err != nil {
+			return nil, err
+		}
 	}
 	if resetRevisions {
 		if _, err := tx.Exec(ctx, `DELETE FROM loom_entity_revisions`); err != nil {
