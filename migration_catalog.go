@@ -58,7 +58,7 @@ func (s MigrationSchema) inspect(ctx context.Context, pool *pgxpool.Pool, path s
 	// Use a separate read-only file connection, including on first inspection.
 	if strings.HasPrefix(path, "file:") {
 		u, err := url.Parse(path)
-		if err != nil || u.RawQuery != "mode=ro" || u.Host != "" || u.Path == "" {
+		if err != nil || (u.RawQuery != "mode=ro" && u.RawQuery != "mode=rw") || u.Fragment != "" || u.User != nil || u.Host != "" || u.Path == "" {
 			return MigrationPlan{}, fmt.Errorf("unsupported SQLite file URI for migration inspection")
 		}
 		path = u.Path

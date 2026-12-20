@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/go-apis/loom/internal/migrationmode"
 )
 
 // Series: append-only time-series observations in typed per-series
@@ -226,6 +228,9 @@ func (c *Client) maintainSeriesPartitions(ctx context.Context, def *SeriesDef) e
 			part, def.Table, day.Format("2006-01-02"), day.AddDate(0, 0, 1).Format("2006-01-02"))); err != nil {
 			return fmt.Errorf("loom: partition %s: %w", part, err)
 		}
+	}
+	if migrationmode.PreservingExisting(ctx) {
+		return nil
 	}
 	cutoff := today.AddDate(0, 0, -def.RetainDays)
 	rows, err := c.db.Query(ctx, `

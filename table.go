@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/migrationmode"
 )
 
 // Typed entity tables (@table). The generated TableDef owns the shape —
@@ -209,6 +211,9 @@ var retiredIndexes = []string{
 // block, so each runs autocommitted on its own acquired connection, like
 // createIndex. A missing index is a no-op.
 func (c *Client) dropRetiredIndexes(ctx context.Context) error {
+	if migrationmode.PreservingExisting(ctx) {
+		return nil
+	}
 	conn, err := c.db.Acquire(ctx)
 	if err != nil {
 		return err
@@ -251,6 +256,9 @@ func (c *Client) createIndex(ctx context.Context, table string, idx TableIndex) 
 				idx.Name, table, indexAttempts, lastErr)
 		}
 		if exists {
+			if migrationmode.PreservingExisting(ctx) {
+				return fmt.Errorf("loom: invalid index %s requires review", idx.Name)
+			}
 			if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(idx.Name)); err != nil {
 				lastErr = fmt.Errorf("drop invalid index: %w", err)
 				continue
