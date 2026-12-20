@@ -539,6 +539,11 @@ buckets, _ := cli.QuerySeriesBuckets(ctx, "PricePoint", loom.SeriesBucketQuery{
 })
 ```
 
+On TimescaleDB, `@compress(7d)` compresses older chunks and
+`@rollup(hour, day)` supplies continuous aggregates for eligible bucket
+queries. The same schema runs on ordinary PostgreSQL and SQLite.
+[Series compression and rollups](docs/notes/series-rollups.md)
+
 The declaration is engine-neutral: on a database with the TimescaleDB
 extension, `Migrate` makes the table a hypertable; on plain Postgres
 (Cloud SQL) it falls back to a BRIN time index. Same schema, same

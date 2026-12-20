@@ -403,7 +403,13 @@ func (c *Client) sqliteSeriesBuckets(ctx context.Context, ss *seriesSQL, q Serie
 	if err != nil {
 		return nil, err
 	}
-	b.WriteString(" ORDER BY " + strings.Join(append(order, tcol), ", "))
+	order = append(order, tcol)
+	// The fold overwrites Last: visit the winning dim tuple last.
+	for _, d := range ss.def.Dims {
+		order = append(order, quoteIdent(d)+" DESC")
+	}
+	order = append(order, "namespace DESC")
+	b.WriteString(" ORDER BY " + strings.Join(order, ", "))
 	rows, err := c.db.Query(ctx, b.String(), args...)
 	if err != nil {
 		return nil, err

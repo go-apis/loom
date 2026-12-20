@@ -26,6 +26,8 @@ type migrationRelation struct {
 	Indexes      []TableIndex  `json:"indexes,omitempty"`
 	Time         string        `json:"time,omitempty"`
 	RetainDays   int           `json:"retainDays,omitempty"`
+	CompressDays int           `json:"compressDays,omitempty"`
+	Rollups      []string      `json:"rollups,omitempty"`
 	PartitionDDL string        `json:"partitionDDL,omitempty"`
 	Mirror       bool          `json:"mirror,omitempty"`
 }
@@ -37,7 +39,7 @@ func (r *Registry) MigrationSchema() MigrationSchema {
 		s.Tables = append(s.Tables, migrationRelation{Name: d.Name, DDL: d.DDL, Columns: slices.Clone(d.Columns), Indexes: slices.Clone(d.Indexes), Mirror: r.aggregateDef(d.Entity) != nil})
 	}
 	for _, d := range r.Series {
-		s.Series = append(s.Series, migrationRelation{Name: d.Table, DDL: d.DDL, Columns: slices.Clone(d.Columns), Time: d.Time, RetainDays: d.RetainDays, PartitionDDL: d.PartitionDDL})
+		s.Series = append(s.Series, migrationRelation{Name: d.Table, DDL: d.DDL, Columns: slices.Clone(d.Columns), Time: d.Time, RetainDays: d.RetainDays, PartitionDDL: d.PartitionDDL, CompressDays: d.CompressDays, Rollups: slices.Clone(d.Rollups)})
 	}
 	return s
 }
@@ -138,6 +140,9 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 		}
 		if !sqlite && timescale {
 			p.Limitations = append(p.Limitations, rel.Name+": TimescaleDB hypertable conversion and retention policies unverified")
+			if rel.CompressDays > 0 || len(rel.Rollups) > 0 {
+				p.Limitations = append(p.Limitations, rel.Name+": compression and continuous aggregates unverified")
+			}
 			continue
 		}
 		suffix, method := "_time", ""

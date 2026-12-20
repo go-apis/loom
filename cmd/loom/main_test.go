@@ -672,3 +672,47 @@ series Price @time(at) @dim(sku) @retain(7d) {
 		t.Fatal(err)
 	}
 }
+
+func TestSeriesCompressAndRollupGenerateSQLite(t *testing.T) {
+	dir := t.TempDir()
+	const cfg = "schema: schema.loom\nmodule: example.com/orders\npackage: orders\ntarget: sqlite\n"
+	if err := os.WriteFile(filepath.Join(dir, "loom.yml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const schema = `service orders
+series Quote @time(at) @dim(sku) @retain(30d) @compress(1w) @rollup(day) {
+  at: timestamp!
+  sku: string!
+  cents: int
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "schema.loom"), []byte(schema), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runGenerate([]string{"--dir", dir}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGenerate([]string{"--dir", dir, "--check"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	ddl, err := os.ReadFile(filepath.Join(dir, "loomgen", "tables_gen.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "quotes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), string(ddl)); err != nil {
+		t.Fatal(err)
+	}
+	var relations int
+	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_schema WHERE name='loom_s_orders_quote' OR name GLOB 'loom_r_orders_quote_*'`).Scan(&relations); err != nil || relations != 1 {
+		t.Fatalf("series relations = %d, %v", relations, err)
+	}
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO loom_s_orders_quote(service,namespace,at,sku,cents) VALUES ('orders','shop',0,'abc',50)"); err != nil {
+		t.Fatal(err)
+	}
+}
