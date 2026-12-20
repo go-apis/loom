@@ -62,8 +62,8 @@ func (cache *byteCache) snapshot() ArchiveCacheStats {
 	return cache.stats
 }
 
-// ClearArchiveCache evicts all retained blocks. Use before a cold-read
-// verification on a quiescent client. It doesn't cancel in-flight requests.
+// ClearArchiveCache evicts all retained memory blocks. VerifyArchives
+// bypasses both caches and requires no eviction or reader quiescence.
 func (c *Client) ClearArchiveCache() {
 	c.archiveCache.clear()
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -39,6 +40,14 @@ func openSQLite(path string) (*sql.DB, error) {
 	registerSQLiteFuncs()
 	dsn := "file:" + path +
 		"?_journal_mode=WAL&_synchronous=FULL&_busy_timeout=5000&_time_integer_format=unix_micro&_inttotime=1&_txlock=immediate"
+	// Also accept an explicit read-only file URI for offline archive audits.
+	// Preserve ordinary path handling and avoid writable connection pragmas.
+	if strings.HasPrefix(path, "file:") {
+		u, err := url.Parse(path)
+		if err == nil && u.RawQuery == "mode=ro" {
+			dsn = path
+		}
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

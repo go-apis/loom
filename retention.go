@@ -120,12 +120,13 @@ func (c *Client) archiveBatch(ctx context.Context, a *AggregateDef, cutoff time.
 		if err != nil {
 			return 0, 0, err
 		}
+		packed = append(packed, c.archiveIdentity(r.seq, packed)...)
 		var stored []byte
 		if err := tx.QueryRow(ctx, `INSERT INTO loom_event_archive(seq,packed,raw_bytes) VALUES ($1,$2,$3) RETURNING packed`, r.seq, packed, len(r.payload)).Scan(&stored); err != nil {
 			return 0, 0, err
 		}
 		verified, err := eventPayload(nil, stored)
-		if err != nil || !bytes.Equal(verified, r.payload) {
+		if err != nil || !bytes.Equal(verified, r.payload) || !bytes.Equal(stored, packed) {
 			return 0, 0, fmt.Errorf("loom: archive verification failed at %d", r.seq)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE loom_events SET data='null',archive_state=1 WHERE global_seq=$1`, r.seq); err != nil {

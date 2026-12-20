@@ -115,7 +115,7 @@ waiter, not other callers' download; the underlying request is capped at
   fetch the same object once **per event**. Monitor `ArchiveCacheStats()`
   or refresh **Console → Retention** for hits, misses, downloads and evictions.
 - A warm hit can mask temporary bucket loss. To test actual recoverability,
-  use a fresh client or clear a quiescent client's cache before reading.
+  use the [cold verification API or CLI](archive-verification.md), which bypasses both caches.
   Consider GCS storage-class retrieval charges and latency before placing
   regularly replayed streams in a cold tier.
 
