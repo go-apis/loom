@@ -43,6 +43,11 @@ func (c *Client) VerifyArchives(ctx context.Context, page ArchiveVerifyPage) (Ar
 	return c.verifyArchives(ctx, page, "", nil)
 }
 
+// VerifyArchiveScope cold-reads one page for an exact aggregate and namespace.
+func (c *Client) VerifyArchiveScope(ctx context.Context, aggregate, namespace string, page ArchiveVerifyPage) (ArchiveVerification, error) {
+	return c.verifyArchives(ctx, page, " AND e.aggregate_type=$4 AND e.namespace=$5", []any{aggregate, namespace})
+}
+
 // RehearseRestoreStream checks the cold payloads RestoreStream would need
 // for one stream. It never pins events, invokes handlers or writes a spool.
 func (c *Client) RehearseRestoreStream(ctx context.Context, aggregate, namespace string, id uuid.UUID, page ArchiveVerifyPage) (ArchiveVerification, error) {

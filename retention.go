@@ -10,13 +10,7 @@ import (
 const retentionSweepEvery = time.Hour
 
 func (c *Client) archiveAge(a *AggregateDef) time.Duration {
-	if a.ArchiveDays > 0 {
-		return time.Duration(a.ArchiveDays) * 24 * time.Hour
-	}
-	if a.Look != nil && c.retention > 0 {
-		return c.retention
-	}
-	return 0
+	return archivePolicy(a, c.retention).Age
 }
 
 func (c *Client) hasRetention() bool {
@@ -49,9 +43,9 @@ func (c *Client) runRetention(ctx context.Context, every time.Duration) {
 // Ordinary streams age one event at a time. A workflow must have finished
 // and its LAST event must have aged out. The due row includes parked loops.
 // Share the exact predicate between the dry run and the row-locking worker.
-func eligibleSQL(a *AggregateDef) string {
+func eligibleSQL(endedOnly bool) string {
 	s := `e.service=$1 AND e.aggregate_type=$2 AND e.archive_state=0 AND e.at<$3`
-	if a.Look != nil {
+	if endedOnly {
 		s += ` AND NOT EXISTS (SELECT 1 FROM loom_loop_due d WHERE d.service=e.service AND d.namespace=e.namespace AND d.aggregate_type=e.aggregate_type AND d.aggregate_id=e.aggregate_id)
  AND NOT EXISTS (SELECT 1 FROM loom_events n WHERE n.service=e.service AND n.namespace=e.namespace AND n.aggregate_type=e.aggregate_type AND n.aggregate_id=e.aggregate_id AND n.at>=$3)`
 	}
@@ -111,7 +105,7 @@ func (c *Client) archiveBatch(ctx context.Context, a *AggregateDef, cutoff time.
 			return 0, 0, err
 		}
 	}
-	batch, err := readArchiveRows(ctx, tx, `SELECT e.global_seq,e.data::text FROM loom_events e WHERE `+eligibleSQL(a)+` AND e.global_seq>$4 ORDER BY e.global_seq LIMIT 250 FOR UPDATE OF e`, c.reg.Service, a.Name, cutoff, after)
+	batch, err := readArchiveRows(ctx, tx, `SELECT e.global_seq,e.data::text FROM loom_events e WHERE `+eligibleSQL(a.Look != nil)+` AND e.global_seq>$4 ORDER BY e.global_seq LIMIT 250 FOR UPDATE OF e`, c.reg.Service, a.Name, cutoff, after)
 	if err != nil || len(batch) == 0 {
 		return 0, 0, err
 	}
@@ -161,16 +155,47 @@ type RetentionPreview struct {
 // rechecks age, workflow status and restoration pins under the row lock.
 func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, error) {
 	now := nowUTC()
-	size := `octet_length(e.data::text)`
-	if c.pool == nil {
-		size = `length(CAST(e.data AS blob))`
+	stats, err := c.retentionStats(ctx, now, "", nil)
+	if err != nil {
+		return nil, err
 	}
+	out := make([]RetentionPreview, 0, len(c.reg.Aggregates))
+	for _, a := range c.reg.Aggregates {
+		p, err := c.retentionPreview(ctx, now, a.Name, archivePolicy(a, c.retention), stats[a.Name], "", nil)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// PreviewArchive reports inventory and eligibility for an exact aggregate and
+// namespace using its deployment policy. Like PreviewRetention, it only reads.
+func (c *Client) PreviewArchive(ctx context.Context, aggregate, namespace string, policy ArchivePolicy) (RetentionPreview, error) {
+	now := nowUTC()
+	stats, err := c.retentionStats(ctx, now, " AND e.aggregate_type=$6 AND e.namespace=$7", []any{aggregate, namespace})
+	if err != nil {
+		return RetentionPreview{}, err
+	}
+	return c.retentionPreview(ctx, now, aggregate, policy, stats[aggregate], " AND e.namespace=$4", []any{namespace})
+}
+
+func (c *Client) payloadSizeSQL() string {
+	if c.pool == nil {
+		return `length(CAST(e.data AS blob))`
+	}
+	return `octet_length(e.data::text)`
+}
+
+func (c *Client) retentionStats(ctx context.Context, now time.Time, scope string, args []any) (map[string]RetentionPreview, error) {
+	size := c.payloadSizeSQL()
 	rows, err := c.db.Query(ctx, `SELECT e.aggregate_type,
  count(*) FILTER (WHERE archive_state<>1),coalesce(sum(`+size+`) FILTER (WHERE archive_state<>1),0),
  count(*) FILTER (WHERE archive_state=1),coalesce(sum(length(a.packed)),0),count(*) FILTER (WHERE substr(a.packed,1,1)=$3),
  count(*) FILTER (WHERE archive_state=1 AND length(a.packed)>$4 AND substr(a.packed,1,1)=$5),
  count(*) FILTER (WHERE archive_state=2),count(*) FILTER (WHERE e.at>=$2),min(e.at)
- FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1 GROUP BY e.aggregate_type`, c.reg.Service, now.Add(-24*time.Hour), []byte{remoteVersion}, c.maxPackedBytes, []byte{1})
+ FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1`+scope+` GROUP BY e.aggregate_type`, append([]any{c.reg.Service, now.Add(-24 * time.Hour), []byte{remoteVersion}, c.maxPackedBytes, []byte{1}}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -197,25 +222,23 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows.Close()
-	out := make([]RetentionPreview, 0, len(c.reg.Aggregates))
-	for _, a := range c.reg.Aggregates {
-		p := stats[a.Name]
-		p.Aggregate = a.Name
-		p.Policy = "Keep"
-		if age := c.archiveAge(a); age > 0 {
-			p.Policy = "Archive after " + age.String()
-			if age%(24*time.Hour) == 0 {
-				p.Policy = fmt.Sprintf("Archive after %dd", age/(24*time.Hour))
-			}
-			if a.Look != nil {
-				p.Policy += " (ended only)"
-			}
-			if err := c.db.QueryRow(ctx, `SELECT count(*),coalesce(sum(`+size+`),0) FROM loom_events e WHERE `+eligibleSQL(a), c.reg.Service, a.Name, now.Add(-age)).Scan(&p.Eligible, &p.EligibleBytes); err != nil {
-				return nil, err
-			}
+	return stats, nil
+}
+
+func (c *Client) retentionPreview(ctx context.Context, now time.Time, aggregate string, policy ArchivePolicy, p RetentionPreview, scope string, args []any) (RetentionPreview, error) {
+	p.Aggregate = aggregate
+	p.Policy = "Keep"
+	if age := policy.Age; age > 0 {
+		p.Policy = "Archive after " + age.String()
+		if age%(24*time.Hour) == 0 {
+			p.Policy = fmt.Sprintf("Archive after %dd", age/(24*time.Hour))
 		}
-		out = append(out, p)
+		if policy.EndedOnly {
+			p.Policy += " (ended only)"
+		}
+		if err := c.db.QueryRow(ctx, `SELECT count(*),coalesce(sum(`+c.payloadSizeSQL()+`),0) FROM loom_events e WHERE `+eligibleSQL(policy.EndedOnly)+scope, append([]any{c.reg.Service, aggregate, now.Add(-age)}, args...)...).Scan(&p.Eligible, &p.EligibleBytes); err != nil {
+			return RetentionPreview{}, err
+		}
 	}
-	return out, nil
+	return p, nil
 }
