@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -439,6 +440,91 @@ func TestArchiveRemoteBlockBoundary(t *testing.T) {
 			read()
 			if s.reads.Load() != 6 {
 				t.Fatalf("cold read did not recheck both objects: %d", s.reads.Load())
+			}
+		})
+	}
+}
+
+func TestArchiveOversizeOffload(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{false: "SQLite", true: "PostgreSQL"}[pg], func(t *testing.T) {
+			ctx := t.Context()
+			store := new(testBlocks)
+			c, _ := remoteClient(t, pg, store)
+			old := nowUTC().Add(-48 * time.Hour)
+			id, seq := startWorkflow(t, ctx, c, "ns", old)
+			_, small := startWorkflow(t, ctx, c, "ns", old)
+			if _, err := c.db.Exec(ctx, `UPDATE loom_events SET data=$1::jsonb WHERE global_seq=$2`, `{"detail":"keep this event in SQL"}`, seq); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.ArchiveEvents(ctx, "Workflow"); n != 2 || err != nil {
+				t.Fatalf("archive: %d, %v", n, err)
+			}
+			readPacked := func(seq int64) []byte {
+				t.Helper()
+				var packed []byte
+				if err := c.db.QueryRow(ctx, "SELECT packed FROM loom_event_archive WHERE seq=$1", seq).Scan(&packed); err != nil {
+					t.Fatal(err)
+				}
+				return packed
+			}
+			original := readPacked(seq)
+			// The later event fits exactly. Exercise the production queries with
+			// a small packed limit so both engines can use ordinary v1 archives.
+			c.maxPackedBytes = len(readPacked(small))
+			store.failed = true
+			if n, err := c.OffloadArchives(ctx, "Workflow"); n != 0 || err == nil || !strings.Contains(err.Error(), "write refused") {
+				t.Fatalf("expected upload failure on the eligible event: %d, %v", n, err)
+			}
+			store.failed = false
+			if n, err := c.OffloadArchives(ctx, "Workflow"); n != 1 || err != nil {
+				t.Fatalf("offloading past oversized event: %d, %v", n, err)
+			}
+			if n, err := c.OffloadArchives(ctx, "Workflow"); n != 0 || err != nil || len(store.objects) != 1 {
+				t.Fatalf("retry: %d, %v, objects=%d", n, err, len(store.objects))
+			}
+
+			// Leave the same oversize event in place for an automatic sweep
+			// with new work in both this aggregate and the following one.
+			other := *c.reg.Aggregates[0]
+			other.Name = "Other"
+			c.reg.Aggregates = append(c.reg.Aggregates, &other)
+			startWorkflow(t, ctx, c, "ns", old)
+			_, otherSeq := startWorkflow(t, ctx, c, "ns", old)
+			if _, err := c.db.Exec(ctx, "UPDATE loom_events SET aggregate_type=$1 WHERE global_seq=$2", other.Name, otherSeq); err != nil {
+				t.Fatal(err)
+			}
+			c.archiveOffload = true
+			if err := c.sweepRetention(ctx); err != nil {
+				t.Fatal(err)
+			}
+			preview, err := c.PreviewRetention(ctx)
+			if err != nil || len(preview) != 2 {
+				t.Fatalf("preview: %+v, %v", preview, err)
+			}
+			first, next := preview[0], preview[1]
+			if first.Archived != 3 || first.Offloaded != 2 || first.OffloadOversize != 1 || first.OffloadOversizeReason == "" ||
+				next.Offloaded != 1 || next.OffloadOversize != 0 || next.OffloadOversizeReason != "" {
+				t.Fatalf("unexpected preview: %+v", preview)
+			}
+			if !bytes.Equal(readPacked(seq), original) {
+				t.Fatal("oversize v1 archive changed")
+			}
+			c.archiveStore = nil
+			want, err := eventPayload(nil, original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := c.QueryLog(ctx, LogQuery{AggregateID: id.String()})
+			if err != nil || len(rows) != 1 || !bytes.Equal(rows[0].Data, want) {
+				t.Fatalf("read local archive: %+v, %v", rows, err)
+			}
+			if n, err := c.RestoreStream(ctx, "Workflow", "ns", id); n != 1 || err != nil {
+				t.Fatalf("restore: %d, %v", n, err)
+			}
+			preview, err = c.PreviewRetention(ctx)
+			if err != nil || preview[0].OffloadOversize != 0 || preview[0].OffloadOversizeReason != "" {
+				t.Fatalf("preview after restore: %+v, %v", preview, err)
 			}
 		})
 	}

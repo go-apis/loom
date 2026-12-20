@@ -294,6 +294,7 @@ type Client struct {
 	retentionDryRun   bool
 	archiveStore      ArchiveStore
 	archiveOffload    bool
+	maxPackedBytes    int
 	archiveCache      blockCache
 	archiveDisk       *archiveDisk
 
@@ -414,6 +415,7 @@ func New(cfg Config) (*Client, error) {
 		retentionDryRun:   cfg.RetentionDryRun,
 		archiveStore:      cfg.ArchiveStore,
 		archiveOffload:    cfg.ArchiveOffload,
+		maxPackedBytes:    maxBlock - archiveSealOverhead,
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 	}
 	if c.lagThreshold <= 0 {

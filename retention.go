@@ -140,18 +140,20 @@ func (c *Client) archiveBatch(ctx context.Context, a *AggregateDef, cutoff time.
 
 // RetentionPreview reports logical payload sizes (not physical disk space).
 type RetentionPreview struct {
-	Aggregate     string     `json:"aggregate"`
-	Policy        string     `json:"policy"`
-	Hot           int64      `json:"hot"`
-	HotBytes      int64      `json:"hot_bytes"`
-	Archived      int64      `json:"archived"`
-	ArchiveBytes  int64      `json:"archive_bytes"` // local payloads and remote references
-	Offloaded     int64      `json:"offloaded"`     // subset of Archived
-	Pinned        int64      `json:"pinned"`
-	Eligible      int64      `json:"eligible"`
-	EligibleBytes int64      `json:"eligible_bytes"`
-	LastDay       int64      `json:"last_day"`
-	Oldest        *time.Time `json:"oldest,omitempty"`
+	Aggregate             string     `json:"aggregate"`
+	Policy                string     `json:"policy"`
+	Hot                   int64      `json:"hot"`
+	HotBytes              int64      `json:"hot_bytes"`
+	Archived              int64      `json:"archived"`
+	ArchiveBytes          int64      `json:"archive_bytes"`    // local payloads and remote references
+	Offloaded             int64      `json:"offloaded"`        // subset of Archived
+	OffloadOversize       int64      `json:"offload_oversize"` // local v1 events too large to offload
+	OffloadOversizeReason string     `json:"offload_oversize_reason,omitempty"`
+	Pinned                int64      `json:"pinned"`
+	Eligible              int64      `json:"eligible"`
+	EligibleBytes         int64      `json:"eligible_bytes"`
+	LastDay               int64      `json:"last_day"`
+	Oldest                *time.Time `json:"oldest,omitempty"`
 }
 
 // PreviewRetention is read-only. Counts are live estimates; execution
@@ -165,8 +167,9 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 	rows, err := c.db.Query(ctx, `SELECT e.aggregate_type,
  count(*) FILTER (WHERE archive_state<>1),coalesce(sum(`+size+`) FILTER (WHERE archive_state<>1),0),
  count(*) FILTER (WHERE archive_state=1),coalesce(sum(length(a.packed)),0),count(*) FILTER (WHERE substr(a.packed,1,1)=$3),
+ count(*) FILTER (WHERE archive_state=1 AND length(a.packed)>$4 AND substr(a.packed,1,1)=$5),
  count(*) FILTER (WHERE archive_state=2),count(*) FILTER (WHERE e.at>=$2),min(e.at)
- FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1 GROUP BY e.aggregate_type`, c.reg.Service, now.Add(-24*time.Hour), []byte{remoteVersion})
+ FROM loom_events e LEFT JOIN loom_event_archive a ON e.global_seq=a.seq WHERE e.service=$1 GROUP BY e.aggregate_type`, c.reg.Service, now.Add(-24*time.Hour), []byte{remoteVersion}, c.maxPackedBytes, []byte{1})
 	if err != nil {
 		return nil, err
 	}
@@ -175,8 +178,11 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 	for rows.Next() {
 		var p RetentionPreview
 		var oldest any
-		if err := rows.Scan(&p.Aggregate, &p.Hot, &p.HotBytes, &p.Archived, &p.ArchiveBytes, &p.Offloaded, &p.Pinned, &p.LastDay, &oldest); err != nil {
+		if err := rows.Scan(&p.Aggregate, &p.Hot, &p.HotBytes, &p.Archived, &p.ArchiveBytes, &p.Offloaded, &p.OffloadOversize, &p.Pinned, &p.LastDay, &oldest); err != nil {
 			return nil, err
+		}
+		if p.OffloadOversize > 0 {
+			p.OffloadOversizeReason = fmt.Sprintf("Packed event exceeds the %d-byte offload limit and stays in SQL.", c.maxPackedBytes)
 		}
 		switch v := oldest.(type) {
 		case time.Time:
