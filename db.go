@@ -667,6 +667,10 @@ func (c *Client) logLockHolder() LockHolder {
 // loadState folds an aggregate from its snapshot (if any) plus subsequent
 // events, in explicit version order. Returns the current version.
 func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID) (AggregateState, int, error) {
+	return c.foldState(ctx, q, agg, namespace, id, nil)
+}
+
+func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (AggregateState, int, error) {
 	state := agg.NewState()
 	version := 0
 
@@ -720,6 +724,12 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 		var seq int64
 		if err := rows.Scan(&seq, &e.v, &e.typ, &e.sv, &e.data, &packed); err != nil {
 			return nil, 0, err
+		}
+		if source != nil {
+			source.last = seq
+			if def := c.reg.eventDef(e.typ); def == nil || len(def.PII) != 0 {
+				source.protected = true
+			}
 		}
 		e.data, err = c.payload(ctx, seq, e.data, packed)
 		if err != nil {

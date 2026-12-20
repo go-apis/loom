@@ -561,6 +561,8 @@ series ReqSample @time(at) @dim(route) @key(sample_id) @retain(30d) {
 }
 ```
 
+See [read cache configuration and benchmarks](docs/notes/read-cache.md) for version-checked aggregate loads, request-local GraphQL reads and the optional encrypted disk tier.
+
 On plain Postgres a `@retain` series is range-partitioned by day: the
 runner creates the coming days' partitions hourly and drops the ones
 past retention (DROP TABLE, never a bloating DELETE), and an append

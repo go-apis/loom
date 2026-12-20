@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
+	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
 )
@@ -33,6 +34,7 @@ type entityReader interface {
 // memoized, so a transient failure on one field doesn't poison a later
 // retry.
 type loader struct {
+	roots   map[rootKey]any
 	mu      sync.Mutex
 	singles map[singleKey]loom.EntityState
 	open    map[groupKey]*batch
@@ -241,4 +243,37 @@ func (l *loader) flushList(ctx context.Context, g listGroup, b *listBatch) {
 		}
 	}
 	l.mu.Unlock()
+}
+
+// The field pointer identifies a specific generated service + read; ids
+// alone can coincide across aggregates, entities and services.
+type rootKey struct {
+	field *gql.Field
+	ns    string
+	id    uuid.UUID
+}
+
+func (l *loader) readRoot(ctx context.Context, k rootKey, load rootRead) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	state, ok := l.roots[k]
+	l.mu.Unlock()
+	if ok {
+		return state, nil
+	}
+	state, err := load(ctx, k.ns, k.id)
+	if err == nil {
+		l.mu.Lock()
+		if l.roots == nil {
+			l.roots = make(map[rootKey]any)
+		}
+		// Bound the number of extra retained states on broad queries.
+		if len(l.roots) < 256 {
+			l.roots[k] = state
+		}
+		l.mu.Unlock()
+	}
+	return state, err
 }
