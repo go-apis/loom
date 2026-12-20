@@ -1,0 +1,10 @@
+service sales
+aggregate Order {
+  state { private_marker: string }
+  command Place -> Placed
+  event Placed @publish { private_marker: string }
+  event Internal {}
+}
+process renew { on shipping.Sent -> Place }
+event Shared {}
+event Legacy @retired {}

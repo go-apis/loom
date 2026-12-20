@@ -1,0 +1,21 @@
+service shipping
+record Shipment {
+  state { private_marker: string }
+  command Send -> Sent
+  command Audit -> Logged
+  event Sent @publish {}
+  event Logged {}
+}
+consume sales.Placed { private_marker: string }
+entity Summary { private_marker: string }
+projection summary -> Summary { on sales.Placed }
+process route {
+  on sales.Placed -> Send
+  on Logged -> Audit
+}
+policy audit { on Sent -> Audit }
+consume sales.Internal
+consume sales.Absent
+consume outside.Missing
+event Shared {}
+consume sales.Legacy
