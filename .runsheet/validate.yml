@@ -1,21 +1,20 @@
-# Optional local/node validation using the same suites as GitHub Actions.
-# GitHub PR checks in .github/workflows/ci.yml are the merge validation;
-# a signed node attestation is not required and does not replace those checks.
+# Local validation suites for Codex/coding agents; see AGENTS.md.
+# Run and report these tests before merging. A signed node attestation and
+# GitHub PR CI are not required. Node execution remains optional.
 #
 # `test` uses the Postgres service in .mesh/services.yml, with the same
-# credentials and port as CI and internal/e2e's default test DSN.
+# credentials and port as internal/e2e's default test DSN.
 # `test-sqlite` needs no external service; PostgreSQL-only tests skip.
-# Neither suite has a path filter: both run for every PR to main.
 #
-# .github/workflows/tag-on-merge.yml stays on GitHub as a release step,
-# not a validation step.
+# Existing GitHub push-to-main CI and tag-on-merge release automation are
+# unchanged; neither is a replacement PR validation gate.
 suites:
   - name: test
     kind: integration   # needs Postgres, not a plain unit run
     command: go test ./... -count=1
-    jobs: [go test]     # corresponding GitHub CI check name
+    jobs: [go test]     # existing post-merge CI job name, not a PR gate
 
   - name: test-sqlite
     kind: unit          # no external service: a SQLite file of the run's own
     command: LOOM_TEST_STORE=sqlite go test ./... -count=1
-    jobs: [go test (sqlite)]   # corresponding GitHub CI check name
+    jobs: [go test (sqlite)]   # existing post-merge CI job name, not a PR gate

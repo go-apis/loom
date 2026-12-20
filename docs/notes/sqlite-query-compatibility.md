@@ -153,6 +153,7 @@ These are local results, not a signed Runsheet/node attestation. PR
 [#226](https://github.com/go-apis/loom/pull/226) was initially left draft
 because the Mesh session could not refresh while its endpoint DNS lookup
 failed. At the maintainer's request, the signed-node prerequisite has since
-been removed: GitHub PR checks now run both suites, and merging waits for
-those checks instead. See the latest amendment to
-[ADR 0001](../adr/0001-ci-and-release-tagging.md). Node validation is optional.
+been removed: Codex runs and reports both suites and relevant checks locally.
+GitHub PR CI is not a replacement requirement. See `AGENTS.md` and the latest
+amendment to [ADR 0001](../adr/0001-ci-and-release-tagging.md). Node validation
+is optional; existing push-to-main CI and release tagging are unchanged.

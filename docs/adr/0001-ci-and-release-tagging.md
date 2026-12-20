@@ -2,7 +2,7 @@
 title: "ADR 0001 — CI gates every PR; every merge to main makes a tag"
 status: accepted
 date: 2026-09-24
-summary: GitHub Actions runs PostgreSQL and SQLite suites on pull requests and pushes to main; merge after both pass. Signed node attestations are optional. Every merge to main is tagged automatically, next MINOR by default, next PATCH when the PR is labelled `patch`.
+summary: Codex runs PostgreSQL and SQLite tests and relevant checks locally before merging; signed node attestations and GitHub PR CI are not required. Existing push-to-main CI and automatic release tagging are unchanged, next MINOR by default, next PATCH when the PR is labelled `patch`.
 ---
 
 # ADR 0001 — CI gates every PR; every merge to main makes a tag
@@ -17,6 +17,9 @@ those goals. It is loom's first release-process decision and its first
 ADR.
 
 ## Decision
+
+The latest amendment below supersedes the original PR CI and node-attestation
+requirements. Current validation instructions are in `AGENTS.md`.
 
 ### CI gates every PR
 
@@ -92,24 +95,30 @@ required-check rule must be replaced by a requirement on the node's
 attestation instead. That is a GitHub repository setting, which no PR can
 change — a person has to make that change by hand.
 
-## Amendment — GitHub PR checks replace required node attestation
+## Amendment — Codex runs local validation; no signed-node prerequisite
 
-This supersedes the 2026-10-13 amendment. Signed node attestation is no
-longer a prerequisite for merging Loom pull requests. Mesh authentication,
-DNS, or node availability must not prevent an otherwise validated change
-from merging.
+This supersedes the 2026-10-13 amendment. At the maintainer's request,
+Codex (or the coding agent making the change) runs and reports the tests and
+checks locally. Signed node attestation is no longer a prerequisite for
+merging Loom pull requests, and **GitHub PR CI is not a replacement gate**.
+Mesh authentication, DNS, or node availability must not block an otherwise
+validated change from merging.
 
-`.github/workflows/ci.yml` again runs on every pull request to `main`, as
-well as on pushes to `main`. Both `go test` (PostgreSQL 16) and
-`go test (sqlite)` must pass before we merge. These are genuine GitHub
-Actions test runs, not statuses manufactured from local logs. Workflow
-permissions remain read-only; automatic release tagging is unchanged.
+Before merging, run both suites in `.runsheet/validate.yml`: PostgreSQL
+against a live test server, and SQLite. Verify PostgreSQL is reachable so
+its tests do not silently skip. Also run vet, CLI builds, diff checks, and
+relevant race tests/benchmarks for the change. Report the actual commands,
+results, skips and blockers in the PR. If a needed check cannot run, explain
+why and get maintainer approval; never fabricate a status or attestation.
+`AGENTS.md` makes these instructions explicit for subsequent Codex sessions.
 
-`.runsheet/validate.yml` remains available for optional local/node runs of
-the same suites. An attestation can supply additional evidence, but is not
-a merge gate or a replacement for the GitHub PR checks.
+`.runsheet/validate.yml` remains useful for local or optional node execution;
+an attestation can supply additional evidence but is not required. No
+`pull_request` trigger is added to `.github/workflows/ci.yml`. Existing
+push-to-main CI and automatic release tagging remain unchanged. Merging
+still requires maintainer authorization.
 
 Repository rulesets and branch protection were inspected for this change:
 there were no rulesets and `main` was unprotected, so there was no enforced
-GitHub attestation rule to delete. This amendment changes the project policy
-and restores CI; it does not claim to configure server-enforced protection.
+GitHub attestation rule to delete. This is a project-policy change, not a
+claim that server-enforced protection was configured or bypassed.

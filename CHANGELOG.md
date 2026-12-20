@@ -24,8 +24,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
-- GitHub Actions again runs PostgreSQL and SQLite checks on pull requests.
-  Signed node attestations are optional, not a prerequisite for merging.
+- Codex runs and reports tests/checks locally before merging. Signed node
+  attestations are optional; no replacement GitHub PR CI gate is required.
+  Existing push-to-main CI and automatic release tagging are unchanged.
 
 ### Fixed
 
