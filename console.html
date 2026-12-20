@@ -148,6 +148,7 @@ tr.click.on td { background:var(--accent-soft); }
     <button data-tab="design">Design</button>
     <button data-tab="data">Data</button>
     <button data-tab="events">Events</button>
+    <button data-tab="health">Health</button>
     <button data-tab="issues">Issues</button>
     <button data-tab="perf">Performance</button>
     <button data-tab="retention">Retention</button>
@@ -158,6 +159,15 @@ tr.click.on td { background:var(--accent-soft); }
     <div class="cards" id="statCards"></div>
     <h2>Recent batches</h2><div id="batches"></div>
     <h2>Events by type (24h)</h2><div id="eventStats"></div>
+  </section>
+
+  <section id="health">
+    <h2>Operational readiness</h2><div id="healthState" role="status"></div>
+    <ul id="healthActions"></ul>
+    <h2>Estimated logical event storage</h2>
+    <p>SQL event payloads and archive records across all namespaces. Disk, indexes and remote object sizes are excluded.</p>
+    <div id="healthSamples"></div><div id="healthStorage"></div>
+    <details><summary>Service sample history</summary><div id="healthHistory"></div></details>
   </section>
 
   <section id="design">
@@ -932,6 +942,24 @@ async function loadRetention() {
 }
 $("retRefresh").onclick = loadRetention;
 
+async function loadHealth() {
+  try {
+    const d = await get("health");
+    $("healthState").textContent = d.service + " · " + d.state;
+    $("healthActions").innerHTML = d.actions.map(a => `<li>${esc(a)}</li>`).join("");
+    const last = d.history?.at(-1);
+    $("healthSamples").textContent = last ? `${d.history.length} samples · last measured ${ago(last.at)}` : "No storage samples";
+    const number = n => n == null ? "unknown" : n.toLocaleString(undefined, {maximumFractionDigits: 2});
+    $("healthStorage").innerHTML = table(["Scope", "Logical bytes", "Warning bytes", "Limit status", "Bytes/day", "Days to warning", "Cold events"],
+      d.estimates.map(e => `<tr><td>${esc(e.aggregate || "Service total")}</td><td>${number(e.current?.estimated_logical_bytes)}</td><td>${e.warning_bytes || "off"}</td><td>${esc(e.limit_state)}</td><td>${number(e.bytes_per_day)}</td><td>${number(e.days_to_warning)}</td><td>${number(e.current?.remote_events)}</td></tr>`), "No estimates");
+    $("healthHistory").innerHTML = table(["Sample time", "Service logical bytes", "Cold events"],
+      (d.history || []).slice().reverse().map(s => `<tr><td>${esc(s.at)}</td><td>${number(s.service.estimated_logical_bytes)}</td><td>${number(s.service.remote_events)}</td></tr>`), "No storage samples");
+  } catch (e) {
+    $("healthState").textContent = "Unknown · Health endpoint unavailable";
+    for (const id of ["healthActions", "healthSamples", "healthStorage", "healthHistory"]) $(id).replaceChildren();
+  }
+}
+
 // --- refresh loop ---
 async function refresh() {
   try {
@@ -941,6 +969,7 @@ async function refresh() {
     if (tab === "data" && !dataTypes.length) { await initData(); await loadData(); }
     if (tab === "events" && !$("eventList").innerHTML) await loadEvents();
     if (tab === "issues") await loadIssues();
+    if (tab === "health") await loadHealth();
     if (tab === "perf") await loadPerf();
     if (tab === "retention") await loadRetention();
   } catch (e) {
@@ -949,7 +978,7 @@ async function refresh() {
 }
 refresh();
 loadOverview(); // header service name on first paint regardless of tab
-setInterval(() => { const t = activeTab(); if (t === "overview" || t === "issues" || t === "perf") refresh(); }, 5000);
+setInterval(() => { const t = activeTab(); if (t === "overview" || t === "issues" || t === "health" || t === "perf") refresh(); }, 5000);
 </script>
 </body>
 </html>

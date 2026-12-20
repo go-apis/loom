@@ -98,6 +98,10 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /console", c.apiConsole)
 	mux.HandleFunc("GET /registry", c.apiRegistry)
 	mux.HandleFunc("GET /runners", c.apiRunners)
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, c.Health(r.Context()))
+	})
 	mux.HandleFunc("GET /perf", c.apiPerf)
 	mux.HandleFunc("GET /retention", c.apiRetention)
 	mux.HandleFunc("POST /retention/{action}", c.apiRetentionAction)
