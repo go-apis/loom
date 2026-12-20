@@ -84,7 +84,7 @@ func runPerf(ctx context.Context, args []string, out io.Writer, client *http.Cli
 	for _, c := range []struct {
 		name  string
 		stats loom.ArchiveCacheStats
-	}{{"aggregates", d.Caches.Aggregates}, {"archives", d.Caches.Archives}, {"disk", d.Caches.Disk}} {
+	}{{"aggregates", d.Caches.Aggregates}, {"entities", d.Caches.Entities}, {"archives", d.Caches.Archives}, {"disk", d.Caches.Disk}} {
 		fmt.Fprintf(&buf, "%s cache: %d hits, %d misses, %d evictions\n", c.name, c.stats.Hits, c.stats.Misses, c.stats.Evictions)
 	}
 	_, err = io.WriteString(out, buf.String())

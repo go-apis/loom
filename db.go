@@ -381,6 +381,9 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if err := c.migrateTables(ctx); err != nil {
 		return err
 	}
+	if err := c.migrateEntityReuse(ctx); err != nil {
+		return err
+	}
 	// CREATE INDEX CONCURRENTLY refuses a transaction: declared @table
 	// indexes go after the table DDL, each on its own connection
 	if err := c.migrateIndexes(ctx); err != nil {

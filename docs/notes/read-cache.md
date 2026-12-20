@@ -3,11 +3,13 @@
 The performance console and `GET /perf` expose client-local bytes, limits,
 hits, misses and evictions under `caches`. Counters are cumulative from
 startup, not window deltas. `client.CacheStats()` returns the same snapshot.
-The three byte budgets are independent, not a process RSS limit.
+Each tier has its own byte budget. These limits count retained payloads and
+exclude Go object overhead.
 
 ```go
 cfg.Cache = loom.CacheConfig{
     Aggregates: []string{"Product"},
+    Entities: []string{"ProductCatalogEntry"},
     MaxBytes: 16 << 20,
     TTL: 2 * time.Minute,
     // Optional: only with ArchiveStore configured.
@@ -36,6 +38,79 @@ streams containing protected events bypass storage. The cache checks a
 round trip for equality before admitting a fold. This is not a privacy
 classifier: do not opt in states containing unmarked personal data. Zero
 size and TTL default to 32 MiB and five minutes for enabled aggregates.
+
+## Entity and projection reads
+
+Set `Cache.Entities` to **entity names** and run the configured client's
+`Migrate(ctx)` before serving reads. An empty list is the default.
+Both document projections and generated `@table` projections support reuse.
+
+```go
+cfg.Cache.Entities = []string{"ProductCatalogEntry"}
+cfg.Cache.MaxBytes = 8 << 20
+client, err := loom.New(cfg)
+if err != nil {
+    return err
+}
+if err := client.Migrate(ctx); err != nil {
+    return err
+}
+if _, err := client.Entity(ctx, "ProductCatalogEntry", namespace, id); err != nil {
+    return err
+}
+// A subsequent batch can reuse the same row.
+rows, err := client.Entities(ctx, "ProductCatalogEntry", namespace, ids)
+```
+
+Select only models whose **entire stored document** is public, including
+older rows and application-defined fields. Loom rejects unknown or ambiguous
+projections, PII fields, entity roles, model or field allow rules, and unknown
+or PII-bearing input events. Loom schemas prohibit secret entity fields.
+Coordinate changes to sensitivity with all serving clients. Authorization
+and field filtering continue at their normal entry points. Transaction
+readers see their transaction's rows directly.
+
+An opt-in migration installs a revision table and triggers. Within the
+writing transaction, a trigger replaces the projection's revision with a
+fresh random token. Writers can use ordinary SQL or an older client.
+Each nonempty read checks the projection revision and the service's shred
+epoch in SQL. A warm batch needs one probe. A partial miss fetches the
+missing documents, then checks the revision again. If a writer committed
+during the fill, the reader fetches the full batch from storage. Missing
+rows and errors are never retained. Each returned row is decoded from a
+private copy, including nested lists and nullable fields.
+
+The cache is per client. Keys distinguish namespaces and IDs. A revision
+change invalidates the entire projection across namespaces and services
+sharing that projection table and model. SQLite additionally invalidates
+document projections on inserts or updates to the shared document table,
+since a conflict replacement can remove a different row. Shredding
+invalidates reuse even if the public row itself stays the same. Removing
+a revision during reset safely bypasses reuse until writes resume.
+Old public bytes age out under the TTL and byte limit. Restart clients
+after restoring a database backup or changing database identity.
+
+Choose read-heavy models with repeated lookups between writes. Migration
+adds a revision write and a shared row lock for each affected row.
+Clearing the configuration stops reuse on that client. Installed triggers
+continue tracking revisions for other readers. PostgreSQL writers need
+write access to the revision table, and row-level security or column-only
+read grants cause reads to bypass reuse. Keep revision metadata and
+triggers under Loom migration control. After out-of-band DDL, rerun the
+opt-in migration before relying on reuse again.
+
+Inspect `client.CacheStats().Entities`, `caches.entities` in the performance
+console or `loom perf --url http://localhost:8080/perf --json`. Hits and
+misses count local per-row lookups, including lookups in a batch that
+subsequently needed a fresh read. Bytes, limit and evictions describe
+the client's entity tier. MaxBytes and TTL default to 32 MiB and five
+minutes independently of the aggregate cache.
+
+Run `go test . -run '^$' -bench '^BenchmarkEntityReuse' -benchmem -count=3`
+for a warm SQLite comparison on a typed projection. The benchmark measures
+single and 32-row reads with reuse disabled and enabled, and counts actual
+document queries and revision probes. Cold reads and write-heavy workloads
+incur extra work.
 
 ## GraphQL
 

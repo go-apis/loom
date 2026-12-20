@@ -3,6 +3,8 @@ package loom
 import (
 	"context"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Reset factory-resets the store: DELETE every row of every loom_* table
@@ -26,8 +28,11 @@ import (
 // reset: their unwrapped-key caches can hold a deleted stream's key,
 // and a re-created stream with the same id mints a fresh one.
 func (c *Client) Reset(ctx context.Context) ([]string, error) {
-	rows, err := c.db.Query(ctx,
-		`SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'loom\_%'`)
+	catalog := `SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'loom\_%'`
+	if c.pool == nil {
+		catalog = `SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'loom_*'`
+	}
+	rows, err := c.db.Query(ctx, catalog)
 	if err != nil {
 		return nil, err
 	}
@@ -41,6 +46,9 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		tables = append(tables, t)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(tables) == 0 {
 		return nil, fmt.Errorf("no loom tables in the current schema")
 	}
@@ -61,8 +69,14 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 	}
 	// no loom table references another, so the order is free; a
 	// partitioned series parent's DELETE also empties its partitions
+	var resetRevisions bool
 	for _, t := range tables {
-		if _, err := tx.Exec(ctx, `DELETE FROM `+quoteIdent(t)); err != nil {
+		// Row triggers can recreate projection revision records during this sweep.
+		if t == "loom_entity_revisions" {
+			resetRevisions = true
+			continue
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM `+pgx.Identifier{t}.Sanitize()); err != nil {
 			return nil, err
 		}
 	}
@@ -81,6 +95,11 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		tables = append(tables, ts.def.Name)
+	}
+	if resetRevisions {
+		if _, err := tx.Exec(ctx, `DELETE FROM loom_entity_revisions`); err != nil {
+			return nil, err
+		}
 	}
 	// the fan-out buffer holds pre-reset events, pre-decrypted: drop it
 	// while the projections are still held, so the first step after the

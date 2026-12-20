@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
+	"github.com/google/uuid"
 )
 
 type perfTransport struct{ handler http.Handler }
@@ -46,5 +47,36 @@ func TestRoadmapAdviceCLI(t *testing.T) {
 		if runPerf(t.Context(), bad, &buf, client) == nil {
 			t.Fatalf("accepted %v", bad)
 		}
+	}
+}
+
+type perfEntity struct{}
+
+func (*perfEntity) Fold(string, any) error { return nil }
+
+func TestRoadmapEntityPerfCLI(t *testing.T) {
+	reg := &loom.Registry{Service: "perf", Projections: []*loom.ProjectionDef{{
+		Name: "Products", Entity: "Product", NewState: func() loom.EntityState { return &perfEntity{} },
+	}}}
+	cfg := loom.Config{
+		Registry:   reg,
+		SQLitePath: filepath.Join(t.TempDir(), "perf.db"),
+		Cache:      loom.CacheConfig{Entities: []string{"Product"}},
+	}
+	c, err := loom.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Entity(t.Context(), "Product", "default", uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: perfTransport{c.HTTPHandler()}}
+	var buf bytes.Buffer
+	if err = runPerf(t.Context(), []string{"--url", "http://instance.test/perf"}, &buf, client); err != nil || !strings.Contains(buf.String(), "entities cache: 0 hits, 1 misses, 0 evictions") {
+		t.Fatal(err, buf.String())
 	}
 }

@@ -37,7 +37,7 @@ type Config struct {
 	// Off by default; switching off does not drop installed indexes.
 	SQLiteListIndexes bool
 
-	// Cache enables version-validated reads for selected plain aggregate states.
+	// Cache enables revision-validated reads for selected public aggregates and entities.
 	Cache CacheConfig
 
 	// Retention archives the stored payloads of ended @loop instances
@@ -223,6 +223,8 @@ type Client struct {
 	storageHealth   storageHealthSampler
 	stateCache      byteCache
 	cacheAggregates map[string]bool
+	entityCache     byteCache
+	cacheEntities   map[string]*entityReuse
 	db              Storage
 	// pool is the raw pool db wraps, kept for the one piece of Postgres
 	// session machinery (migrateLock) that must key and operate on the
@@ -325,6 +327,10 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	selected, err := cfg.Cache.validate(cfg.Registry)
+	if err != nil {
+		return nil, err
+	}
+	entities, err := selectCacheEntities(cfg.Registry, cfg.Cache.Entities, cfg.DB == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -434,6 +440,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	if c.seriesAhead <= 0 {
 		c.seriesAhead = defaultSeriesPartitionAhead
+	}
+	if len(entities) > 0 {
+		c.cacheEntities = entities
+		c.entityCache.init(cfg.Cache.MaxBytes, cfg.Cache.TTL)
 	}
 	if len(selected) > 0 {
 		c.cacheAggregates = selected
@@ -927,6 +937,10 @@ func (c *Client) load(ctx context.Context, q querier, aggregate, namespace strin
 // Entity returns a read-model row (nil if absent), decoded into the
 // projection's generated state type.
 func (c *Client) Entity(ctx context.Context, entity, namespace string, id uuid.UUID) (EntityState, error) {
+	if e := c.cacheEntities[entity]; e != nil {
+		out, err := c.reuseEntities(ctx, e, namespace, []uuid.UUID{id})
+		return out[id], err
+	}
 	return c.entity(ctx, c.db, entity, namespace, id)
 }
 
@@ -977,6 +991,9 @@ func (c *Client) Entities(ctx context.Context, entity, namespace string, ids []u
 	if len(ids) == 0 {
 		return map[uuid.UUID]EntityState{}, nil
 	}
+	if e := c.cacheEntities[entity]; e != nil {
+		return c.reuseEntities(ctx, e, namespace, ids)
+	}
 	var proj *ProjectionDef
 	for _, p := range c.reg.Projections {
 		if p.Entity == entity {
@@ -987,20 +1004,24 @@ func (c *Client) Entities(ctx context.Context, entity, namespace string, ids []u
 	if proj == nil {
 		return nil, fmt.Errorf("loom: no projection maintains entity %s", entity)
 	}
+	return c.readEntities(ctx, proj, namespace, ids, nil)
+}
+
+func (c *Client) readEntities(ctx context.Context, proj *ProjectionDef, namespace string, ids []uuid.UUID, retain func(uuid.UUID, []byte)) (map[uuid.UUID]EntityState, error) {
 	out := make(map[uuid.UUID]EntityState)
 	size := len(ids)
 	if c.pool == nil {
 		size = 512
 	}
 	for batch := range slices.Chunk(ids, size) {
-		if err := c.entityBatch(ctx, proj, namespace, batch, out); err != nil {
+		if err := c.entityBatch(ctx, proj, namespace, batch, out, retain); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace string, ids []uuid.UUID, out map[uuid.UUID]EntityState) error {
+func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace string, ids []uuid.UUID, out map[uuid.UUID]EntityState, retain func(uuid.UUID, []byte)) error {
 	entity := proj.Entity
 	var rows Rows
 	var err error
@@ -1056,6 +1077,9 @@ func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace
 			if data, err = c.decryptFields(ctx, c.db, namespace, r.id, data, proj.PII); err != nil {
 				return err
 			}
+		}
+		if retain != nil {
+			retain(r.id, data)
 		}
 		state := proj.NewState()
 		if err := json.Unmarshal(data, state); err != nil {
