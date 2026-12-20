@@ -267,6 +267,7 @@ tr.click.on td { background:var(--accent-soft); }
       <span class="mono">loom.runner.step.duration</span>, <span class="mono">loom.events.appended</span>
       and <span class="mono">loom.runner.lag</span> via OpenTelemetry for durable, fleet-wide history.
     </p>
+    <h2>Aggregate workload and snapshot advice</h2><div id="pWorkload"></div>
     <h2>Read caches <span class="flow">— this client, since startup</span></h2><div id="pCaches"></div>
     <h2>Runners <span class="flow">— click a row to drill down</span></h2><div id="pRunners"></div>
     <div id="pDrill"></div>
@@ -844,6 +845,9 @@ function perfCharts(buckets, step, span, scope) {
   if (!scope) out.push(lineChart({title: "Throughput", unit: "ev/s", t, span, digits: 1, series: [
     {name: "log (all instances, sampled)", v: col("log_rate"), area: true},
     {name: "appended here", v: buckets.map(b => perSec(b, "appended", step)), cls: "bar"}]}));
+  if (!scope) out.push(lineChart({title: "Aggregate workload", unit: "ms", t, span, digits: 2, series: [
+    {name: "mean public load", v: buckets.map(b => b.workload?.loads ? b.workload.load_ms_total/b.workload.loads : null)},
+    {name: "mean nonempty replay", v: buckets.map(b => b.workload?.replays ? b.workload.replay_ms_total/b.workload.replays : null), cls: "alt"}]}));
   out.push(lineChart({title: scope ? "Events handled" : "Events handled by runners", unit: "ev/s", t, span, digits: 1, series: [
     {name: "handled", v: buckets.map(b => perSec(b, "events", step)), area: true},
     {name: "failed steps", v: buckets.map(b => perSec(b, "errors", step)), cls: "alt"}]}));
@@ -863,12 +867,17 @@ async function loadPerf() {
   $("pMeta").innerHTML = `${d.step_s}s buckets · this instance recording since ${esc(new Date(d.since).toLocaleTimeString())} (${ago(d.since)})`
     + (d.sampled ? "" : ` · <span class="bad">store read failed — lag not sampled</span>`);
   $("pCharts").innerHTML = perfCharts(all.buckets, all.step_s, win);
+  $("pWorkload").innerHTML = table(["aggregate","loads","replays","events folded","mean load","mean replay","snapshot advice"],
+    (d.aggregates || []).map(a => `<tr><td>${esc(a.name)}</td><td>${a.loads}</td><td>${a.replays}</td><td>${a.events_folded}</td>
+      <td>${a.loads ? num(a.load_ms_total/a.loads, 2)+"ms" : "no data"}</td><td>${a.replays ? num(a.replay_ms_total/a.replays, 2)+"ms" : "no data"}</td>
+      <td>${a.suggested_snapshot_every == null ? "" : "@snapshot("+a.suggested_snapshot_every+") · "}${esc(a.reason)}</td></tr>`), "no registered aggregates");
   $("pCaches").innerHTML = table(["cache","hit rate","hits","misses","evictions","bytes","limit"],
     Object.entries(d.caches || {}).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v.hits+v.misses ? (100*v.hits/(v.hits+v.misses)).toFixed(1)+"%" : "—"}</td><td>${v.hits}</td><td>${v.misses}</td><td>${v.evictions}</td><td>${num(v.bytes)}</td><td>${v.limit ? num(v.limit) : "off"}</td></tr>`));
-  $("pRunners").innerHTML = table(["runner","kind","lag now","behind","lag trend","steps","events","fold avg","fold max","failed"],
+  $("pRunners").innerHTML = table(["runner","kind","lag now","catch-up estimate","behind","lag trend","steps","events","fold avg","fold max","failed"],
     all.runners.map(r => `<tr class="click ${r.runner===perfDrill?"on":""}" data-runner="${esc(r.runner)}">
       <td class="mono">${esc(r.runner)}</td><td>${esc(r.kind)}${r.stalled?' <span class="tag pii">stalled</span>':""}</td>
-      <td class="mono ${r.lag > 100 ? "bad" : r.lag > 0 ? "warn" : "ok"}">${r.lag}</td>
+      <td class="mono ${r.lag > 100 ? "bad" : r.lag > 0 ? "warn" : "ok"}">${d.sampled && ["projection","process"].includes(r.kind) ? r.lag : "unknown"}</td>
+      <td>${r.catchup?.seconds == null ? "unknown" : num(r.catchup.seconds, 1)+"s · "+esc(r.catchup.confidence)} (${r.catchup?.samples ?? 0} samples)</td>
       <td class="mono">${r.behind_s == null ? "—" : num(r.behind_s) + "s"}</td>
       <td>${spark((r.buckets||[]).map(b => b.lag))}</td>
       <td class="mono">${r.steps}</td><td class="mono">${r.events}</td>

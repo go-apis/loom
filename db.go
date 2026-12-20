@@ -744,6 +744,11 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	// cannot run while rows are open, and on the pool it would take a
 	// second connection while holding the first (see readLog).
 	rows.Close()
+	p := c.perf()
+	var start time.Time
+	if p != nil && len(evts) > 0 {
+		start = time.Now()
+	}
 	for _, e := range evts {
 		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data)
 		if err != nil {
@@ -757,6 +762,9 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 			return nil, 0, fmt.Errorf("fold %s at version %d: %w", e.typ, e.v, err)
 		}
 		version = e.v
+	}
+	if !start.IsZero() {
+		p.workload(agg.Name, PerfWorkload{Replays: 1, Events: int64(len(evts)), ReplayMS: float64(time.Since(start)) / float64(time.Millisecond)})
 	}
 	return state, version, nil
 }
