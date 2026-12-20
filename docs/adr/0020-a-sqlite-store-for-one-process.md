@@ -57,8 +57,10 @@ SQLite equivalent:
    service's own background runners can otherwise collide with a
    deferred read snapshot going stale (`SQLITE_BUSY_SNAPSHOT`), which
    `_busy_timeout` alone does not retry.
-2. **One dialect written, two spoken.** Every file outside `db.go` and
-   `sqlite.go` writes Postgres SQL once, as it always did. `sqliteStorage`
+2. **One dialect written, two spoken.** Most runtime statements write
+   Postgres SQL once. Document list reads explicitly choose store-specific
+   JSON/text expressions and timestamp bindings where translation would
+   change their semantics (`query.go`, `sqlite_query.go`; follow-up #224). `sqliteStorage`
    (and `sqliteTx`, `sqliteConn`) adapt `database/sql` to the same
    `Storage`/`Tx`/`Conn` interfaces `pgPool`/`pgTx`/`pgConn` already
    implement, and `translateSQL` rewrites each statement at that
@@ -69,10 +71,12 @@ SQLite equivalent:
    `make_interval`/`INTERVAL '1 second'` and friends to their integer-
    microsecond equivalents, `to_regclass` to a `sqlite_master` lookup,
    and every `::cast` stripped. `translateSQLiteErr` maps
-   `sql.ErrNoRows` to `pgx.ErrNoRows` and a SQLite constraint violation
-   to a `*pgconn.PgError{Code: "23505"}` with a best-effort constraint
-   name, so `appendEvents` and `handleRecordCommand`'s existing
-   type-switches work unchanged on either store. `now()` and
+   `sql.ErrNoRows` to `pgx.ErrNoRows` and SQLite extended constraint codes
+   to `*pgconn.PgError` SQLSTATE categories, preserving the diagnostic.
+   Only UNIQUE/PRIMARY KEY violations are `23505`; NOT NULL, CHECK, and
+   FOREIGN KEY are distinguished. Only the exact event stream unique key
+   is named `loom_events_stream`, so `appendEvents` recognizes an actual
+   optimistic version conflict rather than every error on the event table. `now()` and
    `clock_timestamp()` are registered as scalar functions returning a
    plain microsecond integer, process-wide, once, before the first
    connection opens.

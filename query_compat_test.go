@@ -240,3 +240,101 @@ func TestDocumentQueryLikeCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestDocumentQuerySelectedPageCompatibility(t *testing.T) {
+	for _, store := range []string{"sqlite", "postgres"} {
+		t.Run(store, func(t *testing.T) {
+			c := queryCompatClient(t, store)
+			seedQueryCompat(t, c, []map[string]any{{"name": "ten", "rank": 10}, {"name": "two", "rank": 2}, {"name": "three", "rank": 3}, {"name": "one", "rank": 1}})
+			for kind, read := range queryCompatKinds(c) {
+				t.Run(kind, func(t *testing.T) {
+					for _, order := range []string{"rank", "-rank"} {
+						q := Query{Namespace: "ns", OrderBy: order, OrderNotNull: true, Filters: []Filter{{Field: "rank", Op: "gte", Value: "2"}}}
+						full, err := read(context.Background(), q)
+						if err != nil {
+							t.Fatal(err)
+						}
+						cur, err := full[0].Cursor(order)
+						if err != nil {
+							t.Fatal(err)
+						}
+						q.After = &cur
+						q.Limit = 1
+						q.Fields = []string{"name"}
+						narrowed, err := read(context.Background(), q)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(narrowed) != 1 || narrowed[0].ID != full[1].ID {
+							t.Fatalf("selected page/order/filter changed: %v", narrowed)
+						}
+						if _, err := narrowed[0].Cursor(order); err == nil {
+							t.Fatal("cursor built from a field omitted by Fields")
+						}
+						var got map[string]any
+						if err := json.Unmarshal(narrowed[0].Data, &got); err != nil {
+							t.Fatal(err)
+						}
+						if len(got) != 1 {
+							t.Fatalf("read unasked fields: %s", narrowed[0].Data)
+						}
+					}
+					rows, err := read(context.Background(), Query{AllNamespaces: true, Fields: []string{"name"}, OrderBy: "rank", Limit: 2})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != 2 || rows[0].Namespace != "ns" {
+						t.Fatalf("bad all-namespace selected page: %v", rows)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDocumentQueryNumericCursorCompatibility(t *testing.T) {
+	for _, store := range []string{"sqlite", "postgres"} {
+		t.Run(store, func(t *testing.T) {
+			c := queryCompatClient(t, store)
+			var docs []map[string]any
+			for _, n := range []string{"1.00", "1.0", "1e0", "9007199254740993", "0.0000000001", "10000000000.1", "123456789012345678901234567890"} {
+				docs = append(docs, map[string]any{"n": json.Number(n)})
+			}
+			seedQueryCompat(t, c, docs)
+			for kind, read := range queryCompatKinds(c) {
+				t.Run(kind, func(t *testing.T) {
+					for _, order := range []string{"n", "-n"} {
+						q := Query{Namespace: "ns", OrderBy: order, Fields: []string{"n"}}
+						whole, err := read(context.Background(), q)
+						if err != nil {
+							t.Fatal(err)
+						}
+						q.Limit = 1
+						var paged []Row
+						for i := 0; ; i++ {
+							if i > len(whole) {
+								t.Fatal("numeric pagination did not terminate")
+							}
+							rows, err := read(context.Background(), q)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if len(rows) == 0 {
+								break
+							}
+							paged = append(paged, rows...)
+							cur, err := rows[0].Cursor(order)
+							if err != nil {
+								t.Fatal(err)
+							}
+							q.After = &cur
+						}
+						if !reflect.DeepEqual(whole, paged) {
+							t.Fatalf("numeric precision/representation broke %q traversal: whole=%v, paged=%v", order, whole, paged)
+						}
+					}
+				})
+			}
+		})
+	}
+}

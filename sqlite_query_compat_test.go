@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func sqliteReviewClient(t *testing.T) *Client {
+func sqliteQueryClient(t *testing.T) *Client {
 	t.Helper()
 	reg := &Registry{Service: "sqlite_review", Projections: []*ProjectionDef{{Name: "summaries", Entity: "Summary"}}}
 	c, err := New(Config{SQLitePath: filepath.Join(t.TempDir(), "review.db"), Registry: reg, Generation: -1})
@@ -33,8 +33,8 @@ func sqliteReviewClient(t *testing.T) *Client {
 	return c
 }
 
-func TestSQLiteReviewLikeFilter(t *testing.T) {
-	c := sqliteReviewClient(t)
+func TestSQLiteQueryLikeFilter(t *testing.T) {
+	c := sqliteQueryClient(t)
 	rows, err := c.QueryEntities(context.Background(), "Summary", Query{Namespace: "ns", Filters: []Filter{{Field: "name", Op: "like", Value: "alp"}}})
 	if err != nil {
 		t.Fatalf("public like filter failed: %v", err)
@@ -44,8 +44,8 @@ func TestSQLiteReviewLikeFilter(t *testing.T) {
 	}
 }
 
-func TestSQLiteReviewFieldsSelection(t *testing.T) {
-	c := sqliteReviewClient(t)
+func TestSQLiteQueryFieldsSelection(t *testing.T) {
+	c := sqliteQueryClient(t)
 	rows, err := c.QueryEntities(context.Background(), "Summary", Query{Namespace: "ns", Fields: []string{"name"}})
 	if err != nil {
 		t.Fatalf("public field selection failed: %v", err)
@@ -55,8 +55,8 @@ func TestSQLiteReviewFieldsSelection(t *testing.T) {
 	}
 }
 
-func TestSQLiteReviewTimestampPagination(t *testing.T) {
-	c := sqliteReviewClient(t)
+func TestSQLiteQueryTimestampPagination(t *testing.T) {
+	c := sqliteQueryClient(t)
 	first, err := c.QueryEntities(context.Background(), "Summary", Query{Namespace: "ns", Limit: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -80,8 +80,8 @@ func TestSQLiteReviewTimestampPagination(t *testing.T) {
 	}
 }
 
-func TestSQLiteReviewConstraintClassification(t *testing.T) {
-	c := sqliteReviewClient(t)
+func TestSQLiteQueryConstraintClassification(t *testing.T) {
+	c := sqliteQueryClient(t)
 	if _, err := c.db.Exec(context.Background(), `CREATE TABLE constraint_probe(id INTEGER PRIMARY KEY, required TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}

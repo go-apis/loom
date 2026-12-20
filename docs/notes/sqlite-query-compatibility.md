@@ -44,13 +44,93 @@ Use backend-appropriate JSON construction, preserving JSON types, null/missing-f
 
 A NOT NULL violation is currently mapped to PostgreSQL code `23505`, rather than `23502`, with the original diagnostic lost. `translateSQLiteErr` tests only the primary constraint-code byte, so CHECK/FK/NOT NULL errors are conflated with UNIQUE/PRIMARY KEY conflicts. Preserve meaningful diagnostics and only classify actual unique conflicts as such; verify the special `loom_events_stream` constraint mapping too.
 
+## Follow-up implementation
+
+The follow-up branch fixes the document-backed public `QueryEntities` and
+`QueryRecords` paths, without changing the PostgreSQL SQL shapes or public
+cursor format:
+
+- Bind timestamp cursors as `time.Time` on SQLite, so the driver converts
+  them to the same Unix-microsecond INTEGER as the column. Reject invalid
+  timestamp strings and NULL timestamp boundaries before executing SQL.
+- Use explicit NULLS LAST and textual JSON scalar expressions for custom
+  ordering. Preserve raw numeric tokens (decimal scale, exponent spelling,
+  and large integers), so `Row.Cursor` and SQL compare the same value.
+- Use Unicode lowercasing plus SQLite LIKE with PostgreSQL-style backslash
+  escapes. `%` and `_` remain SQL wildcards; values stay bound parameters.
+  Unicode lowercasing is locale-independent on SQLite, whereas PostgreSQL
+  ILIKE follows the database locale; locale-specific equivalence is not
+  promised.
+- Construct selected JSON with chunked `json_set`, preserving nested JSON,
+  booleans, explicit/missing nulls, large numbers, and duplicate selections.
+  Scan SQLite TEXT expressions and stored BLOB documents through `[]byte`.
+- Materialize the filtered/ordered/limited page before constructing
+  selected JSON. Repeat the ordering outside the CTE rather than relying
+  on incidental materialization order.
+- Classify native extended constraint codes as UNIQUE/PRIMARY KEY `23505`,
+  NOT NULL `23502`, CHECK `23514`, FOREIGN KEY `23503`, or generic integrity
+  violation `23000`. Keep the original diagnostic. Recognize only the exact
+  event stream unique key as `loom_events_stream`, not the global primary
+  key or every constraint on the events table.
+
+### Timing benchmark
+
+`sqlite_query_bench_test.go` contains public-read timings and a controlled
+comparison of the two valid SQLite projection shapes. On the same local
+1,000-row fixture, selecting 151 fields for a 25-row page:
+
+| Prebuilt SQL shape | Three samples |
+| --- | --- |
+| JSON construction before top-N LIMIT | 1.287–1.336 s/op |
+| Materialize page, then construct JSON | 35.99–36.19 ms/op |
+
+The median improvement is about **36×** on this fixture. This compares two
+working SQL shapes in this branch, **not** the released broken field query;
+it is not a production latency guarantee. Fixture setup/writes are outside
+the timed iterations. Reproduce with:
+
+```sh
+go test . -run '^$' -bench 'SQLiteDocumentQueries/projection_shape' -benchmem -benchtime=1s -count=3
+go test . -run '^$' -bench 'SQLiteDocument|DocumentQuerySQL' -benchmem
+```
+
+## Remaining SQLite boundaries
+
+- **Typed tables and series are a separate gap**, tracked in
+  [#225](https://github.com/go-apis/loom/issues/225). A fresh SQLite client
+  registering a typed table fails `Migrate` on `information_schema.columns`;
+  registering a series fails on `pg_extension`. These were reproduced,
+  rather than inferred from a string search. The generated SQLite DDL
+  test alone does not prove Client.Migrate or runtime query/batch support.
+  Typed/series `ILIKE`, `to_jsonb`, JSON constructors, batch SQL, and schema
+  introspection need an end-to-end port, not a blind SQL-text replacement.
+- Default document reads still sort candidates without a dedicated
+  `(service, namespace, type, updated_at, id)` list index in `sqliteDDL`.
+  Custom document ordering and substring LIKE also scan candidates. The
+  new benchmarks measure those paths; consider matching indexes after
+  measuring representative read/write workloads rather than adding all
+  speculative indexes to every embedded database.
+- PostgreSQL normalizes JSON numbers on storage; SQLite preserves their
+  original lexical representation here. Document ordering is textual on
+  both backends, not numeric ordering. Locale and JSON normalization can
+  therefore affect ordering across stores even though each store's cursor
+  traversal must remain internally consistent.
+- SQLite remains one process/file, with no cross-instance LISTEN/NOTIFY or
+  generation coordination. These query fixes do not change Cloud Run's
+  CPU allocation, instance lifetime, or durable-volume requirements.
+
 ## Acceptance
 
 - Real SQLite regressions for all four failures; preserve equivalent Postgres behavior.
 - Pagination tests cover complete traversal, no repeated/missing rows, ascending/descending timestamp order, ties, and invalid cursor input.
-- Filter and field-selection tests cover document and typed-table queries, nested JSON/scalars/nulls and wide field selections where supported.
+- Filter and field-selection tests cover supported document queries, nested JSON/scalars/nulls and wide field selections; unsupported typed-table/series paths remain explicitly tracked in #225.
 - Error tests distinguish UNIQUE/PRIMARY KEY, NOT NULL, CHECK and FK constraints and preserve messages.
 - Both declared suites (`test`, `test-sqlite`) plus relevant race checks pass.
 - Separate focused follow-up PR; do not re-open the already merged background-runtime PR for these pre-existing query gaps.
 
-The initial audit tests/logs are kept locally in `/tmp/loom-sqlite-audit-jUDbvl/sqlite_review_probe_test.go`, `/tmp/loom-sqlite-audit-results.log`, and `/tmp/loom-sqlite-upstream-results.log`; the follow-up branch should commit permanent regressions and notes so it does not depend on temporary files.
+Permanent regressions are committed in `sqlite_query_compat_test.go`,
+`query_compat_test.go`, `sqlite_query_unit_test.go`, and
+`sqlite_constraint_test.go`. The initial regressions were committed and run
+red before implementation; numeric precision got its own additional red
+regression. Fixtures use fixed microsecond timestamps and no sleeps.
+PostgreSQL parity cases skip without a server; SQLite always runs.

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,7 +26,7 @@ func TestSQLiteConstraintSQLStates(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	s := &sqliteStorage{db: db}
 	ctx := context.Background()
-	for _, stmt := range []string{`PRAGMA foreign_keys=ON`, `CREATE TABLE parent(id INTEGER PRIMARY KEY)`, `INSERT INTO parent VALUES(1)`, `CREATE TABLE probe(id INTEGER PRIMARY KEY, name TEXT UNIQUE, required TEXT NOT NULL, positive INTEGER CHECK(positive>0), parent_id INTEGER REFERENCES parent(id))`, `INSERT INTO probe VALUES(1,'first','ok',1,1)`} {
+	for _, stmt := range []string{`PRAGMA foreign_keys=ON`, `CREATE TABLE parent(id INTEGER PRIMARY KEY)`, `INSERT INTO parent VALUES(1)`, `CREATE TABLE probe(id INTEGER PRIMARY KEY, name TEXT UNIQUE, required TEXT NOT NULL, positive INTEGER CHECK(positive>0), parent_id INTEGER REFERENCES parent(id))`, `INSERT INTO probe VALUES(1,'first','ok',1,1)`, `CREATE TRIGGER block_probe BEFORE INSERT ON probe WHEN NEW.name='blocked' BEGIN SELECT RAISE(ABORT,'blocked by probe'); END`} {
 		if _, err := s.Exec(ctx, stmt); err != nil {
 			t.Fatal(err)
 		}
@@ -35,6 +37,7 @@ func TestSQLiteConstraintSQLStates(t *testing.T) {
 		{"not null", `INSERT INTO probe VALUES(2,'other',NULL,1,1)`, "23502", "NOT NULL constraint failed"},
 		{"check", `INSERT INTO probe VALUES(2,'other','ok',0,1)`, "23514", "CHECK constraint failed"},
 		{"foreign key", `INSERT INTO probe VALUES(2,'other','ok',1,999)`, "23503", "FOREIGN KEY constraint failed"},
+		{"other constraint", `INSERT INTO probe VALUES(2,'blocked','ok',1,1)`, "23000", "blocked by probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, method := range []string{"Exec", "QueryRow", "Query"} {
@@ -80,7 +83,7 @@ func TestSQLiteConstraintSQLStates(t *testing.T) {
 }
 
 func TestSQLiteStreamConstraintName(t *testing.T) {
-	c := sqliteReviewClient(t)
+	c := sqliteQueryClient(t)
 	ctx := context.Background()
 	insert := `INSERT INTO loom_events(service,namespace,aggregate_type,aggregate_id,version,type,schema_version,at,data) VALUES('svc','ns','Thing','00000000-0000-0000-0000-000000000001',1,'Made',1,100000000,'{}')`
 	if _, err := c.db.Exec(ctx, insert); err != nil {
@@ -91,6 +94,19 @@ func TestSQLiteStreamConstraintName(t *testing.T) {
 	if !errors.As(err, &pg) || pg.Code != "23505" || pg.ConstraintName != "loom_events_stream" {
 		t.Fatalf("actual stream conflict not recognized: %+v", err)
 	}
+	t.Run("appendEvents returns ConflictError", func(t *testing.T) {
+		tx, err := c.db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		event := &Event{Service: "svc", Namespace: "ns", AggregateType: "Thing", AggregateID: uuid.MustParse("00000000-0000-0000-0000-000000000001"), Version: 1, Type: "Made", SchemaVersion: 1, At: time.Unix(100, 0).UTC(), Data: map[string]any{}}
+		err = c.appendEvents(ctx, tx, []*Event{event})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || conflict.Version != 1 || conflict.AggregateID != event.AggregateID {
+			t.Fatalf("stream collision did not become typed ConflictError: %v", err)
+		}
+	})
 	// A collision on the event log's global primary key is not an optimistic
 	// version conflict, even though it names the very same table.
 	_, err = c.db.Exec(ctx, `INSERT INTO loom_events(global_seq,service,namespace,aggregate_type,aggregate_id,version,type,schema_version,at,data) SELECT global_seq,'other',namespace,aggregate_type,aggregate_id,version,type,schema_version,at,data FROM loom_events LIMIT 1`)
