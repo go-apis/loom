@@ -38,7 +38,7 @@ func MigrationSchema(s *schema.Schema, target string) (loom.MigrationSchema, err
 		reg.Tables = append(reg.Tables, def)
 	}
 	for _, sr := range s.Series {
-		def := &loom.SeriesDef{Table: g.seriesTableName(sr.Name), DDL: g.seriesDDL(sr), Time: sr.Time, Columns: g.tableColumns(sr.State), RetainDays: sr.RetainDays}
+		def := &loom.SeriesDef{Table: g.seriesTableName(sr.Name), DDL: g.seriesDDL(sr), Time: sr.Time, Columns: g.tableColumns(sr.State), RetainDays: sr.RetainDays, CompressDays: sr.CompressDays, Rollups: sr.Rollups}
 		if sr.RetainDays > 0 {
 			def.PartitionDDL = g.seriesDDLForm(sr, true)
 		}

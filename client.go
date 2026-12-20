@@ -322,6 +322,14 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("loom: invalid ArchiveDays for %s", a.Name)
 		}
 	}
+	for _, s := range cfg.Registry.Series {
+		if len(s.Keys) > 0 && s.CompressDays > 0 {
+			return nil, fmt.Errorf("loom: series %s: @compress cannot be used with @key", s.Name)
+		}
+		if len(s.Keys) > 0 && len(s.Rollups) > 0 {
+			return nil, fmt.Errorf("loom: series %s: @rollup cannot be used with @key", s.Name)
+		}
+	}
 	healthConfig, err := cfg.StorageHealth.validate(cfg.Registry)
 	if err != nil {
 		return nil, err

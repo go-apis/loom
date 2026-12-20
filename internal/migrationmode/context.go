@@ -3,7 +3,13 @@
 // client, so concurrent callers and scheduled maintenance keep their own policy.
 package migrationmode
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrRollupReplacement identifies a rebuild that preserve mode cannot perform.
+var ErrRollupReplacement = errors.New("rollup needs replacement; run Client.Migrate")
 
 type preserveKey struct{}
 

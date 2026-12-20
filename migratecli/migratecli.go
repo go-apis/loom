@@ -56,6 +56,9 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 		return writeReport(out, "verify", plan)
 	}
 	if err := client.Migrate(migrationmode.PreserveExisting(ctx)); err != nil {
+		if errors.Is(err, migrationmode.ErrRollupReplacement) {
+			return migrationmode.ErrRollupReplacement
+		}
 		return errors.New("migrate: application migration failed; inspect again before retrying")
 	}
 	plan, err = client.MigrationPlan(ctx)
