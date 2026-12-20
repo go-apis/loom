@@ -59,6 +59,8 @@ func main() {
 		err = runEmit(os.Args[2:], "access.md", gen.Access)
 	case "rewrap":
 		err = runRewrap(os.Args[2:])
+	case "archive":
+		err = runArchive(os.Args[2:], os.Stdout)
 	case "verify-archives":
 		err = runVerifyArchives(os.Args[2:], os.Stdout)
 	case "verify-export":
@@ -68,6 +70,12 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loom:", err)
+		if errors.Is(err, errArchiveUsage) {
+			os.Exit(2)
+		}
+		if errors.Is(err, errArchiveIntegrity) {
+			os.Exit(3)
+		}
 		os.Exit(1)
 	}
 }
@@ -82,6 +90,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       loom graphql [--dir <service dir>] [--out <service>.graphqls] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom access [--dir <service dir>] [--out access.md] [--check]")
 	fmt.Fprintln(os.Stderr, "       loom rewrap --db <dsn> (--from-local <hex>|--from-kms <key>) (--to-local <hex>|--to-kms <key>)")
+	fmt.Fprintln(os.Stderr, "       loom archive <status|preview|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres|--sqlite FILE) [--stream UUID --execute]")
 	fmt.Fprintln(os.Stderr, "       loom verify-archives --service <name> [--sqlite <file>] [--bucket <bucket>] [--after <seq>] [--limit <n>] [--aggregate <name> --namespace <ns> --id <uuid>]")
 	fmt.Fprintln(os.Stderr, "       loom verify-export --key <ed25519 public key, base64, or a file holding it> <export file>")
 	os.Exit(2)

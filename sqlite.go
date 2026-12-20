@@ -38,14 +38,19 @@ import (
 // Postgres timestamptz column.
 func openSQLite(path string) (*sql.DB, error) {
 	registerSQLiteFuncs()
-	dsn := "file:" + path +
-		"?_journal_mode=WAL&_synchronous=FULL&_busy_timeout=5000&_time_integer_format=unix_micro&_inttotime=1&_txlock=immediate"
-	// Also accept an explicit read-only file URI for offline archive audits.
-	// Preserve ordinary path handling and avoid writable connection pragmas.
+	const encoding = "_time_integer_format=unix_micro&_inttotime=1"
+	const writable = "_journal_mode=WAL&_synchronous=FULL&_busy_timeout=5000&_txlock=immediate"
+	dsn := "file:" + path + "?" + writable + "&" + encoding
+	// Archive commands open an existing file in either mode. Keep the time
+	// encoding for cutoff comparisons even on read-only connections.
 	if strings.HasPrefix(path, "file:") {
-		u, err := url.Parse(path)
-		if err == nil && u.RawQuery == "mode=ro" {
-			dsn = path
+		if u, err := url.Parse(path); err == nil {
+			switch u.RawQuery {
+			case "mode=ro":
+				dsn = path + "&" + encoding
+			case "mode=rw":
+				dsn = path + "&" + writable + "&" + encoding
+			}
 		}
 	}
 	db, err := sql.Open("sqlite", dsn)

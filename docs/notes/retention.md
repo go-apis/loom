@@ -10,6 +10,9 @@ By default the archive stays local. For optional remote storage, follow
 [GCS offload, cache tuning and recovery](gcs-archive.md) **after** these
 migration steps. Older archive readers cannot read remote references.
 
+For scoped inventory, policy previews, cold verification and single-stream
+restore examples, see [the archive CLI](archive-cli.md).
+
 ## Rollout checklist
 
 1. Back up the entire database, including stream keys. Disable old SQLite
