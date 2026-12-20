@@ -1027,9 +1027,9 @@ func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace
 	var err error
 	table := c.tables[entity]
 	if c.pool == nil {
-		data, err := json.Marshal(ids)
-		if err != nil {
-			return err
+		data, marshalErr := json.Marshal(ids)
+		if marshalErr != nil {
+			return marshalErr
 		}
 		if table != nil {
 			rows, err = c.db.Query(ctx, fmt.Sprintf(`SELECT id,%s FROM %s WHERE service=$1 AND namespace=$2 AND id IN (SELECT value FROM json_each($3))`, sqliteTableDoc(table.def), quoteIdent(table.def.Name)), c.reg.Service, namespace, string(data))

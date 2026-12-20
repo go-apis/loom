@@ -79,56 +79,83 @@ func (s *entityBenchStorage) Query(ctx context.Context, q string, args ...any) (
 }
 
 func BenchmarkEntityReuse(b *testing.B) {
-	for _, n := range []int{1, 32} {
-		for _, enabled := range []bool{false, true} {
-			b.Run(fmt.Sprintf("rows=%d/enabled=%v", n, enabled), func(b *testing.B) {
-				cfg := plainCacheConfig(b)
-				cfg.Registry = sqtRegistry(sqtColumns)
-				cfg.Cache = CacheConfig{}
-				if enabled {
-					cfg.Cache.Entities = []string{"ThingView"}
+	for _, store := range []string{"sqlite", "postgres"} {
+		b.Run(store, func(b *testing.B) {
+			base := plainCacheConfig(b)
+			base.Registry = sqtRegistry(sqtColumns)
+			if store == "postgres" {
+				if os.Getenv("LOOM_TEST_PG") == "" {
+					b.Skip("LOOM_TEST_PG unset")
 				}
-				c := cacheClient(b, cfg)
-				ctx := b.Context()
-				ids := make([]uuid.UUID, n)
-				for i := range ids {
-					ids[i] = uuid.New()
-					_, err := c.db.Exec(ctx, `INSERT INTO loom_t_sqt_thing_view(service,namespace,id,name,n,done,tags) VALUES($1,'ns',$2,$3,$4,true,$5)`, cfg.Registry.Service, ids[i], strings.Repeat("description ", 100), i, `["red","green","blue"]`)
-					if err != nil {
-						b.Fatal(err)
-					}
+				base.DB = checkpointPG(b, nil)
+				base.SQLitePath = ""
+			}
+			for _, workload := range []string{"hot-single", "hot-batch", "cold", "absent"} {
+				for _, enabled := range []bool{false, true} {
+					b.Run(fmt.Sprintf("%s/enabled=%t", workload, enabled), func(b *testing.B) {
+						benchmarkEntityReads(b, base, workload, enabled)
+					})
 				}
-				read := func() {
-					if n == 1 {
-						s, err := c.Entity(ctx, "ThingView", "ns", ids[0])
-						if err != nil || s == nil {
-							b.Fatal(err)
-						}
-						return
-					}
-					m, err := c.Entities(ctx, "ThingView", "ns", ids)
-					if err != nil || len(m) != n {
-						b.Fatal(len(m), err)
-					}
-				}
-				read()
-				orig := c.db
-				traced := &entityBenchStorage{Storage: orig}
-				c.db = traced
-				defer func() { c.db = orig }()
-				before := c.CacheStats().Entities
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					read()
-				}
-				b.StopTimer()
-				b.ReportMetric(float64(traced.queries-traced.probes)/float64(b.N), "data-queries/op")
-				b.ReportMetric(float64(traced.probes)/float64(b.N), "revision-queries/op")
-				b.ReportMetric(float64(c.CacheStats().Entities.Hits-before.Hits)/float64(b.N), "row-hits/op")
-			})
+			}
+		})
+	}
+}
+
+func benchmarkEntityReads(b *testing.B, cfg Config, workload string, enabled bool) {
+	cfg.Cache = CacheConfig{}
+	if enabled {
+		cfg.Cache.Entities = []string{"ThingView"}
+		if workload == "cold" {
+			// Alternate two documents that fit individually but not together.
+			cfg.Cache.MaxBytes = 2048
 		}
 	}
+	c := cacheClient(b, cfg)
+	ctx := b.Context()
+	n := 1
+	if workload == "hot-batch" {
+		n = 32
+	} else if workload == "cold" {
+		n = 2
+	}
+	ids := make([]uuid.UUID, n)
+	for i := range ids {
+		ids[i] = uuid.New()
+		if workload != "absent" {
+			_, err := c.db.Exec(ctx, `INSERT INTO loom_t_sqt_thing_view(service,namespace,id,name,n,done,tags) VALUES($1,'ns',$2,$3,$4,true,$5)`, cfg.Registry.Service, ids[i], strings.Repeat("description ", 100), i, `["red","green","blue"]`)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	read := func(i int) {
+		if workload == "hot-batch" {
+			m, err := c.Entities(ctx, "ThingView", "ns", ids)
+			if err != nil || len(m) != n {
+				b.Fatal(len(m), err)
+			}
+		} else {
+			state, err := c.Entity(ctx, "ThingView", "ns", ids[i%n])
+			if err != nil || (state == nil) != (workload == "absent") {
+				b.Fatal(state, err)
+			}
+		}
+	}
+	read(n - 1)
+	orig := c.db
+	traced := &entityBenchStorage{Storage: orig}
+	c.db = traced
+	defer func() { c.db = orig }()
+	before := c.CacheStats().Entities
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		read(i)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(traced.queries-traced.probes)/float64(b.N), "data-queries/op")
+	b.ReportMetric(float64(traced.probes)/float64(b.N), "revision-queries/op")
+	b.ReportMetric(float64(c.CacheStats().Entities.Hits-before.Hits)/float64(b.N), "row-hits/op")
 }
 
 func TestRoadmapEntityLifecycle(t *testing.T) {
@@ -165,6 +192,11 @@ func TestRoadmapEntityLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(2, "two")
+		before = reader.CacheStats().Entities
+		check(2, "two")
+		if reader.CacheStats().Entities.Hits != before.Hits+1 {
+			t.Fatal("reuse did not resume after online rebuild")
+		}
 		if err := writer.Rebuild(ctx, "Notes"); err != nil {
 			t.Fatal(err)
 		}
@@ -263,6 +295,7 @@ func TestRoadmapEntityTypedConcurrency(t *testing.T) {
 		if err := check(); err != nil {
 			t.Fatal(err)
 		}
+		phaseHits := reader.CacheStats().Entities.Hits
 		var wg sync.WaitGroup
 		for range 4 {
 			wg.Go(func() {
@@ -281,6 +314,9 @@ func TestRoadmapEntityTypedConcurrency(t *testing.T) {
 			}
 		}
 		wg.Wait()
+		if reader.CacheStats().Entities.Hits == phaseHits {
+			t.Fatal("no reused rows in concurrent reads")
+		}
 		state, err := reader.Entity(ctx, "ThingView", "ns", ids[0])
 		if err != nil || state == nil || state.(*sqtState).N != 20 || state.(*sqtState).Tags[0] != "public" {
 			t.Fatal(state, err)
@@ -450,6 +486,9 @@ func TestRoadmapEntityReplacedTable(t *testing.T) {
 		if _, err := c.db.Exec(ctx, `ALTER TABLE loom_t_sqt_thing_view RENAME TO previous_thing_view`); err != nil {
 			t.Fatal(err)
 		}
+		if state, err := c.Entity(ctx, "ThingView", "ns", id); err == nil || state != nil {
+			t.Fatalf("missing projection table returned %v, %v", state, err)
+		}
 		if _, err := c.db.Exec(ctx, `CREATE TABLE loom_t_sqt_thing_view AS SELECT * FROM previous_thing_view WHERE false`); err != nil {
 			t.Fatal(err)
 		}
@@ -487,4 +526,184 @@ func TestRoadmapEntityBatchBoundary(t *testing.T) {
 			t.Fatal(states, err)
 		}
 	})
+}
+
+func TestRoadmapEntityMissingRevisionMetadata(t *testing.T) {
+	entityStores(t, func(t *testing.T, cfg Config) {
+		c := cacheClient(t, cfg)
+		ctx := t.Context()
+		id := uuid.New()
+		if _, err := c.db.Exec(ctx, `INSERT INTO loom_entities(service,namespace,entity_type,id,data) VALUES($1,'ns','NoteView',$2,'{"count":1}')`, cfg.Registry.Service, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Entity(ctx, "NoteView", "ns", id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.Exec(ctx, `ALTER TABLE loom_entity_revisions RENAME TO unavailable_revisions`); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			states, err := c.Entities(ctx, "NoteView", "ns", []uuid.UUID{id})
+			if err != nil || len(states) != 1 || states[id].(*onlineNoteState).Count != 1 {
+				t.Fatalf("metadata unavailable: %v, %v", states, err)
+			}
+		}
+	})
+}
+
+// Hold both transactions open while they write disjoint entity IDs in
+// opposite projection order. A single metadata row per projection blocks
+// the third write even though the base rows are independent.
+func TestRoadmapEntityIndependentWriters(t *testing.T) {
+	if os.Getenv("LOOM_TEST_PG") == "" {
+		t.Skip("LOOM_TEST_PG unset")
+	}
+	cfg := plainCacheConfig(t)
+	cfg.DB, cfg.SQLitePath = checkpointPG(t, nil), ""
+	other := *cfg.Registry.Projections[0]
+	other.Name, other.Entity = "OtherNotes", "OtherView"
+	cfg.Registry.Projections = append(cfg.Registry.Projections, &other)
+	cfg.Cache = CacheConfig{Entities: []string{"NoteView", "OtherView"}}
+	c := cacheClient(t, cfg)
+	ctx := t.Context()
+	txA, err := c.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txA.Rollback(ctx)
+	txB, err := c.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txB.Rollback(ctx)
+	for _, tx := range []Tx{txA, txB} {
+		if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A pooled backend can still count unflushed migration inserts in
+	// pg_stat_xact_user_tables. Compare each transaction to its own baseline.
+	changes := func(tx Tx) int {
+		t.Helper()
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT n_tup_ins+n_tup_upd FROM pg_stat_xact_user_tables
+			WHERE relid='loom_entity_revisions'::regclass`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	baseline := []int{changes(txA), changes(txB)}
+	idA, idB := uuid.New(), uuid.New()
+	write := func(tx Tx, entity string, id uuid.UUID) {
+		t.Helper()
+		_, err := tx.Exec(ctx, `INSERT INTO loom_entities(service,namespace,entity_type,id,data)
+			VALUES($1,'a',$2,$3,'{"count":1}'),($1,'b',$2,$3,'{"count":1}')`, cfg.Registry.Service, entity, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(txA, "NoteView", idA)
+	write(txB, "OtherView", idB)
+	write(txA, "OtherView", idA)
+	write(txB, "NoteView", idB)
+	for i, tx := range []Tx{txA, txB} {
+		if delta := changes(tx) - baseline[i]; delta != 2 {
+			t.Fatalf("two multi-row statements changed %d revision rows", delta)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			for _, entity := range cfg.Cache.Entities {
+				rows, err := c.Entities(ctx, entity, "b", []uuid.UUID{idA, idB})
+				if err != nil || len(rows) != 1 || rows[idA] == nil {
+					t.Fatal(rows, err)
+				}
+			}
+		}
+	}
+	for _, entity := range cfg.Cache.Entities {
+		for range 2 {
+			rows, err := c.Entities(ctx, entity, "b", []uuid.UUID{idA, idB})
+			if err != nil || len(rows) != 2 {
+				t.Fatal(rows, err)
+			}
+		}
+	}
+	if c.CacheStats().Entities.Hits != 4 {
+		t.Fatal(c.CacheStats().Entities)
+	}
+}
+
+func TestRoadmapEntityNonOptInDDL(t *testing.T) {
+	entityStores(t, func(t *testing.T, cfg Config) {
+		cfg.Cache.Entities = []string{"ThingView"}
+		cfg.Registry = sqtRegistry(sqtColumns[:len(sqtColumns)-1])
+		c := cacheClient(t, cfg)
+		ctx := t.Context()
+		id := uuid.New()
+		if _, err := c.db.Exec(ctx, `INSERT INTO loom_t_sqt_thing_view(service,namespace,id,n) VALUES($1,'ns',$2,1)`, cfg.Registry.Service, id); err != nil {
+			t.Fatal(err)
+		}
+		read := func() {
+			t.Helper()
+			s, err := c.Entity(ctx, "ThingView", "ns", id)
+			if err != nil || s == nil || s.(*sqtState).N != 1 {
+				t.Fatal(s, err)
+			}
+		}
+		read()
+		read()
+		cfg.Registry, cfg.Cache = sqtRegistry(sqtColumns), CacheConfig{}
+		cacheClient(t, cfg) // adds the nullable opt column
+		read()
+		read()
+		if stats := c.CacheStats().Entities; stats.Hits != 2 || stats.Misses != 2 {
+			t.Fatalf("expected first read after DDL to refill: %+v", stats)
+		}
+	})
+}
+
+func TestRoadmapEntityReplicaWrites(t *testing.T) {
+	if os.Getenv("LOOM_TEST_PG") == "" {
+		t.Skip("LOOM_TEST_PG unset")
+	}
+	cfg := plainCacheConfig(t)
+	cfg.DB, cfg.SQLitePath = checkpointPG(t, nil), ""
+	cfg.Cache = CacheConfig{Entities: []string{"NoteView"}}
+	c := cacheClient(t, cfg)
+	ctx := t.Context()
+	id := uuid.New()
+	if _, err := c.db.Exec(ctx, `INSERT INTO loom_entities(service,namespace,entity_type,id,data) VALUES($1,'ns','NoteView',$2,'{"count":1}')`, cfg.Registry.Service, id); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		state, err := c.Entity(ctx, "NoteView", "ns", id)
+		if err != nil || state == nil || state.(*onlineNoteState).Count != 1 {
+			t.Fatal(state, err)
+		}
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SET LOCAL session_replication_role=replica"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE loom_entities SET data='{"count":2}' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		state, err := c.Entity(ctx, "NoteView", "ns", id)
+		if err != nil || state == nil || state.(*onlineNoteState).Count != 2 {
+			t.Fatal(state, err)
+		}
+	}
+	if stats := c.CacheStats().Entities; stats.Hits != 2 || stats.Misses != 2 {
+		t.Fatal(stats)
+	}
 }

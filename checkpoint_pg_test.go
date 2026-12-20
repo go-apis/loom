@@ -47,7 +47,7 @@ func (s *statementCounter) take() []string {
 
 // checkpointPG is a database of the test's own on LOOM_TEST_PG's server,
 // dropped when the test ends; tracer, when set, sees every statement.
-func checkpointPG(t *testing.T, tracer pgx.QueryTracer) *pgxpool.Pool {
+func checkpointPG(t testing.TB, tracer pgx.QueryTracer) *pgxpool.Pool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

@@ -91,13 +91,31 @@ Old public bytes age out under the TTL and byte limit. Restart clients
 after restoring a database backup or changing database identity.
 
 Choose read-heavy models with repeated lookups between writes. Migration
-adds a revision write and a shared row lock for each affected row.
+adds a revision write per changed row on SQLite. On PostgreSQL, statement
+triggers update one revision slot per affected projection and operation
+(insert, update, delete or truncate). The update takes an **exclusive**
+row lock until commit. Writers skip locked slots and allocate a new slot
+when none is available. This avoids serializing writers of independent
+entity rows on a single metadata lock. Multi-row writes still incur
+trigger work, WAL and dead tuples. The revision probe reads all slots for
+the model, including slots retained after a burst of concurrent writes.
+
 Clearing the configuration stops reuse on that client. Installed triggers
 continue tracking revisions for other readers. PostgreSQL writers need
-write access to the revision table, and row-level security or column-only
-read grants cause reads to bypass reuse. Keep revision metadata and
-triggers under Loom migration control. After out-of-band DDL, rerun the
-opt-in migration before relying on reuse again.
+SELECT, INSERT and UPDATE on the revision table. Readers need SELECT on
+that table and the shred epoch table to reuse rows. An unavailable probe,
+row-level security or column-only grants on the projection cause an ordinary
+storage read. If the underlying row query fails, its error reaches the caller.
+PostgreSQL checks the live column descriptors on each probe, including
+columns added by a migrator with caching disabled. SQLite checks its schema
+cookie. Use a consistent database identity, schema and session settings
+for the client pool.
+
+PostgreSQL installs ENABLE ALWAYS triggers, including for replica-mode writes.
+Keep revision metadata local to the database and its triggers under Loom
+migration control. Before serving reads after disabling or replacing the
+triggers, rerun the opt-in migration to rotate the revision. Inherited and
+partitioned PostgreSQL parent tables bypass reuse.
 
 Inspect `client.CacheStats().Entities`, `caches.entities` in the performance
 console or `loom perf --url http://localhost:8080/perf --json`. Hits and
@@ -106,11 +124,38 @@ subsequently needed a fresh read. Bytes, limit and evictions describe
 the client's entity tier. MaxBytes and TTL default to 32 MiB and five
 minutes independently of the aggregate cache.
 
-Run `go test . -run '^$' -bench '^BenchmarkEntityReuse' -benchmem -count=3`
-for a warm SQLite comparison on a typed projection. The benchmark measures
-single and 32-row reads with reuse disabled and enabled, and counts actual
-document queries and revision probes. Cold reads and write-heavy workloads
-incur extra work.
+Run `go test . -run '^$' -bench '^BenchmarkEntityReuse' -benchmem -benchtime=1s -count=5`.
+Set `LOOM_TEST_PG` to a local test server on which the isolated test database
+can be created. Without it, only SQLite runs. Each store compares enabled
+and disabled reads of the same typed projection. The cold case alternates
+two rows in a cache sized for one. The absent case reads a missing ID.
+The counters measure storage statements and reused rows per call.
+
+Median SQLite times on an Intel Core i9-14900HX, five one-second samples,
+for rows with a 1,200-byte description:
+
+| Workload | Disabled | Enabled | Enabled data queries / revision probes per call |
+| --- | ---: | ---: | ---: |
+| Hot single | 26.8 µs | 20.2 µs | 0 / 1 |
+| Hot batch of 32 | 374.3 µs | 253.9 µs | 0 / 1 |
+| Cold single | 27.8 µs | 68.3 µs | 1 / 2 |
+| Absent single | 17.5 µs | 42.2 µs | 1 / 1 |
+
+Median PostgreSQL times (local disposable server, same payload and
+five one-second samples per case):
+
+| Workload | Disabled | Enabled |
+| --- | ---: | ---: |
+| Hot single | 314.1 µs | 398.0 µs |
+| Hot batch of 32 | 1069.6 µs | 636.6 µs |
+| Cold single | 360.7 µs | 1057.4 µs |
+| Absent single | 256.4 µs | 664.4 µs |
+
+On PostgreSQL, prefer reuse for repeated **batches** of public rows. Here
+checking the revision and live schema cost more than reading one row.
+Leave reuse disabled for single-row, cold, miss-heavy or write-heavy
+workloads unless your own measurements show a benefit. Network latency,
+row width, and the number of revision slots affect the tradeoff.
 
 ## GraphQL
 

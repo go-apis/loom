@@ -91,61 +91,80 @@ func (c *Client) migrateEntityReuse(ctx context.Context) error {
 
 func (e *entityReuse) install(ctx context.Context, tx Tx, sqlite bool) error {
 	prefix := "loom_rev_" + e.marker
-	token := "hex(randomblob(16))"
 	if !sqlite {
-		token = "pg_catalog.gen_random_uuid()::text"
+		return e.installPostgres(ctx, tx, prefix)
 	}
-	bump := fmt.Sprintf(`INSERT INTO loom_entity_revisions(model,revision) VALUES ('%s',%s) ON CONFLICT(model) DO UPDATE SET revision=excluded.revision`, e.marker, token)
-	if !sqlite {
-		// Keep unqualified revision writes in the migration schema even if the
-		// mutating connection uses a different search path.
-		var schema string
-		if err := tx.QueryRow(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, "CREATE OR REPLACE FUNCTION "+prefix+"() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, "+pgx.Identifier{schema}.Sanitize()+", pg_temp AS $$ BEGIN "+bump+"; RETURN NULL; END; $$")
-		if err != nil {
-			return err
-		}
-	}
-	ops := []string{"INSERT", "UPDATE", "DELETE"}
-	if !sqlite {
-		ops = append(ops, "TRUNCATE")
-	}
-	for _, op := range ops {
+	bump := fmt.Sprintf(`INSERT INTO loom_entity_revisions(model,revision) VALUES ('%s',hex(randomblob(16))) ON CONFLICT(model) DO UPDATE SET revision=excluded.revision`, e.marker)
+	for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 		trigger := prefix + "_" + strings.ToLower(op)
 		condition := ""
 		// SQLite REPLACE may silently remove a different row on a unique
 		// conflict, without running its delete trigger. Invalidate conservatively.
-		if e.table == "loom_entities" && op != "TRUNCATE" && (!sqlite || op == "DELETE") {
-			old := "OLD.entity_type='" + e.proj.Entity + "'"
-			newRow := "NEW.entity_type='" + e.proj.Entity + "'"
-			switch op {
-			case "INSERT":
-				condition = newRow
-			case "DELETE":
-				condition = old
-			default:
-				condition = old + " OR " + newRow
-			}
-			condition = " WHEN (" + condition + ")"
+		if e.table == "loom_entities" && op == "DELETE" {
+			condition = " WHEN (OLD.entity_type='" + e.proj.Entity + "')"
 		}
-		var ddl string
-		if sqlite {
-			ddl = "DROP TRIGGER IF EXISTS " + trigger + "; CREATE TRIGGER " + trigger + " AFTER " + op + " ON " + e.table + condition + " BEGIN " + bump + "; END"
-		} else {
-			level := "ROW"
-			if op == "TRUNCATE" {
-				level = "STATEMENT"
-			}
-			ddl = "DROP TRIGGER IF EXISTS " + trigger + " ON " + e.table + "; CREATE TRIGGER " + trigger + " AFTER " + op + " ON " + e.table + " FOR EACH " + level + condition + " EXECUTE FUNCTION " + prefix + "()"
-		}
+		ddl := "DROP TRIGGER IF EXISTS " + trigger + "; CREATE TRIGGER " + trigger + " AFTER " + op + " ON " + e.table + condition + " BEGIN " + bump + "; END"
 		if _, err := tx.Exec(ctx, ddl); err != nil {
 			return err
 		}
 	}
 	// Also rotate on migration, including an existing table being re-adopted.
 	_, err := tx.Exec(ctx, bump)
+	return err
+}
+
+// One revision change per statement. Concurrent transactions select independent
+// slots so unrelated base-table writes never wait for the same metadata row.
+// Slots are reused after commit and grow only when all visible slots are busy
+// (or invisible to the writer's snapshot).
+func (e *entityReuse) installPostgres(ctx context.Context, tx Tx, prefix string) error {
+	var schema string
+	if err := tx.QueryRow(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+		return err
+	}
+	// Each slot has its own random primary key.
+	const change = `UPDATE loom_entity_revisions SET revision=gen_random_uuid()::text
+		WHERE model=(SELECT model FROM loom_entity_revisions WHERE left(model,32)='%[1]s' LIMIT 1 FOR UPDATE SKIP LOCKED);
+		IF NOT FOUND THEN
+			INSERT INTO loom_entity_revisions(model,revision) VALUES ('%[1]s'||gen_random_uuid()::text,gen_random_uuid()::text);
+		END IF;`
+	bump := fmt.Sprintf(change, e.marker)
+	for _, op := range []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+		trigger := prefix + "_" + strings.ToLower(op)
+		var transitions, filter string
+		if e.table == "loom_entities" && op != "TRUNCATE" {
+			var sources, conditions []string
+			for _, side := range []string{"OLD", "NEW"} {
+				if side == "OLD" && op == "INSERT" || side == "NEW" && op == "DELETE" {
+					continue
+				}
+				alias := strings.ToLower(side) + "_rows"
+				sources = append(sources, side+" TABLE AS "+alias)
+				conditions = append(conditions, "EXISTS (SELECT FROM "+alias+" WHERE entity_type='"+e.proj.Entity+"')")
+			}
+			transitions = " REFERENCING " + strings.Join(sources, " ")
+			filter = "IF NOT (" + strings.Join(conditions, " OR ") + ") THEN RETURN NULL; END IF; "
+		}
+		// Anchor revision writes in the migration schema. ALWAYS also tracks
+		// logical replication apply and sessions in replica mode.
+		ddl := fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger
+			LANGUAGE plpgsql SET search_path = pg_catalog, %[2]s, pg_temp AS $$
+			BEGIN %[3]s %[4]s RETURN NULL; END; $$;
+			DROP TRIGGER IF EXISTS %[1]s ON %[5]s;
+			CREATE TRIGGER %[1]s AFTER %[6]s ON %[5]s%[7]s
+				FOR EACH STATEMENT EXECUTE FUNCTION %[1]s();
+			ALTER TABLE %[5]s ENABLE ALWAYS TRIGGER %[1]s`,
+			trigger, pgx.Identifier{schema}.Sanitize(), filter, bump, e.table, op, transitions)
+		if _, err := tx.Exec(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	// Retire the old single-slot token. Clients using the old probe will
+	// then bypass reuse even when multiple new slots are active.
+	if _, err := tx.Exec(ctx, "DELETE FROM loom_entity_revisions WHERE model=$1", e.marker); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "DO $$ BEGIN "+bump+" END $$")
 	return err
 }
 
@@ -165,7 +184,20 @@ func (e *entityReuse) probeSQL(sqlite bool) string {
 		return probe + ` AND 3=(SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=$3 AND name IN ` + hooks + ")"
 	}
 	// Column-specific grants and row-security policies require a normal read.
-	return probe + ` AND EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid=$3::text::regclass AND NOT relrowsecurity AND has_table_privilege(oid,'SELECT')) AND 4=(SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid=$3::text::regclass AND tgenabled IN ('O','A') AND tgname IN ` + hooks + ")"
+	// Include the live column descriptors in the revision. DDL from a
+	// nonparticipating migrator becomes visible atomically with its new shape.
+	return `SELECT (SELECT string_agg(revision,',' ORDER BY model) FROM loom_entity_revisions WHERE left(model,32)=$1)
+		|| ':' || c.oid::text || ':' || c.relfilenode::text
+		|| ':' || (SELECT string_agg(ROW(attname,atttypid,atttypmod,attisdropped)::text,',' ORDER BY attnum)
+			FROM pg_catalog.pg_attribute WHERE attrelid=c.oid AND attnum>0),
+		coalesce((SELECT epoch FROM loom_shred_epochs WHERE service=$2),0)
+		FROM pg_catalog.pg_class c WHERE c.oid=pg_catalog.to_regclass($3) AND c.relkind='r'
+		AND NOT c.relhassubclass AND NOT c.relrowsecurity
+		AND 2=(SELECT count(*) FROM pg_catalog.pg_class m WHERE m.oid IN
+		    ('loom_entity_revisions'::regclass,'loom_shred_epochs'::regclass)
+		    AND m.relnamespace=c.relnamespace AND NOT m.relrowsecurity)
+		AND has_table_privilege(c.oid,'SELECT')
+		AND 4=(SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid=c.oid AND tgenabled='A' AND tgname IN ` + hooks + ")"
 }
 
 func (c *Client) projectionRevision(ctx context.Context, e *entityReuse) (projectionRevision, error) {
@@ -208,10 +240,7 @@ func (c *Client) reuseEntities(ctx context.Context, e *entityReuse, ns string, i
 		return c.readEntities(ctx, e.proj, ns, ids, nil)
 	}
 	rev, err := c.projectionRevision(ctx, e)
-	if err != nil {
-		return nil, err
-	}
-	if rev.token == "" {
+	if err != nil || rev.token == "" {
 		return c.readEntities(ctx, e.proj, ns, ids, nil)
 	}
 	prefix := rev.keyPrefix(ns)
@@ -251,11 +280,12 @@ func (c *Client) reuseEntities(ctx context.Context, e *entityReuse, ns string, i
 	}
 	// Never combine hits and misses from different revisions, or publish
 	// rows to a reader whose probe preceded a concurrent commit.
-	after, err := c.projectionRevision(ctx, e)
-	if err != nil {
-		return nil, err
+	// With no hits and no admissible documents, the storage result is complete.
+	if len(docs) == 0 && len(out) == len(missing) {
+		return rows, nil
 	}
-	if after != rev {
+	after, err := c.projectionRevision(ctx, e)
+	if err != nil || after != rev {
 		return c.readEntities(ctx, e.proj, ns, ids, nil)
 	}
 	for _, id := range missing {
