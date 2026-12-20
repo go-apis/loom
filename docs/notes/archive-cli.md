@@ -1,6 +1,6 @@
 # Inspecting and restoring archives with loom
 
-Use `loom archive` against an existing migrated database. The status, preview, verify and restore commands
+Use `loom archive` against an existing migrated database. The status, preview, cost, verify and restore commands
 require a deployment registry file and an exact service, namespace and
 aggregate. Choose the database explicitly with `--postgres` (standard PG
 environment variables) or `--sqlite FILE`. For a private GCS archive, pass
@@ -50,6 +50,7 @@ loom archive restore "$@" --sqlite ./orders.db --stream "$id" --execute
 | --- | --- |
 | `status` | One inventory object with `hot`, `archived`, `offloaded`, and `pinned` event counts. Pinned events are included in hot, offloaded events in archived. |
 | `preview` | One `RetentionPreview` object with policy, inventory, eligible events and logical byte counts for the selector. Each query uses live data. |
+| `cost` | One object with the scoped storage estimate, request and retrieval volumes, unit prices, costs and assumptions. See [Estimate archive object costs](#estimate-archive-object-costs). |
 | `verify` | One cold verification page, including `checked`, `verified`, `last_sequence`, local/remote counts, byte totals and any failures. |
 | `restore --stream UUID` | Dry run. Prints cold verification pages as newline-delimited JSON for that stream, stopping at an empty page or the first failing page. |
 | `restore --stream UUID --execute` | One object such as `{"restored":3}` after the stream transaction completes. Previously restored events stay pinned. Retrying with no archived events returns zero. |
@@ -146,3 +147,65 @@ Account separately for listing operations, minimum storage durations,
 retained versions and soft delete. Recovery requires both the exact encrypted
 block and the matching database reference with its event key. Keep database
 and bucket backups aligned throughout the recovery window.
+
+## Estimate archive object costs
+
+`loom archive cost` prints one JSON estimate for the exact deployment registry,
+service, namespace and aggregate. It uses one read-only SQL statement and needs
+no bucket, credentials or object listing. Choose a positive Go duration, a
+three-letter uppercase currency label, and a finite nonnegative price for each
+unit. Enter zero explicitly for a free unit. The following rates are examples.
+
+```sh
+set -- --registry /etc/orders/archive.json --service orders --namespace west --aggregate Order
+set -- "$@" --sqlite ./orders.db --currency USD --window 168h \
+  --storage-per-gib-month 0.02 --read-per-1000 0.001 \
+  --write-per-1000 0.005 --retrieval-per-gib 0.01
+
+# Price a week of observed traffic, including 1.5 GiB retrieved.
+loom archive cost "$@" --read-requests 1200 --write-requests 80 --retrieved-bytes 1610612736
+
+# Model one uncached read of every currently referenced block during the week.
+loom archive cost "$@" --cold-sweep
+```
+
+**Storage.** For each distinct v2 digest the query takes the largest
+`offset + length` in scope. Their sum, `minimum_referenced_bytes`, is the
+minimum extent implied by the current references. The storage estimate is
+`minimum_referenced_bytes / 2^30 × window_hours / 720 × storage_per_gib_month`.
+It assumes constant occupancy over the requested window and prorates a 30-day pricing month. The snapshot cannot
+recover historical occupancy, confirm object existence or see trailing bytes
+whose references were removed or belong to another selector. Different
+namespaces can reference the same block, so adding their reports can double
+count. Local v1 archives and SQL references incur no object-storage charge in
+this model. The scan uses memory proportional to the distinct digests in scope.
+
+**Requests and retrieval.** Supply counter *deltas* for the same window and
+selector from existing telemetry. Use object operations and transferred bytes.
+For example, the difference between two `Client.ArchiveCacheStats().Downloads`
+snapshots on the same running client counts read-path download attempts,
+including failures. It excludes upload verification and other cold reads and
+has client-wide scope. Use it only when that scope matches, and mark partial
+coverage with `--sampled`. Omit a counter if a restart, missing samples or
+scope mismatch makes the delta unknown. The estimate never infers bytes from
+a cache hit or a logical event size. Read and write costs are each
+`requests / 1000 × unit_price`. Retrieval is `retrieved_bytes / 2^30 × unit_price`.
+For the observed example, the three traffic estimates are USD 0.0012,
+0.0004 and 0.015 respectively, before storage.
+
+`--cold-sweep` is a separate planning scenario with one read per distinct
+digest, the minimum referenced byte volume and zero writes. It assumes each
+block can be reused for every event in it during the sweep. An actual restore
+can fetch the same block repeatedly. Use either the scenario or observed
+counters. In JSON, `traffic` reports the volumes used and `model` records the
+inputs. A missing counter gives a null line-item cost even at a zero price.
+An observed zero gives zero. `--sampled` prices only supplied counts and
+suppresses the total. Missing counters or missing/unrecognized archive rows
+also yield a null total. Inspect `unknown_events` and `assumptions` alongside the
+line items. Metadata inspection does not verify payload integrity.
+
+These planning estimates exclude unreferenced objects, retained generations,
+minimum storage periods, network egress, provider pricing tiers, discounts and
+taxes. Currency is a label with no exchange-rate conversion. Applications can
+obtain the same report via `Client.EstimateArchiveCost` with an
+`ArchiveCostModel`. A nil traffic counter represents unknown usage.

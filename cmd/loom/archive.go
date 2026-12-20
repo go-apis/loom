@@ -25,6 +25,7 @@ var errArchiveUsage = errors.New("archive: invalid arguments (see loom archive -
 var errArchiveIntegrity = errors.New("archive: integrity failures")
 
 type archiveCommand struct {
+	cost                 loom.ArchiveCostModel
 	dryRun, singleBucket bool
 	grace                time.Duration
 	action               string
@@ -40,10 +41,13 @@ type archiveCommand struct {
 	page                 loom.ArchiveVerifyPage
 }
 
-const archiveHelp = `usage: loom archive <status|preview|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres | --sqlite FILE)
+const archiveHelp = `usage: loom archive <status|preview|cost|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres | --sqlite FILE)
 
   orphans --dry-run --bucket NAME --confirm-single-bucket [--grace 24h] (--postgres | --sqlite FILE)
                               Inventory candidates across the whole database (no registry or selectors)
+  cost --window 24h --currency USD --storage-per-gib-month PRICE --read-per-1000 PRICE --write-per-1000 PRICE --retrieval-per-gib PRICE
+       [--cold-sweep | [--read-requests N] [--write-requests N] [--retrieved-bytes N] [--sampled]]
+                              Price current object references and measured traffic
   status                      Count hot, archived, offloaded and pinned events
   preview                     Estimate eligible events and logical bytes
   verify  [--after N] [--limit 1..250] [--bucket NAME]
@@ -85,6 +89,8 @@ func parseArchive(args []string) (archiveCommand, error) {
 		fs.BoolVar(&c.singleBucket, "confirm-single-bucket", false, "confirm all services in this database use this one archive bucket")
 		archiveSelector(fs, &c.bucket, "bucket", "single archive bucket")
 		fs.DurationVar(&c.grace, "grace", 24*time.Hour, "minimum object age")
+	case "cost":
+		archiveCostFlags(fs, &c.cost)
 	case "status", "preview":
 	case "verify", "restore":
 		fs.StringVar(&c.bucket, "bucket", "", "private GCS bucket")
@@ -110,6 +116,11 @@ func parseArchive(args []string) (archiveCommand, error) {
 	}
 	if parseErr != nil || fs.NArg() != 0 || c.registry == "" || c.service == "" || c.aggregate == "" || c.namespace == "" || (c.sqlite != "") == c.postgres {
 		return c, fmt.Errorf("%w: supply --registry, --service, --namespace, --aggregate and one of --postgres or --sqlite FILE", errArchiveUsage)
+	}
+	if c.action == "cost" {
+		if err := c.cost.Validate(); err != nil {
+			return c, fmt.Errorf("%w: %v", errArchiveUsage, err)
+		}
 	}
 	if c.action == "verify" && (c.page.After < 0 || c.page.Limit < 1 || c.page.Limit > 250) {
 		return c, fmt.Errorf("%w: after must be nonnegative and limit 1-250", errArchiveUsage)
@@ -211,6 +222,12 @@ func runArchiveWithLister(args []string, out io.Writer, newLister func(context.C
 		r, err := client.PreviewArchiveOrphans(ctx, list, c.bucket, c.grace)
 		if err != nil {
 			return fmt.Errorf("archive: %w", err)
+		}
+		return enc.Encode(r)
+	case "cost":
+		r, err := client.EstimateArchiveCost(ctx, c.aggregate, c.namespace, c.cost)
+		if err != nil {
+			return errors.New("archive: cost estimate failed (check database access, schema and numeric range)")
 		}
 		return enc.Encode(r)
 	case "status", "preview":
