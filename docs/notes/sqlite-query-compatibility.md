@@ -134,3 +134,21 @@ Permanent regressions are committed in `sqlite_query_compat_test.go`,
 red before implementation; numeric precision got its own additional red
 regression. Fixtures use fixed microsecond timestamps and no sleeps.
 PostgreSQL parity cases skip without a server; SQLite always runs.
+
+## Local validation results
+
+The follow-up implementation passed:
+
+- Full PostgreSQL suite: `go test ./... -count=1 -timeout 10m` with an
+  isolated PostgreSQL 16 test server.
+- Full SQLite suite: `LOOM_TEST_STORE=sqlite go test ./... -count=1 -timeout 10m`.
+- Focused query, constraint and SQL-shape tests: **223 passing
+  tests/subtests, no skips**, with both real backends.
+- `go test . ./graphql ./gpub ./loomtest -race -count=1 -timeout 5m`.
+- SQLite document-query regressions repeated **10 times under race**.
+- `go vet ./...`, `go build -o /dev/null ./cmd/...`, benchmarks, and
+  `git diff --check`.
+
+These are local results, not a signed Runsheet/node attestation. PR
+[#226](https://github.com/go-apis/loom/pull/226) remains draft and unmerged:
+the Mesh session cannot refresh while its endpoint DNS lookup fails.
