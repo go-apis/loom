@@ -379,6 +379,10 @@ type AggregateDef struct {
 	// runtime never reads them.
 	Doc       string
 	FieldDocs map[string]string
+	// ArchiveDays (@archive) sets a minimum event age in whole days. Zero
+	// means no explicit policy. A @loop must have completed and its last
+	// event must also be old enough. Archiving never deletes history.
+	ArchiveDays int
 }
 
 type CommandDef struct {

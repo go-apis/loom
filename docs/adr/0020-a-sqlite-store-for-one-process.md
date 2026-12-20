@@ -2,7 +2,7 @@
 title: "ADR 0020 — a SQLite store for one process"
 status: accepted
 date: 2026-12-15
-summary: Config.SQLitePath runs loom against a single pure-Go SQLite file instead of Postgres, behind the same Storage interface (db.go) every other file in the package already wrote to. Every connection opens WAL plus synchronous=FULL for crash durability; translateSQL rewrites the package's Postgres-dialect SQL into SQLite's at the driver boundary, and a handful of call sites with no SQLite equivalent branch on c.pool == nil instead. Client.Start refuses a generation (Config.Generation, LOOM_GENERATION, or a pending Cloud Run lookup) on SQLitePath, since nothing is reachable to order a second instance against; loom generate refuses a declared index on a jsonb-backed column for a sqlite target, since SQLite has no GIN/containment equivalent. Config.Retention (SQLite only) sweeps ended @loop instances hourly so the one file does not grow forever.
+summary: Config.SQLitePath runs loom against a single pure-Go SQLite file instead of Postgres, behind the same Storage interface (db.go) every other file in the package already wrote to. Every connection opens WAL plus synchronous=FULL for crash durability; translateSQL rewrites the package's Postgres-dialect SQL into SQLite's at the driver boundary, and a handful of call sites with no SQLite equivalent branch on c.pool == nil instead. Client.Start refuses a generation (Config.Generation, LOOM_GENERATION, or a pending Cloud Run lookup) on SQLitePath, since nothing is reachable to order a second instance against; loom generate refuses a declared index on a jsonb-backed column for a sqlite target, since SQLite has no GIN/containment equivalent. The original destructive loop retention policy is superseded by restorable archives.
 ---
 
 # ADR 0020 — a SQLite store for one process
@@ -128,22 +128,10 @@ SQLite equivalent:
    grammar wants a literal or a parenthesized expression, not a bare
    function call — moot either way, since every upsert supplies
    `updated_at` explicitly).
-7. **`Config.Retention` bounds the one file's growth** (SQLite only;
-   zero, the default, disables it — `runner.go` gates the sweep on
-   `c.pool == nil && c.retention > 0`). Every hour (`retentionSweepEvery`,
-   `retention.go`), `sweepRetention` finds every `@loop` instance whose
-   look has finished for good (no `loom_loop_due` row left —
-   `looprun.go` deletes it once nothing is left to act on) and whose
-   last event is older than `Config.Retention`, and deletes its events,
-   snapshot, waits (`loom_approvals`, `loom_agents`), timers, and
-   journal (`loom_effects`) rows in one transaction per instance. A live
-   instance, a parked one, or one that ended within the window is left
-   alone. SQLite reuses the freed pages, so repeated add-and-remove
-   rounds stop growing the file rather than only ever adding to it.
-   Postgres deployments ignore `Config.Retention`: there is no single
-   pool connection to run this alone on across a scaled-out service, and
-   nothing here a TimescaleDB-style retention policy would already need
-   to do differently.
+7. **Superseded: destructive workflow retention.** The original SQLite
+   policy deleted finished workflow history to bound file growth. Both
+   stores now [archive event payloads](../notes/retention.md) and preserve
+   the effects journal. This no longer guarantees a bounded file size.
 
 ## Consequences
 
@@ -158,10 +146,8 @@ SQLite equivalent:
   generator's jsonb-index refusal) covers every refusal path named
   above: `Config.Generation`, `LOOM_GENERATION`, a pending Cloud Run
   lookup, and the negative-generation escape hatch that still runs.
-- `TestSQLiteRetentionRemovesOnlyEndedInstances` (`retention_test.go`)
-  covers the sweep: an ended instance past the window loses its rows
-  across every table the decision lists, while a live, parked, or
-  recently-ended one keeps them.
+- `TestSQLiteRetentionArchivesOnlyEndedInstances` (`retention_test.go`)
+  checks the sweep, restart and replay of archived history.
 - `gen/sqlite_ddl_test.go`'s `TestSQLiteDDLRunsOnThePureGoDriver` runs
   the generated SQLite DDL against the real `modernc.org/sqlite` driver,
   not just a string comparison, so a dialect difference the regex rules

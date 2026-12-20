@@ -915,12 +915,9 @@ generated switches, folds from generated assignments.
   `loom.yml`'s `target:` key): that column wants Postgres' GIN/
   containment index, which SQLite has no equivalent for, and a plain
   index over the serialized text would not match what the column means.
-  `Config.Retention` (SQLite only; zero disables it) runs an hourly
-  sweep that deletes an ended `@loop` instance's events, snapshot,
-  waits, timers, and journal rows once its look is done for good and its
-  last event is older than the window, so repeated add-and-remove
-  rounds stop growing the one file instead of only ever adding to it
-  ([ADR 0020](docs/adr/0020-a-sqlite-store-for-one-process.md)).
+  `Config.Retention` now archives completed loop payloads on both stores.
+  History, journal and snapshots are preserved, so file growth is no longer
+  bounded by destructive cleanup ([retention guide](docs/notes/retention.md)).
 
 ## Parent–child (1-*) across aggregates
 

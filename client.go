@@ -34,16 +34,15 @@ type Config struct {
 	// Off by default; switching off does not drop installed indexes.
 	SQLiteListIndexes bool
 
-	// Retention is how long an ended @loop instance's events, snapshot,
-	// waits, timers and journal rows are kept before a background sweep
-	// (retention.go) removes them, bounding the file a long-running
-	// single-process SQLite deployment never otherwise shrinks. An
-	// instance counts as ended once its look has finished for good
-	// (looprun.go deletes its loom_loop_due row) and its last event is
-	// older than Retention; a live or merely-parked instance keeps its
-	// loom_loop_due row and is never touched. SQLite only; zero
-	// (default) disables the sweep. Ignored on Postgres.
+	// Retention archives the stored payloads of ended @loop instances
+	// once their last event is this old, on PostgreSQL and SQLite. Zero
+	// disables the fallback; @archive on an aggregate takes precedence.
+	// History and the effects journal are preserved, not deleted.
 	Retention time.Duration
+
+	// RetentionDryRun disables automatic and manual archiving. Use
+	// PreviewRetention to inspect a rollout before allowing any moves.
+	RetentionDryRun bool
 
 	Bus      Bus
 	Registry *Registry
@@ -274,7 +273,8 @@ type Client struct {
 	logLockWait       time.Duration // Config.LogLockWait
 	seriesFuncs       atomic.Bool   // the series partition functions exist (seriesfuncs.go)
 	sqliteListIndexes bool
-	retention         time.Duration // Config.Retention; SQLite only
+	retention         time.Duration // Config.Retention
+	retentionDryRun   bool
 
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
@@ -287,6 +287,11 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
+	}
+	for _, a := range cfg.Registry.Aggregates {
+		if a.ArchiveDays < 0 || a.ArchiveDays > int((1<<63-1)/(24*time.Hour)) {
+			return nil, fmt.Errorf("loom: invalid ArchiveDays for %s", a.Name)
+		}
 	}
 	if cfg.Bus == nil {
 		cfg.Bus = NewMemoryBus()
@@ -370,6 +375,7 @@ func New(cfg Config) (*Client, error) {
 		gen:               generationFrom(cfg.Generation, cfg.Revision),
 		release:           releaseFrom(cfg.Release),
 		retention:         cfg.Retention,
+		retentionDryRun:   cfg.RetentionDryRun,
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 	}
 	if c.lagThreshold <= 0 {

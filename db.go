@@ -372,6 +372,9 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
 		return err
 	}
+	if err := c.migrateArchive(ctx); err != nil {
+		return err
+	}
 	if err := c.seedFloors(ctx); err != nil {
 		return err
 	}
@@ -695,7 +698,7 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 	}
 
 	rows, err := q.Query(ctx, `
-		SELECT version, type, schema_version, data FROM loom_events
+		SELECT version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
 		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
 		ORDER BY version ASC`,
 		c.reg.Service, namespace, agg.Name, id, version,
@@ -712,7 +715,12 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 	var evts []stored
 	for rows.Next() {
 		var e stored
-		if err := rows.Scan(&e.v, &e.typ, &e.sv, &e.data); err != nil {
+		var packed []byte
+		if err := rows.Scan(&e.v, &e.typ, &e.sv, &e.data, &packed); err != nil {
+			return nil, 0, err
+		}
+		e.data, err = eventPayload(e.data, packed)
+		if err != nil {
 			return nil, 0, err
 		}
 		evts = append(evts, e)
@@ -831,7 +839,7 @@ func (c *Client) writeSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, na
 // the ones that never look at that type.
 func (c *Client) readLog(ctx context.Context, q querier, afterSeq int64, limit int) ([]*Event, error) {
 	return c.queryEvents(ctx, q, `
-		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data
+		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, `+eventPayloadSQL+`
 		FROM loom_events
 		WHERE service=$1 AND global_seq > $2
 		ORDER BY global_seq ASC
@@ -851,7 +859,12 @@ func (c *Client) queryEvents(ctx context.Context, q querier, sql string, args ..
 	var out []*Event
 	for rows.Next() {
 		e := &Event{Service: c.reg.Service}
-		if err := rows.Scan(&e.GlobalSeq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At, &e.Meta.CorrelationID, &e.Meta.CausationID, &e.Meta.Actor, &e.raw); err != nil {
+		var packed []byte
+		if err := rows.Scan(&e.GlobalSeq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At, &e.Meta.CorrelationID, &e.Meta.CausationID, &e.Meta.Actor, &e.raw, &packed); err != nil {
+			return nil, err
+		}
+		e.raw, err = eventPayload(e.raw, packed)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, e)

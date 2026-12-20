@@ -14,7 +14,8 @@ import (
 // including reaction dispatch contracts), Events (log browser), and
 // Issues (dead letters with redrive, in-doubt effects with resolve,
 // runner lag, overdue timers) and Performance (throughput, fold duration
-// and lag history with per-runner drill-down, perf.go). It is a single
+// and lag history with per-runner drill-down, perf.go), and Retention
+// (archive previews and stream restores). It is a single
 // embedded page speaking to the sibling JSON endpoints — no build step,
 // no external assets.
 

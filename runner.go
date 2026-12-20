@@ -124,10 +124,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if c.hasRetainedSeries() {
 		go c.runSeriesMaintenance(ctx, time.Hour)
 	}
-	// Config.Retention bounds a single-process SQLite file; Postgres
-	// deployments ignore it (no pool to run this alone on, and nothing
-	// here a TimescaleDB-style retention policy would need)
-	if c.pool == nil && c.retention > 0 {
+	if c.hasRetention() {
 		go c.runRetention(ctx, retentionSweepEvery)
 	}
 

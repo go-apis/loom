@@ -487,7 +487,7 @@ func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
 	}
 	var b strings.Builder
 	args := []any{c.reg.Service}
-	b.WriteString(`SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data
+	b.WriteString(`SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, ` + eventPayloadSQL + `
 		FROM loom_events WHERE service=$1`)
 	and := func(frag string, v any) {
 		args = append(args, v)
@@ -531,7 +531,12 @@ func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
 	var out []LogEntry
 	for rows.Next() {
 		var e LogEntry
-		if err := rows.Scan(&e.GlobalSeq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At, &e.CorrelationID, &e.CausationID, &e.Actor, &e.Data); err != nil {
+		var hot, packed []byte
+		if err := rows.Scan(&e.GlobalSeq, &e.Namespace, &e.AggregateType, &e.AggregateID, &e.Version, &e.Type, &e.SchemaVersion, &e.At, &e.CorrelationID, &e.CausationID, &e.Actor, &hot, &packed); err != nil {
+			return nil, err
+		}
+		e.Data, err = eventPayload(hot, packed)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, e)
