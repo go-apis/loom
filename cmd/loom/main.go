@@ -42,6 +42,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "paging":
+		err = runPaging(context.Background(), os.Args[2:], os.Stdout)
 	case "health":
 		err = runHealth(context.Background(), os.Args[2:], os.Stdout, http.DefaultClient)
 	case "perf":
@@ -89,6 +91,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: loom init <service>")
+	fmt.Fprintln(os.Stderr, "       loom paging --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
 	fmt.Fprintln(os.Stderr, "       loom health --url URL [--json]")
 	fmt.Fprintln(os.Stderr, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
 	fmt.Fprintln(os.Stderr, "       loom generate [--dir <service dir>] [--check]")

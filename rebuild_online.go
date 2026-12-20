@@ -340,6 +340,9 @@ func (b *onlineBuild) switchIn(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
+	if err := c.invalidateProjectionPages(ctx, tx, b.def.Name); err != nil {
+		return false, err
+	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, runner, b.seq); err != nil {
 		return false, err
 	}

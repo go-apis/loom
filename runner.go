@@ -918,6 +918,9 @@ func (c *Client) Rebuild(ctx context.Context, projection string) error {
 	} else if _, err := tx.Exec(ctx, `DELETE FROM loom_entities WHERE service=$1 AND entity_type=$2`, c.reg.Service, def.Entity); err != nil {
 		return err
 	}
+	if err := c.invalidateProjectionPages(ctx, tx, projection); err != nil {
+		return err
+	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, "projection:"+projection, 0); err != nil {
 		return err
 	}
