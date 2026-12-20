@@ -599,6 +599,9 @@ type ProjectionDef struct {
 	// Fold, when set (@fold projections), replaces the state's generated
 	// assignment fold with the hand-written one wired through Impl.
 	Fold func(state EntityState, evt *Event) error
+	// ShadowFold opts this projection into EvaluateShadow. It must be a pure,
+	// deterministic alternative operating on fresh NewState instances.
+	ShadowFold func(state EntityState, evt *Event) error
 	// EntityReadRoles (@role on the entity block, denormalized onto every
 	// projection feeding it) gates the entity's generated GraphQL reads —
 	// get, list, and both Changed subscriptions.

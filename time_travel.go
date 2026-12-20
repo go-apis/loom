@@ -93,13 +93,7 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 	// Read keys and fork aliases from this snapshot. A serving client's
 	// caches can predate a shred on another instance. Keep archive blocks
 	// local to this inspection as well, including when a disk cache is enabled.
-	reader := &Client{
-		reg: c.reg, pool: c.pool, keys: c.keys, archiveStore: c.archiveStore,
-		deks: make(map[string][]byte), keyHomes: make(map[string]string),
-	}
-	if limit := c.ArchiveCacheStats().Limit; limit > 0 {
-		reader.archiveCache.init(limit, 0)
-	}
+	reader := c.historyReader()
 	// Assignment folds can copy an event field to the same-named state
 	// field even when only the input declaration marks it as private.
 	privateFields := make(map[string]bool)
@@ -150,6 +144,17 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 		return HistoricalState{}, err
 	}
 	return result, nil
+}
+
+func (c *Client) historyReader() *Client {
+	reader := &Client{
+		reg: c.reg, pool: c.pool, keys: c.keys, archiveStore: c.archiveStore,
+		deks: make(map[string][]byte), keyHomes: make(map[string]string),
+	}
+	if limit := c.ArchiveCacheStats().Limit; limit > 0 {
+		reader.archiveCache.init(limit, 0)
+	}
+	return reader
 }
 
 func (c *Client) beginHistory(ctx context.Context) (Tx, error) {
@@ -216,6 +221,14 @@ func (c *Client) checkProjectionHistory(ctx context.Context, q querier, ns strin
 }
 
 func (c *Client) historyProjection(name string) (*ProjectionDef, error) {
+	p, err := c.localEntityProjection(name)
+	if err == nil && p.Fold != nil {
+		return nil, errors.New("loom: history requires a generated entity fold")
+	}
+	return p, err
+}
+
+func (c *Client) localEntityProjection(name string) (*ProjectionDef, error) {
 	var found *ProjectionDef
 	for _, p := range c.reg.Projections {
 		if p.Name == name {
@@ -231,8 +244,8 @@ func (c *Client) historyProjection(name string) (*ProjectionDef, error) {
 	if len(found.EntityReadRoles)+len(found.EntityReadAllow)+len(found.EntityFieldAllow) > 0 {
 		return nil, fmt.Errorf("loom: restricted projection history: %s", name)
 	}
-	if found.Entity == "" || found.Fold != nil || found.EntityID == nil || found.NewState == nil || len(found.Events) == 0 {
-		return nil, fmt.Errorf("loom: history requires an unrestricted generated entity projection: %s", name)
+	if found.Entity == "" || found.EntityID == nil || found.NewState == nil || len(found.Events) == 0 {
+		return nil, fmt.Errorf("loom: expected an unrestricted entity projection: %s", name)
 	}
 	for _, other := range c.reg.Projections {
 		if other != found && other.Entity == found.Entity {
