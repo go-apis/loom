@@ -1,0 +1,4 @@
+service shipping
+consume sales.Placed { number: int }
+entity Shipment { number: int }
+projection shipments -> Shipment { on sales.Placed }

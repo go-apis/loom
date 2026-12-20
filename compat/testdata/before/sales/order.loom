@@ -1,0 +1,12 @@
+service sales
+enum Priority { normal rush }
+type Line { sku: string! }
+type Details { address: string }
+aggregate Order {
+  state { number: int }
+  /// Submit the order.
+  command Place { lines: [Line]! priority: Priority note: string? } -> Placed
+  command Cancel -> Cancelled
+  event Placed @publish { number: int details: Details }
+  event Cancelled {}
+}

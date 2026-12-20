@@ -1,0 +1,11 @@
+service sales
+enum Priority { normal urgent }
+type Line { sku: uuid! }
+type Details { address: string code: int! }
+aggregate Order {
+  state { number: int }
+  /// Submit a confirmed order.
+  command Place { lines: [Line]! priority: Priority! note: string } -> Placed
+  event Placed @publish { number: string details: Details memo: string }
+  event Confirmed {}
+}
