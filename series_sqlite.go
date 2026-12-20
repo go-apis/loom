@@ -133,7 +133,7 @@ func (c *Client) sqliteSeriesWhere(b *strings.Builder, ss *seriesSQL, namespace 
 				return nil, fmt.Errorf("loom: like filter needs a string field, %q is %s", f.Field, typ)
 			}
 			args = append(args, "%"+f.Value+"%")
-			fmt.Fprintf(b, " AND loom_lower(%s) LIKE loom_lower(?%d)", col, len(args))
+			fmt.Fprintf(b, ` AND loom_lower(%s) LIKE loom_lower(?%d) ESCAPE '\'`, col, len(args))
 			continue
 		}
 		op, ok := map[string]string{
