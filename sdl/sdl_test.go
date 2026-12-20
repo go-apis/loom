@@ -808,3 +808,23 @@ entity WorkItem @table {
 		t.Fatalf("default paging index misparsed: %+v", def)
 	}
 }
+
+func TestForeignProjectionContract(t *testing.T) {
+	const schema = `service orders
+entity Summary { status: string }
+projection readBilling -> Summary { on billing.InvoicePaid }
+`
+	check := func(src string) error {
+		s, err := sdl.Parse(src)
+		if err != nil {
+			return err
+		}
+		return s.Validate()
+	}
+	if err := check(schema); err == nil || !strings.Contains(err.Error(), "consume billing.InvoicePaid") {
+		t.Fatalf("missing consume diagnostic: %v", err)
+	}
+	if err := check(schema + "consume billing.InvoicePaid { status: string }\n"); err != nil {
+		t.Fatal(err)
+	}
+}

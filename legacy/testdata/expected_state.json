@@ -1,0 +1,5 @@
+{
+  "orders/acme/order/00000000-0000-4000-8000-000000000001": {"status": "shipped", "version": 2, "last_actor": "system:00000000-0000-4000-8000-0000000000a2"},
+  "orders/other/order/00000000-0000-4000-8000-000000000001": {"status": "cancelled", "version": 2, "last_actor": "user:00000000-0000-4000-8000-0000000000a1"},
+  "billing/acme/invoice/00000000-0000-4000-8000-000000000001": {"status": "paid", "version": 2, "last_actor": ""}
+}

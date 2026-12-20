@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -114,6 +115,10 @@ type Config struct {
 	// make the type graph cyclic, so an unbounded public gateway would
 	// let one request multiply reads without limit.
 	MaxDepth int
+	// Limits adds optional per-request work budgets — selected fields,
+	// list fan-out cost, open subscriptions — and per-tenant throttling,
+	// all enforced before resolvers run (see budget.go).
+	Limits Limits
 	// Issuer is the authorization server whose tokens Auth accepts:
 	// https://auth.example.com. With it, the gateway's MCP server tells
 	// a client with no usable token where to sign in (RFC 9728
@@ -220,7 +225,7 @@ func New(cfg Config) (http.Handler, error) {
 			b.gated("mutation", gate{}, true, name)
 		}
 	}
-	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, gates: b.gates, fieldRules: b.fieldRules}
+	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, fieldRules: b.fieldRules}
 	if err := h.mountMCP(cfg); err != nil {
 		return nil, err
 	}
@@ -748,22 +753,11 @@ func (b *builder) rootField(f Field) error {
 // the target rows whose Via field equals this row's id. Both stay inside
 // the source row's namespace — the parent query's Access already vetted
 // it.
-func declaredJoin(jd *loom.JoinDef, target *loom.Client) Join {
+func declaredJoin(jd *loom.JoinDef, target entityReader) Join {
 	j := Join{OnType: jd.OnEntity, Field: jd.Field, Returns: jd.Entity, List: jd.List}
 	entity, via := jd.Entity, jd.Via
 	if jd.List {
-		j.Resolve = func(ctx context.Context, src map[string]any) (any, error) {
-			ns, val := fmt.Sprint(src["namespace"]), fmt.Sprint(src["id"])
-			var rows []loom.Row
-			var err error
-			if l := loaderFrom(ctx); l != nil {
-				rows, err = l.list(ctx, target, entity, ns, via, val)
-			} else {
-				rows, err = target.QueryEntities(ctx, entity, loom.Query{
-					Namespace: ns,
-					Filters:   []loom.Filter{{Field: via, Value: val}},
-				})
-			}
+		docs := func(rows []loom.Row, err error) (any, error) {
 			if err != nil {
 				return nil, err
 			}
@@ -778,6 +772,17 @@ func declaredJoin(jd *loom.JoinDef, target *loom.Client) Join {
 			}
 			return out, nil
 		}
+		j.Resolve = func(ctx context.Context, src map[string]any) (any, error) {
+			ns, val := fmt.Sprint(src["namespace"]), fmt.Sprint(src["id"])
+			l := loaderFrom(ctx)
+			if l == nil { // subscriptions: always a fresh direct read
+				return docs(target.QueryEntities(ctx, entity, listQuery(ns, via, val)))
+			}
+			// enqueue now, read later, as for single joins: a page of
+			// parents shares one QueryEntityGroups read per namespace
+			load := l.enqueueList(ctx, target, entity, ns, via, val)
+			return func() (any, error) { return docs(load()) }, nil
+		}
 		return j
 	}
 	j.Resolve = func(ctx context.Context, src map[string]any) (any, error) {
@@ -786,16 +791,21 @@ func declaredJoin(jd *loom.JoinDef, target *loom.Client) Join {
 			return nil, nil // null or malformed FK → null edge
 		}
 		ns := fmt.Sprint(src["namespace"])
-		var state loom.EntityState
-		if l := loaderFrom(ctx); l != nil {
-			state, err = l.entity(ctx, target, entity, ns, id)
-		} else {
-			state, err = target.Entity(ctx, entity, ns, id)
+		doc := func(state loom.EntityState, err error) (any, error) {
+			if state == nil || err != nil {
+				return nil, err
+			}
+			return toDoc(state, ns, id.String())
 		}
-		if state == nil || err != nil {
-			return nil, err
+		l := loaderFrom(ctx)
+		if l == nil { // subscriptions: always a fresh direct read
+			return doc(target.Entity(ctx, entity, ns, id))
 		}
-		return toDoc(state, ns, id.String())
+		// enqueue now, read later: graphql-go forces thunks only after
+		// resolving every sibling, so a page of parents shares one
+		// Entities read per (client, entity, namespace)
+		load := l.enqueue(ctx, target, entity, ns, id)
+		return func() (any, error) { return doc(load()) }, nil
 	}
 	return j
 }
@@ -1611,6 +1621,10 @@ type handler struct {
 	auth       Auth
 	policy     Policy
 	maxDepth   int
+	limits     Limits
+	// subsOpen counts each tenant's open subscriptions (Limits.MaxSubscriptions)
+	subsMu   sync.Mutex
+	subsOpen map[string]int
 	// agents is the MCP server and its sign-in document (mcp.go); nil
 	// when the service opted out
 	agents *agents
@@ -1667,13 +1681,11 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	if h.policy != nil {
 		r = r.WithContext(withPolicy(r.Context(), h.policy))
 	}
-	if h.maxDepth > 0 {
-		if d := queryDepth(req.Query); d > h.maxDepth {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprintf(w, `{"errors":[{"message":"query depth %d exceeds the limit of %d"}]}`, d, h.maxDepth)
-			return
-		}
+	// throttle, depth, field and cost budgets: all before any resolver
+	r = r.WithContext(context.WithValue(r.Context(), remoteAddrKey{}, r.RemoteAddr))
+	if e := h.admit(r.Context(), req.Query, req.Variables, req.OperationName); e != nil {
+		writeBudgetError(w, e)
+		return
 	}
 	params := gql.Params{
 		Schema:         h.schema,
@@ -1688,6 +1700,13 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	// `next` events carrying execution results, `complete` at the end) —
 	// browser-native EventSource, no websocket stack
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		// every open stream holds a tenant's subscription slot until it ends
+		release, e := h.openSubscription(r.Context())
+		if e != nil {
+			writeBudgetError(w, e)
+			return
+		}
+		defer release()
 		h.serveSSE(w, r, params)
 		return
 	}

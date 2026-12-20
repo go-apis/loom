@@ -1,0 +1,54 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/graphql
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkJoinLoader/distinct=1-32         	   18488	     13009 ns/op	         1.000 reads/op	   13280 B/op	     114 allocs/op
+BenchmarkJoinLoader/distinct=1-32         	   18408	     13389 ns/op	         1.000 reads/op	   13280 B/op	     114 allocs/op
+BenchmarkJoinLoader/distinct=1-32         	   18522	     13572 ns/op	         1.000 reads/op	   13280 B/op	     114 allocs/op
+BenchmarkJoinLoader/distinct=10-32        	   14628	     16304 ns/op	         1.000 reads/op	   15864 B/op	     126 allocs/op
+BenchmarkJoinLoader/distinct=10-32        	   15594	     15342 ns/op	         1.000 reads/op	   15864 B/op	     126 allocs/op
+BenchmarkJoinLoader/distinct=10-32        	   15126	     15674 ns/op	         1.000 reads/op	   15864 B/op	     126 allocs/op
+BenchmarkJoinLoader/distinct=100-32       	    6358	     36910 ns/op	         1.000 reads/op	   46905 B/op	     141 allocs/op
+BenchmarkJoinLoader/distinct=100-32       	    8114	     36525 ns/op	         1.000 reads/op	   46905 B/op	     141 allocs/op
+BenchmarkJoinLoader/distinct=100-32       	    7809	     38294 ns/op	         1.000 reads/op	   46905 B/op	     141 allocs/op
+BenchmarkListJoinPage/distinct=1-32       	     315	    765935 ns/op	         1.000 reads/op	  655897 B/op	    9182 allocs/op
+BenchmarkListJoinPage/distinct=1-32       	     296	    800280 ns/op	         1.000 reads/op	  655902 B/op	    9182 allocs/op
+BenchmarkListJoinPage/distinct=1-32       	     310	    785674 ns/op	         1.000 reads/op	  655872 B/op	    9182 allocs/op
+BenchmarkListJoinPage/distinct=10-32      	     286	    796614 ns/op	         1.000 reads/op	  665610 B/op	    9312 allocs/op
+BenchmarkListJoinPage/distinct=10-32      	     306	    771520 ns/op	         1.000 reads/op	  665637 B/op	    9312 allocs/op
+BenchmarkListJoinPage/distinct=10-32      	     302	    786765 ns/op	         1.000 reads/op	  665657 B/op	    9312 allocs/op
+BenchmarkListJoinPage/distinct=100-32     	     259	    917641 ns/op	         1.000 reads/op	  772761 B/op	   10504 allocs/op
+BenchmarkListJoinPage/distinct=100-32     	     252	    918267 ns/op	         1.000 reads/op	  772735 B/op	   10504 allocs/op
+BenchmarkListJoinPage/distinct=100-32     	     264	    908934 ns/op	         1.000 reads/op	  772754 B/op	   10504 allocs/op
+PASS
+ok  	github.com/go-apis/loom/graphql	4.443s
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSQLiteListIndex/indexed=false/first-32   	      79	   3210214 ns/op	  105663 B/op	     332 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-32   	      86	   3827881 ns/op	  105325 B/op	     331 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/first-32   	      67	   4062140 ns/op	  105467 B/op	     331 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-32    	      79	   3380361 ns/op	  106275 B/op	     341 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-32    	      90	   3547864 ns/op	  105361 B/op	     340 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/next-32    	      82	   3317991 ns/op	  105348 B/op	     340 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-32  	   27598	     10859 ns/op	     541 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-32  	   27424	     11412 ns/op	     537 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=false/update-32  	   28448	     10682 ns/op	     537 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-32    	    2724	    102696 ns/op	  104996 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-32    	    2860	    104847 ns/op	  104991 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/first-32    	    3213	    109307 ns/op	  104998 B/op	     330 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-32     	    2348	    108257 ns/op	  105287 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-32     	    2905	    103499 ns/op	  105269 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/next-32     	    3445	     97879 ns/op	  105276 B/op	     339 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-32   	   21573	     13615 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-32   	   21354	     13840 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteListIndex/indexed=true/update-32   	   22118	     13499 ns/op	     536 B/op	      16 allocs/op
+BenchmarkSQLiteEntityPage/individual-32           	      90	   3339562 ns/op	  499542 B/op	    4902 allocs/op
+BenchmarkSQLiteEntityPage/individual-32           	     100	   3313214 ns/op	  499012 B/op	    4901 allocs/op
+BenchmarkSQLiteEntityPage/individual-32           	     100	   3294558 ns/op	  499012 B/op	    4901 allocs/op
+BenchmarkSQLiteEntityPage/batch-32                	     152	   1978509 ns/op	  407590 B/op	    1464 allocs/op
+BenchmarkSQLiteEntityPage/batch-32                	     148	   2026162 ns/op	  407060 B/op	    1463 allocs/op
+BenchmarkSQLiteEntityPage/batch-32                	     145	   2032373 ns/op	  407514 B/op	    1464 allocs/op
+PASS
+ok  	github.com/go-apis/loom	8.086s

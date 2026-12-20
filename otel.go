@@ -38,6 +38,10 @@ type telemetry struct {
 	effects     metric.Int64Counter // loom.effects.calls
 	dispatchDur metric.Float64Histogram
 	stepDur     metric.Float64Histogram
+
+	// perf is the console's in-memory history (perf.go), fed beside the
+	// instruments above; it never writes to the store
+	perf *perfRecorder
 }
 
 func newTelemetry(service string) *telemetry {
@@ -45,6 +49,7 @@ func newTelemetry(service string) *telemetry {
 	t := &telemetry{
 		tracer:  otel.Tracer(otelScope),
 		service: attribute.String("loom.service", service),
+		perf:    newPerfRecorder(),
 	}
 	// instrument constructors only fail on invalid names; the returned
 	// instruments are usable no-ops either way
@@ -64,6 +69,17 @@ func newTelemetry(service string) *telemetry {
 
 func (t *telemetry) count(ctx context.Context, c metric.Int64Counter, n int64, extra ...attribute.KeyValue) {
 	c.Add(ctx, n, metric.WithAttributes(append(extra, t.service)...))
+	if c == t.appended {
+		t.perf.appended(n)
+	}
+}
+
+// step records a runner step that handled events: the step-duration
+// histogram and the console's history (perf.go).
+func (t *telemetry) step(ctx context.Context, runner string, events int, start time.Time, err error) {
+	d := nowUTC().Sub(start)
+	t.stepDur.Record(ctx, d.Seconds(), metric.WithAttributes(t.service, attribute.String("loom.runner", runner)))
+	t.perf.step(runner, events, d, err != nil)
 }
 
 // span starts a child span; end(err) records the error and closes it.
@@ -174,6 +190,12 @@ func (c *Client) registerGauges() {
 			}
 		}
 		rows.Close()
+		if p := c.perf(); p != nil && p.due() {
+			// the collection cycle doubles as a lag sample for /perf
+			if head, st, err := c.runners(ctx); err == nil {
+				p.observe(head, st)
+			}
+		}
 		observe := func(runner string) {
 			o.ObserveInt64(lag, head-seqs[runner], metric.WithAttributes(c.tel.service, attribute.String("loom.runner", runner)))
 		}

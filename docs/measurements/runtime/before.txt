@@ -1,0 +1,252 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkMemoryBusPublish/subscribers=0-4         	19504498	        12.53 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMemoryBusPublish/subscribers=1-4         	 8521999	        29.25 ns/op	       8 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=8-4         	 3384980	        75.99 ns/op	      64 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=64-4        	  532414	       455.7 ns/op	     512 B/op	       1 allocs/op
+BenchmarkSQLiteTranslate/read-4                   	   11895	     20314 ns/op	    3785 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/timer-4                  	   14258	     17050 ns/op	    3242 B/op	      40 allocs/op
+BenchmarkSQLiteTranslate/lock-4                   	   77624	      3169 ns/op	     627 B/op	      34 allocs/op
+BenchmarkSQLiteTranslate/rotating-4               	   10000	     21773 ns/op	    3787 B/op	      39 allocs/op
+BenchmarkRowCursor/fields=1-4                     	  266563	       768.8 ns/op	     856 B/op	      12 allocs/op
+BenchmarkRowCursor/fields=25-4                    	   31425	      7534 ns/op	    3808 B/op	      89 allocs/op
+BenchmarkRowCursor/fields=151-4                   	    5454	     45993 ns/op	   26880 B/op	     473 allocs/op
+BenchmarkSQLiteDocumentQueries/newest-4           	      68	   3012671 ns/op	  109315 B/op	     358 allocs/op
+BenchmarkSQLiteDocumentQueries/one_field-4        	      67	   3404485 ns/op	   23846 B/op	     369 allocs/op
+BenchmarkSQLiteDocumentQueries/wide_fields-4      	       6	  39978590 ns/op	  257382 B/op	     990 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=false-4         	  284280	       840.3 ns/op	     736 B/op	      19 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=true-4          	    6246	     39013 ns/op	   32761 B/op	     487 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=false-4          	  276872	       904.6 ns/op	     760 B/op	      20 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=true-4           	    5718	     48083 ns/op	   45032 B/op	     647 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkStore/sqlite/load/events=1-4         	    5978	     61136 ns/op	    7247 B/op	     101 allocs/op
+BenchmarkStore/sqlite/log/events=1-4          	    4462	     56569 ns/op	    9778 B/op	     117 allocs/op
+BenchmarkStore/sqlite/load/events=25-4        	    3684	     75728 ns/op	   21826 B/op	     394 allocs/op
+BenchmarkStore/sqlite/log/events=25-4         	    2611	    101982 ns/op	   38581 B/op	     530 allocs/op
+BenchmarkStore/sqlite/load/events=100-4       	    1309	    180259 ns/op	   67794 B/op	    1297 allocs/op
+BenchmarkStore/sqlite/log/events=100-4        	     980	    234692 ns/op	  128849 B/op	    1809 allocs/op
+BenchmarkStore/sqlite/dispatch-4              	      63	   3628959 ns/op	   36656 B/op	     375 allocs/op
+BenchmarkStore/postgres/load/events=1-4       	     757	    298999 ns/op	    1955 B/op	      45 allocs/op
+BenchmarkStore/postgres/log/events=1-4        	     748	    307428 ns/op	    2692 B/op	      34 allocs/op
+BenchmarkStore/postgres/load/events=25-4      	     750	    514989 ns/op	   15046 B/op	     266 allocs/op
+BenchmarkStore/postgres/log/events=25-4       	     614	    336094 ns/op	   30736 B/op	     279 allocs/op
+BenchmarkStore/postgres/load/events=100-4     	     512	    462814 ns/op	   56158 B/op	     943 allocs/op
+BenchmarkStore/postgres/log/events=100-4      	     492	    500100 ns/op	  118033 B/op	    1031 allocs/op
+BenchmarkStore/postgres/dispatch-4            	      69	   3403623 ns/op	    8885 B/op	     196 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkMemoryBusPublish/subscribers=0-4         	15005287	        14.44 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMemoryBusPublish/subscribers=1-4         	 6262513	        35.20 ns/op	       8 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=8-4         	 2319297	        92.99 ns/op	      64 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=64-4        	  476056	       553.2 ns/op	     512 B/op	       1 allocs/op
+BenchmarkSQLiteTranslate/read-4                   	   10000	     24115 ns/op	    3776 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/timer-4                  	   10000	     20245 ns/op	    3236 B/op	      40 allocs/op
+BenchmarkSQLiteTranslate/lock-4                   	   57885	      3890 ns/op	     627 B/op	      34 allocs/op
+BenchmarkSQLiteTranslate/rotating-4               	    9378	     25604 ns/op	    3792 B/op	      39 allocs/op
+BenchmarkRowCursor/fields=1-4                     	  249859	       968.4 ns/op	     856 B/op	      12 allocs/op
+BenchmarkRowCursor/fields=25-4                    	   25755	      9166 ns/op	    3808 B/op	      89 allocs/op
+BenchmarkRowCursor/fields=151-4                   	    4147	     56113 ns/op	   26880 B/op	     473 allocs/op
+BenchmarkSQLiteDocumentQueries/newest-4           	      63	   3878618 ns/op	  110602 B/op	     358 allocs/op
+BenchmarkSQLiteDocumentQueries/one_field-4        	      62	   4346401 ns/op	   23855 B/op	     369 allocs/op
+BenchmarkSQLiteDocumentQueries/wide_fields-4      	       4	  56765088 ns/op	  244538 B/op	     986 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=false-4         	  245438	      1056 ns/op	     736 B/op	      19 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=true-4          	    5635	     46476 ns/op	   32766 B/op	     487 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=false-4          	  241279	      1130 ns/op	     760 B/op	      20 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=true-4           	    4396	     57197 ns/op	   45041 B/op	     647 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkStore/sqlite/load/events=1-4         	    4844	     60323 ns/op	    7241 B/op	     101 allocs/op
+BenchmarkStore/sqlite/log/events=1-4          	    3648	     74692 ns/op	    9800 B/op	     117 allocs/op
+BenchmarkStore/sqlite/load/events=25-4        	    2340	    101137 ns/op	   21830 B/op	     394 allocs/op
+BenchmarkStore/sqlite/log/events=25-4         	    1492	    139451 ns/op	   38746 B/op	     530 allocs/op
+BenchmarkStore/sqlite/load/events=100-4       	     913	    235561 ns/op	   67836 B/op	    1297 allocs/op
+BenchmarkStore/sqlite/log/events=100-4        	     836	    306962 ns/op	  128540 B/op	    1809 allocs/op
+BenchmarkStore/sqlite/dispatch-4              	      44	   5167380 ns/op	   37127 B/op	     374 allocs/op
+BenchmarkStore/postgres/load/events=1-4       	     420	    524633 ns/op	    1954 B/op	      45 allocs/op
+BenchmarkStore/postgres/log/events=1-4        	     478	    527800 ns/op	    2696 B/op	      34 allocs/op
+BenchmarkStore/postgres/load/events=25-4      	     397	    571684 ns/op	   15045 B/op	     266 allocs/op
+BenchmarkStore/postgres/log/events=25-4       	     366	    671168 ns/op	   30741 B/op	     279 allocs/op
+BenchmarkStore/postgres/load/events=100-4     	     313	    731377 ns/op	   56141 B/op	     943 allocs/op
+BenchmarkStore/postgres/log/events=100-4      	     284	    806677 ns/op	  118063 B/op	    1031 allocs/op
+BenchmarkStore/postgres/dispatch-4            	      38	   5875276 ns/op	    8876 B/op	     196 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkMemoryBusPublish/subscribers=0-4         	19962124	        12.72 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMemoryBusPublish/subscribers=1-4         	 6761659	        32.69 ns/op	       8 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=8-4         	 2634556	        84.24 ns/op	      64 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=64-4        	  481200	       509.1 ns/op	     512 B/op	       1 allocs/op
+BenchmarkSQLiteTranslate/read-4                   	   10000	     21821 ns/op	    3791 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/timer-4                  	   13220	     18281 ns/op	    3243 B/op	      40 allocs/op
+BenchmarkSQLiteTranslate/lock-4                   	   66918	      3649 ns/op	     626 B/op	      34 allocs/op
+BenchmarkSQLiteTranslate/rotating-4               	    9716	     24629 ns/op	    3791 B/op	      39 allocs/op
+BenchmarkRowCursor/fields=1-4                     	  293467	       865.2 ns/op	     856 B/op	      12 allocs/op
+BenchmarkRowCursor/fields=25-4                    	   27652	      8644 ns/op	    3808 B/op	      89 allocs/op
+BenchmarkRowCursor/fields=151-4                   	    4648	     50935 ns/op	   26880 B/op	     473 allocs/op
+BenchmarkSQLiteDocumentQueries/newest-4           	      54	   3768852 ns/op	  109593 B/op	     358 allocs/op
+BenchmarkSQLiteDocumentQueries/one_field-4        	      49	   4322377 ns/op	   24660 B/op	     369 allocs/op
+BenchmarkSQLiteDocumentQueries/wide_fields-4      	       5	  46058912 ns/op	  253472 B/op	     989 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=false-4         	  247971	       897.7 ns/op	     736 B/op	      19 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=true-4          	    6570	     43311 ns/op	   32776 B/op	     487 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=false-4          	  243668	      1043 ns/op	     760 B/op	      20 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=true-4           	    4795	     52896 ns/op	   45039 B/op	     647 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkStore/sqlite/load/events=1-4         	    4125	     59988 ns/op	    7216 B/op	     101 allocs/op
+BenchmarkStore/sqlite/log/events=1-4          	    3373	     81618 ns/op	    9808 B/op	     117 allocs/op
+BenchmarkStore/sqlite/load/events=25-4        	    1921	    106889 ns/op	   21777 B/op	     394 allocs/op
+BenchmarkStore/sqlite/log/events=25-4         	    1873	    132932 ns/op	   38559 B/op	     530 allocs/op
+BenchmarkStore/sqlite/load/events=100-4       	     966	    249913 ns/op	   67830 B/op	    1297 allocs/op
+BenchmarkStore/sqlite/log/events=100-4        	     792	    321293 ns/op	  128366 B/op	    1809 allocs/op
+BenchmarkStore/sqlite/dispatch-4              	      56	   4669111 ns/op	   38128 B/op	     375 allocs/op
+BenchmarkStore/postgres/load/events=1-4       	     450	    529658 ns/op	    1968 B/op	      45 allocs/op
+BenchmarkStore/postgres/log/events=1-4        	     474	    502275 ns/op	    2681 B/op	      34 allocs/op
+BenchmarkStore/postgres/load/events=25-4      	     400	    594004 ns/op	   15043 B/op	     266 allocs/op
+BenchmarkStore/postgres/log/events=25-4       	     386	    610835 ns/op	   30736 B/op	     279 allocs/op
+BenchmarkStore/postgres/load/events=100-4     	     318	    770329 ns/op	   56160 B/op	     943 allocs/op
+BenchmarkStore/postgres/log/events=100-4      	     290	    811183 ns/op	  118024 B/op	    1031 allocs/op
+BenchmarkStore/postgres/dispatch-4            	      49	   5709105 ns/op	    8911 B/op	     196 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkMemoryBusPublish/subscribers=0-4         	19262641	        12.49 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMemoryBusPublish/subscribers=1-4         	 7328511	        32.53 ns/op	       8 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=8-4         	 2783300	        85.33 ns/op	      64 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=64-4        	  491718	       490.9 ns/op	     512 B/op	       1 allocs/op
+BenchmarkSQLiteTranslate/read-4                   	   10000	     22029 ns/op	    3787 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/timer-4                  	   13531	     18081 ns/op	    3248 B/op	      40 allocs/op
+BenchmarkSQLiteTranslate/lock-4                   	   70576	      3497 ns/op	     626 B/op	      34 allocs/op
+BenchmarkSQLiteTranslate/rotating-4               	   10000	     23633 ns/op	    3791 B/op	      39 allocs/op
+BenchmarkRowCursor/fields=1-4                     	  278251	       862.8 ns/op	     856 B/op	      12 allocs/op
+BenchmarkRowCursor/fields=25-4                    	   28388	      8364 ns/op	    3808 B/op	      89 allocs/op
+BenchmarkRowCursor/fields=151-4                   	    4240	     49878 ns/op	   26880 B/op	     473 allocs/op
+BenchmarkSQLiteDocumentQueries/newest-4           	      60	   3461125 ns/op	  110095 B/op	     358 allocs/op
+BenchmarkSQLiteDocumentQueries/one_field-4        	      62	   3818502 ns/op	   25089 B/op	     369 allocs/op
+BenchmarkSQLiteDocumentQueries/wide_fields-4      	       5	  45051573 ns/op	  245072 B/op	     986 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=false-4         	  232003	       906.6 ns/op	     736 B/op	      19 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=true-4          	    5569	     41396 ns/op	   32770 B/op	     487 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=false-4          	  246974	      1016 ns/op	     760 B/op	      20 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=true-4           	    5529	     54303 ns/op	   45041 B/op	     647 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkStore/sqlite/load/events=1-4         	    3572	     60758 ns/op	    7283 B/op	     101 allocs/op
+BenchmarkStore/sqlite/log/events=1-4          	    4108	     76088 ns/op	    9804 B/op	     117 allocs/op
+BenchmarkStore/sqlite/load/events=25-4        	    2540	     96124 ns/op	   21806 B/op	     394 allocs/op
+BenchmarkStore/sqlite/log/events=25-4         	    1842	    129787 ns/op	   38466 B/op	     530 allocs/op
+BenchmarkStore/sqlite/load/events=100-4       	    1044	    220691 ns/op	   67569 B/op	    1297 allocs/op
+BenchmarkStore/sqlite/log/events=100-4        	     784	    297938 ns/op	  128177 B/op	    1809 allocs/op
+BenchmarkStore/sqlite/dispatch-4              	      54	   5042702 ns/op	   36801 B/op	     374 allocs/op
+BenchmarkStore/postgres/load/events=1-4       	     493	    508747 ns/op	    1960 B/op	      45 allocs/op
+BenchmarkStore/postgres/log/events=1-4        	     463	    549171 ns/op	    2687 B/op	      34 allocs/op
+BenchmarkStore/postgres/load/events=25-4      	     440	    531286 ns/op	   15047 B/op	     266 allocs/op
+BenchmarkStore/postgres/log/events=25-4       	     433	    590244 ns/op	   30744 B/op	     279 allocs/op
+BenchmarkStore/postgres/load/events=100-4     	     361	    668723 ns/op	   56155 B/op	     943 allocs/op
+BenchmarkStore/postgres/log/events=100-4      	     285	    809259 ns/op	  118036 B/op	    1031 allocs/op
+BenchmarkStore/postgres/dispatch-4            	      44	   5544105 ns/op	    8889 B/op	     196 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkMemoryBusPublish/subscribers=0-4         	19250490	        13.00 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMemoryBusPublish/subscribers=1-4         	 6913052	        35.65 ns/op	       8 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=8-4         	 2962227	        83.45 ns/op	      64 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=64-4        	  586471	       493.2 ns/op	     512 B/op	       1 allocs/op
+BenchmarkSQLiteTranslate/read-4                   	    9326	     22634 ns/op	    3789 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/timer-4                  	   13402	     17709 ns/op	    3238 B/op	      40 allocs/op
+BenchmarkSQLiteTranslate/lock-4                   	   62470	      3495 ns/op	     627 B/op	      34 allocs/op
+BenchmarkSQLiteTranslate/rotating-4               	   10000	     24513 ns/op	    3784 B/op	      39 allocs/op
+BenchmarkRowCursor/fields=1-4                     	  282234	       823.2 ns/op	     856 B/op	      12 allocs/op
+BenchmarkRowCursor/fields=25-4                    	   29148	      8480 ns/op	    3808 B/op	      89 allocs/op
+BenchmarkRowCursor/fields=151-4                   	    5625	     47869 ns/op	   26880 B/op	     473 allocs/op
+BenchmarkSQLiteDocumentQueries/newest-4           	      60	   3443422 ns/op	  109469 B/op	     358 allocs/op
+BenchmarkSQLiteDocumentQueries/one_field-4        	      62	   3706147 ns/op	   24461 B/op	     369 allocs/op
+BenchmarkSQLiteDocumentQueries/wide_fields-4      	       5	  42956067 ns/op	  252656 B/op	     989 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=false-4         	  276692	       877.4 ns/op	     736 B/op	      19 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=true-4          	    7117	     40540 ns/op	   32764 B/op	     487 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=false-4          	  249417	       992.2 ns/op	     760 B/op	      20 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=true-4           	    4302	     52041 ns/op	   45049 B/op	     647 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkStore/sqlite/load/events=1-4         	    4468	     56817 ns/op	    7268 B/op	     101 allocs/op
+BenchmarkStore/sqlite/log/events=1-4          	    3255	     71802 ns/op	    9801 B/op	     117 allocs/op
+BenchmarkStore/sqlite/load/events=25-4        	    2539	     97456 ns/op	   21807 B/op	     394 allocs/op
+BenchmarkStore/sqlite/log/events=25-4         	    1674	    131102 ns/op	   38590 B/op	     530 allocs/op
+BenchmarkStore/sqlite/load/events=100-4       	     968	    240840 ns/op	   67977 B/op	    1297 allocs/op
+BenchmarkStore/sqlite/log/events=100-4        	     811	    328437 ns/op	  128640 B/op	    1809 allocs/op
+BenchmarkStore/sqlite/dispatch-4              	      50	   4684828 ns/op	   36908 B/op	     374 allocs/op
+BenchmarkStore/postgres/load/events=1-4       	     385	    628183 ns/op	    1959 B/op	      45 allocs/op
+BenchmarkStore/postgres/log/events=1-4        	     444	    559942 ns/op	    2689 B/op	      34 allocs/op
+BenchmarkStore/postgres/load/events=25-4      	     387	    602365 ns/op	   15047 B/op	     266 allocs/op
+BenchmarkStore/postgres/log/events=25-4       	     368	    615981 ns/op	   30741 B/op	     279 allocs/op
+BenchmarkStore/postgres/load/events=100-4     	     314	    715565 ns/op	   56144 B/op	     943 allocs/op
+BenchmarkStore/postgres/log/events=100-4      	     304	    824341 ns/op	  118051 B/op	    1031 allocs/op
+BenchmarkStore/postgres/dispatch-4            	      48	   5091508 ns/op	    8915 B/op	     196 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkMemoryBusPublish/subscribers=0-4         	16853400	        13.46 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMemoryBusPublish/subscribers=1-4         	 7391143	        33.06 ns/op	       8 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=8-4         	 2827846	        87.18 ns/op	      64 B/op	       1 allocs/op
+BenchmarkMemoryBusPublish/subscribers=64-4        	  521198	       506.8 ns/op	     512 B/op	       1 allocs/op
+BenchmarkSQLiteTranslate/read-4                   	   10000	     22285 ns/op	    3787 B/op	      39 allocs/op
+BenchmarkSQLiteTranslate/timer-4                  	   12801	     19217 ns/op	    3247 B/op	      40 allocs/op
+BenchmarkSQLiteTranslate/lock-4                   	   67340	      3602 ns/op	     627 B/op	      34 allocs/op
+BenchmarkSQLiteTranslate/rotating-4               	   10000	     23620 ns/op	    3791 B/op	      39 allocs/op
+BenchmarkRowCursor/fields=1-4                     	  259086	       870.0 ns/op	     856 B/op	      12 allocs/op
+BenchmarkRowCursor/fields=25-4                    	   27958	      8578 ns/op	    3808 B/op	      89 allocs/op
+BenchmarkRowCursor/fields=151-4                   	    5392	     51308 ns/op	   26880 B/op	     473 allocs/op
+BenchmarkSQLiteDocumentQueries/newest-4           	      66	   3586700 ns/op	  108786 B/op	     358 allocs/op
+BenchmarkSQLiteDocumentQueries/one_field-4        	      62	   4007889 ns/op	   24478 B/op	     369 allocs/op
+BenchmarkSQLiteDocumentQueries/wide_fields-4      	       5	  46144860 ns/op	  245072 B/op	     986 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=false-4         	  239990	       953.2 ns/op	     736 B/op	      19 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=false/wide=true-4          	    6286	     43987 ns/op	   32766 B/op	     487 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=false-4          	  224533	      1037 ns/op	     760 B/op	      20 allocs/op
+BenchmarkDocumentQuerySQL/sqlite=true/wide=true-4           	    4653	     51693 ns/op	   45034 B/op	     647 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkStore/sqlite/load/events=1-4         	    4414	     57779 ns/op	    7211 B/op	     101 allocs/op
+BenchmarkStore/sqlite/log/events=1-4          	    2928	     72602 ns/op	    9775 B/op	     117 allocs/op
+BenchmarkStore/sqlite/load/events=25-4        	    2287	     97471 ns/op	   21836 B/op	     394 allocs/op
+BenchmarkStore/sqlite/log/events=25-4         	    1632	    131164 ns/op	   38511 B/op	     530 allocs/op
+BenchmarkStore/sqlite/load/events=100-4       	    1186	    238885 ns/op	   68052 B/op	    1297 allocs/op
+BenchmarkStore/sqlite/log/events=100-4        	     717	    308753 ns/op	  128528 B/op	    1809 allocs/op
+BenchmarkStore/sqlite/dispatch-4              	      63	   4593830 ns/op	   35998 B/op	     374 allocs/op
+BenchmarkStore/postgres/load/events=1-4       	     441	    527606 ns/op	    1953 B/op	      45 allocs/op
+BenchmarkStore/postgres/log/events=1-4        	     495	    515968 ns/op	    2694 B/op	      34 allocs/op
+BenchmarkStore/postgres/load/events=25-4      	     439	    586889 ns/op	   15044 B/op	     266 allocs/op
+BenchmarkStore/postgres/log/events=25-4       	     392	    626421 ns/op	   30733 B/op	     279 allocs/op
+BenchmarkStore/postgres/load/events=100-4     	     314	    710340 ns/op	   56164 B/op	     943 allocs/op
+BenchmarkStore/postgres/log/events=100-4      	     291	    784433 ns/op	  118043 B/op	    1031 allocs/op
+BenchmarkStore/postgres/dispatch-4            	      43	   5556121 ns/op	    8909 B/op	     196 allocs/op
+PASS

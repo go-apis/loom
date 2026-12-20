@@ -94,10 +94,8 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 	if h.policy != nil {
 		ctx = withPolicy(ctx, h.policy)
 	}
-	if h.maxDepth > 0 {
-		if d := queryDepth(query); d > h.maxDepth {
-			return Result{Errors: []string{fmt.Sprintf("query depth %d exceeds the limit of %d", d, h.maxDepth)}}
-		}
+	if e := h.admit(ctx, query, variables, ""); e != nil {
+		return Result{Errors: []string{e.msg}}
 	}
 	return result(gql.Do(gql.Params{
 		Schema:         h.schema,

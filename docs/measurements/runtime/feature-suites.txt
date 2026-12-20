@@ -1,0 +1,73 @@
+PostgreSQL — go test ./... -count=1
+ok  	github.com/go-apis/loom	52.296s
+ok  	github.com/go-apis/loom/adopt	0.003s
+ok  	github.com/go-apis/loom/cmd/explainlist	0.004s
+ok  	github.com/go-apis/loom/cmd/loom	0.065s
+?   	github.com/go-apis/loom/contract	[no test files]
+ok  	github.com/go-apis/loom/gblob	0.135s
+ok  	github.com/go-apis/loom/gen	4.028s
+?   	github.com/go-apis/loom/gkms	[no test files]
+ok  	github.com/go-apis/loom/gpub	0.125s
+ok  	github.com/go-apis/loom/graphql	0.041s
+ok  	github.com/go-apis/loom/internal/e2e	211.780s
+?   	github.com/go-apis/loom/internal/e2e/billing	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/billing/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/clock	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/clock/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/orders	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/orders/loomgen	[no test files]
+ok  	github.com/go-apis/loom/internal/e2e/solo	0.005s
+?   	github.com/go-apis/loom/internal/e2e/solo/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/gateway	[no test files]
+ok  	github.com/go-apis/loom/legacy	0.440s
+ok  	github.com/go-apis/loom/loomtest	1.984s
+?   	github.com/go-apis/loom/mcp	[no test files]
+ok  	github.com/go-apis/loom/mesh	0.050s
+ok  	github.com/go-apis/loom/s3blob	0.129s
+ok  	github.com/go-apis/loom/schema	0.002s
+ok  	github.com/go-apis/loom/sdl	0.007s
+ok  	github.com/go-apis/loom/skill	0.002s
+
+SQLite configuration — LOOM_TEST_STORE=sqlite go test ./... -count=1
+ok  	github.com/go-apis/loom	52.162s
+ok  	github.com/go-apis/loom/adopt	0.005s
+ok  	github.com/go-apis/loom/cmd/explainlist	0.005s
+ok  	github.com/go-apis/loom/cmd/loom	0.079s
+?   	github.com/go-apis/loom/contract	[no test files]
+ok  	github.com/go-apis/loom/gblob	0.123s
+ok  	github.com/go-apis/loom/gen	4.250s
+?   	github.com/go-apis/loom/gkms	[no test files]
+ok  	github.com/go-apis/loom/gpub	0.129s
+ok  	github.com/go-apis/loom/graphql	0.036s
+ok  	github.com/go-apis/loom/internal/e2e	213.183s
+?   	github.com/go-apis/loom/internal/e2e/billing	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/billing/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/clock	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/clock/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/orders	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/orders/loomgen	[no test files]
+ok  	github.com/go-apis/loom/internal/e2e/solo	0.006s
+?   	github.com/go-apis/loom/internal/e2e/solo/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/gateway	[no test files]
+ok  	github.com/go-apis/loom/legacy	0.407s
+ok  	github.com/go-apis/loom/loomtest	2.458s
+?   	github.com/go-apis/loom/mcp	[no test files]
+ok  	github.com/go-apis/loom/mesh	0.050s
+ok  	github.com/go-apis/loom/s3blob	0.128s
+ok  	github.com/go-apis/loom/schema	0.004s
+ok  	github.com/go-apis/loom/sdl	0.012s
+ok  	github.com/go-apis/loom/skill	0.003s
+
+Focused race detector
+ok  	github.com/go-apis/loom	22.285s
+ok  	github.com/go-apis/loom/graphql	1.117s
+ok  	github.com/go-apis/loom/legacy	1.485s
+ok  	github.com/go-apis/loom/gblob	1.072s
+ok  	github.com/go-apis/loom/s3blob	1.062s
+
+SQLite with unreachable PostgreSQL — focused tests
+ok  	github.com/go-apis/loom	6.294s
+ok  	github.com/go-apis/loom/graphql	0.038s
+ok  	github.com/go-apis/loom/legacy	0.311s
+ok  	github.com/go-apis/loom/gblob	0.084s
+ok  	github.com/go-apis/loom/s3blob	0.039s

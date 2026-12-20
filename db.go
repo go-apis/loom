@@ -365,8 +365,11 @@ func (c *Client) Migrate(ctx context.Context) error {
 	schema := ddl
 	if c.pool == nil {
 		schema = sqliteDDL
+		if c.sqliteListIndexes {
+			schema += sqliteListIndexDDL
+		}
 	}
-	if _, err := c.db.Exec(ctx, schema); err != nil {
+	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
 		return err
 	}
 	if err := c.seedFloors(ctx); err != nil {

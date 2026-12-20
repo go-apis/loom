@@ -61,9 +61,14 @@ type Config struct {
 	// public surface and PublicURL returns "".
 	PublicBaseURL string
 	// PartTTL bounds how long a presigned part URL stays valid. Default 1h.
-	PartTTL    time.Duration
-	HTTPClient *http.Client
-	Logger     *slog.Logger
+	PartTTL time.Duration
+	// DownloadTTL opts into signed downloads: when > 0, SignDownload
+	// mints presigned GET URLs valid this long (capped at
+	// loom.MaxDownloadTTL) and loom's ServeFile redirects authorized
+	// GETs to them. Zero (the default) streams bytes through the service.
+	DownloadTTL time.Duration
+	HTTPClient  *http.Client
+	Logger      *slog.Logger
 
 	// now overrides the clock in tests.
 	now func() time.Time
@@ -74,6 +79,7 @@ type Store struct {
 	endpoint string
 	public   string
 	partTTL  time.Duration
+	dlTTL    time.Duration
 	sig      signer
 	http     *http.Client
 	log      *slog.Logger
@@ -107,6 +113,7 @@ func New(cfg Config) (*Store, error) {
 		endpoint: strings.TrimSuffix(cfg.Endpoint, "/"),
 		public:   strings.TrimSuffix(cfg.PublicBaseURL, "/"),
 		partTTL:  cfg.PartTTL,
+		dlTTL:    loom.ClampDownloadTTL(cfg.DownloadTTL),
 		sig:      signer{accessKey: cfg.AccessKeyID, secretKey: cfg.SecretAccessKey, region: cfg.Region},
 		http:     cfg.HTTPClient,
 		log:      cfg.Logger,

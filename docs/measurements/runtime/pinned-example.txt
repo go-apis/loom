@@ -1,0 +1,16 @@
+?   	github.com/go-apis/loom-example/billing	[no test files]
+?   	github.com/go-apis/loom-example/billing/loomgen	[no test files]
+?   	github.com/go-apis/loom-example/cmd/demo	[no test files]
+?   	github.com/go-apis/loom-example/orders	[no test files]
+?   	github.com/go-apis/loom-example/orders/loomgen	[no test files]
+2026/12/20 13:16:58 INFO process lease: no generation, a deploy does not move the lease service=orders reason="neither Config.Generation nor LOOM_GENERATION is set, and this is not a Cloud Run service" revision=""
+→ PlaceOrder ad39b7e0-561a-4b65-ba8d-10a9272eedeb
+2026/12/20 13:16:58 INFO process lease: no generation, a deploy does not move the lease service=billing reason="neither Config.Generation nor LOOM_GENERATION is set, and this is not a Cloud Run service" revision=""
+… waiting: billing raised the invoice (via the bus)
+  invoice: &{AmountCents:4000 Currency:USD CustomerId:6cae8611-2f24-48dc-9588-18c0a12305d0 PaidAt:<nil> Status:raised}
+→ MarkInvoicePaid
+… waiting: orders shipped it (via the bus)
+  order: &{Currency:USD CustomerId:6cae8611-2f24-48dc-9588-18c0a12305d0 Items:[{PriceCents:500 Quantity:3 Sku:widget} {PriceCents:2500 Quantity:1 Sku:gadget}] ShippedAt:2026-12-20 02:16:58.506782691 +0000 UTC Status:shipped TotalCents:4000}
+… waiting: the read model caught up
+  summary: &{Currency:USD CustomerId:6cae8611-2f24-48dc-9588-18c0a12305d0 Status:shipped TotalCents:4000}
+done ✔

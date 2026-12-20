@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 )
 
 // Runners are the async half of the runtime.
@@ -82,6 +81,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		}
 	}()
 	initialized := make(chan struct{})
+	if err := c.subscribeProjectionInbox(runCtx, initialized); err != nil {
+		return err
+	}
 	for _, p := range c.reg.Processes {
 		local, foreign := c.splitSubscriptions(p)
 		if len(local) > 0 {
@@ -498,8 +500,7 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 		start := nowUTC()
 		defer func() {
 			end(retErr)
-			c.tel.stepDur.Record(ctx, nowUTC().Sub(start).Seconds(),
-				metric.WithAttributes(c.tel.service, attribute.String("loom.runner", runner)))
+			c.tel.step(ctx, runner, len(events), start, retErr)
 		}()
 
 		if i, err := c.foldEvents(ctx, tx, p, events); err != nil {
@@ -554,11 +555,18 @@ func (c *Client) tryRunnerLock(ctx context.Context, tx Tx, runner string) (bool,
 // the read model inside tx. On failure it returns the index of the event
 // that failed alongside the error.
 func (c *Client) foldEvents(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event) (int, error) {
+	return c.foldEventsAs(ctx, tx, p, events, c.reg.Service)
+}
+
+// foldEventsAs is foldEvents writing the read-model rows under service:
+// this service's own rows, or an online rebuild's shadow rows
+// (rebuild_online.go). Data keys stay this service's either way.
+func (c *Client) foldEventsAs(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event, service string) (int, error) {
 	table := c.tables[p.Entity] // @table: typed columns, not the doc store
 	if table == nil {
-		return c.foldEventsBatched(ctx, tx, p, events)
+		return c.foldEventsBatched(ctx, tx, p, events, service)
 	}
-	return c.foldTableEventsBatched(ctx, tx, p, table, events)
+	return c.foldTableEventsBatched(ctx, tx, p, table, events, service)
 }
 
 // foldEventsBatched folds a batch into the doc store with one read and
@@ -568,7 +576,7 @@ func (c *Client) foldEvents(ctx context.Context, tx Tx, p *ProjectionDef, events
 // its event's index with nothing written, as the per-event fold did; a
 // write that fails answers 0, the batch's first event, since one
 // statement wrote them all.
-func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event) (int, error) {
+func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event, service string) (int, error) {
 	type key struct {
 		ns string
 		id uuid.UUID
@@ -608,13 +616,19 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 	for j, k := range keys {
 		nss[j], ids[j] = k.ns, k.id
 	}
-	rows, err := tx.Query(ctx, `
+	var rows Rows
+	var err error
+	if c.pool == nil {
+		rows, err = sqliteFoldKeys(ctx, tx, service, p.Entity, nss, ids)
+	} else {
+		rows, err = tx.Query(ctx, `
 		SELECT e.namespace, e.id, e.data FROM loom_entities e
 		JOIN unnest($3::text[], $4::uuid[]) AS want(namespace, id) USING (namespace, id)
 		WHERE e.service=$1 AND e.entity_type=$2
 		ORDER BY e.namespace, e.id
 		FOR UPDATE OF e`,
-		c.reg.Service, p.Entity, nss, ids)
+			service, p.Entity, nss, ids)
+	}
 	if err != nil {
 		return steps[0].i, err
 	}
@@ -670,13 +684,16 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 		}
 		docs[j] = string(out)
 	}
+	if c.pool == nil {
+		return steps[0].i, sqliteWriteDocs(ctx, tx, service, p.Entity, nss, ids, docs)
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO loom_entities (service, namespace, entity_type, id, data, updated_at)
 		SELECT $1, w.namespace, $2, w.id, w.data::jsonb, now()
 		FROM unnest($3::text[], $4::uuid[], $5::text[]) AS w(namespace, id, data)
 		ON CONFLICT (service, namespace, entity_type, id)
 		DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
-		c.reg.Service, p.Entity, nss, ids, docs); err != nil {
+		service, p.Entity, nss, ids, docs); err != nil {
 		return steps[0].i, err
 	}
 	return 0, nil
@@ -692,7 +709,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 // with nothing written, as the per-event fold did; a write that fails
 // answers the batch's first folded event, since one statement wrote them
 // all.
-func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef, table *tableSQL, events []*Event) (int, error) {
+func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef, table *tableSQL, events []*Event, service string) (int, error) {
 	type key struct {
 		ns string
 		id uuid.UUID
@@ -732,7 +749,11 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 	for j, k := range keys {
 		nss[j], ids[j] = k.ns, k.id
 	}
-	rows, err := tx.Query(ctx, table.selectBatch, c.reg.Service, nss, ids)
+	keyArgs, err := table.batchArgs(service, nss, ids)
+	if err != nil {
+		return steps[0].i, err
+	}
+	rows, err := tx.Query(ctx, table.selectBatch, keyArgs...)
 	if err != nil {
 		return steps[0].i, err
 	}
@@ -774,6 +795,20 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, ferr)
 		}
 	}
+	if table.sqlite {
+		// in-process SQLite has no round trip to save: one upsert per
+		// changed row, through the same binding as the aggregate mirror
+		for _, k := range keys {
+			args, err := table.upsertArgs(service, k.ns, k.id, states[k])
+			if err != nil {
+				return firstOf[k], fmt.Errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, err)
+			}
+			if _, err := tx.Exec(ctx, table.upsert, args...); err != nil {
+				return steps[0].i, err
+			}
+		}
+		return 0, nil
+	}
 	rowsOut := make([]map[string]any, len(keys))
 	for j, k := range keys {
 		row := map[string]any{"namespace": k.ns, "id": k.id}
@@ -793,7 +828,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 	if err != nil {
 		return steps[0].i, err
 	}
-	if _, err := tx.Exec(ctx, table.upsertBatch, c.reg.Service, string(batch)); err != nil {
+	if _, err := tx.Exec(ctx, table.upsertBatch, service, string(batch)); err != nil {
 		return steps[0].i, err
 	}
 	return 0, nil
@@ -1015,8 +1050,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		start := nowUTC()
 		defer func() {
 			end(retErr)
-			c.tel.stepDur.Record(ctx, nowUTC().Sub(start).Seconds(),
-				metric.WithAttributes(c.tel.service, attribute.String("loom.runner", runner)))
+			c.tel.step(ctx, runner, len(events), start, retErr)
 		}()
 		n, err = processWalk{
 			subscribed: local,
@@ -1201,10 +1235,13 @@ func (c *Client) eventFromEnvelope(env *Envelope) (*Event, error) {
 }
 
 func (c *Client) alreadyProcessed(ctx context.Context, process, key string) (bool, error) {
+	// One snapshot: compaction replaces a key and sets its bit atomically.
+	source, block, mask := receiptBit(key)
 	var one int
 	err := c.db.QueryRow(ctx, `
-		SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$2 AND event_key=$3`,
-		c.reg.Service, process, key).Scan(&one)
+ SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$2 AND event_key=$3
+ UNION ALL SELECT 1 FROM loom_dedup_blocks WHERE service=$1 AND process=$2 AND source=$4 AND block=$5 AND (mask & $6::bigint)<>0 LIMIT 1`,
+		c.reg.Service, process, key, source, block, mask).Scan(&one)
 	if err == nil {
 		return true, nil
 	}

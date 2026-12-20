@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/gblob"
@@ -51,7 +52,7 @@ func fakeGCS(t *testing.T, objects map[string]string) *httptest.Server {
 				return
 			}
 			if r.URL.Query().Get("alt") == "media" {
-				_, _ = io.WriteString(w, data)
+				http.ServeContent(w, r, "", time.Time{}, strings.NewReader(data))
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{

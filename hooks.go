@@ -251,10 +251,11 @@ func (c *Client) checkLag(ctx context.Context) error {
 			return err
 		}
 		var at time.Time
+		in, eventsArg := c.typeIn("type", 3, w.events)
 		err = c.db.QueryRow(ctx, `
 			SELECT global_seq, at FROM loom_events
-			WHERE service=$1 AND global_seq > $2 AND type = ANY($3)
-			ORDER BY global_seq LIMIT 1`, c.reg.Service, lag.Checkpoint, w.events).Scan(&lag.Seq, &at)
+			WHERE service=$1 AND global_seq > $2 AND `+in+`
+			ORDER BY global_seq LIMIT 1`, c.reg.Service, lag.Checkpoint, eventsArg).Scan(&lag.Seq, &at)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}

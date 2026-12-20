@@ -121,9 +121,7 @@ func (w processWalk) walk(ctx context.Context, seq int64, events []*Event, full 
 // snapshot does not see is later than every one it does, exactly as for
 // readLog: nothing subscribed can turn up behind the answer.
 func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subscribed []string) (int64, error) {
-	if subscribed == nil {
-		subscribed = []string{}
-	}
+	in, subscribedArg := c.typeIn("type", 3, subscribed)
 	var to int64
 	err := q.QueryRow(ctx, `
 		WITH w AS (
@@ -132,12 +130,12 @@ func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subsc
 			ORDER BY global_seq ASC
 			LIMIT $4
 		), n AS (
-			SELECT min(global_seq) AS seq FROM w WHERE type = ANY($3::text[])
+			SELECT min(global_seq) AS seq FROM w WHERE `+in+`
 		)
 		SELECT coalesce(max(w.global_seq), $2::bigint)
 		FROM w, n
 		WHERE n.seq IS NULL OR w.global_seq < n.seq`,
-		c.reg.Service, after, subscribed, ignoredScan).Scan(&to)
+		c.reg.Service, after, subscribedArg, ignoredScan).Scan(&to)
 	return to, err
 }
 

@@ -203,20 +203,10 @@ func docsListSQLForStore(table, typeCol, typeName, service string, q Query, sqli
 
 	doc := "data"
 	if len(q.Fields) > 0 {
-		var pairs []string
-		for _, f := range q.Fields {
-			if metaField(f) {
-				continue
-			}
-			if !fieldRe.MatchString(f) {
-				return "", nil, fmt.Errorf("loom: bad field %q", f)
-			}
-			pairs = append(pairs, fmt.Sprintf("'%s', data->'%s'", f, f))
-		}
-		if sqlite {
-			doc = sqliteObjectSQL(pairs)
-		} else {
-			doc = buildObjectSQL(pairs)
+		var err error
+		doc, err = documentSelectionSQL(q.Fields, sqlite)
+		if err != nil {
+			return "", nil, err
 		}
 	}
 
@@ -326,6 +316,68 @@ func clampLimit(n int) int {
 // outside Data; naming one in Query.Fields is a no-op.
 func metaField(f string) bool {
 	return f == "id" || f == "namespace" || f == "updated_at"
+}
+
+// documentSelectionSQL writes directly into one buffer rather than building
+// and then joining a slice of temporary strings for every selected column.
+// Postgres joins successive 50-pair objects; SQLite nests json_set calls
+// around the preceding result to preserve JSON nulls and nested values.
+func documentSelectionSQL(fields []string, sqlite bool) (string, error) {
+	const chunk = 50
+	count, size := 0, 0
+	for _, f := range fields {
+		if metaField(f) {
+			continue
+		}
+		if !fieldRe.MatchString(f) {
+			return "", fmt.Errorf("loom: bad field %q", f)
+		}
+		count++
+		size += 2*len(f) + 18
+	}
+	if count == 0 {
+		if sqlite {
+			return "'{}'", nil
+		}
+		return "'{}'::jsonb", nil
+	}
+	chunks := (count + chunk - 1) / chunk
+	var b strings.Builder
+	b.Grow(size + chunks*24)
+	if sqlite {
+		for range chunks {
+			b.WriteString("json_set(")
+		}
+		b.WriteString("'{}'")
+	}
+	i := 0
+	for _, f := range fields {
+		if metaField(f) {
+			continue
+		}
+		if sqlite {
+			b.WriteString(", '$.")
+		} else {
+			if i%chunk == 0 {
+				if i != 0 {
+					b.WriteString(" || ")
+				}
+				b.WriteString("jsonb_build_object(")
+			} else {
+				b.WriteString(", ")
+			}
+			b.WriteByte('\'')
+		}
+		b.WriteString(f)
+		b.WriteString("', data->'")
+		b.WriteString(f)
+		b.WriteByte('\'')
+		i++
+		if i%chunk == 0 || i == count {
+			b.WriteByte(')')
+		}
+	}
+	return b.String(), nil
 }
 
 // buildObjectSQL renders jsonb_build_object over "'key', value" pairs,

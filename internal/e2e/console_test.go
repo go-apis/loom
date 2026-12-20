@@ -112,6 +112,29 @@ func TestConsole(t *testing.T) {
 		return true
 	})
 
+	// the Performance tab's history: runner steps were counted in memory
+	// and the store-sampled lag is back to zero
+	var perf loom.PerfDoc
+	getJSON(t, ctx, srv.URL+"/perf?window=5m", &perf)
+	if !perf.Sampled || perf.Head == 0 || len(perf.Buckets) != 30 || perf.Step != 10 {
+		t.Fatalf("perf doc: sampled=%v head=%d buckets=%d step=%d", perf.Sampled, perf.Head, len(perf.Buckets), perf.Step)
+	}
+	if b := perf.Buckets[len(perf.Buckets)-1]; b.Appended == nil || b.Lag == nil {
+		t.Fatalf("current bucket: %+v", b)
+	}
+	var folded int64
+	for _, r := range perf.Runners {
+		if r.Kind == "projection" {
+			folded += r.Events
+			if r.Lag != 0 || len(r.Buckets) != 30 {
+				t.Fatalf("projection perf: %+v", r)
+			}
+		}
+	}
+	if folded == 0 {
+		t.Fatalf("no projection steps recorded: %+v", perf.Runners)
+	}
+
 	// the auto-cancel timer shows on the schedule
 	var timers struct {
 		Items []struct {

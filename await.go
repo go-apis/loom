@@ -2,6 +2,8 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -70,18 +72,42 @@ func (c *Client) AwaitProjection(ctx context.Context, projection string, seq int
 // it, or short of it by events none of which are of the types it folds
 // with seq already in the log (a sequence past the head is reached only
 // by the checkpoint). A runner with no row has folded nothing.
+//
+// (service, runner) is the checkpoint key, so there is at most one row:
+// an EXISTS over it, which both stores speak, rather than an aggregate.
 func (c *Client) foldedThrough(ctx context.Context, runner string, folds []string, seq int64) (bool, error) {
+	in, foldsArg := c.typeIn("e.type", 4, folds)
 	var reached bool
 	err := c.db.QueryRow(ctx, `
-		SELECT coalesce(bool_or(c.global_seq >= $3 OR (
-			$3 <= (SELECT coalesce(max(e.global_seq), 0) FROM loom_events e WHERE e.service=$1)
-			AND NOT EXISTS (
-				SELECT 1 FROM loom_events e
-				WHERE e.service=$1 AND e.global_seq > c.global_seq AND e.global_seq <= $3
-					AND e.type = ANY($4::text[])))), false)
-		FROM loom_checkpoints c WHERE c.service=$1 AND c.runner=$2`,
-		c.reg.Service, runner, seq, folds).Scan(&reached)
+		SELECT EXISTS (SELECT 1 FROM loom_checkpoints c
+			WHERE c.service=$1 AND c.runner=$2 AND (c.global_seq >= $3 OR (
+				$3 <= (SELECT coalesce(max(e.global_seq), 0) FROM loom_events e WHERE e.service=$1)
+				AND NOT EXISTS (
+					SELECT 1 FROM loom_events e
+					WHERE e.service=$1 AND e.global_seq > c.global_seq AND e.global_seq <= $3
+						AND `+in+`))))`,
+		c.reg.Service, runner, seq, foldsArg).Scan(&reached)
 	return reached, err
+}
+
+// typeIn is the predicate "col is one of types", with the parameter $n
+// it binds, in the store's dialect: a text[] for Postgres' = ANY, a JSON
+// array read through json_each for SQLite, which has no arrays to bind.
+func (c *Client) typeIn(col string, n int, types []string) (string, any) {
+	if types == nil {
+		types = []string{}
+	}
+	if c.pool == nil {
+		return fmt.Sprintf("%s IN (SELECT value FROM json_each($%d))", col, n), jsonStrings(types)
+	}
+	return fmt.Sprintf("%s = ANY($%d::text[])", col, n), types
+}
+
+// jsonStrings encodes strings as a JSON array (a []string cannot fail to
+// marshal).
+func jsonStrings(s []string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 // RunnersBehind names the runners whose checkpoint row is short of seq
@@ -111,7 +137,7 @@ func (c *Client) RunnersBehind(ctx context.Context, seq int64) ([]string, error)
 	if runners == nil {
 		runners, types = []string{}, []string{}
 	}
-	rows, err := c.db.Query(ctx, `
+	sql := `
 		WITH s AS (SELECT * FROM unnest($2::text[], $3::text[]) AS s(runner, types))
 		SELECT c.runner FROM loom_checkpoints c LEFT JOIN s ON s.runner = c.runner
 		WHERE c.service = $1 AND c.global_seq < $4
@@ -119,8 +145,25 @@ func (c *Client) RunnersBehind(ctx context.Context, seq int64) ([]string, error)
 				SELECT 1 FROM loom_events e
 				WHERE e.service = $1 AND e.global_seq > c.global_seq AND e.global_seq <= $4
 					AND e.type = ANY(string_to_array(s.types, ','))))
-		ORDER BY c.runner`,
-		c.reg.Service, runners, types, seq)
+		ORDER BY c.runner`
+	var runnersArg, typesArg any = runners, types
+	if c.pool == nil {
+		// SQLite has no arrays: the two lists go over as JSON arrays,
+		// zipped by position, and a runner's types are matched as a
+		// ','-delimited list (event types never hold a comma)
+		sql = `
+		WITH s AS (SELECT r.value AS runner, t.value AS types
+			FROM json_each($2) r JOIN json_each($3) t ON t.key = r.key)
+		SELECT c.runner FROM loom_checkpoints c LEFT JOIN s ON s.runner = c.runner
+		WHERE c.service = $1 AND c.global_seq < $4
+			AND (s.runner IS NULL OR EXISTS (
+				SELECT 1 FROM loom_events e
+				WHERE e.service = $1 AND e.global_seq > c.global_seq AND e.global_seq <= $4
+					AND instr(',' || s.types || ',', ',' || e.type || ',') > 0))
+		ORDER BY c.runner`
+		runnersArg, typesArg = jsonStrings(runners), jsonStrings(types)
+	}
+	rows, err := c.db.Query(ctx, sql, c.reg.Service, runnersArg, typesArg, seq)
 	if err != nil {
 		return nil, err
 	}

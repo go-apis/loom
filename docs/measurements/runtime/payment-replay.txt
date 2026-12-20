@@ -1,0 +1,17 @@
+2026/12/20 13:31:35 INFO process lease: no generation, a deploy does not move the lease service=orders reason="neither Config.Generation nor LOOM_GENERATION is set, and this is not a Cloud Run service" revision=""
+→ PlaceOrder 150f7727-8e5d-496f-a70b-5f26e9e99ceb
+2026/12/20 13:31:35 INFO process lease: no generation, a deploy does not move the lease service=billing reason="neither Config.Generation nor LOOM_GENERATION is set, and this is not a Cloud Run service" revision=""
+… waiting: billing raised the invoice (via the bus)
+  invoice: &{AmountCents:4000 Currency:USD CustomerId:498a7485-ddba-4933-bfd9-07c7f57c948d PaidAt:<nil> Status:raised}
+→ MarkInvoicePaid
+… waiting: orders shipped it (via the bus)
+  order: &{Currency:USD CustomerId:498a7485-ddba-4933-bfd9-07c7f57c948d Items:[{PriceCents:500 Quantity:3 Sku:widget} {PriceCents:2500 Quantity:1 Sku:gadget}] ShippedAt:2026-12-20 02:31:35.569992591 +0000 UTC Status:shipped TotalCents:4000}
+… waiting: the read model caught up
+  summary: &{Currency:USD CustomerId:498a7485-ddba-4933-bfd9-07c7f57c948d Status:shipped TotalCents:4000}
+… waiting: foreign InvoicePaid projection
+readBilling: staging 13/13
+readBilling: switching 13/13
+readBilling: done 13/13
+… waiting: foreign InvoicePaid projection
+Verified generated payment: 2026-12-20 02:31:35.54755766 +0000 UTC before and after online rebuild
+done ✔

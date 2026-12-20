@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,6 +103,41 @@ func TestMemoryBusWithoutActiveSubscribersIsNonDurable(t *testing.T) {
 		}
 		if seen != 1 {
 			t.Fatalf("live deliveries=%d", seen)
+		}
+	})
+}
+
+func TestMemoryBusPublishHoldsSnapshotDuringRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := &MemoryBus{subs: make([]*memorySubscription, 0, 4)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls []string
+		subscribe := func(ctx context.Context, name string, handler func()) {
+			t.Helper()
+			if err := bus.Subscribe(ctx, name, func(context.Context, *Envelope) error {
+				calls = append(calls, name)
+				if handler != nil {
+					handler()
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		subscribe(ctx, "first", func() {
+			// Append into the spare capacity of the original backing array.
+			subscribe(t.Context(), "appended", nil)
+			cancel()
+			synctest.Wait() // remove first while Publish still traverses its snapshot
+			subscribe(t.Context(), "late", nil)
+		})
+		subscribe(t.Context(), "second", nil)
+		if err := bus.Publish(t.Context(), &Envelope{}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(calls, []string{"first", "second"}) {
+			t.Fatalf("snapshot deliveries: %v", calls)
 		}
 	})
 }
