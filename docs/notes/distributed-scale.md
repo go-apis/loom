@@ -43,3 +43,36 @@ This measures the append path, not full command handlers, traffic through an
 API server, or independent physical hosts. Writers share the host CPU, disks and
 Docker bridge. The ordinary Go integration test `TestRoadmapDistributed` uses
 an odd-sized fixture on disposable PostgreSQL without Docker orchestration.
+
+## Optional PostgreSQL interruption and logical recovery
+
+On the same **disposable local Docker engine**, with `sha256sum` available:
+
+```sh
+bash internal/scale/containers.sh 4097 17 --recovery
+```
+
+This explicitly opts into **killing the newly created test PostgreSQL server**
+with SIGKILL. No server or database name can be supplied. Allow space for two
+databases. After normal verification, a client stages the next event on stream
+zero. It checks that only its transaction sees the pending payload, then sleeps
+inside the transaction. The controller requires a matching active PostgreSQL
+backend with an assigned transaction ID, the full container ID returned by
+Docker, and the random label for this run before sending the signal. The
+client must lose its connection; a normal rollback is not a passing result.
+
+The drill restarts the same server. It checks for automatic crash recovery in
+the PostgreSQL 17 log, verifies the original events again, then streams a
+whole database `pg_dump -Fc` into `pg_restore` on a second, fresh server.
+Event rows with their original sequences and attached SQL archives must have
+the same fingerprint before the crash, after WAL recovery and after restore.
+The restored client replays every stream, appends the previously uncommitted
+version with its correct payload, resumes from the committed cursor and checks
+the fold. Sequences must increase but may have gaps. A final comparison checks
+that the source events were not changed by the restore continuation.
+
+The database dump is streamed, not retained. This exercises a single database,
+not PostgreSQL cluster roles, physical backups, PITR, host power failure,
+network partitions, cloud object stores or key recovery. The normal integration
+test `TestRoadmapRestart` verifies transaction isolation, rollback and
+continuation but does not itself kill a server or restore a backup.

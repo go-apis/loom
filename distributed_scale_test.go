@@ -27,12 +27,16 @@ func TestContainerScale(t *testing.T) {
 	if err := p.validate(); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := pgxpool.ParseConfig("host=store port=5432 user=postgres dbname=scale_" + run + " sslmode=disable")
+	host := "store"
+	if role == "restored" {
+		host = "restored"
+	}
+	cfg, err := pgxpool.ParseConfig("host=" + host + " port=5432 user=postgres dbname=scale_" + run + " sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.Password = os.Getenv("LOOM_SCALE_PASSWORD")
-	if cfg.ConnConfig.Password == "" || cfg.ConnConfig.Host != "store" || len(cfg.ConnConfig.Fallbacks) != 0 {
+	if cfg.ConnConfig.Password == "" || cfg.ConnConfig.Host != host || len(cfg.ConnConfig.Fallbacks) != 0 {
 		t.Fatal("expected the private scale server")
 	}
 	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
@@ -46,6 +50,11 @@ func TestContainerScale(t *testing.T) {
 	}
 	db := scaleDB{pool: pool}
 	switch role {
+	case "hold":
+		holdPendingAppend(t, db, p)
+	case "restored":
+		verifyReplicas(t, db, p)
+		continueRestored(t, db, p)
 	case "prepare":
 		prepareReplicas(t, db)
 	case "archive":
