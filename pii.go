@@ -331,6 +331,10 @@ func (c *Client) decryptFields(ctx context.Context, q querier, namespace string,
 	if err != nil {
 		return nil, err
 	}
+	return openPIIFields(ctx, namespace, id, doc, fields, dek)
+}
+
+func openPIIFields(ctx context.Context, namespace string, id uuid.UUID, doc map[string]json.RawMessage, fields []string, dek []byte) ([]byte, error) {
 	for _, f := range fields {
 		raw, ok := doc[f]
 		if !ok || !isSealed(raw) {

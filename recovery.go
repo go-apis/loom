@@ -1,0 +1,310 @@
+package loom
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// RecoveryManifest is independent evidence for one complete namespace/aggregate
+// prefix. Streams must enumerate every stream present through Watermark.
+type RecoveryManifest struct {
+	Service   string           `json:"service"`
+	Namespace string           `json:"namespace"`
+	Aggregate string           `json:"aggregate"`
+	Watermark int64            `json:"watermark"`
+	Streams   []RecoveryStream `json:"streams"`
+}
+
+// RecoveryStream records the expected version, canonical state digest and known
+// key erasure of one stream at the cut.
+type RecoveryStream struct {
+	ID          uuid.UUID `json:"id"`
+	Version     int       `json:"version"`
+	StateSHA256 string    `json:"state_sha256"`
+	Erased      bool      `json:"erased"`
+}
+
+// RecoveryReport counts completed work only. Status is "verified" only on success.
+type RecoveryReport struct {
+	Status            string `json:"status"`
+	Watermark         int64  `json:"watermark"`
+	SchemaCurrent     bool   `json:"schema_current"`
+	StreamsVerified   int    `json:"streams_verified"`
+	EventsRead        int64  `json:"events_read"`
+	ArchivesVerified  int64  `json:"archives_verified"`
+	OffloadedVerified int64  `json:"offloaded_verified"`
+	FieldsDecrypted   int64  `json:"fields_decrypted"`
+	FieldsErased      int64  `json:"fields_erased"`
+}
+
+func (m RecoveryManifest) valid(r *Registry) bool {
+	if r == nil || m.Service == "" || r.Service != m.Service || strings.TrimSpace(m.Namespace) == "" || m.Watermark <= 0 || len(m.Streams) == 0 {
+		return false
+	}
+	a := r.aggregateDef(m.Aggregate)
+	if a == nil || !a.VerifyReplay || a.NewState == nil {
+		return false
+	}
+	seen := map[uuid.UUID]bool{}
+	for _, s := range m.Streams {
+		digest, err := hex.DecodeString(s.StateSHA256)
+		if s.ID == uuid.Nil || seen[s.ID] || s.Version < 1 || err != nil || len(digest) != sha256.Size {
+			return false
+		}
+		seen[s.ID] = true
+	}
+	return true
+}
+
+// CheckRecovery uses only the registry, DB or SQLitePath, SQLiteListIndexes,
+// Keys and ArchiveStore from cfg. isolatedRestore must match the absolute
+// SQLite path or the actual PostgreSQL database name. Isolation is an
+// operator assertion. No serving client or background workers are started.
+func CheckRecovery(ctx context.Context, cfg Config, isolatedRestore string, m RecoveryManifest) (report RecoveryReport, err error) {
+	defer func() {
+		if recover() != nil {
+			report.Status = "callback_failed"
+			err = errors.New("loom: recovery callback failed")
+		}
+	}()
+	report.Status = checkRecovery(ctx, cfg, isolatedRestore, m, &report)
+	if ctx.Err() != nil {
+		report.Status = "cancelled"
+		return report, ctx.Err()
+	}
+	if report.Status != "verified" {
+		return report, errors.New("loom: recovery check failed: " + report.Status)
+	}
+	return report, nil
+}
+
+func checkRecovery(ctx context.Context, cfg Config, isolatedRestore string, m RecoveryManifest, report *RecoveryReport) string {
+	if strings.TrimSpace(isolatedRestore) == "" || !m.valid(cfg.Registry) || (cfg.DB == nil) == (cfg.SQLitePath == "") {
+		return "invalid_request"
+	}
+	report.Watermark = m.Watermark
+	c := &Client{reg: cfg.Registry, pool: cfg.DB, keys: cfg.Keys, archiveStore: cfg.ArchiveStore, keyHomes: map[string]string{}}
+	if c.pool == nil {
+		if !filepath.IsAbs(isolatedRestore) || isolatedRestore != cfg.SQLitePath {
+			return "target_mismatch"
+		}
+		db, e := openSQLite((&url.URL{Scheme: "file", Path: isolatedRestore, RawQuery: "mode=ro"}).String())
+		if e != nil {
+			return "target_unavailable"
+		}
+		defer db.Close()
+		c.db = &sqliteStorage{db: db}
+	}
+	tx, e := c.beginHistory(ctx)
+	if e != nil {
+		return "target_unavailable"
+	}
+	defer tx.Rollback(ctx)
+	var timescale bool
+	if c.pool != nil {
+		var name string
+		if e := tx.QueryRow(ctx, "SELECT current_database(), EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname='timescaledb')").Scan(&name, &timescale); e != nil {
+			return "target_unavailable"
+		}
+		if name != isolatedRestore {
+			return "target_mismatch"
+		}
+	}
+	plan, e := cfg.Registry.MigrationSchema().inspectSnapshot(ctx, tx, timescale, c.pool == nil, cfg.SQLiteListIndexes)
+	if e != nil || plan.Status != "current" {
+		return "schema_failed"
+	}
+	report.SchemaCurrent = true
+	var hasWatermark bool
+	if e := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM loom_events WHERE service=$1 AND global_seq=$2)", m.Service, m.Watermark).Scan(&hasWatermark); e != nil {
+		return "read_failed"
+	}
+	if !hasWatermark {
+		return "watermark_unavailable"
+	}
+	var count int
+	if e := tx.QueryRow(ctx, "SELECT count(DISTINCT aggregate_id) FROM loom_events WHERE "+replayScope+" AND global_seq<=$4", m.Service, m.Namespace, m.Aggregate, m.Watermark).Scan(&count); e != nil {
+		return "read_failed"
+	}
+	if count != len(m.Streams) {
+		return "stream_inventory_mismatch"
+	}
+	for _, s := range m.Streams {
+		if reason := c.recoveryStream(ctx, tx, m, s, report); reason != "" {
+			return reason
+		}
+		report.StreamsVerified++
+	}
+	return "verified"
+}
+
+func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManifest, s RecoveryStream, report *RecoveryReport) string {
+	home, err := c.keyHome(ctx, q, m.Namespace, s.ID)
+	if err != nil {
+		return "read_failed"
+	}
+	var wrapped []byte
+	err = q.QueryRow(ctx, "SELECT wrapped_dek FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3", m.Service, home, s.ID).Scan(&wrapped)
+	if err != nil && !errors.Is(err, ErrNoRows) {
+		return "read_failed"
+	}
+	if s.Erased && err == nil {
+		return "erasure_failed"
+	}
+
+	rows, err := q.Query(ctx, `SELECT e.global_seq,e.version,e.type,e.schema_version,e.archive_state,CASE WHEN e.archive_state<>1 THEN e.data END,
+ a.packed,coalesce(a.raw_bytes,0),a.seq IS NULL FROM loom_events e LEFT JOIN loom_event_archive a ON a.seq=e.global_seq WHERE `+replayStream+` AND e.global_seq<=$5 ORDER BY e.global_seq`, m.Service, m.Namespace, m.Aggregate, s.ID, m.Watermark)
+	if err != nil {
+		return "read_failed"
+	}
+	defer rows.Close()
+	a := c.reg.aggregateDef(m.Aggregate)
+	states := [2]AggregateState{a.NewState(), a.NewState()}
+	var cold verifyBlock
+	key := recoveryKey{wrapped: wrapped}
+	version := 0
+	erasedBefore := report.FieldsErased
+	for rows.Next() {
+		var row verifyRow
+		var v, sv, location int
+		var kind string
+		var data []byte
+		if rows.Scan(&row.seq, &v, &kind, &sv, &location, &data, &row.payload, &row.rawSize, &row.missing) != nil {
+			return "read_failed"
+		}
+		version++
+		if version != v || v > s.Version {
+			return "incomplete_history"
+		}
+		switch location {
+		case 1:
+			var reason string
+			remote := len(row.payload) > 0 && row.payload[0] == remoteVersion
+			data, reason = c.verifyArchiveRow(ctx, row, remote, &cold, &ArchiveVerification{})
+			if reason != "" {
+				return reason
+			}
+			report.ArchivesVerified++
+			if remote {
+				report.OffloadedVerified++
+			}
+		case 0, 2:
+			if !row.missing {
+				return "unexpected_archive"
+			}
+		default:
+			return "invalid_archive_state"
+		}
+		def := c.reg.eventDef(kind)
+		if def == nil {
+			return "unknown_event"
+		}
+		data, reason := key.openFields(ctx, c, m.Namespace, s, data, def.PII, report)
+		if reason != "" {
+			return reason
+		}
+		for _, state := range states {
+			payload, e := c.decode(kind, sv, bytes.Clone(data))
+			if e != nil || state.Fold(kind, payload) != nil {
+				return "replay_failed"
+			}
+		}
+		report.EventsRead++
+	}
+	if rows.Err() != nil {
+		return "read_failed"
+	}
+	if version != s.Version {
+		return "incomplete_history"
+	}
+	if s.Erased && erasedBefore == report.FieldsErased {
+		return "erasure_unexercised"
+	}
+	first, err := replayDocument(states[0])
+	if err != nil {
+		return "replay_failed"
+	}
+	second, err := replayDocument(states[1])
+	if err != nil {
+		return "replay_failed"
+	}
+	if !bytes.Equal(first, second) {
+		return "nondeterminism"
+	}
+	if !strings.EqualFold(recoveryDigestHex(first), s.StateSHA256) {
+		return "state_mismatch"
+	}
+	return ""
+}
+
+type recoveryKey struct {
+	wrapped, dek []byte
+}
+
+func (k *recoveryKey) openFields(ctx context.Context, c *Client, namespace string, stream RecoveryStream, data []byte, fields []string, report *RecoveryReport) ([]byte, string) {
+	if len(fields) == 0 {
+		return data, ""
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(data, &doc) != nil {
+		return nil, "invalid_payload"
+	}
+	var sealed int64
+	for _, f := range fields {
+		raw := doc[f]
+		if len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		if !isSealed(raw) {
+			return nil, "unsealed_field"
+		}
+		sealed++
+	}
+	if sealed == 0 {
+		return data, ""
+	}
+	if !stream.Erased && k.dek == nil {
+		if k.wrapped == nil || c.keys == nil {
+			return nil, "key_unavailable"
+		}
+		key, err := c.keys.Unwrap(ctx, k.wrapped)
+		if err != nil || len(key) != 32 {
+			return nil, "key_unavailable"
+		}
+		k.dek = key
+	}
+	plain, err := openPIIFields(ctx, namespace, stream.ID, doc, fields, k.dek)
+	if err != nil {
+		return nil, "decryption_failed"
+	}
+	if stream.Erased {
+		report.FieldsErased += sealed
+	} else {
+		report.FieldsDecrypted += sealed
+	}
+	return plain, ""
+}
+
+// RecoveryStateDigest hashes the canonical JSON of an independently obtained
+// aggregate state for a private recovery manifest.
+func RecoveryStateDigest(state AggregateState) (string, error) {
+	doc, err := replayDocument(state)
+	if err != nil {
+		return "", errors.New("loom: cannot encode recovery state")
+	}
+	return recoveryDigestHex(doc), nil
+}
+
+func recoveryDigestHex(doc []byte) string {
+	digest := sha256.Sum256(doc)
+	return hex.EncodeToString(digest[:])
+}

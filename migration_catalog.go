@@ -30,17 +30,7 @@ type migrationCatalog struct {
 
 func (s MigrationSchema) inspect(ctx context.Context, pool *pgxpool.Pool, path string, listIndexes bool) (MigrationPlan, error) {
 	var timescale bool
-	inspect := func(q querier, sqlite bool) (MigrationPlan, error) {
-		model, p, err := s.expected(timescale, sqlite, listIndexes)
-		if err != nil {
-			return MigrationPlan{}, err
-		}
-		catalog := migrationCatalog{objects: map[string]catalogObject{}}
-		if err := catalog.read(ctx, q, model, sqlite); err != nil {
-			return MigrationPlan{}, err
-		}
-		return model.compare(p, catalog, sqlite), nil
-	}
+
 	if pool != nil {
 		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 		if err != nil {
@@ -52,7 +42,7 @@ func (s MigrationSchema) inspect(ctx context.Context, pool *pgxpool.Pool, path s
 		if err := q.QueryRow(ctx, "SELECT current_schema(), EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname='timescaledb')").Scan(&schema, &timescale); err != nil {
 			return MigrationPlan{}, err
 		}
-		return inspect(q, false)
+		return s.inspectSnapshot(ctx, q, timescale, false, listIndexes)
 	}
 	// The serving handle uses WAL initialization and immediate transactions.
 	// Use a separate read-only file connection, including on first inspection.
@@ -78,7 +68,19 @@ func (s MigrationSchema) inspect(ctx context.Context, pool *pgxpool.Pool, path s
 		return MigrationPlan{}, err
 	}
 	defer tx.Rollback()
-	return inspect(&sqliteTx{tx: tx}, true)
+	return s.inspectSnapshot(ctx, &sqliteTx{tx: tx}, false, true, listIndexes)
+}
+
+func (s MigrationSchema) inspectSnapshot(ctx context.Context, q querier, timescale, sqlite, listIndexes bool) (MigrationPlan, error) {
+	model, p, err := s.expected(timescale, sqlite, listIndexes)
+	if err != nil {
+		return MigrationPlan{}, err
+	}
+	catalog := migrationCatalog{objects: map[string]catalogObject{}}
+	if err := catalog.read(ctx, q, model, sqlite); err != nil {
+		return MigrationPlan{}, err
+	}
+	return model.compare(p, catalog, sqlite), nil
 }
 
 func (c *migrationCatalog) read(ctx context.Context, q querier, model migrationModel, sqlite bool) error {
