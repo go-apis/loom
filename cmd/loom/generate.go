@@ -11,6 +11,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/go-apis/loom/gen"
+	"github.com/go-apis/loom/schema"
 )
 
 const loomTool = "github.com/go-apis/loom/cmd/loom"
@@ -74,44 +75,9 @@ func runGenerate(args []string, out io.Writer) error {
 		return err
 	}
 
-	raw, err := os.ReadFile(filepath.Join(*dir, "loom.yml"))
-	if err != nil {
-		return fmt.Errorf("no loom.yml in %s (run loom init first): %w", *dir, err)
-	}
-	var cfg config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return fmt.Errorf("loom.yml: %w", err)
-	}
-	if cfg.Schema == "" {
-		return fmt.Errorf("loom.yml: schema is required")
-	}
-	if cfg.Module == "" {
-		cfg.Module, err = modulePath(*dir)
-		if err != nil {
-			return err
-		}
-	}
-
-	s, err := loadSchemas(*dir, cfg.Schema)
+	s, gcfg, err := generationInputs(*dir)
 	if err != nil {
 		return err
-	}
-
-	if cfg.Layout != "" && cfg.Layout != "flat" && cfg.Layout != "folders" {
-		return fmt.Errorf("loom.yml: layout must be flat or folders, got %q", cfg.Layout)
-	}
-	if cfg.Target != "" && cfg.Target != "postgres" && cfg.Target != "sqlite" {
-		return fmt.Errorf("loom.yml: target must be postgres or sqlite, got %q", cfg.Target)
-	}
-	gcfg := gen.Config{
-		Dir:            *dir,
-		Package:        cfg.Package,
-		GenDir:         cfg.Generated,
-		Module:         cfg.Module,
-		Layout:         cfg.Layout,
-		Wire:           cfg.Wire,
-		Target:         cfg.Target,
-		SplitGenerated: cfg.SplitGenerated,
 	}
 	if *check {
 		stale, missing, err := gen.Check(s, gcfg)
@@ -151,4 +117,48 @@ func runGenerate(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "removed", rel(*dir, f))
 	}
 	return nil
+}
+
+// generationInputs is shared by generate, drift checks and conflict repair.
+func generationInputs(dir string) (*schema.Schema, gen.Config, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "loom.yml"))
+	if err != nil {
+		return nil, gen.Config{}, fmt.Errorf("no loom.yml in %s (run loom init first): %w", dir, err)
+	}
+	var cfg config
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, gen.Config{}, fmt.Errorf("loom.yml: %w", err)
+	}
+	if cfg.Schema == "" {
+		return nil, gen.Config{}, fmt.Errorf("loom.yml: schema is required")
+	}
+	if cfg.Module == "" {
+		cfg.Module, err = modulePath(dir)
+		if err != nil {
+			return nil, gen.Config{}, err
+		}
+	}
+
+	s, err := loadSchemas(dir, cfg.Schema)
+	if err != nil {
+		return nil, gen.Config{}, err
+	}
+
+	if cfg.Layout != "" && cfg.Layout != "flat" && cfg.Layout != "folders" {
+		return nil, gen.Config{}, fmt.Errorf("loom.yml: layout must be flat or folders, got %q", cfg.Layout)
+	}
+	if cfg.Target != "" && cfg.Target != "postgres" && cfg.Target != "sqlite" {
+		return nil, gen.Config{}, fmt.Errorf("loom.yml: target must be postgres or sqlite, got %q", cfg.Target)
+	}
+	gcfg := gen.Config{
+		Dir:            dir,
+		Package:        cfg.Package,
+		GenDir:         cfg.Generated,
+		Module:         cfg.Module,
+		Layout:         cfg.Layout,
+		Wire:           cfg.Wire,
+		Target:         cfg.Target,
+		SplitGenerated: cfg.SplitGenerated,
+	}
+	return s, gcfg, nil
 }
