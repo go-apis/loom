@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 	"github.com/google/uuid"
 )
 
@@ -158,7 +159,7 @@ func BenchmarkSQLiteListIndex(b *testing.B) {
 			c, _ := sqliteDocumentFixture(b)
 			ctx := b.Context()
 			if indexed {
-				if _, err := c.db.Exec(ctx, sqliteListIndexDDL); err != nil {
+				if _, err := c.db.Exec(ctx, sqlitedialect.ListIndexDDL); err != nil {
 					b.Fatal(err)
 				}
 			}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 )
 
 // The subscriber set is normally stable for the lifetime of a service.
@@ -46,14 +48,14 @@ func BenchmarkSQLiteTranslate(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				translateSQL(tc.sql)
+				sqlitedialect.Translate(tc.sql)
 			}
 		})
 	}
 	b.Run("uncached_read", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			rewriteSQLiteSQL(read)
+			sqlitedialect.Rewrite(read)
 		}
 	})
 	b.Run("rotating", func(b *testing.B) {
@@ -64,7 +66,7 @@ func BenchmarkSQLiteTranslate(b *testing.B) {
 		b.ReportAllocs()
 		i := 0
 		for b.Loop() {
-			translateSQL(stmts[i%len(stmts)])
+			sqlitedialect.Translate(stmts[i%len(stmts)])
 			i++
 		}
 	})

@@ -111,7 +111,7 @@ func (c *Client) sqliteSeriesExpire(ctx context.Context) error {
 
 // sqliteSeriesWhere renders the shared WHERE clause of both reads:
 // service, namespace, filters, time range. SQLite placeholders (?N)
-// pass through translateSQL untouched.
+// pass through sqlitedialect.Translate untouched.
 func (c *Client) sqliteSeriesWhere(b *strings.Builder, ss *seriesSQL, namespace string, all bool, filters []Filter, since, until time.Time) ([]any, error) {
 	args := []any{c.reg.Service}
 	b.WriteString(" WHERE service=?1")

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-apis/loom/internal/postgres"
+	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -96,12 +98,12 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 	p := MigrationPlan{Service: s.Service, Engine: "postgres", Status: "current", Changes: []MigrationChange{}, Limitations: []string{
 		"Catalog checks only. Other constraints, triggers, permissions, data compatibility, floor seeding, locking and migration cost are unverified.",
 	}}
-	core := ddl + dedupDDL + shredEpochDDL + pgArchiveDDL
+	core := postgres.DDL + dedupDDL + shredEpochDDL + pgArchiveDDL
 	if sqlite {
 		p.Engine = "sqlite"
-		core = sqliteDDL + dedupDDL + shredEpochDDL + sqliteArchiveTableDDL + sqliteArchiveColumnDDL + ";"
+		core = sqlitedialect.DDL + dedupDDL + shredEpochDDL + sqliteArchiveTableDDL + sqliteArchiveColumnDDL + ";"
 		if listIndexes {
-			core += sqliteListIndexDDL
+			core += sqlitedialect.ListIndexDDL
 		}
 	}
 	expected := newMigrationModel()

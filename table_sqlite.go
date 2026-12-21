@@ -231,7 +231,7 @@ func (c *Client) migrateSQLiteTables(ctx context.Context) error {
 }
 
 // migrateSQLiteIndexes creates each declared index. SQLite has no
-// concurrent build (translateSQL drops CONCURRENTLY) and no invalid-index
+// concurrent build (sqlitedialect.Translate drops CONCURRENTLY) and no invalid-index
 // state to repair, and its CREATE INDEX rejects NULLS FIRST/LAST.
 func (c *Client) migrateSQLiteIndexes(ctx context.Context) error {
 	for _, ts := range sortedTables(c.tables) {

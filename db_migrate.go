@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-apis/loom/internal/postgres"
+	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 )
 
 // Migrate applies the storage schema, including any @table entity tables
@@ -24,11 +27,11 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	schema := ddl
+	schema := postgres.DDL
 	if c.pool == nil {
-		schema = sqliteDDL
+		schema = sqlitedialect.DDL
 		if c.sqliteListIndexes {
-			schema += sqliteListIndexDDL
+			schema += sqlitedialect.ListIndexDDL
 		}
 	}
 	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {

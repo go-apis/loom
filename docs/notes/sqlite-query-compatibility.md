@@ -144,7 +144,7 @@ additive changes. See the [typed table notes](typed.md) and
 ## Remaining SQLite boundaries
 
 - Default document reads still sort candidates without a dedicated
-  `(service, namespace, type, updated_at, id)` list index in `sqliteDDL`.
+  `(service, namespace, type, updated_at, id)` list index in `sqlite.DDL` (`internal/sqlite/schema.go`).
   Custom document ordering and substring LIKE also scan candidates. The
   new benchmarks measure those paths; consider matching indexes after
   measuring representative read/write workloads rather than adding all

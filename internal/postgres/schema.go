@@ -1,9 +1,10 @@
-package loom
+// Package postgres owns the core PostgreSQL schema.
+package postgres
 
-// Storage schema v2. Fixed shape, hand-written SQL, no ORM. The global
+// DDL is the storage schema v2. Fixed shape, hand-written SQL, no ORM. The global
 // sequence is the backbone: projections and local processes are checkpointed
 // catch-up readers over it, which is what makes them rebuildable.
-const ddl = `
+const DDL = `
 CREATE TABLE IF NOT EXISTS loom_events (
 	global_seq     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	service        text NOT NULL,

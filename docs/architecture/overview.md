@@ -79,10 +79,17 @@ Do not carry a database transaction across a process reaction's dispatch.
 | --- | --- | --- |
 | Storage contracts | [interfaces](../../db.go) | `Storage` |
 | Migration orchestration | [migration](../../db_migrate.go) | `Migrate` |
-| PostgreSQL schema | [DDL](../../db_schema.go) | `ddl` |
-| SQLite schema | [DDL](../../sqlite.go) | `sqliteDDL` |
-| SQLite translation | [adapter](../../sqlite.go) | `translateSQL` |
+| PostgreSQL schema | [DDL](../../internal/postgres/schema.go) | `DDL` |
+| SQLite schema | [DDL](../../internal/sqlite/schema.go) | `DDL` |
+| SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
+
+Keep dialect packages independent of `loom` and of one another. They supply
+schema text and statement translation, not execution. The adapters in
+[db_postgres.go](../../db_postgres.go) and [sqlite.go](../../sqlite.go) implement
+runtime-owned interfaces. Moving those behind the same boundary would
+introduce a reverse dependency. Migration planning and execution consume
+the same DDL constants; transaction lifetime and append ordering stay in Loom.
 
 Check both dialects when changing DDL or transaction semantics. PostgreSQL
 uses a pool; SQLite is a single-process store, not a distributed election
