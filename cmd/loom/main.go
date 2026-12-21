@@ -38,6 +38,8 @@ func main() {
 		err = runMigrations(context.Background(), os.Args[2:], os.Stdout)
 	case "init":
 		err = runInit(os.Args[2:])
+	case "merge":
+		err = runMerge(os.Args[2:], os.Stdout)
 	case "generate":
 		err = runGenerate(os.Args[2:], os.Stdout)
 	case "compat":
@@ -90,6 +92,7 @@ func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "       loom diagnostics [--require-ready] [--dir PROJECT] [--sqlite FILE [--sqlite-list-indexes]]")
 	fmt.Fprintln(out, "       loom health --url URL [--json]")
 	fmt.Fprintln(out, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
+	fmt.Fprintln(out, "       loom merge (--check | --resolve-generated) [--dir <service dir>]")
 	fmt.Fprintln(out, "       loom generate [--dir <service dir>] [--check]")
 	fmt.Fprintln(out, "       loom check <schema.loom|schema dir ...>")
 	fmt.Fprintln(out, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")

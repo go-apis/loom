@@ -349,6 +349,13 @@ its own SQL artifact. It cannot separate two edits to the same declaration.
 Adopt in a separate commit, not mid-merge; update any scripts expecting
 `tables_gen.sql`. See the [rollout guide](https://github.com/go-apis/loom/blob/main/docs/notes/split-generated.md).
 
+With a generator supporting `go tool loom merge --check`, use it to list
+conflicts. Resolve and stage the schema, configuration and handwritten
+changes first. Run `go tool loom merge --resolve-generated` to regenerate
+and stage **only** the remaining, verified generated conflicts. Review
+`git diff --cached`, run `go tool loom generate --check` and test. The
+resolver does not commit. For older generators or manual resolution:
+
 1. Resolve only the **sources** — the `.loom` schema files and
    `loom.yml`. A conflict there is real: keep both sides' declarations
    (with one schema file per aggregate or feature, two branches rarely
