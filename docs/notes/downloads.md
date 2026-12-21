@@ -9,7 +9,7 @@
   `http.ServeContent`, which handles `Range`, `If-Range`, multi-range,
   `206 Partial Content` and `416 Range Not Satisfiable`
   (`Content-Range: bytes */size`). `Accept-Ranges: bytes` is advertised.
-- Remote stores implement `loom.RangeOpener` (`gblob`, `s3blob`):
+- Remote stores implement `loom.RangeOpener` (`gcs`, `s3`):
   `OpenRange(ctx, key, offset, length)` issues an HTTP `Range` GET. A
   single-range request fetches exactly that window from storage. A 416
   reads nothing from storage, because the size comes from `Stat`.
@@ -22,10 +22,10 @@ to a short-lived signed URL for that one key. Storage then serves the
 bytes and handles `Range` itself:
 
 ```go
-s3blob.New(s3blob.Config{ /* … */ DownloadTTL: 5 * time.Minute })
+s3.New(s3.Config{ /* … */ DownloadTTL: 5 * time.Minute })
 
-sign, _ := gblob.RSASigner(serviceAccountPEM) // or an IAM signBlob call
-gblob.New(ctx, gblob.Config{ /* … */
+sign, _ := gcs.RSASigner(serviceAccountPEM) // or an IAM signBlob call
+gcs.New(ctx, gcs.Config{ /* … */
 	DownloadTTL: 5 * time.Minute,
 	SignerEmail: "loom@proj.iam.gserviceaccount.com",
 	SignBytes:   sign,
@@ -33,7 +33,7 @@ gblob.New(ctx, gblob.Config{ /* … */
 ```
 
 - With `DownloadTTL` at 0, `SignDownload` returns `""` and `ServeFile`
-  streams through the service as before. `gblob.New` returns an error
+  streams through the service as before. `gcs.New` returns an error
   if `DownloadTTL` is set without `SignerEmail`/`SignBytes`.
 - TTL is capped at `loom.MaxDownloadTTL` (1h).
 - The response is `307` with `Cache-Control: no-store`. The original

@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -136,10 +136,10 @@ func parseArchive(args []string) (archiveCommand, error) {
 }
 
 func runArchive(args []string, out io.Writer) error {
-	return runArchiveWithLister(args, out, gblob.NewArchiveLister)
+	return runArchiveWithLister(args, out, gcs.NewArchiveLister)
 }
 
-func runArchiveWithLister(args []string, out io.Writer, newLister func(context.Context, gblob.Config) (loom.ArchiveLister, error)) error {
+func runArchiveWithLister(args []string, out io.Writer, newLister func(context.Context, gcs.Config) (loom.ArchiveLister, error)) error {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		_, err := io.WriteString(out, archiveHelp)
 		return err
@@ -203,7 +203,7 @@ func runArchiveWithLister(args []string, out io.Writer, newLister func(context.C
 		cfg.SQLitePath = (&url.URL{Scheme: "file", Path: path, RawQuery: mode}).String()
 	}
 	if c.bucket != "" && c.action != "orphans" {
-		cfg.ArchiveStore, err = gblob.New(ctx, gblob.Config{Bucket: c.bucket})
+		cfg.ArchiveStore, err = gcs.New(ctx, gcs.Config{Bucket: c.bucket})
 		if err != nil {
 			return errors.New("archive: could not configure GCS archive reader")
 		}
@@ -215,7 +215,7 @@ func runArchiveWithLister(args []string, out io.Writer, newLister func(context.C
 	enc := json.NewEncoder(out)
 	switch c.action {
 	case "orphans":
-		list, err := newLister(ctx, gblob.Config{Bucket: c.bucket})
+		list, err := newLister(ctx, gcs.Config{Bucket: c.bucket})
 		if err != nil {
 			return errors.New("archive: could not configure archive inventory")
 		}

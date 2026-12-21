@@ -110,7 +110,7 @@ The Go API accepts a dedicated read-only listing capability. For example,
 given a configured Loom client, the confirmed bucket name and a context:
 
 ```go
-list, err := gblob.NewArchiveLister(ctx, gblob.Config{Bucket: bucket})
+list, err := gcs.NewArchiveLister(ctx, gcs.Config{Bucket: bucket})
 if err != nil {
     return err
 }

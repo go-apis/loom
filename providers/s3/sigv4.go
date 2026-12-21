@@ -1,4 +1,4 @@
-package s3blob
+package s3
 
 // AWS Signature Version 4, hand-rolled for the S3 dialect — the SDK is
 // three hundred packages for what is one well-specified HMAC chain.

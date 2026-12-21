@@ -16,7 +16,7 @@
 //  3. Run the parity gate (Verify): replay the mapped envelopes and
 //     compare the resulting state with the expected state. Only a passing
 //     gate yields a Codec; there is no other way to construct one.
-//  4. Use the Codec as a gpub.Codec, or Publish the manifest in order.
+//  4. Use the Codec as a pubsub.Codec, or Publish the manifest in order.
 //
 // Each entry gets GlobalSeq = -ordinal. Loom's own log only assigns
 // positive sequences, so legacy and native events never share a dedup key

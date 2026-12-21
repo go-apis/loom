@@ -1,4 +1,4 @@
-package gblob_test
+package gcs_test
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 )
 
 // httpClient stands in for credentials: signing never touches the network.
@@ -28,7 +28,7 @@ func TestOpenRange(t *testing.T) {
 	ctx := context.Background()
 	srv := fakeGCS(t, map[string]string{"svc/acme/s1/W9/f1": "0123456789"})
 	defer srv.Close()
-	store, err := gblob.New(ctx, gblob.Config{Bucket: "bkt", Endpoint: srv.URL, HTTPClient: srv.Client()})
+	store, err := gcs.New(ctx, gcs.Config{Bucket: "bkt", Endpoint: srv.URL, HTTPClient: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,24 +54,24 @@ func TestSignDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	der, _ := x509.MarshalPKCS8PrivateKey(key)
-	signBytes, err := gblob.RSASigner(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	signBytes, err := gcs.RSASigner(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// opt-in: no DownloadTTL, no URL
-	plain, _ := gblob.New(ctx, gblob.Config{Bucket: "bkt", HTTPClient: &httpClient})
+	plain, _ := gcs.New(ctx, gcs.Config{Bucket: "bkt", HTTPClient: &httpClient})
 	var _ loom.DownloadSigner = plain
 	if u, err := plain.SignDownload(ctx, "a/b", "x.pdf"); err != nil || u != "" {
 		t.Fatalf("disabled signer: %q %v", u, err)
 	}
 
 	// enabling without a signer fails loudly at construction
-	if _, err := gblob.New(ctx, gblob.Config{Bucket: "bkt", HTTPClient: &httpClient, DownloadTTL: time.Minute}); err == nil {
+	if _, err := gcs.New(ctx, gcs.Config{Bucket: "bkt", HTTPClient: &httpClient, DownloadTTL: time.Minute}); err == nil {
 		t.Fatal("DownloadTTL without SignerEmail/SignBytes should error")
 	}
 
-	store, err := gblob.New(ctx, gblob.Config{
+	store, err := gcs.New(ctx, gcs.Config{
 		Bucket: "bkt", HTTPClient: &httpClient,
 		DownloadTTL: 10 * time.Minute, SignerEmail: "svc@proj.iam.gserviceaccount.com", SignBytes: signBytes,
 	})

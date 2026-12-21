@@ -97,8 +97,8 @@ func (c *Client) apiGetFile(w http.ResponseWriter, r *http.Request) {
 // before calling.
 //
 // Byte ranges (Range / If-Range, 206 and 416) are honored for seekable
-// stores (DirBlobStore) and stores implementing RangeOpener (gblob,
-// s3blob), so large downloads can resume. When the store implements
+// stores (DirBlobStore) and stores implementing RangeOpener (gcs,
+// s3), so large downloads can resume. When the store implements
 // DownloadSigner and is configured for it, a GET is answered with a 307
 // to a short-lived signed storage URL for this one key instead of
 // copying bytes through the service; HEAD is always served locally.

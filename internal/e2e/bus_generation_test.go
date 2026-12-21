@@ -13,11 +13,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gpub"
 	"github.com/go-apis/loom/internal/e2e/billing"
 	billinggen "github.com/go-apis/loom/internal/e2e/billing/loomgen"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	ordersgen "github.com/go-apis/loom/internal/e2e/orders/loomgen"
+	"github.com/go-apis/loom/providers/pubsub"
 )
 
 // countingRaise is billing's reaction to another service's event,
@@ -300,7 +300,7 @@ func TestPubSubRedeliversWhatAnOlderBuildHandsBack(t *testing.T) {
 
 	topic := "loom-e2e-" + uuid.NewString()[:8]
 	newBus := func() loom.Bus {
-		b, err := gpub.New(ctx, gpub.Config{ProjectID: "loom-e2e", TopicID: topic})
+		b, err := pubsub.New(ctx, pubsub.Config{ProjectID: "loom-e2e", TopicID: topic})
 		if err != nil {
 			t.Fatal(err)
 		}

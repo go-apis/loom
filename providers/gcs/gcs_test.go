@@ -1,4 +1,4 @@
-package gblob_test
+package gcs_test
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 )
 
 // fakeGCS covers the slice of the JSON API the store speaks: resumable
@@ -79,7 +79,7 @@ func TestStore(t *testing.T) {
 	srv := fakeGCS(t, objects)
 	defer srv.Close()
 
-	store, err := gblob.New(ctx, gblob.Config{Bucket: "bkt", Endpoint: srv.URL, HTTPClient: srv.Client()})
+	store, err := gcs.New(ctx, gcs.Config{Bucket: "bkt", Endpoint: srv.URL, HTTPClient: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}

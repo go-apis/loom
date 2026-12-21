@@ -1,4 +1,4 @@
-// Package gpub is the Google Cloud Pub/Sub transport for loom: one shared
+// Package pubsub is the Google Cloud Pub/Sub transport for loom: one shared
 // topic, one durable subscription per consumer group (service.process).
 // Handler errors nack for broker redelivery; the loom process runner owns
 // retries, dedup, and parking, so nothing is ever dropped at the transport.
@@ -13,7 +13,7 @@
 // emulator's ordered-message backlog is broken (keyed messages become
 // undeliverable once they accumulate) — a lesson inherited from the old
 // eventsourcing provider.
-package gpub
+package pubsub
 
 import (
 	"context"

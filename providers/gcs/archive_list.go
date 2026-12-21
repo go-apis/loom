@@ -1,4 +1,4 @@
-package gblob
+package gcs
 
 import (
 	"context"

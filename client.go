@@ -43,7 +43,7 @@ type Config struct {
 	RetentionDryRun bool
 
 	// ArchiveStore enables reading remote archives. Use a dedicated private
-	// gblob.Store. Set this on every reader before enabling ArchiveOffload.
+	// gcs.Store. Set this on every reader before enabling ArchiveOffload.
 	ArchiveStore ArchiveStore
 	// ArchiveOffload moves local archives to ArchiveStore after each policy
 	// sweep. False still allows manual OffloadArchives and remote reads.
@@ -63,7 +63,7 @@ type Config struct {
 	Keys KeyWrapper
 
 	// Blobs stores uploaded files. Required when the schema declares any
-	// upload; see gblob.New and NewDirBlobStore.
+	// upload; see gcs.New and NewDirBlobStore.
 	Blobs BlobStore
 
 	// ConflictRetries re-runs a Dispatch that lost an optimistic-concurrency
@@ -369,7 +369,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("loom: the schema declares @pii fields — Config.Keys is required (see loom.LocalKeys)")
 	}
 	if len(cfg.Registry.Uploads) > 0 && cfg.Blobs == nil {
-		return nil, fmt.Errorf("loom: the schema declares uploads — Config.Blobs is required (see gblob.New, loom.NewDirBlobStore)")
+		return nil, fmt.Errorf("loom: the schema declares uploads — Config.Blobs is required (see gcs.New, loom.NewDirBlobStore)")
 	}
 	for name := range cfg.Reconcile {
 		if !cfg.Registry.declaresEffect(name) {
@@ -459,7 +459,7 @@ func New(cfg Config) (*Client, error) {
 		c.archiveCache.init(cfg.ArchiveCacheBytes, cfg.ArchiveCacheTTL)
 	}
 	// the dev store signals finalized uploads in-process; production
-	// stores are wired to FinalizeUpload in the deployment (gblob.Watch)
+	// stores are wired to FinalizeUpload in the deployment (gcs.Watch)
 	if n, ok := cfg.Blobs.(UploadNotifier); ok {
 		n.NotifyUploads(c.FinalizeUpload)
 	}

@@ -1,4 +1,4 @@
-package gpub
+package pubsub
 
 import (
 	"context"

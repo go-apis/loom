@@ -76,11 +76,11 @@ Propagate the dispatcher's result with `os.Exit` in main. Pass a signal-aware co
 
 ## Synthetic GCS restore drill
 
-Run the loopback exercise first. It uses the real `gblob` client with an
+Run the loopback exercise first. It uses the real `gcs` client with an
 in-process JSON API endpoint, no credentials or cloud requests.
 
 ```sh
-go test ./gblob -run '^TestGCSRecoveryDrill' -race -count=1 -v
+go test ./providers/gcs -run '^TestGCSRecoveryDrill' -race -count=1 -v
 ```
 
 For a **live** exercise, independently confirm an isolated non-production
@@ -95,7 +95,7 @@ and discards its temporary database and synthetic wrapping key. Storage and
 transfer charges may apply. Never use a production bucket.
 
 ```sh
-go test ./gblob -run '^TestGCSRecoveryDrill$' -count=1 -v -timeout=3m -args \
+go test ./providers/gcs -run '^TestGCSRecoveryDrill$' -count=1 -v -timeout=3m -args \
   -dr.staging-project-number="${STAGING_PROJECT_NUMBER:?}" \
   -dr.staging-bucket="${STAGING_BUCKET:?}" -dr.confirm-upload
 ```

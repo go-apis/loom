@@ -1,4 +1,4 @@
-// Package gblob implements loom.BlobStore on Google Cloud Storage.
+// Package gcs implements loom.BlobStore on Google Cloud Storage.
 // Upload sessions are GCS resumable uploads: the runtime initiates the
 // session server-side and hands the session URI to the browser, which
 // PUTs chunks directly to storage — bytes never transit the service.
@@ -16,7 +16,7 @@
 // and a CORS rule allowing PUT from the UI origin. A lifecycle rule
 // that deletes incomplete resumable sessions after a day keeps
 // abandoned uploads from accumulating.
-package gblob
+package gcs
 
 import (
 	"bytes"

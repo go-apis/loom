@@ -11,11 +11,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gpub"
 	"github.com/go-apis/loom/internal/e2e/billing"
 	billinggen "github.com/go-apis/loom/internal/e2e/billing/loomgen"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	ordersgen "github.com/go-apis/loom/internal/e2e/orders/loomgen"
+	"github.com/go-apis/loom/providers/pubsub"
 )
 
 // TestPubSubBus runs the cross-service loop over real (emulated) Google
@@ -32,8 +32,8 @@ func TestPubSubBus(t *testing.T) {
 	pool := testDB(t, ctx)
 	topic := "loom-e2e-" + uuid.NewString()[:8]
 
-	newBus := func() *gpub.Bus {
-		b, err := gpub.New(ctx, gpub.Config{ProjectID: "loom-e2e", TopicID: topic})
+	newBus := func() *pubsub.Bus {
+		b, err := pubsub.New(ctx, pubsub.Config{ProjectID: "loom-e2e", TopicID: topic})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -139,14 +139,14 @@ func TestPubSubPush(t *testing.T) {
 	}
 
 	// one push receiver per service, like separate Cloud Run deployments
-	newBus := func() (*gpub.Bus, string) {
+	newBus := func() (*pubsub.Bus, string) {
 		ln, err := net.Listen("tcp", "0.0.0.0:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, port, _ := net.SplitHostPort(ln.Addr().String())
 		endpoint := "http://" + pushHost + ":" + port + "/bus/push"
-		b, err := gpub.New(ctx, gpub.Config{ProjectID: "loom-e2e", TopicID: topic, PushEndpoint: endpoint})
+		b, err := pubsub.New(ctx, pubsub.Config{ProjectID: "loom-e2e", TopicID: topic, PushEndpoint: endpoint})
 		if err != nil {
 			t.Fatal(err)
 		}

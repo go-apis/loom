@@ -30,7 +30,7 @@ watch goroutines, HTTP health checks, and SSE heartbeats are not a
 replacement for continuously available worker CPU.
 
 With scale-to-zero, no in-process timer, outbox relay or local process
-can wake the service from zero. `gpub.Config.PushEndpoint` makes
+can wake the service from zero. `pubsub.Config.PushEndpoint` makes
 **foreign Pub/Sub deliveries** arrive as HTTP traffic, but does not wake
 a local timer or publish an outbox row that has not reached Pub/Sub yet.
 For true scale-to-zero, those paths need an external durable scheduler /
@@ -61,7 +61,7 @@ watch delivery. Do not assume it is a transparent configuration switch.
   and allow active deliveries to drain before closing the bus/pool. Pub/Sub
   rejects new deliveries immediately and gives active push/pull handlers
   five seconds after subscription cancellation to finish and record dedup.
-  Use `gpub.Bus.Shutdown(ctx)` to stop pulling/accepting and await that drain
+  Use `pubsub.Bus.Shutdown(ctx)` to stop pulling/accepting and await that drain
   (including active push handlers); a shorter shutdown-context deadline
   aborts remaining deliveries. `Close` is an immediate abort, not the graceful
   path and waits for handlers to return, so an uncooperative handler can

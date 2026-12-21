@@ -30,7 +30,7 @@ a fresh parity run. Keep the legacy library bugfix-only.
    and compares the result with the expected state (canonical JSON
    equality). Only a pass returns a `*legacy.Codec`; there is no other
    constructor, so nothing can be decoded or published before parity holds.
-5. **Cut over.** Use the codec as `gpub.Config{Codec: codec}` and/or
+5. **Cut over.** Use the codec as `pubsub.Config{Codec: codec}` and/or
    `codec.Publish(ctx, bus, fromOrdinal)` to replay the history in order.
 
 ## Identity and dedup
