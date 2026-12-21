@@ -1,0 +1,293 @@
+package graphql
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	gql "github.com/graphql-go/graphql"
+
+	"github.com/go-apis/loom"
+)
+
+// --- builder ---
+
+type typeEntry struct {
+	obj    *gql.Object
+	fields []string // sorted json field names, for collision checks
+}
+
+type builder struct {
+	types   map[string]*typeEntry
+	inputs  map[string]gql.Input
+	enums   map[string]*gql.Enum
+	enumVal map[string][]string // for cross-service collision checks
+	queries gql.Fields
+	muts    gql.Fields
+	subs    gql.Fields
+
+	// typeRequired is each schema type's required field set (snake
+	// case), keyed by type name — the Go type name nestedInput sees.
+	typeRequired map[string]map[string]bool
+	// docs is what the schema's comments say, by declaration and by
+	// field (registerDocs).
+	docs map[string]string
+	// gates is every root query and mutation's gate, by field name —
+	// what a probe decides over (handler.Allowed).
+	gates map[string]rootGate
+	// fieldRules is each type's per-field @allow rules, by type and then
+	// by snake-case field (fields.go).
+	fieldRules map[string]map[string][]loom.Rule
+	// services is every composed service: a plan asks the others what
+	// they do with its events (plan.go).
+	services []*loom.Client
+	// planned is every @plan command, by command name (plan.go).
+	planned map[string]plannedOp
+}
+
+// gated records root fields' gates for probes.
+func (b *builder) gated(kind string, g gate, namespaced bool, fields ...string) {
+	if b.gates == nil {
+		b.gates = map[string]rootGate{}
+	}
+	for _, f := range fields {
+		b.gates[f] = rootGate{gate: g, kind: kind, namespaced: namespaced}
+	}
+}
+
+// registerEnums turns the registry's EnumDefs into shared GraphQL enum
+// types; generated named string types resolve to them by Go type name.
+func (b *builder) registerEnums(reg *loom.Registry) error {
+	if b.enums == nil {
+		b.enums = map[string]*gql.Enum{}
+		b.enumVal = map[string][]string{}
+	}
+	for _, e := range reg.Enums {
+		if prev, ok := b.enumVal[e.Name]; ok {
+			if strings.Join(prev, ",") != strings.Join(e.Values, ",") {
+				return fmt.Errorf("graphql: enum %s declared differently by two services", e.Name)
+			}
+			continue
+		}
+		values := gql.EnumValueConfigMap{}
+		for _, v := range e.Values {
+			values[v] = &gql.EnumValueConfig{Value: v}
+		}
+		b.enums[e.Name] = gql.NewEnum(gql.EnumConfig{Name: e.Name, Values: values, Description: e.Doc})
+		b.enumVal[e.Name] = e.Values
+	}
+	return nil
+}
+
+// registerTypes records each schema type's required list, so a nested
+// input's NonNull follows the schema as a command's top level does.
+// registerDocs gathers what the schema's comments say, keyed the way the
+// type builders look it up: "Order" for a declaration, "Order.status"
+// for a field (snake case, as the schema writes it). Commands share the
+// namespace — a command and a type are both Go types in one package.
+func (b *builder) registerDocs(reg *loom.Registry) {
+	if b.docs == nil {
+		b.docs = map[string]string{}
+	}
+	add := func(name, doc string, fields map[string]string) {
+		if doc != "" {
+			b.docs[name] = doc
+		}
+		for f, d := range fields {
+			b.docs[name+"."+f] = d
+		}
+	}
+	for _, a := range reg.Aggregates {
+		add(a.Name, a.Doc, a.FieldDocs)
+		for _, c := range a.Commands {
+			add(c.Name, c.Doc, c.FieldDocs)
+		}
+	}
+	for _, r := range reg.Records {
+		add(r.Name, r.Doc, r.FieldDocs)
+		for _, c := range r.Commands {
+			add(c.Name, c.Doc, c.FieldDocs)
+		}
+	}
+	for _, p := range reg.Projections {
+		add(p.Entity, p.EntityDoc, p.EntityFieldDocs)
+	}
+	for _, t := range reg.Types {
+		add(t.Name, t.Doc, t.FieldDocs)
+	}
+	for _, e := range reg.Enums {
+		add(e.Name, e.Doc, nil)
+	}
+}
+
+// described sets a root read's description: what the read is in the
+// gateway's terms, then what the schema says the thing is.
+func (b *builder) described(f *gql.Field, lead, name string) *gql.Field {
+	f.Description = strings.TrimSpace(lead + " " + b.docs[name])
+	return f
+}
+
+func (b *builder) registerTypes(reg *loom.Registry) {
+	if b.typeRequired == nil {
+		b.typeRequired = map[string]map[string]bool{}
+	}
+	for _, t := range reg.Types {
+		set := map[string]bool{}
+		for _, r := range t.Required {
+			set[r] = true
+		}
+		b.typeRequired[t.Name] = set
+	}
+}
+
+func (b *builder) service(cli *loom.Client) error {
+	reg := cli.Registry()
+	if err := b.registerEnums(reg); err != nil {
+		return err
+	}
+	b.registerTypes(reg)
+	b.registerDocs(reg)
+	b.registerFieldRules(reg)
+
+	for _, agg := range reg.Aggregates {
+		obj, err := b.objectFor(agg.Name, agg.NewState())
+		if err != nil {
+			return err
+		}
+		aggGate := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow}
+		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
+		if err := b.addQuery(lowerFirst(agg.Name), b.described(aggregateGet(cli, agg, aggGate, obj), "One "+agg.Name+" by id.", agg.Name)); err != nil {
+			return err
+		}
+		name, secrets := agg.Name, agg.StateSecret
+		if err := b.addSub(lowerFirst(agg.Name)+"Changed", docChanged(cli, obj, aggGate, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+			state, version, err := cli.Load(ctx, name, ns, id)
+			if err != nil || version == 0 {
+				return nil, err
+			}
+			return toDoc(loom.RedactSecrets(state, secrets), ns, id.String())
+		})); err != nil {
+			return err
+		}
+		for _, def := range agg.Commands {
+			if err := b.mutation(cli, def.Name, def.New, gate{roles: def.Roles, rules: def.Allow}, def.Required, aggregateState(cli, agg.Name), def.Plan); err != nil {
+				return err
+			}
+		}
+		// @table aggregate: the state mirror serves entity-style list
+		// reads (@pii state fields have no column and resolve null)
+		for _, td := range reg.Tables {
+			if td.Entity != agg.Name {
+				continue
+			}
+			aggQuery := func(ctx context.Context, q loom.Query) ([]loom.Row, error) {
+				return cli.QueryEntities(ctx, name, q)
+			}
+			narrow := b.narrower(name, td)
+			if err := b.addQuery(lowerFirst(name)+"s", b.described(docList(obj, aggGate, aggQuery, narrow), "Every "+name+" matching a filter.", name)); err != nil {
+				return err
+			}
+			if err := b.addSub(lowerFirst(name)+"sChanged", listChanged(cli, obj, aggGate, aggQuery, narrow)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, rec := range reg.Records {
+		obj, err := b.objectFor(rec.Name, rec.NewState())
+		if err != nil {
+			return err
+		}
+		recSecrets := rec.StateSecret
+		recGate := gate{roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow}
+		b.gated("query", recGate, true, lowerFirst(rec.Name), lowerFirst(rec.Name)+"s")
+		if err := b.addQuery(lowerFirst(rec.Name), b.described(docGet(obj, recGate, len(rec.StatePII)+len(recSecrets) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+			state, err := cli.Record(ctx, rec.Name, ns, id)
+			if err != nil || state == nil {
+				return state, err
+			}
+			// the write-only contract holds on the gateway exactly as it
+			// does on the HTTP API: @secret reads back as a fingerprint
+			return loom.RedactSecrets(state, recSecrets), nil
+		}), "One "+rec.Name+" by id.", rec.Name)); err != nil {
+			return err
+		}
+		recName := rec.Name
+		recQuery := func(ctx context.Context, q loom.Query) ([]loom.Row, error) {
+			return cli.QueryRecords(ctx, recName, q)
+		}
+		recNarrow := b.narrower(rec.Name, nil)
+		if err := b.addQuery(lowerFirst(rec.Name)+"s", b.described(docList(obj, recGate, recQuery, recNarrow), "Every "+rec.Name+" matching a filter.", rec.Name)); err != nil {
+			return err
+		}
+		if err := b.addSub(lowerFirst(rec.Name)+"sChanged", listChanged(cli, obj, recGate, recQuery, recNarrow)); err != nil {
+			return err
+		}
+		for _, def := range rec.Commands {
+			if err := b.mutation(cli, def.Name, def.New, gate{roles: def.Roles, rules: def.Allow}, def.Required, recordState(cli, rec.Name), def.Plan); err != nil {
+				return err
+			}
+		}
+	}
+	for _, u := range reg.Uploads {
+		if err := b.uploadMutation(cli, u); err != nil {
+			return err
+		}
+	}
+	seen := map[string]bool{}
+	for _, p := range reg.Projections {
+		if seen[p.Entity] {
+			continue
+		}
+		seen[p.Entity] = true
+		entity := p.Entity
+		obj, err := b.objectFor(entity, p.NewState())
+		if err != nil {
+			return err
+		}
+		entGate := gate{roles: p.EntityReadRoles, rules: p.EntityReadAllow, fields: p.EntityFieldAllow}
+		b.gated("query", entGate, true, lowerFirst(entity), lowerFirst(entity)+"s")
+		if err := b.addQuery(lowerFirst(entity), b.described(docGet(obj, entGate, len(p.PII) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+			state, err := cli.Entity(ctx, entity, ns, id)
+			if state == nil {
+				return nil, err
+			}
+			return state, err
+		}), "One "+entity+" by id.", entity)); err != nil {
+			return err
+		}
+		entityQuery := func(ctx context.Context, q loom.Query) ([]loom.Row, error) {
+			return cli.QueryEntities(ctx, entity, q)
+		}
+		var entityTable *loom.TableDef
+		for _, td := range reg.Tables {
+			if td.Entity == entity {
+				entityTable = td
+			}
+		}
+		entityNarrow := b.narrower(entity, entityTable)
+		if err := b.addQuery(lowerFirst(entity)+"s", b.described(docList(obj, entGate, entityQuery, entityNarrow), "Every "+entity+" matching a filter.", entity)); err != nil {
+			return err
+		}
+		if err := b.addSub(lowerFirst(entity)+"sChanged", listChanged(cli, obj, entGate, entityQuery, entityNarrow)); err != nil {
+			return err
+		}
+		if err := b.addSub(lowerFirst(entity)+"Changed", docChanged(cli, obj, entGate, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+			state, err := cli.Entity(ctx, entity, ns, id)
+			if err != nil || state == nil {
+				return nil, err
+			}
+			return toDoc(state, ns, id.String())
+		})); err != nil {
+			return err
+		}
+	}
+	return b.seriesService(cli)
+}
+
+func lowerFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToLower(s[:1]) + s[1:]
+}
