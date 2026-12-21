@@ -62,7 +62,7 @@ goal set.
     calls joined with `||`, because a Postgres function call caps at 100
     arguments (50 key/value pairs).
 - **The GraphQL list resolvers opt in from the list field's own
-  selection, automatically.** `listFields` (`graphql/graphql.go`) walks a
+  selection, automatically.** `listFields` (`graphql/resolvers.go`) walks a
   list field's `ResolveParams`, following inline fragments and named
   fragment spreads, and returns the top-level state fields the query
   actually asked for — by state name (`camelToSnake` of the GraphQL
