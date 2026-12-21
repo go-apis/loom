@@ -33,10 +33,10 @@ Wire the command into the service's operator binary so it has the same registry,
 
 ```go
 case "time-travel":
-    return timetravelcli.Run(ctx, client, os.Args[2:], os.Stdout)
+    return timetravel.Run(ctx, client, os.Args[2:], os.Stdout)
 ```
 
-Import `github.com/go-apis/loom/timetravelcli`. Use an already migrated database. A PostgreSQL read-only role or an existing SQLite file URI with `?mode=ro` can be used. Invoke this command before service startup so that the operator binary starts no runners. The standalone schema compiler lacks the application's Go registry.
+Import `github.com/go-apis/loom/cli/timetravel`. Use an already migrated database. A PostgreSQL read-only role or an existing SQLite file URI with `?mode=ro` can be used. Invoke this command before service startup so that the operator binary starts no runners. The standalone schema compiler lacks the application's Go registry.
 
 ```sh
 ./orders-ops time-travel --namespace west --aggregate Order \

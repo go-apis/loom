@@ -1,4 +1,4 @@
-package recoverycli_test
+package recovery_test
 
 import (
 	"bytes"
@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/recovery"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	"github.com/go-apis/loom/internal/e2e/orders/loomgen"
 	"github.com/go-apis/loom/loomtest"
-	"github.com/go-apis/loom/recoverycli"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -86,7 +86,7 @@ func TestRoadmapRecoveryCLI(t *testing.T) {
 			run := func(args []string, body []byte, want int, status string) {
 				t.Helper()
 				out.Reset()
-				code := recoverycli.Run(ctx, cfg, args, bytes.NewReader(body), &out)
+				code := recovery.Run(ctx, cfg, args, bytes.NewReader(body), &out)
 				var r loom.RecoveryReport
 				if err := json.Unmarshal(out.Bytes(), &r); err != nil || code != want || r.Status != status {
 					t.Fatalf("code %d, report %s", code, out.Bytes())
@@ -101,12 +101,12 @@ func TestRoadmapRecoveryCLI(t *testing.T) {
 			run(nil, input, 2, "invalid_request")
 			run(args, append(bytes.Clone(input), []byte(" {}")...), 2, "invalid_request")
 			run(args, bytes.Replace(input, []byte(digest), []byte(strings.Repeat("0", 64)), 1), 1, "state_mismatch")
-			if recoverycli.Run(ctx, cfg, args, bytes.NewReader(input), failedOutput{}) != 1 {
+			if recovery.Run(ctx, cfg, args, bytes.NewReader(input), failedOutput{}) != 1 {
 				t.Fatal("lost write error")
 			}
 			if engine == "sqlite" {
 				cfg.SQLitePath = filepath.Join(t.TempDir(), "missing.db")
-				code := recoverycli.Run(ctx, cfg, []string{"--isolated-restore", cfg.SQLitePath}, bytes.NewReader(input), io.Discard)
+				code := recovery.Run(ctx, cfg, []string{"--isolated-restore", cfg.SQLitePath}, bytes.NewReader(input), io.Discard)
 				if _, err := os.Stat(cfg.SQLitePath); code != 1 || !os.IsNotExist(err) {
 					t.Fatalf("missing restore code=%d stat=%v", code, err)
 				}

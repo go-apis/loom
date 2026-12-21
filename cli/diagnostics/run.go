@@ -1,5 +1,5 @@
-// Package diagnosticscli prints a versioned readiness report for a project or bound Loom client.
-package diagnosticscli
+// Package diagnostics prints a versioned readiness report for a project or bound Loom client.
+package diagnostics
 
 import (
 	"bytes"

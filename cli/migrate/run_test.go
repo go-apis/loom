@@ -1,4 +1,4 @@
-package migratecli_test
+package migrate_test
 
 import (
 	"bytes"
@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/migrate"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	"github.com/go-apis/loom/loomtest"
-	"github.com/go-apis/loom/migratecli"
 )
 
 func TestRoadmapMigratecliBoundDeployment(t *testing.T) {
@@ -54,7 +54,7 @@ func TestRoadmapMigratecliBoundDeployment(t *testing.T) {
 				PRIMARY KEY (service, namespace, sku, source, observed_at))`)
 			sqlExec("INSERT INTO loom_s_orders_sku_price (service,namespace,sku,source,observed_at,price_cents) VALUES ('orders','ns','item','feed',now(),875)")
 			var out bytes.Buffer
-			run := func(args ...string) error { out.Reset(); return migratecli.Run(ctx, client, args, &out) }
+			run := func(args ...string) error { out.Reset(); return migrate.Run(ctx, client, args, &out) }
 			report := func(want string, success bool, args ...string) {
 				t.Helper()
 				err := run(args...)
@@ -108,7 +108,7 @@ func TestRoadmapMigratecliBoundDeployment(t *testing.T) {
 			}
 			sqlExec("ALTER TABLE loom_shred_epochs ADD COLUMN local_only text")
 			out.Reset()
-			err = migratecli.Run(ctx, other, []string{"apply", "--confirm"}, &out)
+			err = migrate.Run(ctx, other, []string{"apply", "--confirm"}, &out)
 			var drift loom.MigrationPlan
 			if err == nil || json.Unmarshal(out.Bytes(), &drift) != nil || drift.Status != "review" {
 				t.Fatal("review did not block apply", err)

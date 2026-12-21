@@ -1,4 +1,4 @@
-package shadowcli_test
+package shadow_test
 
 import (
 	"bytes"
@@ -8,10 +8,10 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/shadow"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	"github.com/go-apis/loom/internal/e2e/orders/loomgen"
 	"github.com/go-apis/loom/loomtest"
-	"github.com/go-apis/loom/shadowcli"
 	"github.com/google/uuid"
 )
 
@@ -64,7 +64,7 @@ func TestRoadmapShadowCLI(t *testing.T) {
 			}
 			var out bytes.Buffer
 			args := []string{"--namespace", "private", "--projection", "orderSummary"}
-			if err := shadowcli.Run(ctx, c, args, &out); err != nil {
+			if err := shadow.Run(ctx, c, args, &out); err != nil {
 				t.Fatal(err)
 			}
 			var report loom.ShadowReport
@@ -73,13 +73,13 @@ func TestRoadmapShadowCLI(t *testing.T) {
 			}
 			for _, extra := range [][]string{{"positional"}, {"--max-events", "0"}, {"--sample-limit", "129"}, {"--projection", "missing"}} {
 				out.Reset()
-				if err := shadowcli.Run(ctx, c, append(args, extra...), &out); err == nil || out.Len() != 0 {
+				if err := shadow.Run(ctx, c, append(args, extra...), &out); err == nil || out.Len() != 0 {
 					t.Fatal(extra, err, out.String())
 				}
 			}
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()
-			if err := shadowcli.Run(cancelled, c, args, &out); !errors.Is(err, context.Canceled) {
+			if err := shadow.Run(cancelled, c, args, &out); !errors.Is(err, context.Canceled) {
 				t.Fatal(err)
 			}
 		})

@@ -1,6 +1,6 @@
-// Package migratecli runs deployment migration commands against a service's
+// Package migrate runs deployment migration commands against a service's
 // explicitly configured client or inspects a project or registry manifest.
-package migratecli
+package migrate
 
 import (
 	"context"
@@ -39,7 +39,7 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 			return errors.New("migrate: apply requires --confirm")
 		}
 		if client == nil {
-			return errors.New("migrate: apply requires a deployment command linked to the application's client (migratecli.Run)")
+			return errors.New("migrate: apply requires a deployment command linked to the application's client (migrate.Run)")
 		}
 	default:
 		return errors.New("migrate: unknown command")

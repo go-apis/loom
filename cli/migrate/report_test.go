@@ -1,4 +1,4 @@
-package migratecli
+package migrate
 
 import (
 	"bytes"

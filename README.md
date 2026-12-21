@@ -1958,6 +1958,10 @@ SQLite typed tables and series have engine-specific migration paths. See the
 
 ## Status
 
+**Breaking operator imports:** reusable commands now live under `cli/`, not
+in top-level `*cli` packages. See the [AI migration guide](docs/notes/cli-import-migration.md)
+and [package layout](docs/notes/package-layout.md). The `cmd/loom` tool path is unchanged.
+
 Fresh rebuild (design of record: the es-v2 tracking issue). Working today:
 the runtime core, the toolchain, and a two-service example under
 `internal/e2e` whose cross-service loop (order → invoice → payment → ship,

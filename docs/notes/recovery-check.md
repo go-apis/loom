@@ -27,7 +27,7 @@ For example, this manifest describes a two-event Note whose expected JSON state 
 
 ## Bind the command
 
-Link the in-process command from `github.com/go-apis/loom/recoverycli` in the service's operator binary so it can use the real generated state factories, event codecs and upcasters. Use only trusted, side-effect-free folds that allocate fresh state. For example, in a subcommand dispatcher returning an integer exit code:
+Link the in-process command from `github.com/go-apis/loom/cli/recovery` in the service's operator binary so it can use the real generated state factories, event codecs and upcasters. Use only trusted, side-effect-free folds that allocate fresh state. For example, in a subcommand dispatcher returning an integer exit code:
 
 ```go
 case "check-recovery":
@@ -41,7 +41,7 @@ case "check-recovery":
         Registry: reg, SQLitePath: "/srv/dr/notes-copy.db",
         Keys: restoreKeys, ArchiveStore: restoreArchives,
     }
-    return recoverycli.Run(ctx, cfg, os.Args[2:], os.Stdin, os.Stdout)
+    return recovery.Run(ctx, cfg, os.Args[2:], os.Stdin, os.Stdout)
 ```
 
 Propagate the dispatcher's result with `os.Exit` in main. Pass a signal-aware context with a drill deadline. For the API, call `report, err := loom.CheckRecovery(ctx, cfg, isolatedRestore, manifest)`. Both forms open a read-only transaction directly. Service startup and migration are unnecessary.

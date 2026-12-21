@@ -13,10 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
+	migratecli "github.com/go-apis/loom/cli/migrate"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	ordersgen "github.com/go-apis/loom/internal/e2e/orders/loomgen"
 	"github.com/go-apis/loom/loomtest"
-	"github.com/go-apis/loom/migratecli"
 )
 
 // TestSeriesCompressAndRollup proves the series directives on TimescaleDB: Migrate

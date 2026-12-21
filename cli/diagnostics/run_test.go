@@ -1,4 +1,4 @@
-package main
+package diagnostics_test
 
 import (
 	"bytes"
@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/diagnosticscli"
+	"github.com/go-apis/loom/cli/diagnostics"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	"github.com/go-apis/loom/loomtest"
 )
@@ -21,7 +21,7 @@ func TestRoadmapDiagnosticsCLI(t *testing.T) {
 	run := func(args []string, success bool) loom.DiagnosticReport {
 		t.Helper()
 		var out bytes.Buffer
-		err := diagnosticscli.Run(t.Context(), nil, args, &out)
+		err := diagnostics.Run(t.Context(), nil, args, &out)
 		if (err == nil) != success {
 			t.Fatal(err, out.String())
 		}
@@ -68,14 +68,14 @@ func TestRoadmapDiagnosticsCLI(t *testing.T) {
 	}
 	var bound bytes.Buffer
 	// Orders consumes foreign events. SQL cannot establish the bus lag.
-	if err := diagnosticscli.Run(t.Context(), c, []string{"--require-ready"}, &bound); err == nil {
+	if err := diagnostics.Run(t.Context(), c, []string{"--require-ready"}, &bound); err == nil {
 		t.Fatal(err, bound.String())
 	}
 	var live loom.DiagnosticReport
 	if err := json.Unmarshal(bound.Bytes(), &live); err != nil || live.Source != "client" || live.Readiness != "unknown" || live.Caches == nil || live.Lag == nil || live.Lag.Unknown != 1 {
 		t.Fatal(err, live)
 	}
-	if err := diagnosticscli.Run(t.Context(), c, args, &bound); err == nil {
+	if err := diagnostics.Run(t.Context(), c, args, &bound); err == nil {
 		t.Fatal("bound client accepted project or database override")
 	}
 	if d := run(args, true); d.Migration != "current" || d.Readiness != "unknown" {
@@ -126,7 +126,7 @@ func TestRoadmapDiagnosticsProjectInputs(t *testing.T) {
 	} {
 		write("loom.yml", tc.cfg)
 		var out bytes.Buffer
-		err := diagnosticscli.Run(t.Context(), nil, []string{"--dir", dir}, &out)
+		err := diagnostics.Run(t.Context(), nil, []string{"--dir", dir}, &out)
 		var d loom.DiagnosticReport
 		if json.Unmarshal(out.Bytes(), &d) != nil || (err == nil) != tc.valid ||
 			(d.Schema == "valid") != tc.valid || strings.Contains(out.String(), "private-marker") || err != nil && strings.Contains(err.Error(), "private-marker") {
@@ -135,7 +135,7 @@ func TestRoadmapDiagnosticsProjectInputs(t *testing.T) {
 	}
 	for _, args := range [][]string{{"extra"}, {"--url=private-marker"}, {"--sqlite-list-indexes"}, {"--dir", ""}, {"--sqlite="}, {"--dir", dir, "--dir", dir}} {
 		var out bytes.Buffer
-		if err := diagnosticscli.Run(t.Context(), nil, args, &out); err == nil || out.Len() != 0 || strings.Contains(err.Error(), "private-marker") {
+		if err := diagnostics.Run(t.Context(), nil, args, &out); err == nil || out.Len() != 0 || strings.Contains(err.Error(), "private-marker") {
 			t.Fatal("unsafe or accepted arguments", args)
 		}
 	}
@@ -145,7 +145,7 @@ func TestRoadmapDiagnosticsProjectInputs(t *testing.T) {
 // key and an explicit null have different meanings to consumers.
 func TestRoadmapDiagnosticsOfflineJSON(t *testing.T) {
 	var out bytes.Buffer
-	err := diagnosticscli.Run(t.Context(), nil, []string{"--dir", "../../internal/e2e/orders"}, &out)
+	err := diagnostics.Run(t.Context(), nil, []string{"--dir", "../../internal/e2e/orders"}, &out)
 	if err != nil {
 		t.Fatal(err)
 	}
