@@ -144,7 +144,13 @@ func generationInputs(dir string, preflight func(string, config) error) (*schema
 		}
 	}
 
-	s, err := loadSchemas(dir, cfg.Schema)
+	// Distinguish disk sources from logical ParseFiles names even when
+	// joining a shared schema path would clean away the service prefix.
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, gen.Config{}, err
+	}
+	s, err := loadSchemas(root, cfg.Schema)
 	if err != nil {
 		return nil, gen.Config{}, err
 	}

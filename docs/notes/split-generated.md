@@ -85,3 +85,9 @@ folds, and names that normalize alike can still overlap. Colliding stems
 receive deterministic numeric suffixes. Resolve source and handwritten
 conflicts first, then regenerate and check; do not configure Git to silently
 discard one branch's generated changes.
+
+For a shared schema (for example `schema: ../shared`), the extension key
+is relative to the service directory, not the shell's working directory.
+Run `loom generate` once after upgrading if you use shared extensions;
+commit the renamed outputs and removals together. Generating from a parent
+with `--dir service` and checking from inside the service now agree.

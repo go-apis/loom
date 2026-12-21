@@ -38,11 +38,19 @@ func enumSourceKey(dir, file string) string {
 	if file == "" {
 		return "schema"
 	}
-	if rel, err := filepath.Rel(dir, file); err == nil && filepath.IsLocal(rel) {
-		return filepath.ToSlash(rel)
-	}
-	if filepath.IsLocal(file) {
+	// Disk inputs from the CLI are absolute. Relative names can instead
+	// be logical paths from ParseFiles or ParseFS. Preserve their spelling
+	// except for the existing service prefix convention.
+	if !filepath.IsAbs(file) {
+		if rel, err := filepath.Rel(dir, file); err == nil && filepath.IsLocal(rel) {
+			return filepath.ToSlash(rel)
+		}
 		return filepath.ToSlash(filepath.Clean(file))
+	}
+	if root, err := filepath.Abs(dir); err == nil {
+		if rel, err := filepath.Rel(root, file); err == nil {
+			return filepath.ToSlash(rel)
+		}
 	}
 	return filepath.Base(file)
 }
