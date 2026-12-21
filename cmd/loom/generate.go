@@ -5,10 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/go-apis/loom/internal/project"
 
 	"github.com/go-apis/loom/gen"
 	"github.com/go-apis/loom/schema"
@@ -121,46 +120,11 @@ func runGenerate(args []string, out io.Writer) error {
 
 // generationInputs is shared by generate, drift checks and conflict repair.
 func generationInputs(dir string, preflight func(string, config) error) (*schema.Schema, gen.Config, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "loom.yml"))
-	if err != nil {
-		return nil, gen.Config{}, fmt.Errorf("no loom.yml in %s (run loom init first): %w", dir, err)
-	}
-	var cfg config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return nil, gen.Config{}, fmt.Errorf("loom.yml: %w", err)
-	}
-	if cfg.Schema == "" {
-		return nil, gen.Config{}, fmt.Errorf("loom.yml: schema is required")
-	}
-	if preflight != nil {
-		if err := preflight(dir, cfg); err != nil {
-			return nil, gen.Config{}, err
-		}
-	}
-	if cfg.Module == "" {
-		cfg.Module, err = modulePath(dir)
-		if err != nil {
-			return nil, gen.Config{}, err
-		}
-	}
-
-	// Distinguish disk sources from logical ParseFiles names even when
-	// joining a shared schema path would clean away the service prefix.
-	root, err := filepath.Abs(dir)
+	p, err := project.ForGeneration(dir, preflight)
 	if err != nil {
 		return nil, gen.Config{}, err
 	}
-	s, err := loadSchemas(root, cfg.Schema)
-	if err != nil {
-		return nil, gen.Config{}, err
-	}
-
-	if cfg.Layout != "" && cfg.Layout != "flat" && cfg.Layout != "folders" {
-		return nil, gen.Config{}, fmt.Errorf("loom.yml: layout must be flat or folders, got %q", cfg.Layout)
-	}
-	if cfg.Target != "" && cfg.Target != "postgres" && cfg.Target != "sqlite" {
-		return nil, gen.Config{}, fmt.Errorf("loom.yml: target must be postgres or sqlite, got %q", cfg.Target)
-	}
+	cfg, s := p.Config, p.Schema
 	gcfg := gen.Config{
 		Dir:            dir,
 		Package:        cfg.Package,

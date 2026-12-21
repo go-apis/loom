@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/go-apis/loom/gen"
+	"github.com/go-apis/loom/internal/project"
 )
 
 // Run Git from the service, not the caller's working directory. Never pass a
@@ -282,7 +283,7 @@ func checkMergeInputs(dir string, cfg config) error {
 			}
 		}
 	} else {
-		matches, err := filepath.Glob(root)
+		matches, err := project.GlobSchema(dir, spec)
 		if err != nil {
 			return err
 		}

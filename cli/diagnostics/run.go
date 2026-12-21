@@ -2,7 +2,6 @@
 package diagnostics
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,7 +16,6 @@ import (
 	"github.com/go-apis/loom/gen"
 	"github.com/go-apis/loom/internal/project"
 	"github.com/go-apis/loom/sdl"
-	"gopkg.in/yaml.v3"
 )
 
 // Run handles arguments following "diagnostics". With a bound client it reads
@@ -117,12 +115,8 @@ func diagnosticProject(dir string) (loom.MigrationSchema, error) {
 	if err != nil {
 		return empty, err
 	}
-	var cfg project.Config
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil || dec.Decode(new(any)) != io.EOF ||
-		cfg.Schema == "" || (cfg.Layout != "" && cfg.Layout != "flat" && cfg.Layout != "folders") ||
-		(cfg.Wire != "" && cfg.Layout != "folders") {
+	cfg, err := project.DiagnosticConfig(b)
+	if err != nil {
 		return empty, errors.New("invalid project configuration")
 	}
 	spec := path.Clean(cfg.Schema)

@@ -13,13 +13,16 @@ import (
 // Make the same content conflict that occurs when two branches independently
 // add a value. Run inside a nested service so index paths aren't repo-relative.
 func TestMergeGenerated(t *testing.T) {
-	for _, scenario := range []string{"repair", "handwritten stage", "executable stage", "modify delete", "handwritten source", "shared schema", "untracked constructor", "modified constructor", "ignored schema", "symlinked parent"} {
+	for _, scenario := range []string{"repair", "literal root", "handwritten stage", "executable stage", "modify delete", "handwritten source", "shared schema", "untracked constructor", "modified constructor", "ignored schema", "symlinked parent"} {
 		t.Run(scenario, func(t *testing.T) { testMergeGenerated(t, scenario) })
 	}
 }
 func testMergeGenerated(t *testing.T, scenario string) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "shop service")
+	if scenario == "literal root" {
+		dir = filepath.Join(root, "shop[1]")
+	}
 	if err := os.Mkdir(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +52,23 @@ func testMergeGenerated(t *testing.T, scenario string) {
 		return string(b)
 	}
 	git(true, "init", "-q", "-b", "base", root)
+	if scenario == "literal root" {
+		write("loom.yml", "schema: '*.loom'\nmodule: example.com/shop\n")
+		write("shop.loom", "service shop")
+		git(true, "add", ".")
+		cfg := config{Schema: "*.loom", Module: "example.com/shop"}
+		if err := checkMergeInputs(dir, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("shop.loom", filepath.Join(dir, "link.loom")); err != nil {
+			t.Fatal(err)
+		}
+		git(true, "add", "link.loom")
+		if err := checkMergeInputs(dir, cfg); err == nil || !strings.Contains(err.Error(), "symlinked generation input") {
+			t.Fatalf("expected preflight to reject staged symlink, got %v", err)
+		}
+		return
+	}
 	const config = "schema: shop.loom\npackage: shop\nmodule: example.com/shop\ngenerated: models\nsplit_generated: true\nlayout: folders\nwire: wire\n"
 	write("loom.yml", config)
 	write(".gitignore", "ignored.loom\n")
