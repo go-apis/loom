@@ -559,25 +559,88 @@ func (c *Client) appendEvents(ctx context.Context, tx Tx, evts []*Event) error {
 	if err := c.recordFloors(ctx, tx, evts); err != nil {
 		return err
 	}
-	for i, e := range evts {
-		err := tx.QueryRow(ctx, `
-			INSERT INTO loom_events (service, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data, command)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-			RETURNING global_seq`,
-			e.Service, e.Namespace, e.AggregateType, e.AggregateID, e.Version, e.Type, e.SchemaVersion, e.At, e.Meta.CorrelationID, e.Meta.CausationID, e.Meta.Actor, sealed[i], e.Command,
-		).Scan(&e.GlobalSeq)
-		if err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "loom_events_stream" {
-				return &ConflictError{AggregateType: e.AggregateType, AggregateID: e.AggregateID, Version: e.Version}
-			}
-			return err
-		}
-		c.tel.count(ctx, c.tel.appended, 1, attribute.String("loom.event", e.Type))
+	if err := c.insertEvents(ctx, tx, evts, sealed); err != nil {
+		return err
 	}
 	// an event for an instance of a @loop aggregate brings its next look
 	// forward, on the transaction that appends it (looprun.go)
 	return c.noteLoopEvents(ctx, tx, evts)
+}
+
+const insertEventSQL = `
+	INSERT INTO loom_events (service, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data, command)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+	RETURNING global_seq`
+
+func insertEventArgs(e *Event, data []byte) []any {
+	return []any{
+		e.Service, e.Namespace, e.AggregateType, e.AggregateID, e.Version, e.Type,
+		e.SchemaVersion, e.At, e.Meta.CorrelationID, e.Meta.CausationID, e.Meta.Actor, data, e.Command,
+	}
+}
+
+// Pipeline independent INSERTs on the same locked transaction. pgx returns
+// one result per statement in submission order, so we need neither a guess
+// about multi-row RETURNING order nor a second query to identify a conflict.
+// Do not bypass a custom Tx (including a wrapper around a Postgres Tx).
+func (c *Client) insertEvents(ctx context.Context, tx Tx, events []*Event, sealed [][]byte) error {
+	pg, _ := tx.(*pgTx)
+	for len(events) > 0 {
+		n := 1
+		if pg != nil && len(events) > 1 {
+			n = appendGroupSize(events, sealed)
+		}
+		if n == 1 {
+			row := tx.QueryRow(ctx, insertEventSQL, insertEventArgs(events[0], sealed[0])...)
+			if err := c.scanAppended(ctx, events[0], row); err != nil {
+				return err
+			}
+		} else {
+			var batch pgx.Batch
+			for i, e := range events[:n] {
+				batch.Queue(insertEventSQL, insertEventArgs(e, sealed[i])...)
+			}
+			results := pg.tx.SendBatch(ctx, &batch)
+			for _, e := range events[:n] {
+				if err := c.scanAppended(ctx, e, results.QueryRow()); err != nil {
+					_ = results.Close()
+					return err
+				}
+			}
+			if err := results.Close(); err != nil {
+				return err
+			}
+		}
+		events, sealed = events[n:], sealed[n:]
+	}
+	return nil
+}
+
+// Bound both statement count and variable-width input buffered by pgx.
+// An oversized event still goes through the original one-row path.
+func appendGroupSize(events []*Event, sealed [][]byte) int {
+	remaining := 1 << 20
+	n := min(len(events), 128)
+	for i, e := range events[:n] {
+		remaining -= len(sealed[i]) + len(e.Service) + len(e.Namespace) + len(e.AggregateType) + len(e.Type)
+		remaining -= len(e.Meta.CorrelationID) + len(e.Meta.CausationID) + len(e.Meta.Actor) + len(e.Command)
+		if remaining < 0 {
+			return max(1, i)
+		}
+	}
+	return n
+}
+
+func (c *Client) scanAppended(ctx context.Context, e *Event, row ScanRow) error {
+	if err := row.Scan(&e.GlobalSeq); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "loom_events_stream" {
+			return &ConflictError{AggregateType: e.AggregateType, AggregateID: e.AggregateID, Version: e.Version}
+		}
+		return err
+	}
+	c.tel.count(ctx, c.tel.appended, 1, attribute.String("loom.event", e.Type))
+	return nil
 }
 
 // defaultLogLockWait is Config.LogLockWait's default.
