@@ -2,7 +2,7 @@
 title: "ADR 0020 — a SQLite store for one process"
 status: accepted
 date: 2026-12-15
-summary: Config.SQLitePath runs loom against a single pure-Go SQLite file instead of Postgres, behind the same Storage interface (db.go) every other file in the package already wrote to. Every connection opens WAL plus synchronous=FULL for crash durability; translateSQL rewrites the package's Postgres-dialect SQL into SQLite's at the driver boundary, and a handful of call sites with no SQLite equivalent branch on c.pool == nil instead. Client.Start refuses a generation (Config.Generation, LOOM_GENERATION, or a pending Cloud Run lookup) on SQLitePath, since nothing is reachable to order a second instance against; loom generate refuses a declared index on a jsonb-backed column for a sqlite target, since SQLite has no GIN/containment equivalent. The original destructive loop retention policy is superseded by restorable archives.
+summary: Config.SQLitePath runs loom against a single pure-Go SQLite file instead of Postgres, behind the same Storage interface (db.go) every other file in the package already wrote to. Every connection opens WAL plus synchronous=FULL for crash durability; sqlite.Translate rewrites the package's Postgres-dialect SQL into SQLite's at the driver boundary, and a handful of call sites with no SQLite equivalent branch on c.pool == nil instead. Client.Start refuses a generation (Config.Generation, LOOM_GENERATION, or a pending Cloud Run lookup) on SQLitePath, since nothing is reachable to order a second instance against; loom generate refuses a declared index on a jsonb-backed column for a sqlite target, since SQLite has no GIN/containment equivalent. The original destructive loop retention policy is superseded by restorable archives.
 ---
 
 # ADR 0020 — a SQLite store for one process
@@ -63,7 +63,7 @@ SQLite equivalent:
    change their semantics (`query.go`, `sqlite_query.go`; follow-up #224). `sqliteStorage`
    (and `sqliteTx`, `sqliteConn`) adapt `database/sql` to the same
    `Storage`/`Tx`/`Conn` interfaces `pgPool`/`pgTx`/`pgConn` already
-   implement, and `translateSQL` rewrites each statement at that
+   implement, and `sqlite.Translate` rewrites each statement at that
    boundary: `$N` placeholders to `?N`, `FOR UPDATE`/`SKIP LOCKED`/
    `CONCURRENTLY` dropped (nothing else in one process ever holds the
    lock they guard against), `pg_advisory_lock(hashtext(...))` to the
@@ -81,7 +81,7 @@ SQLite equivalent:
    plain microsecond integer, process-wide, once, before the first
    connection opens.
 3. **A few call sites have no shared statement at all** and branch on
-   `c.pool == nil` instead of going through `translateSQL`: claiming a
+   `c.pool == nil` instead of going through `sqlite.Translate`: claiming a
    due timer or schedule (`timers.go`, `schedules.go`), claiming a due
    look (`looprun.go`, the same select-then-CAS shape the timer claim
    uses, since SQLite rejects the aliased `UPDATE ... FROM ... RETURNING`
@@ -91,7 +91,7 @@ SQLite equivalent:
    (`db_migrate.go`), and a bare `SELECT clock_timestamp()` with no destination
    column to key a type-driven scan off (`sqliteNow`, used by
    `approval.go` and `looprun.go`).
-4. **`sqliteDDL` (`sqlite.go`) is `ddl` (`db_schema.go`) folded flat**: every
+4. **`sqlite.DDL` (`internal/sqlite/schema.go`) is `postgres.DDL` (`internal/postgres/schema.go`) folded flat**: every
    historical `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` is already in
    the `CREATE TABLE` it follows, since SQLite's own `ADD COLUMN` cannot
    be made conditional and this is the only shape the schema ever has

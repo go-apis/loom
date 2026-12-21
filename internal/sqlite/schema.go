@@ -1,0 +1,316 @@
+// Package sqlite owns SQLite schema and SQL translation for Loom.
+package sqlite
+
+// DDL is the PostgreSQL schema folded for SQLite: every historical ALTER
+// TABLE ... ADD COLUMN IF NOT EXISTS is in the CREATE TABLE it follows
+// (SQLite's own ADD COLUMN cannot be made conditional, so there is
+// nothing to gain keeping them separate — this is the only shape of the
+// schema SQLite ever has); identity columns are INTEGER PRIMARY KEY
+// AUTOINCREMENT, uuid and jsonb columns are text, bytea is blob, and the
+// one boolean column is an integer. loom_events_at_brin, a BRIN index,
+// has no SQLite equivalent and is purely a time-range-scan optimization,
+// not a correctness requirement — omitted.
+const DDL = `
+CREATE TABLE IF NOT EXISTS loom_events (
+	global_seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+	service        text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_type text NOT NULL,
+	aggregate_id   text NOT NULL,
+	version        int NOT NULL,
+	type           text NOT NULL,
+	schema_version int NOT NULL DEFAULT 1,
+	at             timestamp NOT NULL DEFAULT (now()),
+	correlation_id text NOT NULL DEFAULT '',
+	causation_id   text NOT NULL DEFAULT '',
+	actor          text NOT NULL DEFAULT '',
+	data           text NOT NULL,
+	command        text NOT NULL DEFAULT '',
+	CONSTRAINT loom_events_stream UNIQUE (service, namespace, aggregate_type, aggregate_id, version)
+);
+CREATE INDEX IF NOT EXISTS loom_events_by_service_seq ON loom_events (service, global_seq);
+
+CREATE TABLE IF NOT EXISTS loom_snapshots (
+	service        text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_type text NOT NULL,
+	aggregate_id   text NOT NULL,
+	version        int NOT NULL,
+	state          text NOT NULL,
+	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_outbox (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	service      text NOT NULL,
+	ordering_key text NOT NULL,
+	envelope     text NOT NULL,
+	created_at   timestamp NOT NULL DEFAULT (now()),
+	published_at timestamp
+);
+CREATE INDEX IF NOT EXISTS loom_outbox_unpublished ON loom_outbox (service, id) WHERE published_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS loom_entities (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	entity_type text NOT NULL,
+	id          text NOT NULL,
+	data        text NOT NULL,
+	updated_at  timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, namespace, entity_type, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_checkpoints (
+	service         text NOT NULL,
+	runner          text NOT NULL,
+	global_seq      bigint NOT NULL,
+	updated_at      timestamp NOT NULL DEFAULT (now()),
+	failing_seq     bigint NOT NULL DEFAULT 0,
+	attempts        int NOT NULL DEFAULT 0,
+	last_error      text NOT NULL DEFAULT '',
+	stalled_since   timestamp,
+	lag_notified_at timestamp,
+	PRIMARY KEY (service, runner)
+);
+
+CREATE TABLE IF NOT EXISTS loom_dedup (
+	service   text NOT NULL,
+	process   text NOT NULL,
+	event_key text NOT NULL,
+	at        timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, process, event_key)
+);
+
+CREATE TABLE IF NOT EXISTS loom_records (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	record_type text NOT NULL,
+	id          text NOT NULL,
+	version     int NOT NULL,
+	data        text NOT NULL,
+	updated_at  timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, namespace, record_type, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_timers (
+	service         text NOT NULL,
+	namespace       text NOT NULL,
+	key             text NOT NULL,
+	command_type    text NOT NULL,
+	command         text NOT NULL,
+	meta            text NOT NULL,
+	fire_at         timestamp NOT NULL,
+	created_at      timestamp NOT NULL DEFAULT (now()),
+	command_version int NOT NULL DEFAULT 1,
+	PRIMARY KEY (service, key)
+);
+CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
+
+CREATE TABLE IF NOT EXISTS loom_idempotency (
+	service text NOT NULL,
+	key     text NOT NULL,
+	at      timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, key)
+);
+CREATE INDEX IF NOT EXISTS loom_idempotency_at ON loom_idempotency (service, at);
+
+CREATE TABLE IF NOT EXISTS loom_event_floors (
+	service     text NOT NULL,
+	event_type  text NOT NULL,
+	release     bigint NOT NULL,
+	recorded_at timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, event_type)
+);
+
+CREATE TABLE IF NOT EXISTS loom_settings (
+	service    text NOT NULL,
+	namespace  text NOT NULL,
+	name       text NOT NULL,
+	value      text NOT NULL,
+	actor      text NOT NULL DEFAULT '',
+	reason     text NOT NULL,
+	updated_at timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, namespace, name)
+);
+
+CREATE TABLE IF NOT EXISTS loom_setting_changes (
+	id        INTEGER PRIMARY KEY AUTOINCREMENT,
+	service   text NOT NULL,
+	namespace text NOT NULL,
+	name      text NOT NULL,
+	old       text,
+	new       text,
+	actor     text NOT NULL DEFAULT '',
+	reason    text NOT NULL,
+	at        timestamp NOT NULL DEFAULT (now())
+);
+CREATE INDEX IF NOT EXISTS loom_setting_changes_by_setting ON loom_setting_changes (service, namespace, name, id);
+
+CREATE TABLE IF NOT EXISTS loom_loop_due (
+	service         text NOT NULL,
+	aggregate_type  text NOT NULL,
+	namespace       text NOT NULL,
+	aggregate_id    text NOT NULL,
+	next_look       timestamp NOT NULL,
+	looked_at       timestamp,
+	event_at        timestamp,
+	waits           text NOT NULL DEFAULT '[]',
+	leased_until    timestamp,
+	deadlines_fired text NOT NULL DEFAULT '[]',
+	parent_type     text,
+	parent_id       text,
+	child_notes     text NOT NULL DEFAULT '[]',
+	restarted_at    timestamp,
+	restarted_by    text NOT NULL DEFAULT '',
+	failures        int NOT NULL DEFAULT 0,
+	last_error      text NOT NULL DEFAULT '',
+	parked          INTEGER NOT NULL DEFAULT 0,
+	outside_at      timestamp,
+	acting          int NOT NULL DEFAULT 0,
+	acting_sent     text NOT NULL DEFAULT '',
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
+);
+CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_look);
+CREATE INDEX IF NOT EXISTS loom_loop_due_parent ON loom_loop_due (service, parent_type, parent_id) WHERE parent_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS loom_approvals (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	name           text NOT NULL,
+	what           text NOT NULL,
+	role           text NOT NULL,
+	deadline       timestamp NOT NULL,
+	at_deadline    text NOT NULL,
+	status         text NOT NULL DEFAULT 'open',
+	answered_by    text NOT NULL DEFAULT '',
+	reason         text NOT NULL DEFAULT '',
+	asked_at       timestamp NOT NULL DEFAULT (now()),
+	answered_at    timestamp,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
+);
+CREATE INDEX IF NOT EXISTS loom_approvals_waiting ON loom_approvals (service, namespace, status, deadline);
+
+CREATE TABLE IF NOT EXISTS loom_agents (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	name           text NOT NULL,
+	kind           text NOT NULL,
+	attempt        int NOT NULL DEFAULT 1,
+	ask            text NOT NULL DEFAULT '{}',
+	job_id         text NOT NULL DEFAULT '',
+	status         text NOT NULL DEFAULT 'requested',
+	deadline       timestamp NOT NULL,
+	asked_at       timestamp NOT NULL DEFAULT (now()),
+	ended_at       timestamp,
+	outcome        text,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS loom_instances (
+	service    text NOT NULL,
+	instance   text NOT NULL,
+	generation bigint NOT NULL,
+	revision   text NOT NULL DEFAULT '',
+	seen_at    timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, instance)
+);
+
+CREATE TABLE IF NOT EXISTS loom_plans (
+	service         text NOT NULL,
+	id              text NOT NULL,
+	namespace       text NOT NULL,
+	command_type    text NOT NULL,
+	command         text NOT NULL,
+	meta            text NOT NULL,
+	target_id       text NOT NULL,
+	version         int NOT NULL,
+	expires_at      timestamp NOT NULL,
+	created_at      timestamp NOT NULL DEFAULT (now()),
+	command_version int NOT NULL DEFAULT 1,
+	PRIMARY KEY (service, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_batches (
+	service    text NOT NULL,
+	namespace  text NOT NULL,
+	id         text NOT NULL,
+	status     text NOT NULL,
+	total      int NOT NULL,
+	done       int NOT NULL DEFAULT 0,
+	failed     int NOT NULL DEFAULT 0,
+	created_at timestamp NOT NULL DEFAULT (now()),
+	updated_at timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_batch_items (
+	service         text NOT NULL,
+	batch_id        text NOT NULL,
+	seq             int NOT NULL,
+	command_type    text NOT NULL,
+	command         text NOT NULL,
+	status          text NOT NULL DEFAULT 'pending',
+	error           text NOT NULL DEFAULT '',
+	claimed_at      timestamp,
+	command_version int NOT NULL DEFAULT 1,
+	PRIMARY KEY (service, batch_id, seq)
+);
+CREATE INDEX IF NOT EXISTS loom_batch_items_pending ON loom_batch_items (service, batch_id, seq) WHERE status IN ('pending','working');
+
+CREATE TABLE IF NOT EXISTS loom_keys (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	stream_id   text NOT NULL,
+	wrapped_dek blob NOT NULL,
+	created_at  timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, namespace, stream_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_key_aliases (
+	service      text NOT NULL,
+	namespace    text NOT NULL,
+	stream_id    text NOT NULL,
+	of_namespace text NOT NULL,
+	created_at   timestamp NOT NULL DEFAULT (now()),
+	PRIMARY KEY (service, namespace, stream_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_effects (
+	service           text NOT NULL,
+	scope             text NOT NULL,
+	key               text NOT NULL,
+	status            text NOT NULL,
+	result            text,
+	error             text NOT NULL DEFAULT '',
+	attempts          int NOT NULL DEFAULT 1,
+	started_at        timestamp NOT NULL DEFAULT (now()),
+	settled_at        timestamp,
+	in_doubt_at       timestamp,
+	doubt_notified_at timestamp,
+	PRIMARY KEY (service, scope, key)
+);
+CREATE INDEX IF NOT EXISTS loom_effects_unsettled ON loom_effects (service, status) WHERE status <> 'done';
+
+CREATE TABLE IF NOT EXISTS loom_dead_letters (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	service     text NOT NULL,
+	runner      text NOT NULL,
+	envelope    text NOT NULL,
+	error       text NOT NULL,
+	attempts    int NOT NULL,
+	parked_at   timestamp NOT NULL DEFAULT (now()),
+	redrives    int NOT NULL DEFAULT 0,
+	redrive_at  timestamp,
+	notified_at timestamp
+);
+CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+`
+
+const ListIndexDDL = `
+CREATE INDEX IF NOT EXISTS loom_entities_newest ON loom_entities(service,namespace,entity_type,updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace,record_type,updated_at DESC,id DESC);
+`

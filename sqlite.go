@@ -6,14 +6,12 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	modernsqlite "modernc.org/sqlite"
@@ -24,7 +22,7 @@ import (
 // one file, no server to run or connection string to hold — the whole
 // deployment the item describes. It speaks the same Storage interface as
 // Postgres (db.go): every statement the rest of the package writes in
-// Postgres' dialect is rewritten in translateSQL before it reaches the
+// Postgres' dialect is rewritten in sqlitedialect.Translate before it reaches the
 // driver, so none of those ~25 files know which store they are talking
 // to. A few call sites whose SQL has no SQLite equivalent (claimDueTimers,
 // flushCheckpoints, migrateLock) are special-cased on c.pool == nil
@@ -94,85 +92,6 @@ var registerSQLiteFuncs = sync.OnceFunc(func() {
 		panic("loom: register sqlite clock_timestamp(): " + err.Error())
 	}
 })
-
-// Dispatch and polling repeatedly translate the same parameterized SQL.
-// Cache only statement text (never arguments or results). A fixed slot count
-// and size limit bound retention even for arbitrary list query shapes.
-// Collisions simply replace a slot; only an exact match can use its result.
-type sqliteTranslation struct{ source, sql string }
-
-var (
-	sqliteSQLSeed      = maphash.MakeSeed()
-	sqliteTranslations [256]atomic.Pointer[sqliteTranslation]
-)
-
-func translateSQL(s string) string {
-	const maxBytes = 4096
-	if len(s) > maxBytes {
-		return rewriteSQLiteSQL(s)
-	}
-	slot := &sqliteTranslations[maphash.String(sqliteSQLSeed, s)%uint64(len(sqliteTranslations))]
-	if hit := slot.Load(); hit != nil && hit.source == s {
-		return hit.sql
-	}
-	sql := rewriteSQLiteSQL(s)
-	if len(sql) <= maxBytes {
-		// A short input can itself be a slice of a much larger statement.
-		slot.Store(&sqliteTranslation{source: strings.Clone(s), sql: sql})
-	}
-	return sql
-}
-
-// rewriteSQLiteSQL rewrites one statement from the Postgres dialect every
-// other file in this package writes to what SQLite accepts. Order mostly
-// does not matter between these rules — they touch disjoint syntax — the
-// one exception is the cast strip, which must run last so it also cleans
-// up casts sitting inside text make_interval and the other rules just
-// substituted in.
-func rewriteSQLiteSQL(s string) string {
-	s = reDollarParam.ReplaceAllString(s, "?$1")
-	s = reForUpdate.ReplaceAllString(s, "")
-	s = reConcurrently.ReplaceAllString(s, "")
-	s = reAdvisoryLock.ReplaceAllString(s, "1")
-	s = reLeast.ReplaceAllString(s, "MIN(")
-	s = reMakeInterval.ReplaceAllString(s, "(CAST(($1) AS INTEGER) * 1000000)")
-	s = reIntervalMicro.ReplaceAllString(s, "1")
-	s = reIntervalSec.ReplaceAllString(s, "1000000")
-	s = reIntervalMin.ReplaceAllString(s, "60000000")
-	s = reToRegclass.ReplaceAllString(s, "(SELECT 1 FROM sqlite_master WHERE type='table' AND name='$1')")
-	s = reCast.ReplaceAllString(s, "")
-	return s
-}
-
-var (
-	// $1, $2, ... -> ?1, ?2, ...: SQLite's ?NNN sets the bind index
-	// explicitly, so args bind by position regardless of how many times
-	// (or in what order) a placeholder's number first appears in the
-	// text — unlike SQLite's $NNN, whose index SQLite instead assigns by
-	// order of first appearance, which this codebase's SQL does not
-	// always keep ascending.
-	reDollarParam = regexp.MustCompile(`\$(\d+)`)
-	// a lock this package takes to serialize writers has nothing to
-	// serialize against in a single SQLite process; FOR UPDATE / SKIP
-	// LOCKED likewise guards against a concurrent claimant that cannot
-	// exist here.
-	reForUpdate    = regexp.MustCompile(`(?i)\s+FOR\s+UPDATE(\s+OF\s+\w+)?(\s+SKIP\s+LOCKED)?`)
-	reConcurrently = regexp.MustCompile(`(?i)\bCONCURRENTLY\b`)
-	// pg_(try_)advisory_(xact_)(un)lock(hashtext(...)) all become the
-	// literal that a try-lock reports when it always succeeds: single
-	// process, nothing else ever holds the lock.
-	reAdvisoryLock = regexp.MustCompile(`(?i)pg_(?:try_)?advisory_(?:xact_)?(?:un)?lock\(hashtext\([^()]*\)\)`)
-	reLeast        = regexp.MustCompile(`(?i)\bLEAST\(`)
-	// make_interval(secs => EXPR) -> EXPR microseconds, an integer so a
-	// stripped ::float8 upstream of it cannot turn the sum it feeds into
-	// a REAL and break a later time.Time Scan.
-	reMakeInterval  = regexp.MustCompile(`(?i)make_interval\(\s*secs\s*=>\s*([^()]+)\)`)
-	reIntervalMicro = regexp.MustCompile(`(?i)interval\s*'1\s*microsecond'`)
-	reIntervalSec   = regexp.MustCompile(`(?i)interval\s*'1\s*second'`)
-	reIntervalMin   = regexp.MustCompile(`(?i)interval\s*'1\s*minute'`)
-	reToRegclass    = regexp.MustCompile(`to_regclass\('([^']+)'\)`)
-	reCast          = regexp.MustCompile(`::\w+(\[\])?`)
-)
 
 // sqliteNow reads clock_timestamp() as the plain microsecond integer the
 // registered function above returns. Scan cannot turn that into a
@@ -246,7 +165,7 @@ type sqlExecer interface {
 }
 
 func sqliteQuery(ctx context.Context, ex sqlExecer, sqlStr string, args ...any) (Rows, error) {
-	rows, err := ex.QueryContext(ctx, translateSQL(sqlStr), args...)
+	rows, err := ex.QueryContext(ctx, sqlitedialect.Translate(sqlStr), args...)
 	if err != nil {
 		return nil, translateSQLiteErr(err)
 	}
@@ -254,11 +173,11 @@ func sqliteQuery(ctx context.Context, ex sqlExecer, sqlStr string, args ...any) 
 }
 
 func sqliteQueryRow(ctx context.Context, ex sqlExecer, sqlStr string, args ...any) ScanRow {
-	return &sqliteScanRow{row: ex.QueryRowContext(ctx, translateSQL(sqlStr), args...)}
+	return &sqliteScanRow{row: ex.QueryRowContext(ctx, sqlitedialect.Translate(sqlStr), args...)}
 }
 
 func sqliteExec(ctx context.Context, ex sqlExecer, sqlStr string, args ...any) (CommandTag, error) {
-	res, err := ex.ExecContext(ctx, translateSQL(sqlStr), args...)
+	res, err := ex.ExecContext(ctx, sqlitedialect.Translate(sqlStr), args...)
 	if err != nil {
 		return nil, translateSQLiteErr(err)
 	}
@@ -438,317 +357,3 @@ func (c *sqliteConn) Exec(ctx context.Context, sqlStr string, args ...any) (Comm
 
 func (c *sqliteConn) Release()        { _ = c.conn.Close() }
 func (c *sqliteConn) Conn() *pgx.Conn { return nil }
-
-// sqliteDDL is ddl (db_schema.go) folded for SQLite: every historical ALTER
-// TABLE ... ADD COLUMN IF NOT EXISTS is in the CREATE TABLE it follows
-// (SQLite's own ADD COLUMN cannot be made conditional, so there is
-// nothing to gain keeping them separate — this is the only shape of the
-// schema SQLite ever has); identity columns are INTEGER PRIMARY KEY
-// AUTOINCREMENT, uuid and jsonb columns are text, bytea is blob, and the
-// one boolean column is an integer. loom_events_at_brin, a BRIN index,
-// has no SQLite equivalent and is purely a time-range-scan optimization,
-// not a correctness requirement — omitted.
-const sqliteDDL = `
-CREATE TABLE IF NOT EXISTS loom_events (
-	global_seq     INTEGER PRIMARY KEY AUTOINCREMENT,
-	service        text NOT NULL,
-	namespace      text NOT NULL,
-	aggregate_type text NOT NULL,
-	aggregate_id   text NOT NULL,
-	version        int NOT NULL,
-	type           text NOT NULL,
-	schema_version int NOT NULL DEFAULT 1,
-	at             timestamp NOT NULL DEFAULT (now()),
-	correlation_id text NOT NULL DEFAULT '',
-	causation_id   text NOT NULL DEFAULT '',
-	actor          text NOT NULL DEFAULT '',
-	data           text NOT NULL,
-	command        text NOT NULL DEFAULT '',
-	CONSTRAINT loom_events_stream UNIQUE (service, namespace, aggregate_type, aggregate_id, version)
-);
-CREATE INDEX IF NOT EXISTS loom_events_by_service_seq ON loom_events (service, global_seq);
-
-CREATE TABLE IF NOT EXISTS loom_snapshots (
-	service        text NOT NULL,
-	namespace      text NOT NULL,
-	aggregate_type text NOT NULL,
-	aggregate_id   text NOT NULL,
-	version        int NOT NULL,
-	state          text NOT NULL,
-	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_outbox (
-	id           INTEGER PRIMARY KEY AUTOINCREMENT,
-	service      text NOT NULL,
-	ordering_key text NOT NULL,
-	envelope     text NOT NULL,
-	created_at   timestamp NOT NULL DEFAULT (now()),
-	published_at timestamp
-);
-CREATE INDEX IF NOT EXISTS loom_outbox_unpublished ON loom_outbox (service, id) WHERE published_at IS NULL;
-
-CREATE TABLE IF NOT EXISTS loom_entities (
-	service     text NOT NULL,
-	namespace   text NOT NULL,
-	entity_type text NOT NULL,
-	id          text NOT NULL,
-	data        text NOT NULL,
-	updated_at  timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, namespace, entity_type, id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_checkpoints (
-	service         text NOT NULL,
-	runner          text NOT NULL,
-	global_seq      bigint NOT NULL,
-	updated_at      timestamp NOT NULL DEFAULT (now()),
-	failing_seq     bigint NOT NULL DEFAULT 0,
-	attempts        int NOT NULL DEFAULT 0,
-	last_error      text NOT NULL DEFAULT '',
-	stalled_since   timestamp,
-	lag_notified_at timestamp,
-	PRIMARY KEY (service, runner)
-);
-
-CREATE TABLE IF NOT EXISTS loom_dedup (
-	service   text NOT NULL,
-	process   text NOT NULL,
-	event_key text NOT NULL,
-	at        timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, process, event_key)
-);
-
-CREATE TABLE IF NOT EXISTS loom_records (
-	service     text NOT NULL,
-	namespace   text NOT NULL,
-	record_type text NOT NULL,
-	id          text NOT NULL,
-	version     int NOT NULL,
-	data        text NOT NULL,
-	updated_at  timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, namespace, record_type, id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_timers (
-	service         text NOT NULL,
-	namespace       text NOT NULL,
-	key             text NOT NULL,
-	command_type    text NOT NULL,
-	command         text NOT NULL,
-	meta            text NOT NULL,
-	fire_at         timestamp NOT NULL,
-	created_at      timestamp NOT NULL DEFAULT (now()),
-	command_version int NOT NULL DEFAULT 1,
-	PRIMARY KEY (service, key)
-);
-CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
-
-CREATE TABLE IF NOT EXISTS loom_idempotency (
-	service text NOT NULL,
-	key     text NOT NULL,
-	at      timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, key)
-);
-CREATE INDEX IF NOT EXISTS loom_idempotency_at ON loom_idempotency (service, at);
-
-CREATE TABLE IF NOT EXISTS loom_event_floors (
-	service     text NOT NULL,
-	event_type  text NOT NULL,
-	release     bigint NOT NULL,
-	recorded_at timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, event_type)
-);
-
-CREATE TABLE IF NOT EXISTS loom_settings (
-	service    text NOT NULL,
-	namespace  text NOT NULL,
-	name       text NOT NULL,
-	value      text NOT NULL,
-	actor      text NOT NULL DEFAULT '',
-	reason     text NOT NULL,
-	updated_at timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, namespace, name)
-);
-
-CREATE TABLE IF NOT EXISTS loom_setting_changes (
-	id        INTEGER PRIMARY KEY AUTOINCREMENT,
-	service   text NOT NULL,
-	namespace text NOT NULL,
-	name      text NOT NULL,
-	old       text,
-	new       text,
-	actor     text NOT NULL DEFAULT '',
-	reason    text NOT NULL,
-	at        timestamp NOT NULL DEFAULT (now())
-);
-CREATE INDEX IF NOT EXISTS loom_setting_changes_by_setting ON loom_setting_changes (service, namespace, name, id);
-
-CREATE TABLE IF NOT EXISTS loom_loop_due (
-	service         text NOT NULL,
-	aggregate_type  text NOT NULL,
-	namespace       text NOT NULL,
-	aggregate_id    text NOT NULL,
-	next_look       timestamp NOT NULL,
-	looked_at       timestamp,
-	event_at        timestamp,
-	waits           text NOT NULL DEFAULT '[]',
-	leased_until    timestamp,
-	deadlines_fired text NOT NULL DEFAULT '[]',
-	parent_type     text,
-	parent_id       text,
-	child_notes     text NOT NULL DEFAULT '[]',
-	restarted_at    timestamp,
-	restarted_by    text NOT NULL DEFAULT '',
-	failures        int NOT NULL DEFAULT 0,
-	last_error      text NOT NULL DEFAULT '',
-	parked          INTEGER NOT NULL DEFAULT 0,
-	outside_at      timestamp,
-	acting          int NOT NULL DEFAULT 0,
-	acting_sent     text NOT NULL DEFAULT '',
-	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
-);
-CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_look);
-CREATE INDEX IF NOT EXISTS loom_loop_due_parent ON loom_loop_due (service, parent_type, parent_id) WHERE parent_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS loom_approvals (
-	service        text NOT NULL,
-	aggregate_type text NOT NULL,
-	namespace      text NOT NULL,
-	aggregate_id   text NOT NULL,
-	name           text NOT NULL,
-	what           text NOT NULL,
-	role           text NOT NULL,
-	deadline       timestamp NOT NULL,
-	at_deadline    text NOT NULL,
-	status         text NOT NULL DEFAULT 'open',
-	answered_by    text NOT NULL DEFAULT '',
-	reason         text NOT NULL DEFAULT '',
-	asked_at       timestamp NOT NULL DEFAULT (now()),
-	answered_at    timestamp,
-	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
-);
-CREATE INDEX IF NOT EXISTS loom_approvals_waiting ON loom_approvals (service, namespace, status, deadline);
-
-CREATE TABLE IF NOT EXISTS loom_agents (
-	service        text NOT NULL,
-	aggregate_type text NOT NULL,
-	namespace      text NOT NULL,
-	aggregate_id   text NOT NULL,
-	name           text NOT NULL,
-	kind           text NOT NULL,
-	attempt        int NOT NULL DEFAULT 1,
-	ask            text NOT NULL DEFAULT '{}',
-	job_id         text NOT NULL DEFAULT '',
-	status         text NOT NULL DEFAULT 'requested',
-	deadline       timestamp NOT NULL,
-	asked_at       timestamp NOT NULL DEFAULT (now()),
-	ended_at       timestamp,
-	outcome        text,
-	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
-);
-
-CREATE TABLE IF NOT EXISTS loom_instances (
-	service    text NOT NULL,
-	instance   text NOT NULL,
-	generation bigint NOT NULL,
-	revision   text NOT NULL DEFAULT '',
-	seen_at    timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, instance)
-);
-
-CREATE TABLE IF NOT EXISTS loom_plans (
-	service         text NOT NULL,
-	id              text NOT NULL,
-	namespace       text NOT NULL,
-	command_type    text NOT NULL,
-	command         text NOT NULL,
-	meta            text NOT NULL,
-	target_id       text NOT NULL,
-	version         int NOT NULL,
-	expires_at      timestamp NOT NULL,
-	created_at      timestamp NOT NULL DEFAULT (now()),
-	command_version int NOT NULL DEFAULT 1,
-	PRIMARY KEY (service, id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_batches (
-	service    text NOT NULL,
-	namespace  text NOT NULL,
-	id         text NOT NULL,
-	status     text NOT NULL,
-	total      int NOT NULL,
-	done       int NOT NULL DEFAULT 0,
-	failed     int NOT NULL DEFAULT 0,
-	created_at timestamp NOT NULL DEFAULT (now()),
-	updated_at timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_batch_items (
-	service         text NOT NULL,
-	batch_id        text NOT NULL,
-	seq             int NOT NULL,
-	command_type    text NOT NULL,
-	command         text NOT NULL,
-	status          text NOT NULL DEFAULT 'pending',
-	error           text NOT NULL DEFAULT '',
-	claimed_at      timestamp,
-	command_version int NOT NULL DEFAULT 1,
-	PRIMARY KEY (service, batch_id, seq)
-);
-CREATE INDEX IF NOT EXISTS loom_batch_items_pending ON loom_batch_items (service, batch_id, seq) WHERE status IN ('pending','working');
-
-CREATE TABLE IF NOT EXISTS loom_keys (
-	service     text NOT NULL,
-	namespace   text NOT NULL,
-	stream_id   text NOT NULL,
-	wrapped_dek blob NOT NULL,
-	created_at  timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, namespace, stream_id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_key_aliases (
-	service      text NOT NULL,
-	namespace    text NOT NULL,
-	stream_id    text NOT NULL,
-	of_namespace text NOT NULL,
-	created_at   timestamp NOT NULL DEFAULT (now()),
-	PRIMARY KEY (service, namespace, stream_id)
-);
-
-CREATE TABLE IF NOT EXISTS loom_effects (
-	service           text NOT NULL,
-	scope             text NOT NULL,
-	key               text NOT NULL,
-	status            text NOT NULL,
-	result            text,
-	error             text NOT NULL DEFAULT '',
-	attempts          int NOT NULL DEFAULT 1,
-	started_at        timestamp NOT NULL DEFAULT (now()),
-	settled_at        timestamp,
-	in_doubt_at       timestamp,
-	doubt_notified_at timestamp,
-	PRIMARY KEY (service, scope, key)
-);
-CREATE INDEX IF NOT EXISTS loom_effects_unsettled ON loom_effects (service, status) WHERE status <> 'done';
-
-CREATE TABLE IF NOT EXISTS loom_dead_letters (
-	id          INTEGER PRIMARY KEY AUTOINCREMENT,
-	service     text NOT NULL,
-	runner      text NOT NULL,
-	envelope    text NOT NULL,
-	error       text NOT NULL,
-	attempts    int NOT NULL,
-	parked_at   timestamp NOT NULL DEFAULT (now()),
-	redrives    int NOT NULL DEFAULT 0,
-	redrive_at  timestamp,
-	notified_at timestamp
-);
-CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
-`
-
-const sqliteListIndexDDL = `
-CREATE INDEX IF NOT EXISTS loom_entities_newest ON loom_entities(service,namespace,entity_type,updated_at DESC,id DESC);
-CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace,record_type,updated_at DESC,id DESC);
-`

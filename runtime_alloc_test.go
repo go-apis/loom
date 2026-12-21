@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
+
+	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 )
 
 func TestMemoryBusSteadyPublishAllocs(t *testing.T) {
@@ -25,7 +27,7 @@ func TestMemoryBusSteadyPublishAllocs(t *testing.T) {
 func TestSQLiteRepeatedTranslationAllocs(t *testing.T) {
 	const stmt = `SELECT id FROM loom_events WHERE service=$1 FOR UPDATE`
 	if got := testing.AllocsPerRun(100, func() {
-		if sql := translateSQL(stmt); sql != `SELECT id FROM loom_events WHERE service=?1` {
+		if sql := sqlitedialect.Translate(stmt); sql != `SELECT id FROM loom_events WHERE service=?1` {
 			t.Fatalf("unexpected translation %q", sql)
 		}
 	}); got != 0 {
