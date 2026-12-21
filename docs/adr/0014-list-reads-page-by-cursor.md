@@ -100,7 +100,7 @@ two.
   since URL query params have no natural way to carry a struct.
 - **The gateway's lists take `after` and each row carries its
   `cursor`** (`listArgs`, `queryFromArgs`, `rowDocs` in
-  `graphql/graphql.go`). `after: String` is the `cursor` of the last row
+  `graphql/lists.go`). `after: String` is the `cursor` of the last row
   of the previous page of the same list, with the same order and filters.
   A cursor is opaque: the order column's value, whether it was null, and
   the id, encoded. Every row type has a nullable `cursor` field, set on

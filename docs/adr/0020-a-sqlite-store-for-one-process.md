@@ -88,10 +88,10 @@ SQLite equivalent:
    the Postgres claim relies on), pruning stale schedule keys (one
    `DELETE` per key instead of binding a Go slice through `= ANY($N)`,
    which `database/sql` has no equivalent for), the migration lock
-   (`db.go`), and a bare `SELECT clock_timestamp()` with no destination
+   (`db_migrate.go`), and a bare `SELECT clock_timestamp()` with no destination
    column to key a type-driven scan off (`sqliteNow`, used by
    `approval.go` and `looprun.go`).
-4. **`sqliteDDL` (`sqlite.go`) is `ddl` (`db.go`) folded flat**: every
+4. **`sqliteDDL` (`sqlite.go`) is `ddl` (`db_schema.go`) folded flat**: every
    historical `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` is already in
    the `CREATE TABLE` it follows, since SQLite's own `ADD COLUMN` cannot
    be made conditional and this is the only shape the schema ever has
@@ -114,7 +114,7 @@ SQLite equivalent:
 6. **`loom generate` refuses a jsonb-backed indexed column for a sqlite
    target** (`gen.Config.Target`, `"postgres"` default or `"sqlite"`,
    wired through `loom.yml`'s `target:` key). `sqliteRefusedIndex`
-   (`gen/gen.go`) checks every declared index's columns against the
+   (`gen/tables.go`) checks every declared index's columns against the
    generated table's column types before writing `tables_gen.sql`:
    an index naming an array, map, named type, file, or bytes field is
    refused by name (table and index), rather than built as something

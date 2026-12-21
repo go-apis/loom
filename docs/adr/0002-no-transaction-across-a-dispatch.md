@@ -106,7 +106,7 @@ leased `fire_at` and `command`:
 - **Batches** (`batch.go` `batchStep`): the step already claims items in a
   transaction, commits, and then dispatches each one. Per-item outcomes are
   single statements. No change.
-- **Process runners** (`runner.go` `processStep` and `subscribeForeign`): no
+- **Process runners** (`runner_process.go` `processStep` and `subscribeForeign`): no
   transaction surrounds a reaction. The checkpoint read, the dedup check,
   `markProcessed` and `writeCheckpoint` are single statements that run before
   or after `react`. No change.

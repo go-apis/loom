@@ -1,5 +1,7 @@
 # Agent instructions for go-apis/loom
 
+Start with the [architecture map](docs/architecture/overview.md) for lifecycle and package boundaries.
+
 - Smoke-testing a new `cmd/<name>` with `go run ./cmd/<name>` or
   `go build ./cmd/<name>` (no `-o`) leaves a compiled binary named
   `<name>` sitting in the repo root or the package directory; this repo

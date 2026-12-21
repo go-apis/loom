@@ -1,0 +1,114 @@
+# Loom architecture and change map
+
+Start with the behavior below. Each row names a current entry point, not
+necessarily every caller. The [decision records](../adr/) explain *why*;
+this map tracks *where*. Keep links relative to this directory and update
+the symbol alongside its path when moving code.
+
+## Generation and repair
+
+| Change | Source | Symbol |
+| --- | --- | --- |
+| Service configuration and preflight | [loader](../../internal/project/load.go) | `ForGeneration` |
+| Schema files and globbing | [sources](../../internal/project/schema.go) | `LoadSchema` |
+| Render outputs | [generator](../../gen/gen.go) | `render` |
+| Snapshot rendered bytes | [plan](../../gen/plan.go) | `Plan` |
+| Read-only changes, including missing stubs | [preview](../../gen/preview.go) | `Preview` |
+| Table SQL | [tables](../../gen/tables.go) | `tablesSQL` |
+| Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
+| Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |
+
+Edit schema inputs, not generated files. Use `loom generate --dry-run` for
+paths, `--diff` for contents, then generate and run `--check`. A plan is a
+snapshot, not a cache across config or input changes. Keep diagnostic input
+limits separate from normal project loading. For schema branches see
+[split output](../notes/split-generated.md) and [merge repair](../notes/merge-generated.md).
+
+## Commands, events and reads
+
+| Change | Source | Symbol |
+| --- | --- | --- |
+| Construction | [client](../../client.go) | `New` |
+| Command transaction | [dispatch](../../client.go) | `dispatchOnce` |
+| Policies and commands in one unit | [dispatch](../../client.go) | `runUnit` |
+| Aggregate state | [fold](../../db_fold.go) | `loadState` |
+| Append order and batching | [append](../../db_append.go) | `appendEvents` |
+| Aggregate reads | [reads](../../client.go) | `Load` |
+| Batched entity reads | [reads](../../client.go) | `Entities` |
+| HTTP routes | [API](../../api.go) | `HTTPHandler` |
+| Command HTTP handler | [commands](../../api.go) | `apiDispatch` |
+| GraphQL field selection | [resolvers](../../graphql/resolvers.go) | `listFields` |
+| List cursors | [lists](../../graphql/lists.go) | `queryFromArgs` |
+
+Trace a write from Dispatch through the transaction and the command handler.
+Aggregate commands reconstruct state, produce events and may write snapshots.
+Keep the append lock and published outbox writes on the transaction; waking
+readers is not a substitute for commit. Planning rolls back and skips the
+normal log lock. Aggregate reads reconstruct state; entity reads observe a
+projection that can lag the log.
+
+## Projection lifecycle
+
+| Change | Source | Symbol |
+| --- | --- | --- |
+| Startup | [runners](../../runner.go) | `Start` |
+| Polling | [loop](../../runner_poll.go) | `runLogLoop` |
+| Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
+| Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
+| Process reactions | [process](../../runner_process.go) | `processStep` |
+| In-memory position | [position](../../checkpoint.go) | `runnerPos` |
+| Durable checkpoint | [store](../../runner_checkpoint.go) | `saveCheckpoint` |
+| Flush | [flush](../../checkpoint.go) | `flushCheckpoints` |
+
+Distinguish committed projection writes from a runner advancing past unrelated
+events. An in-memory position can lead its durable checkpoint. Check restart,
+idle and competing-runner behavior before changing when a position is saved.
+Do not carry a database transaction across a process reaction's dispatch.
+
+## Storage
+
+| Change | Source | Symbol |
+| --- | --- | --- |
+| Storage contracts | [interfaces](../../db.go) | `Storage` |
+| Migration orchestration | [migration](../../db_migrate.go) | `Migrate` |
+| PostgreSQL schema | [DDL](../../db_schema.go) | `ddl` |
+| SQLite schema | [DDL](../../sqlite.go) | `sqliteDDL` |
+| SQLite translation | [adapter](../../sqlite.go) | `translateSQL` |
+| Retention preview | [policy](../../retention.go) | `PreviewArchive` |
+
+Check both dialects when changing DDL or transaction semantics. PostgreSQL
+uses a pool; SQLite is a single-process store, not a distributed election
+backend. Treat retention as a restorable archive operation; inspect the
+preview before changing policy.
+
+## Package boundaries
+
+- `cmd/loom` owns process flags and exit handling. Embeddable operator
+  commands live under `cli/`. Neither belongs in the root runtime.
+- `sdl` parses into `schema`; `gen` renders service code. The runtime
+  must not depend on generator, CLI or gateway implementations.
+- Keep public Client methods, transaction ownership and sequencing in
+  `loom`. Extract independent logic under `internal/` without importing
+  the runtime back into a package it uses.
+- GraphQL, MCP and optional cloud adapters depend on runtime contracts,
+  not the other way round. Keep vendor SDKs out of the core dependency tree.
+
+## Validation
+
+Use a **disposable** PostgreSQL test database. Set `LOOM_TEST_PG` to its
+DSN and verify connectivity first; a green run without a live database
+can skip coverage. From the module root:
+
+```sh
+go test ./gen ./cmd/loom -run 'Test(Generation|Stable|MergeGenerated)' -count=1
+go test ./... -count=1
+LOOM_TEST_STORE=sqlite go test ./... -count=1
+go test -race . -run 'Test(TwentyRunners|CheckpointProbe)' -count=1
+go test ./gen -run '^$' -bench GenerationPlan -benchmem
+go vet ./...
+go build -o /dev/null ./cmd/...
+git diff --check
+```
+
+Tailor focused tests to the change. See [agent instructions](../../AGENTS.md)
+for the full review and merge requirements.
