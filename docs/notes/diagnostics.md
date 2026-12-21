@@ -50,7 +50,7 @@ import (
     "github.com/go-apis/loom/cli/diagnostics"
 )
 
-func diagnostics(ctx context.Context, client *loom.Client, args []string, out io.Writer) error {
+func runDiagnostics(ctx context.Context, client *loom.Client, args []string, out io.Writer) error {
     return diagnostics.Run(ctx, client, args, out)
 }
 ```
