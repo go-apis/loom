@@ -75,7 +75,7 @@ func runGenerate(args []string, out io.Writer) error {
 		return err
 	}
 
-	s, gcfg, err := generationInputs(*dir)
+	s, gcfg, err := generationInputs(*dir, nil)
 	if err != nil {
 		return err
 	}
@@ -120,7 +120,7 @@ func runGenerate(args []string, out io.Writer) error {
 }
 
 // generationInputs is shared by generate, drift checks and conflict repair.
-func generationInputs(dir string) (*schema.Schema, gen.Config, error) {
+func generationInputs(dir string, preflight func(string, config) error) (*schema.Schema, gen.Config, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "loom.yml"))
 	if err != nil {
 		return nil, gen.Config{}, fmt.Errorf("no loom.yml in %s (run loom init first): %w", dir, err)
@@ -131,6 +131,11 @@ func generationInputs(dir string) (*schema.Schema, gen.Config, error) {
 	}
 	if cfg.Schema == "" {
 		return nil, gen.Config{}, fmt.Errorf("loom.yml: schema is required")
+	}
+	if preflight != nil {
+		if err := preflight(dir, cfg); err != nil {
+			return nil, gen.Config{}, err
+		}
 	}
 	if cfg.Module == "" {
 		cfg.Module, err = modulePath(dir)

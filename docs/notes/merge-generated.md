@@ -24,7 +24,9 @@ generated outputs. It does not replace the unindexed-read checks in
 `--resolve-generated` is explicit permission to **replace and stage** the
 conflicting generated files, not a request to combine lines. It uses the
 working tree's schema and normal generation settings. Stage generation inputs
-first, including any shared inputs outside this service. Keep the checkout
+first, including Go constructors used by wire. Repair requires service-local
+schema inputs and rejects symlinked inputs, ignored or unstaged `.loom` files
+and untracked or modified wire constructors. Keep the checkout
 idle during repair. The command does not commit, continue a rebase, edit
 stubs, or run database migrations.
 

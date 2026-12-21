@@ -89,20 +89,11 @@ func runMerge(args []string, out io.Writer) error {
 			return fmt.Errorf("resolve and stage %q first", name)
 		}
 	}
+	var preflight func(string, config) error
 	if len(names) > 0 {
-		// A resolved index entry can still have different unstaged content.
-		// Do not stage output derived from a local-only schema edit.
-		dirty, err := mergeGit(dir, "ls-files", "--modified", "--others", "--exclude-standard", "-z", "--", ".")
-		if err != nil {
-			return err
-		}
-		for _, name := range strings.Split(string(dirty), "\x00") {
-			if name == "loom.yml" || name == "go.mod" || strings.HasSuffix(name, ".loom") {
-				return fmt.Errorf("stage generation input %q first", name)
-			}
-		}
+		preflight = checkMergeInputs
 	}
-	s, cfg, err := generationInputs(dir)
+	s, cfg, err := generationInputs(dir, preflight)
 	if err != nil {
 		return err
 	}
@@ -230,4 +221,96 @@ func replaceGenerated(path string, body []byte) error {
 		return closeErr
 	}
 	return os.Rename(f.Name(), path)
+}
+
+// Repair stages generated files, so inputs affecting them must already be
+// staged. Include ignored files: the schema loader and wire scan read them.
+func checkMergeInputs(dir string, cfg config) error {
+	if !filepath.IsLocal(cfg.Schema) {
+		return fmt.Errorf("merge requires a service-local schema, got %q", cfg.Schema)
+	}
+	files, err := mergeGit(dir, "ls-files", "--modified", "--others", "-z", "--", ".")
+	if err != nil {
+		return err
+	}
+	spec := filepath.Clean(cfg.Schema)
+	wireDirs := []string{"aggregates", "records", "policies", "processes", "projections"}
+	for _, name := range strings.Split(string(files), "\x00") {
+		if name == "" {
+			continue
+		}
+		path := filepath.FromSlash(name)
+		matches, _ := filepath.Match(spec, path)
+		wireInput := cfg.Wire != "" && slices.Contains(wireDirs, filepath.Dir(path)) && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+		if name == "loom.yml" || name == "go.mod" || strings.HasSuffix(name, ".loom") || matches || wireInput {
+			return fmt.Errorf("stage generation input %q first", name)
+		}
+	}
+	// A tracked symlink can make a clean service depend on untracked data
+	// elsewhere. Check the concrete files and directories before rendering.
+	check := func(path string) error {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		if real != path {
+			return fmt.Errorf("refusing symlinked generation input %q", path)
+		}
+		return nil
+	}
+	if err := check(filepath.Join(dir, "loom.yml")); err != nil {
+		return err
+	}
+	if cfg.Module == "" {
+		if err := check(filepath.Join(dir, "go.mod")); err != nil {
+			return err
+		}
+	}
+	root := filepath.Join(dir, spec)
+	if info, err := os.Stat(root); err == nil {
+		if err := check(root); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+				if err == nil && entry.Type()&os.ModeSymlink != 0 && strings.HasSuffix(path, ".loom") {
+					return fmt.Errorf("refusing symlinked schema %q", path)
+				}
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	} else {
+		matches, err := filepath.Glob(root)
+		if err != nil {
+			return err
+		}
+		for _, name := range matches {
+			if err := check(name); err != nil {
+				return err
+			}
+		}
+	}
+	if cfg.Wire != "" {
+		for _, kind := range wireDirs {
+			folder := filepath.Join(dir, kind)
+			items, err := os.ReadDir(folder)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := check(folder); err != nil {
+				return err
+			}
+			for _, item := range items {
+				if item.Type()&os.ModeSymlink != 0 && strings.HasSuffix(item.Name(), ".go") {
+					return fmt.Errorf("refusing symlinked wire input %q", item.Name())
+				}
+			}
+		}
+	}
+	return nil
 }
