@@ -1533,6 +1533,9 @@ func (p *parser) mergeEnums() error {
 			seen[b.name] = map[string]where{}
 			p.out.Enums = append(p.out.Enums, e)
 		}
+		if b.extend {
+			e.Extensions = append(e.Extensions, schema.EnumExtension{File: b.at.file, Start: len(e.Values)})
+		}
 		for _, vt := range b.values {
 			// a repeat inside one block is left to Validate
 			if prev, ok := seen[b.name][vt.text]; ok && prev.block != b {

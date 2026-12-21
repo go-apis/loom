@@ -97,6 +97,13 @@ func (g *generator) render() (map[string][]byte, error) {
 	files := map[string]string{
 		filepath.Join(genDir, "loom_gen.go"): g.scaffold(),
 	}
+	extensions := map[string]string{}
+	if g.cfg.SplitGenerated {
+		if err := g.addEnumExtensions(genDir, extensions); err != nil {
+			return nil, err
+		}
+	}
+
 	// the two service-wide interfaces, each written once something
 	// declares a method of it
 	if len(g.upcastHops()) > 0 || len(g.commandUpcastHops()) > 0 {
@@ -130,6 +137,12 @@ func (g *generator) render() (map[string][]byte, error) {
 	}
 	for file, ddl := range sql {
 		files[filepath.Join(genDir, file)] = ddl
+	}
+	for path, body := range extensions {
+		if _, exists := files[path]; exists {
+			return nil, fmt.Errorf("enum extension output conflicts with %s", path)
+		}
+		files[path] = body
 	}
 	out := make(map[string][]byte, len(files))
 	for path, content := range files {

@@ -345,7 +345,10 @@ no line-by-line resolution of those is right.
 For recurring conflicts between unrelated declarations, consider
 `split_generated: true` in `loom.yml`. With a supporting pinned generator,
 shared declarations get separate Go files and each table or series gets
-its own SQL artifact. It cannot separate two edits to the same declaration.
+its own SQL artifact. For two features adding values to one enum, put
+`enum Status += { archived }` and `enum Status += { rejected }` in distinct
+feature `.loom` files. A generator with split enum support gives each its
+own output file. Editing the same home block can still cause conflicts.
 Adopt in a separate commit, not mid-merge; update any scripts expecting
 `tables_gen.sql`. See the [rollout guide](https://github.com/go-apis/loom/blob/main/docs/notes/split-generated.md).
 

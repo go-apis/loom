@@ -26,6 +26,44 @@ Events owned by one aggregate or record stay with their owner. Each table
 partition and policy notes. Only the organization changes: `Client.Migrate`
 uses the compiled registry, not these SQL review artifacts.
 
+## Two features extending one enum
+
+Use Loom's existing `+=` syntax in separate feature files. For example,
+with `schema: schema/` and `split_generated: true`:
+
+```text
+// schema/00-shop.loom
+service shop
+enum Status { pending approved }
+setting status: Status @default(pending)
+
+// schema/archive.loom (first branch)
+enum Status += { archived }
+
+// schema/reject.loom (second branch)
+enum Status += { rejected }
+```
+
+Each branch adds just its schema file and an extension Go file named like
+`enum_status_ext_archive_<id>_gen.go`. The stable suffix distinguishes
+matching basenames in different subdirectories. Blocks for one enum in
+one file share an output. Its home, validators and settings do not need to
+be rewritten. `StatusArchived` and `StatusRejected` are typed constants;
+`Status.Valid()` recognizes both. The registry and the setting list the
+home values first and then the extension values in source order. Combined
+schema exports such as OpenAPI and GraphQL still describe the whole enum.
+
+Pin the updated generator and regenerate **once before branching**, even
+if already on split output. This updates the shared `loom_gen.go` support,
+enum homes and enum-backed settings. The default grouped layout is unchanged.
+Schema artifacts without source metadata have the combined values only.
+
+Two edits to the same source file can still overlap. Reusing a value is a
+schema error and two names mapping to the same Go constant are rejected in
+split mode. Always run `go tool loom generate --check` and the service tests
+after merging, even if Git reports no conflicts. For existing conflicts,
+see [the generated conflict resolver](merge-generated.md).
+
 ## Roll out in one mechanical commit
 
 1. Pin a Loom generator that supports the option in development and CI.

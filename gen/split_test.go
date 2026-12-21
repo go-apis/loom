@@ -55,7 +55,7 @@ func TestSplitGeneratedLayout(t *testing.T) {
 	generate()
 	cfg.SplitGenerated = true
 	stale, missing, err := gen.Check(s, cfg)
-	if err != nil || !slices.Equal(stale, []string{path("shop_types_gen.go"), path("tables_gen.sql")}) || len(missing) != 7 {
+	if err != nil || !slices.Equal(stale, []string{path("loom_gen.go"), path("shop_types_gen.go"), path("tables_gen.sql")}) || len(missing) != 7 {
 		t.Fatalf("layout drift: %v %v %v", stale, missing, err)
 	}
 	// No partial layout transition if a new destination is user-owned.
