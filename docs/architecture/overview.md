@@ -29,12 +29,12 @@ limits separate from normal project loading. For schema branches see
 | Change | Source | Symbol |
 | --- | --- | --- |
 | Construction | [client](../../client.go) | `New` |
-| Command transaction | [dispatch](../../client.go) | `dispatchOnce` |
-| Policies and commands in one unit | [dispatch](../../client.go) | `runUnit` |
+| Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
+| Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
-| Aggregate reads | [reads](../../client.go) | `Load` |
-| Batched entity reads | [reads](../../client.go) | `Entities` |
+| Aggregate reads | [reads](../../client_read.go) | `Load` |
+| Batched entity reads | [reads](../../client_read.go) | `Entities` |
 | HTTP routes | [API](../../api.go) | `HTTPHandler` |
 | Command HTTP handler | [commands](../../api.go) | `apiDispatch` |
 | GraphQL field selection | [resolvers](../../graphql/resolvers.go) | `listFields` |
