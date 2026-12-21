@@ -285,7 +285,7 @@ func TestAProcessPassesIgnoredEventsInOneWrite(t *testing.T) {
 		}
 		// the checkpoint sits at or past everything handled and short of
 		// the event the crash interrupted: the ignored events between
-		// are passed in memory and written when due (checkpoint.go), so
+		// are passed in memory and written when due (runner_checkpoint.go), so
 		// the row may hold the handled event or any of them
 		if seq := runnerCheckpoint(t, ctx, pool, "process:watchPaid"); seq < paid[0] || seq >= paid[1] {
 			t.Fatalf("checkpoint at %d after the crash, want from %d (the handled event) to %d (just short of the interrupted event at %d)", seq, paid[0], paid[1]-1, paid[1])

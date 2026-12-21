@@ -140,7 +140,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		}
 	}
 	// the positions runners reach by passing events they do not
-	// subscribe to are written for all of them at once (checkpoint.go)
+	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
 	go c.runCheckpointFlusher(ctx)
 	// the watchdog runs on the lease holder: a service watched for its
 	// dead letters or lag stands for the lease even with no local process

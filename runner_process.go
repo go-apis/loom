@@ -28,7 +28,7 @@ func (c *Client) splitSubscriptions(p *ReactorDef) (local, foreign []string) {
 // see retry.go) and move on — at-least-once, no head-of-line block.
 // The checkpoint is written after each event the process subscribes to;
 // the events it does not are passed in memory and written at most every
-// Config.CheckpointEvery (checkpoint.go, skip.go).
+// Config.CheckpointEvery (runner_checkpoint.go, skip.go).
 // Steps only while this instance leads the service's processes (see
 // election.go): one instance reacts at a time, and the reaction runs on
 // no pinned connection — a process may be a long external call.

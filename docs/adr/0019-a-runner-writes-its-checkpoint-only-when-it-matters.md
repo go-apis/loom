@@ -33,7 +33,7 @@ loom services run the same loop against the shared database.
 
 ## Decision
 
-1. **The position lives in memory** (`runnerPos`, `checkpoint.go`). Each
+1. **The position lives in memory** (`runnerPos`, `runner_checkpoint.go`). Each
    runner's loop owns its position and steps from it. The runner writes
    its own row with every event it applies, as before: a projection's
    fold commits with the write, and a process writes after its reaction.

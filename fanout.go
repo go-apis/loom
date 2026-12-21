@@ -16,7 +16,7 @@ const fanoutBufCap = 1024
 // runner's backoff, which ordinary wakes deliberately do not. resync
 // tells the runner its checkpoint may have moved under it (a rebuild, a
 // skip, a reset, a lease or generation handed over): it reads the row
-// again before it trusts the position it holds in memory (checkpoint.go).
+// again before it trusts the position it holds in memory (runner_checkpoint.go).
 type runnerWake struct {
 	name     string
 	ch       chan struct{}
