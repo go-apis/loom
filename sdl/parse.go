@@ -1,6 +1,7 @@
 package sdl
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -799,7 +800,10 @@ func (p *parser) event() (*schema.Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	evt := p.registerEvent(name, "")
+	evt, err := p.declareEvent(at, name, "")
+	if err != nil {
+		return nil, err
+	}
 	// the declaration is the event's home, wherever it was first named
 	evt.File = at.file
 	if _, ok := dirs["publish"]; ok {
@@ -841,7 +845,10 @@ func (p *parser) consume() error {
 	if err != nil {
 		return err
 	}
-	evt := p.registerEvent(name, service)
+	evt, err := p.declareEvent(at, name, service)
+	if err != nil {
+		return err
+	}
 	evt.Publish = true
 	evt.File = at.file
 	if p.peek().text == "{" {
@@ -896,7 +903,7 @@ func (p *parser) upcast() error {
 		froms = append(froms, v)
 	}
 	if qualified {
-		evt := p.registerEvent(name, "")
+		evt := p.events[name]
 		evt.Upcasts = append(evt.Upcasts, froms...)
 		return nil
 	}
@@ -929,7 +936,7 @@ func (p *parser) resolveUpcasts() error {
 	for _, u := range p.upcasts {
 		cmd := commands[u.name]
 		if cmd == nil {
-			evt := p.registerEvent(u.name, "")
+			evt := p.registerEvent(u.name)
 			evt.Upcasts = append(evt.Upcasts, u.from...)
 			continue
 		}
@@ -1541,14 +1548,28 @@ func (p *parser) mergeEnums() error {
 	return nil
 }
 
-func (p *parser) registerEvent(name, service string) *schema.Event {
-	if evt, ok := p.events[name]; ok {
-		if service != "" && evt.Service == "" {
-			evt.Service = service
+// declareEvent binds a short name to an explicit owner. Unqualified references
+// do not establish ownership. Unqualified upcasts resolve after declarations.
+func (p *parser) declareEvent(at token, name, service string) (*schema.Event, error) {
+	if evt := p.events[name]; evt != nil {
+		previous := cmp.Or(evt.Service, p.out.Service)
+		owner := cmp.Or(service, p.out.Service)
+		if previous != owner {
+			return nil, p.errf(at, "ambiguous event %s: %s.%s conflicts with %s.%s", name, owner, name, previous, name)
 		}
+	}
+	evt := p.registerEvent(name)
+	if service != "" {
+		evt.Service = service
+	}
+	return evt, nil
+}
+
+func (p *parser) registerEvent(name string) *schema.Event {
+	if evt := p.events[name]; evt != nil {
 		return evt
 	}
-	evt := &schema.Event{Name: name, Service: service, Version: 1}
+	evt := &schema.Event{Name: name, Version: 1}
 	p.events[name] = evt
 	p.out.Events = append(p.out.Events, evt)
 	return evt
@@ -1569,7 +1590,10 @@ func (p *parser) eventRef() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	evt := p.registerEvent(name, first)
+	evt, err := p.declareEvent(at, name, first)
+	if err != nil {
+		return "", err
+	}
 	evt.Publish = true
 	if evt.File == "" {
 		evt.File = at.file
