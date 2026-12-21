@@ -71,13 +71,13 @@ type UploadInit struct {
 const (
 	// ProtocolGCSResumable: one self-authenticating session URL; PUT
 	// chunks with Content-Range, probe/resume via 308 + Range. Spoken by
-	// gblob and DirBlobStore.
+	// gcs and DirBlobStore.
 	ProtocolGCSResumable = "gcs-resumable"
 	// ProtocolS3Multipart: the session URL is service-relative
 	// (uploads/{token}); POST {url}/parts?n= for a presigned per-part
 	// PUT URL, then POST {url}/complete with the collected ETags — the
 	// completion call is server-side, verified via Stat, and doubles as
-	// the finalize signal. Spoken by s3blob (S3, R2, MinIO).
+	// the finalize signal. Spoken by s3 (S3, R2, MinIO).
 	ProtocolS3Multipart = "s3-multipart"
 )
 
@@ -98,7 +98,7 @@ type BlobInfo struct {
 }
 
 // BlobStore is the storage seam behind uploads, mirroring the Bus seam:
-// gblob implements it on Google Cloud Storage, DirBlobStore on a local
+// gcs implements it on Google Cloud Storage, DirBlobStore on a local
 // directory for dev and tests.
 type BlobStore interface {
 	// CreateUpload opens a resumable upload session for the object.
@@ -151,7 +151,7 @@ type CompletedPart struct {
 // UploadNotifier is implemented by stores that can signal finalized
 // uploads in-process (the dev store). New registers FinalizeUpload with
 // it automatically. Stores with out-of-band signals (GCS → Pub/Sub) are
-// wired explicitly in the deployment instead — see gblob.Watch.
+// wired explicitly in the deployment instead — see gcs.Watch.
 type UploadNotifier interface {
 	NotifyUploads(finalize func(ctx context.Context, key string) error)
 }

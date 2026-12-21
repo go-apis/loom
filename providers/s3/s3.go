@@ -1,4 +1,4 @@
-// Package s3blob implements loom.BlobStore on any S3-compatible store —
+// Package s3 implements loom.BlobStore on any S3-compatible store —
 // Cloudflare R2, AWS S3, MinIO. Requests are path-style against the
 // configured endpoint and hand-signed with SigV4 (no SDK).
 //
@@ -14,7 +14,7 @@
 //
 // Wiring for Cloudflare R2:
 //
-//	store, _ := s3blob.New(s3blob.Config{
+//	store, _ := s3.New(s3.Config{
 //	  Bucket:   "uploads",
 //	  Endpoint: "https://<account>.r2.cloudflarestorage.com",
 //	  Region:   "auto",
@@ -23,7 +23,7 @@
 //	})
 //
 // plus a CORS rule on the bucket allowing PUT from the UI origin.
-package s3blob
+package s3
 
 import (
 	"bytes"

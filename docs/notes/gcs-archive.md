@@ -27,8 +27,8 @@ move. Do not use this to select proxy audit rows from a mixed projection.
    against a disposable database and bucket first.
 
 ```go
-// Imports: github.com/go-apis/loom, github.com/go-apis/loom/gblob
-store, err := gblob.New(ctx, gblob.Config{Bucket: "my-private-loom-archive"})
+// Imports: github.com/go-apis/loom, github.com/go-apis/loom/providers/gcs
+store, err := gcs.New(ctx, gcs.Config{Bucket: "my-private-loom-archive"})
 if err != nil { return err }
 client, err := loom.New(loom.Config{
     DB: pool, Registry: registry, // or SQLitePath instead of DB
@@ -122,7 +122,7 @@ waiter, not other callers' download; the underlying request is capped at
 ## Measurements
 
 Five samples, ten 100-event pages each. Median per page with SQLite and the
-real Go `gblob` HTTP client against a **loopback endpoint**, not production
+real Go `gcs` HTTP client against a **loopback endpoint**, not production
 GCS. All events fit in one object. Cold clears retained blocks before each
 page, warm primes once; disabled deliberately keeps none. Bytes count object
 bodies, not HTTP headers. These are not cloud latency or billing estimates.
@@ -134,8 +134,8 @@ bodies, not HTTP headers. These are not cloud latency or billing estimates.
 | Warm | 1.83 ms | 0 | 0 | 3,169 |
 
 ```sh
-go test ./gblob -run '^$' -bench '^BenchmarkArchivePage$' -benchtime=10x -benchmem -count=5
-go test -race . ./gblob -run 'Test(Archive|GCSArchive|Retention)' -count=1 -v
+go test ./providers/gcs -run '^$' -bench '^BenchmarkArchivePage$' -benchtime=10x -benchmem -count=5
+go test -race . ./providers/gcs -run 'Test(Archive|GCSArchive|Retention)' -count=1 -v
 ```
 
 Set `LOOM_TEST_PG` for the PostgreSQL cases. [Raw samples](../measurements/runtime/gcs-archive-benchmark.txt).

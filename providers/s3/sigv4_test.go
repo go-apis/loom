@@ -1,4 +1,4 @@
-package s3blob
+package s3
 
 // Pinned against the worked examples in AWS's "Signature Calculations
 // for the Authorization Header" and "Authenticating Requests: Using

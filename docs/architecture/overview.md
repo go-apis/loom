@@ -98,6 +98,8 @@ preview before changing policy.
 
 ## Package boundaries
 
+For cloud adapters under `providers/`, see the [import migration](../migrations/provider-imports.md).
+
 - `cmd/loom` owns process flags and exit handling. Embeddable operator
   commands live under `cli/`. Neither belongs in the root runtime.
 - `sdl` parses into `schema`; `gen` renders service code. The runtime

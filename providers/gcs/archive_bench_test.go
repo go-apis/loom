@@ -1,4 +1,4 @@
-package gblob_test
+package gcs_test
 
 import (
 	"context"
@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 	"github.com/google/uuid"
 )
 
-// Exercise a whole QueryLog page (SQLite, the real gblob client and a
+// Exercise a whole QueryLog page (SQLite, the real gcs client and a
 // loopback HTTP endpoint, decryption and decompression). No artificial
 // latency. GETs and transferred bytes exclude upload verification.
 func BenchmarkArchivePage(b *testing.B) {
@@ -67,7 +67,7 @@ func BenchmarkArchivePage(b *testing.B) {
 			}))
 			defer srv.Close()
 			ctx := b.Context()
-			store, err := gblob.New(ctx, gblob.Config{Bucket: "private", Endpoint: srv.URL, HTTPClient: srv.Client()})
+			store, err := gcs.New(ctx, gcs.Config{Bucket: "private", Endpoint: srv.URL, HTTPClient: srv.Client()})
 			if err != nil {
 				b.Fatal(err)
 			}

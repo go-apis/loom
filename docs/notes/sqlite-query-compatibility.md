@@ -183,7 +183,7 @@ The follow-up implementation passed:
 - Full SQLite suite: `LOOM_TEST_STORE=sqlite go test ./... -count=1 -timeout 10m`.
 - Focused query, constraint and SQL-shape tests: **223 passing
   tests/subtests, no skips**, with both real backends.
-- `go test . ./graphql ./gpub ./loomtest -race -count=1 -timeout 5m`.
+- `go test . ./graphql ./providers/pubsub ./loomtest -race -count=1 -timeout 5m`.
 - SQLite document-query regressions repeated **10 times under race**.
 - `go vet ./...`, `go build -o /dev/null ./cmd/...`, benchmarks, and
   `git diff --check`.

@@ -577,7 +577,7 @@ generated switches, folds from generated assignments.
   runtime: advisory-lock election, SKIP LOCKED claims, insert-order drain,
   per-aggregate ordering keys.
 - **Bus providers**: `MemoryBus` (in-process, tests/single-binary) and
-  `gpub` (Google Cloud Pub/Sub: one shared topic, subscription per
+  `pubsub` (Google Cloud Pub/Sub: one shared topic, subscription per
   consumer group, per-aggregate ordering keys, ResumePublish after a
   failed keyed publish, ordering disabled under the emulator whose ordered
   backlog is broken — lessons carried over from the old provider).
@@ -994,7 +994,7 @@ enums stay nullable
 
 Files never enter the log or cross the bus — events carry a `FileRef`
 (id, key, name, content type, size), bytes live behind the `BlobStore`
-seam (gblob on GCS, `DirBlobStore` locally — same chunked-PUT/308
+seam (gcs on GCS, `DirBlobStore` locally — same chunked-PUT/308
 resumable protocol, so upload client code is identical in dev). The
 runtime brokers the session: `POST /uploads` (or the gateway's
 `create{Name}Upload` mutation) opens a resumable session server-side
@@ -1013,7 +1013,7 @@ upload Contract {
 
 `on uploaded` is never driven by the client claiming completion: it
 fires from storage's own finalize signal (GCS Object Finalize →
-Pub/Sub → `gblob.Watch` → `FinalizeUpload`; the dev store calls it
+Pub/Sub → `gcs.Watch` → `FinalizeUpload`; the dev store calls it
 synchronously on the last chunk). FinalizeUpload Stats the object and
 builds the FileRef from what storage actually holds, then dispatches;
 deliveries are at-least-once, dedup'd on the object key in
@@ -1064,7 +1064,7 @@ graph and the Performance tab are the deferred follow-ons.
 ## Not yet built (tracked on the issue)
 
 Console topology graph + Performance tab, old-envelope compat codec for
-gpub (migration on-ramp), persisted process state + timeouts, upcasters
+pubsub (migration on-ramp), persisted process state + timeouts, upcasters
 beyond aliases, given/when/then harness generation, `loom extract` (legacy
 on-ramp, returning from tag `m1-extraction`), replay-parity harness, table
 migrator, OTel, TypeScript target.

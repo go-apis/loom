@@ -1,4 +1,4 @@
-package s3blob
+package s3
 
 // A fake S3 speaking just enough of the XML API to drive the store end
 // to end: object CRUD + prefix listing + the multipart initiate / part

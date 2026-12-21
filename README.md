@@ -38,6 +38,8 @@ process shipOnPayment {
 
 Inspect a project offline with `loom diagnostics --dir .`. The [diagnostics guide](docs/notes/diagnostics.md) documents the versioned JSON contract, readiness checks and live operator API.
 
+Cloud adapters now live under `providers/`. See the [breaking import changes](docs/migrations/provider-imports.md).
+
 ## The loop
 
 ```sh
@@ -973,7 +975,7 @@ record MailConfig {
 
 Data keys are wrapped by `Config.Keys`: `loom.LocalKeys` (32-byte master
 key from your secret manager) for dev and self-hosting, or
-[`gkms`](gkms/gkms.go) for Cloud KMS envelope wrapping — the master key
+[`gkms`](providers/gkms/gkms.go) for Cloud KMS envelope wrapping — the master key
 never leaves KMS, key use is IAM-gated and audit-logged, and loom's DEK
 cache keeps it to ~one Decrypt per stream per process. Switch wrappers (or
 rotate a master key) with `loom rewrap`: DEKs are re-wrapped in place,
@@ -1087,13 +1089,13 @@ aggregate Order {
 resumable session and returns a URL the browser PUTs chunks to *directly*
 — file bytes never transit the service, events carry a `FileRef`, and the
 `on uploaded` command fires from storage's finalize signal (GCS → Pub/Sub
-→ `gblob.Watch`), never from the client's say-so. Locally,
+→ `gcs.Watch`), never from the client's say-so. Locally,
 `loom.NewDirBlobStore` speaks the same chunked resumable protocol and
 finalizes synchronously:
 
 ```go
 store  := loom.NewDirBlobStore("data/blobs", "http://localhost:8099/blobs") // dev
-// store, _ := gblob.New(ctx, gblob.Config{Bucket: "acme-uploads"})          // prod
+// store, _ := gcs.New(ctx, gcs.Config{Bucket: "acme-uploads"})          // prod
 cli, _ := loom.New(loom.Config{DB: pool, Registry: NewRegistry(), Blobs: store})
 mux.Handle("/blobs/", http.StripPrefix("/blobs", store)) // dev store only
 // prod: go store.Watch(ctx, projectID, "loom-uploads-orders", cli.FinalizeUpload)
@@ -1929,7 +1931,7 @@ keys) to a pluggable `Bus`: in-memory for tests and single binaries,
 Google Cloud Pub/Sub for production:
 
 ```go
-bus, _ := gpub.New(ctx, gpub.Config{ProjectID: "my-project"})
+bus, _ := pubsub.New(ctx, pubsub.Config{ProjectID: "my-project"})
 cli, _ := loom.New(loom.Config{DB: db, Bus: bus, Registry: reg})
 ```
 

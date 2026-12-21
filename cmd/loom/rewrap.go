@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gkms"
+	"github.com/go-apis/loom/providers/gkms"
 )
 
 // runRewrap re-wraps loom_keys rows from one KeyWrapper to another —

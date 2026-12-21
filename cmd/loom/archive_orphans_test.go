@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
 	"github.com/go-apis/loom/internal/e2e/solo"
 	"github.com/go-apis/loom/loomtest"
+	"github.com/go-apis/loom/providers/gcs"
 )
 
 func TestRoadmapOrphanHelp(t *testing.T) {
@@ -46,7 +46,7 @@ func TestRoadmapOrphanCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	list := cliOrphanListing{object: loom.ArchiveObject{Key: "loom-archive/v1/" + strings.Repeat("a", 64), Generation: 13, Size: 512, Created: time.Now().UTC().Add(-48 * time.Hour)}}
-	factory := func(_ context.Context, cfg gblob.Config) (loom.ArchiveLister, error) {
+	factory := func(_ context.Context, cfg gcs.Config) (loom.ArchiveLister, error) {
 		if cfg.Bucket != list.ArchiveBucket() {
 			t.Fatal("wrong bucket")
 		}

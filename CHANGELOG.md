@@ -22,7 +22,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   gateway work budgets and per-tenant throttling are optional.
 - Range downloads and optional short-lived signed GET redirects for GCS/S3.
 
-- `gpub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
+- `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.
   `Close` remains the abort-and-wait path; `Shutdown` returns at its caller's
   deadline even if a handler ignores cancellation.
@@ -32,6 +32,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- **Breaking:** `gblob`, `gkms`, `gpub` and `s3blob` moved to `providers/gcs`,
+  `providers/gkms`, `providers/pubsub` and `providers/s3`, respectively. The old
+  import paths are removed. See the [provider migration guide](docs/migrations/provider-imports.md)
+  for alias examples and upgrade checks. No storage migration is required.
 - MemoryBus publishes no longer copy a stable subscriber list. SQLite
   reuses translations of repeated parameterized statements in a bounded
   cache. Both stores build wide document selections without per-field

@@ -82,7 +82,7 @@ func (mp *Mapping) envelope(e *entry) (*loom.Envelope, error) {
 // Replay folds the manifest's envelopes, in order, into a state.
 type Replay func(ctx context.Context, envs []*loom.Envelope) (state any, err error)
 
-// Codec is a gpub.Codec for verified legacy history. It exists only after
+// Codec is a pubsub.Codec for verified legacy history. It exists only after
 // Verify's parity gate passed.
 type Codec struct {
 	m    *Manifest

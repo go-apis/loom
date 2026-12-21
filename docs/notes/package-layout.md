@@ -14,6 +14,7 @@ cli/               directory only, not a package to import
   replay/          application replay verification
   shadow/          application projection comparison
   timetravel/      application historical reads
+providers/         optional cloud adapters: gcs, gkms, pubsub, s3
 internal/          private implementation and integration fixtures
 ```
 
@@ -43,7 +44,8 @@ Group database and runner responsibilities by file without exposing internal
 state. Keep code generation and GraphQL within their existing packages;
 `gen` emits references to the root package and `graphql` embeds web assets.
 
-Keep `gblob`, `s3blob`, `gkms` and `gpub` separate: they implement different
-capabilities. Likewise `compat` checks offline schemas using `depgraph` while
-`contract` exercises gateway access rules through `graphql`. No provider,
-core runtime or generated-code import paths moved with the CLI libraries.
+Keep `providers/gcs`, `providers/s3`, `providers/gkms` and `providers/pubsub`
+separate: they implement different capabilities. See the [provider migration
+guide](../migrations/provider-imports.md). Likewise `compat` checks offline
+schemas using `depgraph` while `contract` exercises gateway access rules
+through `graphql`.

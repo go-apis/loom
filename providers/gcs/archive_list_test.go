@@ -1,4 +1,4 @@
-package gblob_test
+package gcs_test
 
 import (
 	"fmt"
@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 )
 
 type orphanTransport func(*http.Request) (*http.Response, error)
@@ -47,7 +47,7 @@ func TestRoadmapOrphanJSONPages(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			l, err := gblob.NewArchiveLister(t.Context(), gblob.Config{Bucket: "private", HTTPClient: &http.Client{Transport: transport}})
+			l, err := gcs.NewArchiveLister(t.Context(), gcs.Config{Bucket: "private", HTTPClient: &http.Client{Transport: transport}})
 			if err != nil {
 				t.Fatal(err)
 			}

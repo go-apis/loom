@@ -1,4 +1,4 @@
-package gblob_test
+package gcs_test
 
 import (
 	"context"
@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 	"github.com/google/uuid"
 	"golang.org/x/oauth2/google"
 )
@@ -35,18 +35,18 @@ var (
 
 // Never derive the destination from the active gcloud project. All three
 // parameters are mandatory for the network path, even if ADC is available.
-func drillStore(ctx context.Context, bucket, project string, confirm bool) (gblob.Config, error) {
+func drillStore(ctx context.Context, bucket, project string, confirm bool) (gcs.Config, error) {
 	if !confirm || !regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$`).MatchString(bucket) || !regexp.MustCompile(`^[1-9][0-9]{0,19}$`).MatchString(project) {
-		return gblob.Config{}, errors.New("provide the staging bucket, project number and explicit upload confirmation")
+		return gcs.Config{}, errors.New("provide the staging bucket, project number and explicit upload confirmation")
 	}
 	client, err := google.DefaultClient(ctx, "https://www.googleapis.com/auth/devstorage.read_write")
 	if err != nil {
-		return gblob.Config{}, errors.New("staging ADC unavailable")
+		return gcs.Config{}, errors.New("staging ADC unavailable")
 	}
 	if err := checkDrillOwner(ctx, client, "https://storage.googleapis.com", bucket, project); err != nil {
-		return gblob.Config{}, err
+		return gcs.Config{}, err
 	}
-	return gblob.Config{Bucket: bucket, HTTPClient: client}, nil
+	return gcs.Config{Bucket: bucket, HTTPClient: client}, nil
 }
 
 func checkDrillOwner(ctx context.Context, client *http.Client, endpoint, bucket, project string) error {
@@ -135,7 +135,7 @@ func drillRegistry() *loom.Registry {
 func TestGCSRecoveryDrill(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	var storeConfig gblob.Config
+	var storeConfig gcs.Config
 	if *stagingBucket == "" && *stagingProject == "" && !*allowUpload {
 		t.Log("mode: loopback, not GCS staging")
 		storeConfig = drillEmulator(t)
@@ -147,7 +147,7 @@ func TestGCSRecoveryDrill(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store, err := gblob.New(ctx, storeConfig)
+	store, err := gcs.New(ctx, storeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestGCSRecoveryDrill(t *testing.T) {
 	if _, err = db.ExecContext(ctx, `VACUUM INTO ?`, copyPath); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := gblob.New(ctx, storeConfig)
+	reader, err := gcs.New(ctx, storeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestGCSRecoveryDrill(t *testing.T) {
 	}
 }
 
-func drillEmulator(t *testing.T) gblob.Config {
+func drillEmulator(t *testing.T) gcs.Config {
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -305,11 +305,11 @@ func drillEmulator(t *testing.T) gblob.Config {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return gblob.Config{Bucket: "private", Endpoint: srv.URL, HTTPClient: srv.Client()}
+	return gcs.Config{Bucket: "private", Endpoint: srv.URL, HTTPClient: srv.Client()}
 }
 
 // Simulate a missing block without deleting or overwriting the real object.
-type unavailableArchive struct{ *gblob.Store }
+type unavailableArchive struct{ *gcs.Store }
 
 func (unavailableArchive) Open(context.Context, string) (io.ReadCloser, error) {
 	return nil, errors.New("object unavailable")

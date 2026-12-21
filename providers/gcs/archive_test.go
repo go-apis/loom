@@ -1,4 +1,4 @@
-package gblob_test
+package gcs_test
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 )
 
 const privateBucket = `{"iamConfiguration":{"uniformBucketLevelAccess":{"enabled":true},"publicAccessPrevention":"enforced"}}`
@@ -70,8 +70,8 @@ func TestGCSArchive(t *testing.T) {
 		w.WriteHeader(200)
 	}))
 	defer srv.Close()
-	cfg := gblob.Config{Bucket: "private", Endpoint: srv.URL, HTTPClient: srv.Client()}
-	store, err := gblob.New(t.Context(), cfg)
+	cfg := gcs.Config{Bucket: "private", Endpoint: srv.URL, HTTPClient: srv.Client()}
+	store, err := gcs.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestGCSArchive(t *testing.T) {
 		t.Fatalf("readback %x %v", got, err)
 	}
 	cfg.Bucket = "unprotected"
-	insecure, err := gblob.New(t.Context(), cfg)
+	insecure, err := gcs.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestGCSArchive(t *testing.T) {
 		t.Fatal("missing bucket protections accepted")
 	}
 	cfg.PublicBaseURL = "https://public.invalid"
-	public, err := gblob.New(t.Context(), cfg)
+	public, err := gcs.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ import (
 	"syscall"
 
 	"github.com/go-apis/loom"
-	"github.com/go-apis/loom/gblob"
+	"github.com/go-apis/loom/providers/gcs"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -67,7 +67,7 @@ func runVerifyArchives(args []string, out io.Writer) error {
 		cfg.DB = pool
 	}
 	if *bucket != "" {
-		store, err := gblob.New(ctx, gblob.Config{Bucket: *bucket})
+		store, err := gcs.New(ctx, gcs.Config{Bucket: *bucket})
 		if err != nil {
 			return errors.New("verify-archives: could not configure archive store")
 		}

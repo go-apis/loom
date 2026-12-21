@@ -12,7 +12,7 @@ import (
 )
 
 // wireBus is a loom.Bus that sends every envelope through a Codec's wire
-// form, as gpub does, and redelivers until the handler acks — so it also
+// form, as pubsub does, and redelivers until the handler acks — so it also
 // exercises at-least-once delivery.
 type wireBus struct {
 	codec *Codec

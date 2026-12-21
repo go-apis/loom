@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// ArchiveStore holds immutable, encrypted blocks. Use a private gblob.Store
+// ArchiveStore holds immutable, encrypted blocks. Use a private gcs.Store
 // separate from uploads. CreateArchive must refuse to replace an object.
 type ArchiveStore interface {
 	CreateArchive(ctx context.Context, key string, data []byte) error
