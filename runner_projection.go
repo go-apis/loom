@@ -15,7 +15,7 @@ import (
 // lock — exactly-once effects on read models, and rebuild is just a
 // checkpoint reset.
 //
-// The step works from the position it holds in memory (checkpoint.go):
+// The step works from the position it holds in memory (runner_checkpoint.go):
 // a batch the projection folds nothing of is passed without a
 // transaction, and written at most every Config.CheckpointEvery; a batch
 // it folds commits only with a checkpoint write conditional on the row
@@ -51,7 +51,7 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 			return 0, c.idle(ctx, pos)
 		}
 		if covered && !anySubscribed(events, p.Events) {
-			// nothing here to fold: pass it in memory (checkpoint.go)
+			// nothing here to fold: pass it in memory (runner_checkpoint.go)
 			last := events[len(events)-1].GlobalSeq
 			if len(events) == logBatch {
 				// the batch ended inside a run of events this projection

@@ -350,7 +350,7 @@ generated switches, folds from generated assignments.
   nothing and reads again. Since ADR 0019 the write after a handled
   event is guarded too.
 - **A runner writes its checkpoint only when it matters** (ADR 0019,
-  `checkpoint.go`). Within a step, a run of ignored events was one
+  `runner_checkpoint.go`). Within a step, a run of ignored events was one
   write. With events arriving a few at a time, each runner still wrote
   about once an event: ~46 writes an event and 89% of the statements on
   a runsheet e2e shard (2026-11-21).

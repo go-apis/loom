@@ -61,9 +61,9 @@ projection that can lag the log.
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
 | Process reactions | [process](../../runner_process.go) | `processStep` |
-| In-memory position | [position](../../checkpoint.go) | `runnerPos` |
-| Durable checkpoint | [store](../../runner_checkpoint.go) | `saveCheckpoint` |
-| Flush | [flush](../../checkpoint.go) | `flushCheckpoints` |
+| In-memory position | [position](../../runner_checkpoint.go) | `runnerPos` |
+| Durable checkpoint | [store](../../runner_checkpoint_store.go) | `saveCheckpoint` |
+| Flush | [flush](../../runner_checkpoint_flush.go) | `flushCheckpoints` |
 
 Distinguish committed projection writes from a runner advancing past unrelated
 events. An in-memory position can lead its durable checkpoint. Check restart,

@@ -29,7 +29,7 @@ func (c *Client) Head(ctx context.Context) (int64, error) {
 // Reached counts only the events the projection folds: a checkpoint
 // short of seq with none of them between it and seq has folded all
 // there is. A runner writes the position it reached by passing events
-// it does not fold at most every Config.CheckpointEvery (checkpoint.go),
+// it does not fold at most every Config.CheckpointEvery (runner_checkpoint.go),
 // so a wait on the checkpoint alone would pay up to that bound whenever
 // the head was somebody else's event.
 func (c *Client) AwaitProjection(ctx context.Context, projection string, seq int64) error {
@@ -115,7 +115,7 @@ func jsonStrings(s []string) string {
 // this client's registry with an event of a type they subscribe to past
 // their row and at or before seq. A runner's row trails what it has got
 // through by up to Config.CheckpointEvery over events it does not
-// subscribe to (checkpoint.go), so "every row at the head" is not how
+// subscribe to (runner_checkpoint_flush.go), so "every row at the head" is not how
 // to tell that every runner has caught up; an empty answer is. A row of
 // a runner this registry does not declare is named whenever it is short
 // of seq, since what it subscribes to is not known here; a runner with

@@ -95,7 +95,7 @@ type Config struct {
 
 	// CheckpointEvery is how often the client writes the positions its
 	// projection and process runners have reached by passing events they
-	// do not subscribe to, all in one statement (checkpoint.go). A runner
+	// do not subscribe to, all in one statement (runner_checkpoint_flush.go). A runner
 	// keeps that position in memory: its checkpoint row moves with every
 	// event it applies, and otherwise within CheckpointEvery of the
 	// runner passing an event, idle or not. A crash in between re-passes,

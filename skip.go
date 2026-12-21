@@ -47,7 +47,7 @@ type processWalk struct {
 	// checkpoint was no longer where the runner left it.
 	save func(ctx context.Context, seq int64) (bool, error)
 	// pass moves the runner's position over ignored events, from where
-	// the walk left it (in memory, written when due: checkpoint.go);
+	// the walk left it (in memory, written when due: runner_checkpoint.go);
 	// false when a write found the checkpoint no longer there.
 	pass func(ctx context.Context, from, to int64) (bool, error)
 	// ahead answers the last event of the ignored run that carries on
@@ -141,7 +141,7 @@ func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subsc
 
 // passCheckpoint moves a runner's checkpoint from one sequence to
 // another and reports whether it did: every write a runner makes of its
-// own position (checkpoint.go). It writes only while the checkpoint is
+// own position (runner_checkpoint.go). It writes only while the checkpoint is
 // still at from (or, from zero, has no row yet): a runner has no claim
 // on a checkpoint somebody else has moved, and reads it again instead.
 // Any write through here means the runner got past where it was, so it
