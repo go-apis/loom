@@ -57,3 +57,34 @@ Observed on Linux/amd64, Intel Core i9-14900HX, Go 1.26.4, SQLite, batch limit 3
 | 16 | 1 | 3.76 | 60,778 | 1,114 |
 
 The million-event case was not executed. Both PostgreSQL integration subtests skipped in this sandbox because no local test DSN was configured. The measurements above cover SQLite only.
+
+## PostgreSQL append pipelining
+
+Native PostgreSQL transactions send a multi-event append as ordered pgx
+batches of up to 128 inserts and 1 MiB of variable-width input per batch.
+A larger individual event goes through the single-insert path. This bound
+limits the additional buffering for pipelining, not the size of a command
+or the total memory used by pgx. SQLite, custom transaction adapters and
+single-event appends still use individual inserts. No migration or flag is
+needed. Query instrumentation using pgx should implement `BatchTracer` as
+well as `QueryTracer` to see pipelined inserts.
+
+The service log lock is still held through commit. This reduces time spent
+waiting for individual insert responses under that lock; it does not allow
+writers to commit out of global sequence order, coalesce separate commands,
+or eliminate waits for a connection. Each statement still returns its own
+sequence and a stream conflict still identifies the failing version.
+
+To compare the portable path (`native=false`) and native pgx on a disposable
+local PostgreSQL database, configure `LOOM_TEST_PG` as above and run:
+
+```sh
+go test . -run '^$' -bench '^BenchmarkPGAppend$' -benchtime=30x -count=3 -benchmem
+```
+
+Each iteration commits one transaction. The benchmark checks the stored
+row count after timing. On one local PostgreSQL 17.12 run with durability on,
+32 events took a median 16.13 ms on the portable path and 4.21 ms pipelined.
+Bytes allocated per transaction rose from about 69,000 to 104,000. The host
+was also running a separate load test. Use the concurrent scale run above to
+measure lock and pool contention, not this single-writer sample.
