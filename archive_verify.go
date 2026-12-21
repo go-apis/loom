@@ -100,7 +100,7 @@ func (c *Client) verifyArchives(ctx context.Context, page ArchiveVerifyPage, sco
 			return report, err
 		}
 		remote := len(r.payload) > 0 && r.payload[0] == remoteVersion
-		rawSize, reason := c.verifyArchiveRow(ctx, r, remote, &cold, &report)
+		raw, reason := c.verifyArchiveRow(ctx, r, remote, &cold, &report)
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
@@ -116,7 +116,7 @@ func (c *Client) verifyArchives(ctx context.Context, page ArchiveVerifyPage, sco
 			report.Failures = append(report.Failures, ArchiveFailure{r.seq, reason})
 		} else {
 			report.Verified++
-			report.RawBytes += rawSize
+			report.RawBytes += int64(len(raw))
 		}
 	}
 	return report, ctx.Err()
@@ -135,18 +135,18 @@ type verifyBlock struct {
 	failure string
 }
 
-func (c *Client) verifyArchiveRow(ctx context.Context, r verifyRow, remote bool, cold *verifyBlock, report *ArchiveVerification) (int64, string) {
+func (c *Client) verifyArchiveRow(ctx context.Context, r verifyRow, remote bool, cold *verifyBlock, report *ArchiveVerification) ([]byte, string) {
 	if r.missing {
-		return 0, "missing_archive"
+		return nil, "missing_archive"
 	}
 	packed := r.payload
 	if remote {
 		ref, err := decodeArchiveRef(packed)
 		if err != nil {
-			return 0, "invalid_reference"
+			return nil, "invalid_reference"
 		}
 		if c.archiveStore == nil {
-			return 0, "store_unconfigured"
+			return nil, "store_unconfigured"
 		}
 		if (cold.data == nil && cold.failure == "") || cold.id != ref.Digest {
 			*cold = verifyBlock{id: ref.Digest}
@@ -161,30 +161,30 @@ func (c *Client) verifyArchiveRow(ctx context.Context, r verifyRow, remote bool,
 			}
 		}
 		if cold.failure != "" {
-			return 0, cold.failure
+			return nil, cold.failure
 		}
 		sealed, err := ref.ciphertext(cold.data)
 		if err != nil {
-			return 0, "invalid_reference"
+			return nil, "invalid_reference"
 		}
 		packed, err = c.openArchivePacked(r.seq, ref, sealed)
 		if err != nil {
-			return 0, "authentication"
+			return nil, "authentication"
 		}
 	}
 	raw, trailer, err := unpackEvent(ctx, packed)
 	if err != nil || int64(len(raw)) != r.rawSize {
-		return 0, "invalid_payload"
+		return nil, "invalid_payload"
 	}
 	if !utf8.Valid(raw) || !json.Valid(raw) {
-		return 0, "invalid_json"
+		return nil, "invalid_json"
 	}
 	if len(trailer) == 0 {
 		if !remote {
-			return 0, "legacy_identity_unverified"
+			return nil, "legacy_identity_unverified"
 		}
 	} else if !bytes.Equal(trailer, c.archiveIdentity(r.seq, packed[:len(packed)-len(trailer)])) {
-		return 0, "identity"
+		return nil, "identity"
 	}
-	return int64(len(raw)), ""
+	return raw, ""
 }
