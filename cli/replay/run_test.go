@@ -1,4 +1,4 @@
-package replayverifycli_test
+package replay_test
 
 import (
 	"bytes"
@@ -9,10 +9,10 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/replay"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	"github.com/go-apis/loom/internal/e2e/orders/loomgen"
 	"github.com/go-apis/loom/loomtest"
-	"github.com/go-apis/loom/replayverifycli"
 	"github.com/google/uuid"
 )
 
@@ -61,7 +61,7 @@ func TestRoadmapReplayCLI(t *testing.T) {
 			run := func(flags []string) loom.ReplaySample {
 				t.Helper()
 				out.Reset()
-				if err := replayverifycli.Run(ctx, c, flags, &out); err != nil {
+				if err := replay.Run(ctx, c, flags, &out); err != nil {
 					t.Fatal(err)
 				}
 				var page loom.ReplaySample
@@ -84,13 +84,13 @@ func TestRoadmapReplayCLI(t *testing.T) {
 				t.Fatal(q)
 			}
 			for _, extra := range [][]string{{"--aggregate", "Parcel"}, {"--interval", "-1s"}, {"--max-events", "0"}, {"positional"}} {
-				if err := replayverifycli.Run(ctx, c, append(args, extra...), &out); err == nil {
+				if err := replay.Run(ctx, c, append(args, extra...), &out); err == nil {
 					t.Fatal(extra)
 				}
 			}
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()
-			if err := replayverifycli.Run(cancelled, c, append(args, "--interval", "1m"), &out); !errors.Is(err, context.Canceled) {
+			if err := replay.Run(cancelled, c, append(args, "--interval", "1m"), &out); !errors.Is(err, context.Canceled) {
 				t.Fatal(err)
 			}
 		})

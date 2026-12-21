@@ -1,5 +1,5 @@
-// Package shadowcli provides the application-bound shadow-projection command.
-package shadowcli
+// Package shadow provides the application-bound shadow-projection command.
+package shadow
 
 import (
 	"context"

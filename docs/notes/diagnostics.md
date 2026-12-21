@@ -47,11 +47,11 @@ import (
     "io"
 
     "github.com/go-apis/loom"
-    "github.com/go-apis/loom/diagnosticscli"
+    "github.com/go-apis/loom/cli/diagnostics"
 )
 
 func diagnostics(ctx context.Context, client *loom.Client, args []string, out io.Writer) error {
-    return diagnosticscli.Run(ctx, client, args, out)
+    return diagnostics.Run(ctx, client, args, out)
 }
 ```
 

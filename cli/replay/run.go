@@ -1,5 +1,5 @@
-// Package replayverifycli provides the application-bound verify-replay command.
-package replayverifycli
+// Package replay provides the application-bound verify-replay command.
+package replay
 
 import (
 	"context"

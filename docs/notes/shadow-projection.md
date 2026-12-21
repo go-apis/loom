@@ -36,10 +36,10 @@ Mount the application-bound CLI in an operator binary linked with that registry:
 
 ```go
 case "shadow-projection":
-    return shadowcli.Run(ctx, client, os.Args[2:], os.Stdout)
+    return shadow.Run(ctx, client, os.Args[2:], os.Stdout)
 ```
 
-Import `github.com/go-apis/loom/shadowcli`. The command needs neither service startup nor a running projection worker.
+Import `github.com/go-apis/loom/cli/shadow`. The command needs neither service startup nor a running projection worker.
 
 ```sh
 ./orders-ops shadow-projection --namespace west --projection orderSummary --sample-limit 4 --max-events 20000

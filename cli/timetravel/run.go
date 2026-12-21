@@ -1,6 +1,6 @@
-// Package timetravelcli provides the time-travel command for applications
+// Package timetravel provides the time-travel command for applications
 // linked with their generated registry.
-package timetravelcli
+package timetravel
 
 import (
 	"context"

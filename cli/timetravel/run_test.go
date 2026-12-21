@@ -1,4 +1,4 @@
-package timetravelcli_test
+package timetravel_test
 
 import (
 	"bytes"
@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/timetravel"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	"github.com/go-apis/loom/internal/e2e/orders/loomgen"
 	"github.com/go-apis/loom/loomtest"
-	"github.com/go-apis/loom/timetravelcli"
 	"github.com/google/uuid"
 )
 
@@ -51,7 +51,7 @@ func TestRoadmapTimeCLI(t *testing.T) {
 				if selector[0] == "--projection" {
 					flags = append(flags, "--at", log[0].At.Format(time.RFC3339Nano))
 				}
-				err := timetravelcli.Run(ctx, client, flags, &out)
+				err := timetravel.Run(ctx, client, flags, &out)
 				var got struct {
 					Sequence int64
 					Version  int
@@ -66,7 +66,7 @@ func TestRoadmapTimeCLI(t *testing.T) {
 			}
 			for _, bad := range [][]string{{"--aggregate", "Order", "--id", base.AggregateID.String(), "--namespace", "west"}, append(args, "--projection", "customerSpend"), append(args, "--aggregate", "Order", "--at", "yesterday")} {
 				var out bytes.Buffer
-				if err := timetravelcli.Run(ctx, client, bad, &out); err == nil || json.Valid(out.Bytes()) {
+				if err := timetravel.Run(ctx, client, bad, &out); err == nil || json.Valid(out.Bytes()) {
 					t.Fatal(bad, out.String(), err)
 				}
 			}

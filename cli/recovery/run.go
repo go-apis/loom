@@ -1,5 +1,5 @@
-// Package recoverycli implements the application-bound check-recovery command.
-package recoverycli
+// Package recovery implements the application-bound check-recovery command.
+package recovery
 
 import (
 	"context"

@@ -17,11 +17,11 @@ for _, a := range reg.Aggregates {
 
 Opt in only factories that allocate fresh state and folds, upcasters and JSON codecs that are trusted, side-effect-free and expected to be deterministic. Loom invokes these functions in process. It does not invoke command handlers, reactors, effects or runners. Use an operator-authorized client configured for the exact service, with access to the already migrated database, archive store and key wrapper. A read-only PostgreSQL role or SQLite file URI with `?mode=ro` is sufficient. Service startup is unnecessary.
 
-Mount the in-process command from `github.com/go-apis/loom/replayverifycli` in the application's operator binary, which links its generated registry:
+Mount the in-process command from `github.com/go-apis/loom/cli/replay` in the application's operator binary, which links its generated registry:
 
 ```go
 case "verify-replay":
-    return replayverifycli.Run(ctx, client, os.Args[2:], os.Stdout)
+    return replay.Run(ctx, client, os.Args[2:], os.Stdout)
 ```
 
 ```sh

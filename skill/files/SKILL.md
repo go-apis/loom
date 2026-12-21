@@ -26,7 +26,8 @@ Inspect each service with `go tool loom migrate plan --dir .` (PostgreSQL
 environment) or add `--sqlite ./service.db`. Use `--registry FILE` for an
 export of the deployment's actual registry. Use `verify` to fail a deployment
 check on missing objects or drift. Bind the service's deployment command to
-its real client with `migratecli.Run`; `migrate apply --confirm` calls
+its real client with `migrate.Run` from `github.com/go-apis/loom/cli/migrate`;
+`migrate apply --confirm` calls
 `Client.Migrate(ctx)` once, preserves existing rows and indexes during apply, and verifies the
 result. Keep migration out of boot. See the [migration guide](https://github.com/go-apis/loom/blob/main/docs/notes/migrations.md)
 for CLI examples, drift handling and limits of catalog inspection.
@@ -57,7 +58,7 @@ for CLI examples, drift handling and limits of catalog inspection.
    Each has its own `loomgen/<snake name>_gen.go` (a reactor's carries
    its kind: `ship_on_payment_process_gen.go`).
    The fixed `loom_gen.go` never names one, so a new aggregate adds
-   one generated file and changes none. Each schema file has its own
+   one generated file and changes none. By default each schema file has its own
    `loomgen/<schema file>_types_gen.go` for the enums, types, entities
    and shared events it declares, so declare a type in the schema file
    of the feature it belongs to, not in one catch-all file.
@@ -335,11 +336,18 @@ projections, timers and batches are end-to-end territory.
 The generated files are the generator's output, never a merge of two
 people's lines. Two branches that each add an aggregate write disjoint
 `<name>_gen.go` files and should not conflict. Two that change types in
-different schema files write different `<schema file>_types_gen.go`
+different schema files normally write different `<schema file>_types_gen.go`
 files. Two that change declarations in the same schema file, the same
 aggregate or reactor, or any `@table`, can conflict: they rewrite the
 same `_types_gen.go`, the same `<name>_gen.go`, or `tables_gen.sql`, and
 no line-by-line resolution of those is right.
+
+For recurring conflicts between unrelated declarations, consider
+`split_generated: true` in `loom.yml`. With a supporting pinned generator,
+shared declarations get separate Go files and each table or series gets
+its own SQL artifact. It cannot separate two edits to the same declaration.
+Adopt in a separate commit, not mid-merge; update any scripts expecting
+`tables_gen.sql`. See the [rollout guide](https://github.com/go-apis/loom/blob/main/docs/notes/split-generated.md).
 
 1. Resolve only the **sources** — the `.loom` schema files and
    `loom.yml`. A conflict there is real: keep both sides' declarations

@@ -74,7 +74,7 @@ import (
 
     ledger "example.com/ledger"
     "github.com/go-apis/loom"
-    "github.com/go-apis/loom/migratecli"
+    "github.com/go-apis/loom/cli/migrate"
     "github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -95,7 +95,7 @@ func main() {
         fmt.Fprintln(os.Stderr, "invalid deployment client configuration")
         os.Exit(1)
     }
-    err = migratecli.Run(ctx, client, os.Args[2:], os.Stdout)
+    err = migrate.Run(ctx, client, os.Args[2:], os.Stdout)
     pool.Close()
     if err != nil {
         fmt.Fprintln(os.Stderr, err)
