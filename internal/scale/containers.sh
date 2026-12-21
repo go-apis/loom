@@ -5,9 +5,10 @@ umask 077
 cd "$(dirname "$0")/../.."
 events=${1:-4096}
 clients=${2:-16}
-if (( $# > 2 )) || ! [[ $events =~ ^[1-9][0-9]{0,6}$ && $clients =~ ^[1-9][0-9]{0,3}$ ]] ||
+recovery=${3:-}
+if (( $# > 3 )) || [[ -n $recovery && $recovery != --recovery ]] || ! [[ $events =~ ^[1-9][0-9]{0,6}$ && $clients =~ ^[1-9][0-9]{0,3}$ ]] ||
    (( clients < 4 || clients > 1024 || events < 3*clients || events > 1000000 )); then
-  echo 'usage: bash internal/scale/containers.sh [events (3 per client..1000000)] [clients (4..1024)]' >&2
+  echo 'usage: bash internal/scale/containers.sh [events (3 per client..1000000)] [clients (4..1024)] [--recovery]' >&2
   exit 2
 fi
 # Pin every operation, including cleanup, to the same local Unix socket.
@@ -39,7 +40,7 @@ trap 'exit 1' INT TERM
 GOOS=linux CGO_ENABLED=0 go test -c -o "$work/loom.test" .
 chmod 755 "$work/loom.test"
 net=$(docker network create --internal "loom-scale-$run")
-server=$(docker run --pull=never -d --network "$net" --network-alias store -e POSTGRES_PASSWORD "$image")
+server=$(docker run --pull=never -d --network "$net" --network-alias store --label "loom.scale=$run" -e POSTGRES_PASSWORD "$image")
 ids+=("$server")
 ready() {
   for i in {1..60}; do
@@ -84,3 +85,48 @@ elapsed=$(($(date +%s%N)-start))
 awk -v n="$events" -v ns="$elapsed" 'BEGIN {printf "writer wall %.3fs, %.1f events/s\n", ns/1e9,n*1e9/ns}'
 invoke "${ids[1]}" archive
 invoke "${ids[2]}" verify
+
+[[ $recovery == --recovery ]] || exit 0
+sql() {
+  docker exec "$1" psql -X -U postgres -d "$db" -At -v ON_ERROR_STOP=1 -c "$2"
+}
+fingerprint() {
+  # Preserve exact sequence-to-row assignments, including the archive bytes.
+  sql "$1" 'COPY (SELECT e.*, a.* FROM loom_events e LEFT JOIN loom_event_archive a ON a.seq=e.global_seq ORDER BY e.global_seq) TO STDOUT' | sha256sum
+}
+baseline=$(fingerprint "$server")
+invoke "${ids[3]}" hold &
+holder=$!
+for i in {1..60}; do
+  pending=$(sql "$server" "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+    AND state='active' AND backend_xid IS NOT NULL AND wait_event='PgSleep'
+    AND query='SELECT pg_sleep(600) /* loom_pending */'")
+  if [[ $pending == 1 ]]; then break; fi
+  sleep 1
+done
+[[ $pending == 1 && $server =~ ^[0-9a-f]{64}$ ]]
+[[ $(docker inspect --type container --format '{{index .Config.Labels "loom.scale"}}' "$server") == "$run" ]]
+echo 'Interrupting marked disposable server with one uncommitted append'
+docker kill --signal KILL "$server" >/dev/null
+wait "$holder"
+[[ $(docker inspect --type container --format '{{.State.ExitCode}}' "$server") == 137 ]]
+docker start "$server" >/dev/null
+ready "$server"
+docker logs "$server" 2>&1 | grep 'automatic recovery in progress'
+recovered=$(fingerprint "$server")
+[[ $recovered == "$baseline" ]]
+invoke "${ids[2]}" verify
+
+target=$(docker run --pull=never -d --network "$net" --network-alias restored -e POSTGRES_PASSWORD "$image")
+ids+=("$target")
+ready "$target"
+docker exec "$target" createdb -U postgres "$db"
+docker exec "$server" pg_dump -Fc -U postgres "$db" |
+  docker exec -i "$target" pg_restore --exit-on-error --single-transaction -U postgres -d "$db"
+restored=$(fingerprint "$target")
+[[ $restored == "$baseline" ]]
+echo 'Event and archive fingerprints match before interruption, after WAL recovery and after logical restore'
+invoke "${ids[4]}" restored
+unchanged=$(fingerprint "$server")
+[[ $unchanged == "$baseline" ]]
+echo 'Restore continuation passed; original event and archive rows unchanged'
