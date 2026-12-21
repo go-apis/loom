@@ -68,27 +68,12 @@ func (p *GenerationPlan) Check() (stale, missing []string, err error) {
 // Apply writes the rendered files, prunes orphans, and creates missing
 // stubs. Ownership is checked at apply time, not just at plan time.
 func (p *GenerationPlan) Apply() (*Result, error) {
-	cfg, files := p.cfg, p.files
+	files := p.files
 	res := &Result{}
-	// Opting in can introduce many new filenames. Check them all before
-	// replacing anything, including when reverting to the grouped layout.
+	// Check every destination before replacing anything.
 	for path := range files {
-		info, err := os.Lstat(path)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
+		if _, err := existingOutput(path); err != nil {
 			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("gen: refusing to overwrite nonregular file %s", path)
-		}
-		existing, err := os.ReadFile(path)
-		if err != nil {
-			return nil, err
-		}
-		if !HasGeneratedHeader(path, existing) {
-			return nil, fmt.Errorf("gen: refusing to overwrite %s without Loom generated header", path)
 		}
 	}
 	for path, out := range files {
@@ -115,22 +100,14 @@ func (p *GenerationPlan) Apply() (*Result, error) {
 	}
 
 	for name, content := range p.stubs {
-		path := filepath.Join(cfg.Dir, name)
-		if _, err := os.Stat(path); err == nil {
-			res.Skipped = append(res.Skipped, path)
-			continue
+		path := filepath.Join(p.cfg.Dir, name)
+		owner, err := p.stubOwner(path, name, content)
+		if err != nil {
+			return nil, err
 		}
-		if owner := declaredElsewhere(path, content); owner != "" {
-			// the implementation lives in a file named otherwise
+		if owner != "" {
 			res.Skipped = append(res.Skipped, owner)
 			continue
-		}
-		if name == "registry.go" {
-			if owner := registryElsewhere(cfg.Dir, filepath.Join(cfg.Dir, cfg.GenDir), filepath.Base(cfg.GenDir), path); owner != "" {
-				// the registry is built in another package
-				res.Skipped = append(res.Skipped, owner)
-				continue
-			}
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, err
@@ -144,4 +121,43 @@ func (p *GenerationPlan) Apply() (*Result, error) {
 	sort.Strings(res.Skipped)
 	sort.Strings(res.Removed)
 	return res, nil
+}
+
+// existingOutput returns nil for a missing file and rejects files not owned by Loom.
+func existingOutput(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("gen: refusing to overwrite nonregular file %s", path)
+	}
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !HasGeneratedHeader(path, existing) {
+		return nil, fmt.Errorf("gen: refusing to overwrite %s without Loom generated header", path)
+	}
+	return existing, nil
+}
+
+// stubOwner returns an existing implementation, if any. Stubs are never replaced.
+func (p *GenerationPlan) stubOwner(path, name, content string) (string, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return path, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if owner := declaredElsewhere(path, content); owner != "" {
+		return owner, nil
+	}
+	if name == "registry.go" {
+		cfg := p.cfg
+		return registryElsewhere(cfg.Dir, filepath.Join(cfg.Dir, cfg.GenDir), filepath.Base(cfg.GenDir), path), nil
+	}
+	return "", nil
 }

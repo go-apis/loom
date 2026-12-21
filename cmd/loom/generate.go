@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
-	"github.com/go-apis/loom/internal/project"
-
 	"github.com/go-apis/loom/gen"
+	"github.com/go-apis/loom/internal/project"
 	"github.com/go-apis/loom/schema"
+	"github.com/rogpeppe/go-internal/diff"
 )
 
 const loomTool = "github.com/go-apis/loom/cmd/loom"
@@ -70,13 +71,47 @@ func runGenerate(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("generate", flag.ExitOnError)
 	dir := fs.String("dir", ".", "service directory (where loom.yml lives)")
 	check := fs.Bool("check", false, "write nothing; name generated files that are stale or missing and fail if any")
+	dry := fs.Bool("dry-run", false, "list changes without writing")
+	patch := fs.Bool("diff", false, "show unified diffs without writing")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if fs.NArg() != 0 || (*check && (*dry || *patch)) || (*dry && *patch) {
+		return fmt.Errorf("usage: loom generate [--dir <service dir>] [--check | --dry-run | --diff]")
+	}
 	s, gcfg, err := generationInputs(*dir, nil)
 	if err != nil {
 		return err
+	}
+	if *dry || *patch {
+		plan, err := gen.Plan(s, gcfg)
+		if err != nil {
+			return err
+		}
+		changes, err := plan.Preview()
+		if err != nil {
+			return err
+		}
+		for _, c := range changes {
+			name := filepath.ToSlash(rel(*dir, c.Path))
+			op, before, after := "update", "a/"+name, "b/"+name
+			if c.Before == nil {
+				op, before = "create", "/dev/null"
+			}
+			if c.After == nil {
+				op, after = "remove", "/dev/null"
+			}
+			if *patch {
+				_, err = out.Write(diff.Diff(before, c.Before, after, c.After))
+			} else {
+				_, err = fmt.Fprintln(out, op, name)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if *check {
 		stale, missing, err := gen.Check(s, gcfg)

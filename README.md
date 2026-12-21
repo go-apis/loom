@@ -43,9 +43,17 @@ Inspect a project offline with `loom diagnostics --dir .`. The [diagnostics guid
 loom init orders        # loom.yml (schema: schema/) + schema/orders.loom
 $EDITOR schema/orders.loom
 loom generate           # models, folds, registry (regenerated) + stubs (yours)
+loom generate --dry-run # list pending creates, updates and removals without writing
+loom generate --diff    # show the same changes as unified diffs
 loom generate --check   # write nothing; exit non-zero naming stale or missing loomgen files
 go build ./...          # compile errors are your to-do list
 ```
+
+Choose one preview mode or `--check`. Both previews exit successfully on
+pending changes, print nothing when clean, and include new implementation
+stubs and obsolete Loom outputs. They refuse to replace handwritten files.
+Use `--check` for CI: it fails on generated drift and unindexed reads, not
+missing stubs. Preview only trusted projects; diffs include source text.
 
 The schema is a directory. `schema: schema/` in loom.yml reads every
 `*.loom` file under `schema/`, at any depth, as one schema: the files are

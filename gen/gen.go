@@ -210,6 +210,13 @@ func orphanGenFiles(dir string, files map[string][]byte) ([]string, error) {
 		if _, ok := files[path]; ok {
 			continue
 		}
+		info, err := e.Info()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
