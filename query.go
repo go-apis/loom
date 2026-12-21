@@ -479,6 +479,10 @@ type LogEntry struct {
 // QueryLog browses the event log. Time-range scans ride the BRIN index —
 // the log is the timeseries.
 func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
+	return c.queryLog(ctx, q, true)
+}
+
+func (c *Client) queryLog(ctx context.Context, q LogQuery, presize bool) ([]LogEntry, error) {
 	if q.Limit <= 0 {
 		q.Limit = 100
 	}
@@ -538,6 +542,13 @@ func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
 		e.Data, err = c.payload(ctx, e.GlobalSeq, hot, packed)
 		if err != nil {
 			return nil, err
+		}
+		// Let short reads grow on demand. Once a page fills a small buffer,
+		// grow in larger steps, without reserving beyond the SQL limit.
+		if presize && len(out) == cap(out) && (q.Limit <= 8 || len(out) >= 8) {
+			buf := make([]LogEntry, len(out), min(q.Limit, max(8, 4*len(out))))
+			copy(buf, out)
+			out = buf
 		}
 		out = append(out, e)
 	}

@@ -88,3 +88,42 @@ row count after timing. On one local PostgreSQL 17.12 run with durability on,
 Bytes allocated per transaction rose from about 69,000 to 104,000. The host
 was also running a separate load test. Use the concurrent scale run above to
 measure lock and pool contention, not this single-writer sample.
+
+## Repeated page reads on one database
+
+`BenchmarkReplayPage` uses the root Go test binary and the same isolated database helpers as the scale harness. Set the Go environment and private `TMPDIR` as above. For PostgreSQL, set `LOOM_TEST_PG` to the local test server before running these commands. Substitute `SQLite` for `PostgreSQL` to use a temporary SQLite file.
+
+```sh
+go test . -run '^TestRoadmapPagesResultBuffer$/PostgreSQL$' -count=1 -v
+go test . -run '^$' -bench '^BenchmarkReplayPage$/PostgreSQL' -benchtime=100x -count=1 -benchmem -v
+```
+
+Check for both PostgreSQL benchmark result lines. The helper skips PostgreSQL when the local test server is unavailable. With a fixed iteration count, read the log lines with `pages=100` for each case. Go also prints its one-round calibration with verbose output.
+
+Each store gets two streams of 1,001 events in a single database. One stream is entirely hot. In the mixed stream, versions 1, 9, 17 and every eighth version thereafter have compressed payloads in the local SQL archive. Setup checks the persisted archive rows. After one untimed warm-up read per case, each round reads the first 8, 100 and 1,000 events of each stream, rotating the starting case by one position per round. The ordinary append-growth baseline (`presize=false`) and QueryLog’s bounded buffer growth (`presize=true`) use the same client, SQL, scan and payload decoding path. Both read the same fixture. The public API always uses bounded growth.
+
+- Each case logs nearest-rank p50, p95 and p99 of wall time around the read, including fetching, scanning and SQL archive inflation. Events/s divides verified events by summed query time. Every returned row must match the planned global sequence, stream, version, schema, event type, namespace and complete JSON object.
+- Allocs/page and B/page are mean process-wide Go allocation deltas around the reads. They can include background goroutines and exclude database-server allocations. The standard benchmark line covers one round of six pages and 2,216 events. Migration, population, archive work, validation and metric reporting are outside query timing.
+- These are serial, repeated prefix reads with small JSON payloads. Results describe the supplied page sizes, archive mix, host and cache state. The probe does not reset caches or collect server plans, I/O or wait statistics. With fewer than 100 samples, p99 is the largest observation. Record the sample count, database and Go versions and concurrent load when comparing runs. The measured differences alone do not identify the cause of latency variation.
+
+QueryLog keeps its existing default of 100 rows for a nonpositive limit and caps larger requests at 1,000. An empty page still returns a nil slice. Requests for at most eight rows reserve their limit on the first successful row. For larger requests the result grows on demand through the first eight rows, then reserves up to four times the filled capacity at each growth step, capped by the effective limit. A one-row tail on a 1,000-row request therefore retains a one-row buffer.
+
+One Linux/amd64 SQLite run on an Intel Core i9-14900HX produced the following 1,000-row page measurements, with 100 samples per case.
+
+| Payloads | Buffer growth | p50 (ms) | p95 (ms) | p99 (ms) | Allocs/page | B/page | Events/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hot | Ordinary append | 2.89 | 5.21 | 10.50 | 18,462.9 | 1,305,546 | 308,484 |
+| Hot | Bounded | 2.24 | 4.31 | 7.27 | 18,459.0 | 1,019,855 | 396,385 |
+| Mixed | Ordinary append | 6.59 | 11.44 | 15.99 | 19,969.4 | 6,477,387 | 140,919 |
+| Mixed | Bounded | 5.90 | 10.10 | 17.12 | 19,965.1 | 6,191,625 | 153,873 |
+
+On a local PostgreSQL 17.12 server with durable writes enabled, three sets of 100 reads per case gave these median results for 1,000 rows. Percentiles are medians of the three per-run percentiles, not pooled.
+
+| Payloads | Growth | p50 (ms) | p95 (ms) | B/page |
+| --- | --- | ---: | ---: | ---: |
+| Hot | Ordinary append | 2.19 | 2.69 | 1,152,179 |
+| Hot | Bounded | 2.14 | 2.57 | 866,509 |
+| Mixed | Ordinary append | 3.65 | 4.31 | 6,310,403 |
+| Mixed | Bounded | 3.57 | 4.41 | 6,024,617 |
+
+The mixed archive workload used substantially more memory and time even after reducing slice growth. The lower bytes per page did not consistently improve tail latency. Use matching page sizes and archive mixes for comparisons.
