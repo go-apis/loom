@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/go-apis/loom/internal/retry"
 )
 
 // runLogLoop drives one checkpointed reader: catch up, then sleep until
@@ -52,7 +54,7 @@ func (c *Client) runLogLoop(ctx context.Context, runner string, poll time.Durati
 				attrs := []any{"runner", runner, "error", err}
 				var stall *stallError
 				if errors.As(err, &stall) {
-					backoff = stallBackoff(poll, stall.attempts)
+					backoff = retry.StallBackoff(poll, stall.attempts)
 					attrs = append(attrs, "failing_seq", stall.seq, "attempts", stall.attempts, "backoff", backoff.String())
 				}
 				if count, ok := failed.allow(time.Now()); ok {
@@ -140,23 +142,6 @@ func (l *logLimiter) allow(now time.Time) (int, bool) {
 	n := l.count
 	l.last, l.count = now, 0
 	return n, true
-}
-
-// maxStallBackoff caps how long a stalled projection waits between
-// attempts at its failing event.
-const maxStallBackoff = 5 * time.Minute
-
-// stallBackoff doubles from twice the poll interval per failed attempt,
-// capped at maxStallBackoff.
-func stallBackoff(poll time.Duration, attempts int) time.Duration {
-	if attempts < 1 {
-		attempts = 1
-	}
-	d := poll
-	for i := 0; i < attempts && d < maxStallBackoff; i++ {
-		d *= 2
-	}
-	return min(d, maxStallBackoff)
 }
 
 // stallError is a projection step that halted on one event: the
