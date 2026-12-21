@@ -103,7 +103,7 @@ func runMerge(args []string, out io.Writer) error {
 			return fmt.Errorf("generated directory must be local: %q", sub)
 		}
 	}
-	files, err := gen.Render(s, cfg)
+	plan, err := gen.Plan(s, cfg)
 	if err != nil {
 		return err
 	}
@@ -111,7 +111,7 @@ func runMerge(args []string, out io.Writer) error {
 	// stubs. Reject even a generated-looking path if one side is handwritten.
 	for _, name := range names {
 		path := filepath.Join(dir, filepath.FromSlash(name))
-		body, ok := files[path]
+		body, ok := plan.File(path)
 		if !ok {
 			return fmt.Errorf("%q is not a current generated output; resolve it manually", name)
 		}
@@ -125,7 +125,7 @@ func runMerge(args []string, out io.Writer) error {
 		}
 	}
 	// Don't silently overwrite local edits to non-conflicting generated files.
-	stale, missing, err := gen.Check(s, cfg)
+	stale, missing, err := plan.Check()
 	if err != nil {
 		return err
 	}
@@ -145,16 +145,13 @@ func runMerge(args []string, out io.Writer) error {
 	}
 	for _, name := range names {
 		path := filepath.Join(dir, filepath.FromSlash(name))
-		if err := replaceGenerated(path, files[path]); err != nil {
+		body, _ := plan.File(path) // checked above
+		if err := replaceGenerated(path, body); err != nil {
 			return err
 		}
 	}
-	stale, missing, err = gen.Check(s, cfg)
-	if err != nil {
+	if err := verifyRepair(dir, cfg); err != nil {
 		return err
-	}
-	if len(stale)+len(missing) > 0 {
-		return fmt.Errorf("generated output changed during repair; not staging")
 	}
 	if _, err := mergeGit(dir, append([]string{"add", "--"}, names...)...); err != nil {
 		return err
@@ -312,6 +309,26 @@ func checkMergeInputs(dir string, cfg config) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// Re-read inputs and render independently: a successful write of the
+// original plan is not proof it is still what staged inputs describe.
+func verifyRepair(dir string, before gen.Config) error {
+	s, cfg, err := generationInputs(dir, checkMergeInputs)
+	if err != nil {
+		return err
+	}
+	if cfg != before {
+		return fmt.Errorf("generation configuration changed during repair; not staging")
+	}
+	stale, missing, err := gen.Check(s, cfg)
+	if err != nil {
+		return err
+	}
+	if len(stale)+len(missing) > 0 {
+		return fmt.Errorf("generated output changed during repair; not staging")
 	}
 	return nil
 }

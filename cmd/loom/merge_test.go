@@ -239,4 +239,22 @@ func testMergeGenerated(t *testing.T, scenario string) {
 	if got := git(true, "show", ":./"+file); got != read(file) || !strings.Contains(got, "StatusArchived") || !strings.Contains(got, "StatusRejected") {
 		t.Fatalf("incorrect resolution: %s", got)
 	}
+	// Simulate edits between preflight and the final verification. A second
+	// check against the original in-memory schema alone would accept both.
+	_, before, err := generationInputs(dir, checkMergeInputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRepair(dir, before); err != nil {
+		t.Fatal(err)
+	}
+	schema("archived rejected late")
+	if err := verifyRepair(dir, before); err == nil {
+		t.Fatal("ignored unstaged schema update")
+	}
+	git(true, "add", "shop.loom")
+	if err := verifyRepair(dir, before); err == nil || !strings.Contains(err.Error(), "output changed") {
+		t.Fatalf("did not rerender staged inputs: %v", err)
+	}
+
 }
