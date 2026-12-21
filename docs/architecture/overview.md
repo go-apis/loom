@@ -36,7 +36,12 @@ limits separate from normal project loading. For schema branches see
 | Aggregate reads | [reads](../../client_read.go) | `Load` |
 | Batched entity reads | [reads](../../client_read.go) | `Entities` |
 | HTTP routes | [API](../../api.go) | `HTTPHandler` |
-| Command HTTP handler | [commands](../../api.go) | `apiDispatch` |
+| Command HTTP handler | [commands](../../api_service.go) | `apiDispatch` |
+| Batch jobs | [batches](../../api_batch.go) | `apiEnqueueBatch` |
+| Files | [uploads](../../api_upload.go) | `ServeFile` |
+| Retention and admin operations | [operations](../../api_operations.go) | `apiRetentionAction` |
+| Series | [series](../../api_series.go) | `apiAppendSeries` |
+| Query decoding and JSON responses | [codec](../../api_codec.go) | `queryFromURL` |
 | GraphQL field selection | [resolvers](../../graphql/resolvers.go) | `listFields` |
 | List cursors | [lists](../../graphql/lists.go) | `queryFromArgs` |
 

@@ -96,7 +96,7 @@ two.
 - **The HTTP list endpoints (`GET /entities/{name}`, `GET
   /records/{name}`) take `after_id` (plus `after_value`, or
   `after_null=1` for a NULL-valued boundary) instead of `offset`**
-  (`queryFromURL`, `api.go`) — the same three fields a `Cursor` carries,
+  (`queryFromURL`, `api_codec.go`) — the same three fields a `Cursor` carries,
   since URL query params have no natural way to carry a struct.
 - **The gateway's lists take `after` and each row carries its
   `cursor`** (`listArgs`, `queryFromArgs`, `rowDocs` in
