@@ -1,0 +1,91 @@
+package loom
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// pgPool adapts *pgxpool.Pool to Storage.
+type pgPool struct{ pool *pgxpool.Pool }
+
+func (p *pgPool) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return p.pool.Query(ctx, sql, args...)
+}
+
+func (p *pgPool) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	return p.pool.QueryRow(ctx, sql, args...)
+}
+
+func (p *pgPool) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	return p.pool.Exec(ctx, sql, args...)
+}
+
+func (p *pgPool) Begin(ctx context.Context) (Tx, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgTx{tx: tx}, nil
+}
+
+func (p *pgPool) Acquire(ctx context.Context) (Conn, error) {
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgConn{conn: conn}, nil
+}
+
+// pgTx adapts pgx.Tx to Tx.
+type pgTx struct{ tx pgx.Tx }
+
+func (t *pgTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return t.tx.Query(ctx, sql, args...)
+}
+
+func (t *pgTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	return t.tx.QueryRow(ctx, sql, args...)
+}
+
+func (t *pgTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	return t.tx.Exec(ctx, sql, args...)
+}
+
+func (t *pgTx) Commit(ctx context.Context) error { return t.tx.Commit(ctx) }
+
+func (t *pgTx) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
+
+func (t *pgTx) Begin(ctx context.Context) (Tx, error) {
+	sp, err := t.tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgTx{tx: sp}, nil
+}
+
+func (t *pgTx) Closed() bool { return t.tx.Conn().IsClosed() }
+
+func (t *pgTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	return t.tx.CopyFrom(ctx, tableName, columnNames, rowSrc)
+}
+
+// pgConn adapts *pgxpool.Conn to Conn.
+type pgConn struct{ conn *pgxpool.Conn }
+
+func (c *pgConn) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return c.conn.Query(ctx, sql, args...)
+}
+
+func (c *pgConn) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	return c.conn.QueryRow(ctx, sql, args...)
+}
+
+func (c *pgConn) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	return c.conn.Exec(ctx, sql, args...)
+}
+
+func (c *pgConn) Release() { c.conn.Release() }
+
+func (c *pgConn) Conn() *pgx.Conn { return c.conn.Conn() }

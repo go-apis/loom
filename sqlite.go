@@ -439,7 +439,7 @@ func (c *sqliteConn) Exec(ctx context.Context, sqlStr string, args ...any) (Comm
 func (c *sqliteConn) Release()        { _ = c.conn.Close() }
 func (c *sqliteConn) Conn() *pgx.Conn { return nil }
 
-// sqliteDDL is ddl (db.go) folded for SQLite: every historical ALTER
+// sqliteDDL is ddl (db_schema.go) folded for SQLite: every historical ALTER
 // TABLE ... ADD COLUMN IF NOT EXISTS is in the CREATE TABLE it follows
 // (SQLite's own ADD COLUMN cannot be made conditional, so there is
 // nothing to gain keeping them separate — this is the only shape of the

@@ -1,0 +1,186 @@
+package loom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+)
+
+// park writes a dead letter. Parked events are queryable (and re-drivable)
+// via the console; parking is loud, dropping is impossible. @pii payload
+// fields are re-sealed — dead letters are at rest too.
+func (c *Client) park(ctx context.Context, runner string, evt *Event, cause error) error {
+	return c.parkOn(ctx, c.db, runner, evt, cause, processRetries)
+}
+
+// parkOn is park on a given connection or transaction, with the attempts
+// the runner actually made.
+func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event, cause error, attempts int) error {
+	raw := c.sealedEnvelope(ctx, q, evt)
+	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
+	c.tel.count(ctx, c.tel.parked, 1, attribute.String("loom.runner", runner))
+	_, err := q.Exec(ctx, `
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
+		VALUES ($1,$2,$3,$4,$5,$6)`,
+		c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause))
+	return err
+}
+
+// sealedEnvelope is an event as it rests outside the log — a dead letter
+// or a durable retry — with its @pii payload fields re-sealed. openEnvelope
+// reads it back.
+func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []byte {
+	parked := evt
+	if def := c.reg.eventDef(evt.Type); def != nil && len(def.PII) > 0 && evt.Data != nil {
+		if dataRaw, err := json.Marshal(evt.Data); err == nil {
+			if dataRaw, err = c.encryptFields(ctx, q, evt.Namespace, evt.AggregateID, dataRaw, def.PII); err == nil {
+				copied := *evt
+				copied.Data = json.RawMessage(dataRaw)
+				parked = &copied
+			}
+		}
+	}
+	raw, err := json.Marshal(parked)
+	if err != nil {
+		raw = []byte(fmt.Sprintf(`{"type":%q}`, evt.Type))
+	}
+	return raw
+}
+
+// openEnvelope decodes a sealedEnvelope back into a typed event.
+func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte) (*Event, error) {
+	var parked struct {
+		Event
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parked); err != nil {
+		return nil, err
+	}
+	evt := parked.Event
+	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data)
+	if err != nil {
+		return nil, err
+	}
+	if evt.Data, err = c.decode(evt.Type, evt.SchemaVersion, data); err != nil {
+		return nil, err
+	}
+	return &evt, nil
+}
+
+// DeadLetter is one parked delivery, as listed by DeadLetters and the
+// /dead_letters endpoint.
+type DeadLetter struct {
+	ID       int64           `json:"id"`
+	Runner   string          `json:"runner"`
+	Envelope json.RawMessage `json:"envelope"`
+	Error    string          `json:"error"`
+	Attempts int             `json:"attempts"`
+	// Redrives is how many times Config.RedriveLadder has redriven it.
+	Redrives int       `json:"redrives"`
+	ParkedAt time.Time `json:"parked_at"`
+}
+
+// DeadLetters lists parked deliveries, oldest first.
+func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	rows, err := c.db.Query(ctx, `
+		SELECT id, runner, envelope, error, attempts, redrives, parked_at
+		FROM loom_dead_letters
+		WHERE service=$1
+		ORDER BY id ASC
+		LIMIT $2`,
+		c.reg.Service, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DeadLetter
+	for rows.Next() {
+		var d DeadLetter
+		if err := rows.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// RedriveDeadLetter re-runs one parked delivery: the process reacts to the
+// parked event again (journaled effects replay, resolved-as-failed ones
+// re-run), or a parked timer command re-dispatches. The row is deleted on
+// success and kept on failure.
+func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
+	var runner string
+	var raw []byte
+	err := c.db.QueryRow(ctx, `
+		SELECT runner, envelope FROM loom_dead_letters WHERE service=$1 AND id=$2`,
+		c.reg.Service, id).Scan(&runner, &raw)
+	if errors.Is(err, ErrNoRows) {
+		return fmt.Errorf("loom: no dead letter %d", id)
+	}
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case strings.HasPrefix(runner, "process:"):
+		if err := c.redriveProcess(ctx, strings.TrimPrefix(runner, "process:"), raw); err != nil {
+			return err
+		}
+	case runner == "timer":
+		var parked struct {
+			Key         string          `json:"timer_key"`
+			CommandType string          `json:"command_type"`
+			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
+			Command     json.RawMessage `json:"command"`
+		}
+		if err := json.Unmarshal(raw, &parked); err != nil {
+			return err
+		}
+		if err := c.fireTimer(ctx, parked.Key, parked.CommandType, parked.Version, parked.Command, nil); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)
+	}
+
+	_, err = c.db.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2`, c.reg.Service, id)
+	return err
+}
+
+func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte) error {
+	p := c.process(process)
+	if p == nil {
+		return fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
+	}
+	evt, err := c.openEnvelope(ctx, c.db, raw)
+	if err != nil {
+		return err
+	}
+	if err := c.react(ctx, p, evt); err != nil {
+		return err
+	}
+	// foreign events parked instead of being marked processed; mark now so a
+	// later redelivery no-ops
+	if evt.Service != c.reg.Service {
+		return c.markProcessed(ctx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq))
+	}
+	return nil
+}
+
+// process finds a registered process by name; nil when none.
+func (c *Client) process(name string) *ReactorDef {
+	for _, p := range c.reg.Processes {
+		if p.Name == name {
+			return p
+		}
+	}
+	return nil
+}

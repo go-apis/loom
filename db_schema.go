@@ -1,0 +1,331 @@
+package loom
+
+// Storage schema v2. Fixed shape, hand-written SQL, no ORM. The global
+// sequence is the backbone: projections and local processes are checkpointed
+// catch-up readers over it, which is what makes them rebuildable.
+const ddl = `
+CREATE TABLE IF NOT EXISTS loom_events (
+	global_seq     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service        text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_type text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	version        int NOT NULL,
+	type           text NOT NULL,
+	schema_version int NOT NULL DEFAULT 1,
+	at             timestamptz NOT NULL DEFAULT now(),
+	correlation_id text NOT NULL DEFAULT '',
+	causation_id   text NOT NULL DEFAULT '',
+	actor          text NOT NULL DEFAULT '',
+	data           jsonb NOT NULL,
+	CONSTRAINT loom_events_stream UNIQUE (service, namespace, aggregate_type, aggregate_id, version)
+);
+CREATE INDEX IF NOT EXISTS loom_events_by_service_seq ON loom_events (service, global_seq);
+-- the log is append-only and time-ordered: BRIN makes time-range scans
+-- cheap at negligible write/storage cost
+CREATE INDEX IF NOT EXISTS loom_events_at_brin ON loom_events USING brin (at);
+-- no index on correlation_id: only the log browser's correlation filter
+-- reads it, which walks loom_events_by_service_seq instead; every event
+-- carries one, so the index grew with the log (172 MB on runsheet, 260 MB
+-- on Latchkey) and was never scanned. Migrate drops it (retiredIndexes)
+-- the command whose handling wrote the event: what a fork's comparison
+-- (CompareFork) reads as the commands a run issued
+ALTER TABLE loom_events ADD COLUMN IF NOT EXISTS command text NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS loom_snapshots (
+	service        text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_type text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	version        int NOT NULL,
+	state          jsonb NOT NULL,
+	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_outbox (
+	id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service      text NOT NULL,
+	ordering_key text NOT NULL,
+	envelope     jsonb NOT NULL,
+	created_at   timestamptz NOT NULL DEFAULT now(),
+	published_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS loom_outbox_unpublished ON loom_outbox (service, id) WHERE published_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS loom_entities (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	entity_type text NOT NULL,
+	id          uuid NOT NULL,
+	data        jsonb NOT NULL,
+	updated_at  timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, namespace, entity_type, id)
+);
+
+-- no GIN index on data: no query filters by containment (query.go reads
+-- data->>'f' = …), and keeping one made bulk upserts about 20% slower;
+-- Migrate drops the one older releases made (retiredIndexes)
+
+CREATE TABLE IF NOT EXISTS loom_checkpoints (
+	service    text NOT NULL,
+	runner     text NOT NULL,
+	global_seq bigint NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, runner)
+);
+-- a projection halted on an event it cannot fold: the event's seq, how
+-- many steps have failed on it, the last error, and when it first did
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS failing_seq bigint NOT NULL DEFAULT 0;
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0;
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS last_error text NOT NULL DEFAULT '';
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS stalled_since timestamptz;
+-- OnRunnerLag has been told the runner is behind (hooks.go)
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS lag_notified_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS loom_dedup (
+	service   text NOT NULL,
+	process   text NOT NULL,
+	event_key text NOT NULL,
+	at        timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, process, event_key)
+);
+
+CREATE TABLE IF NOT EXISTS loom_records (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	record_type text NOT NULL,
+	id          uuid NOT NULL,
+	version     int NOT NULL,
+	data        jsonb NOT NULL,
+	updated_at  timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, namespace, record_type, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_timers (
+	service      text NOT NULL,
+	namespace    text NOT NULL,
+	key          text NOT NULL,
+	command_type text NOT NULL,
+	command      jsonb NOT NULL,
+	meta         jsonb NOT NULL,
+	fire_at      timestamptz NOT NULL,
+	created_at   timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, key)
+);
+CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
+
+CREATE TABLE IF NOT EXISTS loom_idempotency (
+	service text NOT NULL,
+	key     text NOT NULL,
+	at      timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, key)
+);
+CREATE INDEX IF NOT EXISTS loom_idempotency_at ON loom_idempotency (service, at);
+
+CREATE TABLE IF NOT EXISTS loom_event_floors (
+	service     text NOT NULL,
+	event_type  text NOT NULL,
+	release     bigint NOT NULL,
+	recorded_at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, event_type)
+);
+
+CREATE TABLE IF NOT EXISTS loom_settings (
+	service    text NOT NULL,
+	namespace  text NOT NULL,
+	name       text NOT NULL,
+	value      jsonb NOT NULL,
+	actor      text NOT NULL DEFAULT '',
+	reason     text NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, namespace, name)
+);
+
+CREATE TABLE IF NOT EXISTS loom_setting_changes (
+	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service   text NOT NULL,
+	namespace text NOT NULL,
+	name      text NOT NULL,
+	old       jsonb,
+	new       jsonb,
+	actor     text NOT NULL DEFAULT '',
+	reason    text NOT NULL,
+	at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS loom_setting_changes_by_setting ON loom_setting_changes (service, namespace, name, id);
+CREATE TABLE IF NOT EXISTS loom_loop_due (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	next_look      timestamptz NOT NULL,
+	looked_at      timestamptz,
+	event_at       timestamptz,
+	waits          jsonb NOT NULL DEFAULT '[]',
+	leased_until   timestamptz,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
+);
+CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_look);
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS deadlines_fired jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS parent_type text;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS parent_id uuid;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS child_notes jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS restarted_at timestamptz;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS restarted_by text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS loom_loop_due_parent ON loom_loop_due (service, parent_type, parent_id) WHERE parent_id IS NOT NULL;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS last_error text NOT NULL DEFAULT '';
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS parked boolean NOT NULL DEFAULT false;
+-- a look that keeps acting without progress is held back (loop.go):
+-- outside_at is the newest event no look of the instance's own caused,
+-- acting the looks in a row that sent the same commands (acting_sent
+-- stands for them) and changed nothing
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_at timestamptz;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS acting int NOT NULL DEFAULT 0;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS acting_sent text NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS loom_approvals (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	name           text NOT NULL,
+	what           text NOT NULL,
+	role           text NOT NULL,
+	deadline       timestamptz NOT NULL,
+	at_deadline    text NOT NULL,
+	status         text NOT NULL DEFAULT 'open',
+	answered_by    text NOT NULL DEFAULT '',
+	reason         text NOT NULL DEFAULT '',
+	asked_at       timestamptz NOT NULL DEFAULT now(),
+	answered_at    timestamptz,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
+);
+CREATE INDEX IF NOT EXISTS loom_approvals_waiting ON loom_approvals (service, namespace, status, deadline);
+
+CREATE TABLE IF NOT EXISTS loom_agents (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	name           text NOT NULL,
+	kind           text NOT NULL,
+	attempt        int NOT NULL DEFAULT 1,
+	ask            jsonb NOT NULL DEFAULT '{}',
+	job_id         text NOT NULL DEFAULT '',
+	status         text NOT NULL DEFAULT 'requested',
+	deadline       timestamptz NOT NULL,
+	asked_at       timestamptz NOT NULL DEFAULT now(),
+	ended_at       timestamptz,
+	outcome        jsonb,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS loom_instances (
+	service    text NOT NULL,
+	instance   uuid NOT NULL,
+	generation bigint NOT NULL,
+	revision   text NOT NULL DEFAULT '',
+	seen_at    timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, instance)
+);
+
+CREATE TABLE IF NOT EXISTS loom_plans (
+	service      text NOT NULL,
+	id           uuid NOT NULL,
+	namespace    text NOT NULL,
+	command_type text NOT NULL,
+	command      jsonb NOT NULL,
+	meta         jsonb NOT NULL,
+	target_id    uuid NOT NULL,
+	version      int NOT NULL,
+	expires_at   timestamptz NOT NULL,
+	created_at   timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_batches (
+	service    text NOT NULL,
+	namespace  text NOT NULL,
+	id         uuid NOT NULL,
+	status     text NOT NULL,
+	total      int NOT NULL,
+	done       int NOT NULL DEFAULT 0,
+	failed     int NOT NULL DEFAULT 0,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	updated_at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_batch_items (
+	service      text NOT NULL,
+	batch_id     uuid NOT NULL,
+	seq          int NOT NULL,
+	command_type text NOT NULL,
+	command      jsonb NOT NULL,
+	status       text NOT NULL DEFAULT 'pending',
+	error        text NOT NULL DEFAULT '',
+	claimed_at   timestamptz,
+	PRIMARY KEY (service, batch_id, seq)
+);
+CREATE INDEX IF NOT EXISTS loom_batch_items_pending ON loom_batch_items (service, batch_id, seq) WHERE status IN ('pending','working');
+
+-- a command stored to run later rests with its schema version (@v);
+-- rows from before the column read as 1, the only version there was
+ALTER TABLE loom_timers ADD COLUMN IF NOT EXISTS command_version int NOT NULL DEFAULT 1;
+ALTER TABLE loom_batch_items ADD COLUMN IF NOT EXISTS command_version int NOT NULL DEFAULT 1;
+ALTER TABLE loom_plans ADD COLUMN IF NOT EXISTS command_version int NOT NULL DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS loom_keys (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	stream_id   uuid NOT NULL,
+	wrapped_dek bytea NOT NULL,
+	created_at  timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, namespace, stream_id)
+);
+
+-- a fork's stream seals under its source's data key (pii.go keyHome):
+-- of_namespace is where that key lives
+CREATE TABLE IF NOT EXISTS loom_key_aliases (
+	service      text NOT NULL,
+	namespace    text NOT NULL,
+	stream_id    uuid NOT NULL,
+	of_namespace text NOT NULL,
+	created_at   timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (service, namespace, stream_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_effects (
+	service    text NOT NULL,
+	scope      text NOT NULL,
+	key        text NOT NULL,
+	status     text NOT NULL,
+	result     jsonb,
+	error      text NOT NULL DEFAULT '',
+	attempts   int NOT NULL DEFAULT 1,
+	started_at timestamptz NOT NULL DEFAULT now(),
+	settled_at timestamptz,
+	PRIMARY KEY (service, scope, key)
+);
+CREATE INDEX IF NOT EXISTS loom_effects_unsettled ON loom_effects (service, status) WHERE status <> 'done';
+-- a reaction found the effect in doubt; OnEffectInDoubt was told (hooks.go)
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS in_doubt_at timestamptz;
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS doubt_notified_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS loom_dead_letters (
+	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service   text NOT NULL,
+	runner    text NOT NULL,
+	envelope  jsonb NOT NULL,
+	error     text NOT NULL,
+	attempts  int NOT NULL,
+	parked_at timestamptz NOT NULL DEFAULT now()
+);
+-- the redrive ladder: redrives made, when the next is due (NULL: none
+-- left), and when OnDeadLetter was told (hooks.go)
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrives int NOT NULL DEFAULT 0;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_at timestamptz;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS notified_at timestamptz;
+CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+`

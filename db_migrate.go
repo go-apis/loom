@@ -1,0 +1,167 @@
+package loom
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Migrate applies the storage schema, including any @table entity tables
+// with their additive column diff and their declared indexes. Idempotent; meant for a deploy-time
+// migration endpoint or command, never for application boot.
+//
+// One Migrate runs on a database at a time: CREATE ... IF NOT EXISTS
+// does not stop two sessions creating the same table, or the same day's
+// partition of a @retain series, from colliding in the catalog, so the
+// instances of a rollout, or a test suite's packages on one DSN, wait
+// their turn on a lock held for the whole migration.
+func (c *Client) Migrate(ctx context.Context) error {
+	unlock, err := c.migrateLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	schema := ddl
+	if c.pool == nil {
+		schema = sqliteDDL
+		if c.sqliteListIndexes {
+			schema += sqliteListIndexDDL
+		}
+	}
+	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
+		return err
+	}
+	if err := c.migrateArchive(ctx); err != nil {
+		return err
+	}
+	if err := c.seedFloors(ctx); err != nil {
+		return err
+	}
+	if err := c.migrateTables(ctx); err != nil {
+		return err
+	}
+	if err := c.migrateEntityReuse(ctx); err != nil {
+		return err
+	}
+	// CREATE INDEX CONCURRENTLY refuses a transaction: declared @table
+	// indexes go after the table DDL, each on its own connection
+	if err := c.migrateIndexes(ctx); err != nil {
+		return err
+	}
+	if err := c.dropRetiredIndexes(ctx); err != nil {
+		return err
+	}
+	if err := c.migrateSeries(ctx); err != nil {
+		return err
+	}
+	if err := c.checkStoredCommands(ctx); err != nil {
+		return err
+	}
+	return c.checkLogTypes(ctx)
+}
+
+// migrating holds, for each pool, the turn of the one Migrate that runs
+// on it at a time. Clients of one process often share a pool, and each
+// waiting on the database's lock holds a connection: all of them
+// waiting at once could leave the one that holds the lock no connection
+// to migrate with.
+var migrating sync.Map // *pgxpool.Pool → chan struct{}
+
+// migrateLock holds a session lock, one for the whole database since
+// services share loom's own tables, on a connection of its own, and
+// answers what lets it go. The migration's statements run on the pool's
+// other connections, so a pool of one connection migrates unlocked
+// across processes rather than waiting on itself.
+func (c *Client) migrateLock(ctx context.Context) (func(), error) {
+	t, _ := migrating.LoadOrStore(c.pool, make(chan struct{}, 1))
+	turn := t.(chan struct{})
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("loom: migrate lock: %w", ctx.Err())
+	}
+	if c.pool == nil {
+		// single SQLite process, nothing else to lock against; every
+		// SQLite Client in this process shares turn, keyed by the same
+		// nil pool, which already serializes their migrations
+		return func() { <-turn }, nil
+	}
+	if c.pool.Config().MaxConns < 2 {
+		return func() { <-turn }, nil
+	}
+	conn, err := c.pool.Acquire(ctx)
+	if err != nil {
+		<-turn
+		return nil, fmt.Errorf("loom: migrate lock: %w", err)
+	}
+	// asked again and again, never waited on inside one statement: a
+	// session waiting on the lock would hold a snapshot, and the
+	// migration's CREATE INDEX CONCURRENTLY waits for every snapshot
+	// older than its own to go
+	for locked := false; !locked; {
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('loom_migrate'))`).Scan(&locked); err != nil {
+			conn.Release()
+			<-turn
+			return nil, fmt.Errorf("loom: migrate lock: %w", err)
+		}
+		if locked {
+			break
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+			conn.Release()
+			<-turn
+			return nil, fmt.Errorf("loom: migrate lock: %w", ctx.Err())
+		}
+	}
+	return func() {
+		defer func() { <-turn }()
+		// the caller's ctx may be done; the lock must still be let go
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(release, `SELECT pg_advisory_unlock(hashtext('loom_migrate'))`); err != nil {
+			// a connection that cannot unlock is closed, which lets the lock go
+			_ = conn.Conn().Close(release)
+		}
+		conn.Release()
+	}, nil
+}
+
+// checkLogTypes refuses a migration whose registry cannot name every event
+// type already in this service's log. Runners decode lazily now, so an
+// undeclared type is invisible until some subscriber trips on it — this
+// is the one place it can be said loudly and once, at deploy time, rather
+// than forever in a runner's error log. The remedy is to declare the type:
+// `event X @retired` keeps old rows decodable without letting anything
+// produce or subscribe to X again.
+func (c *Client) checkLogTypes(ctx context.Context) error {
+	rows, err := c.db.Query(ctx,
+		`SELECT DISTINCT type FROM loom_events WHERE service=$1`, c.reg.Service)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var unknown []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return err
+		}
+		if c.reg.eventDef(t) == nil {
+			unknown = append(unknown, t)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	return fmt.Errorf("loom: %s log holds event types this build does not declare: %s — declare each one (`event %s @retired` if nothing should produce it again) and migrate again",
+		c.reg.Service, strings.Join(unknown, ", "), unknown[0])
+}
