@@ -5,12 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/go-apis/loom/depgraph"
+	"github.com/go-apis/loom/internal/project"
 	"github.com/go-apis/loom/schema"
 	"github.com/go-apis/loom/sdl"
-	"gopkg.in/yaml.v3"
 )
 
 func runGraph(args []string, out io.Writer) error {
@@ -53,19 +52,12 @@ func graphSchema(path string) (*schema.Schema, error) {
 	if !info.IsDir() {
 		return sdl.ParsePaths([]string{path})
 	}
-	raw, err := os.ReadFile(filepath.Join(path, "loom.yml"))
+	cfg, err := project.ReadConfig(path)
 	if os.IsNotExist(err) {
 		return sdl.ParseDir(path)
 	}
 	if err != nil {
 		return nil, err
 	}
-	var cfg config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
-	}
-	if cfg.Schema == "" {
-		return nil, fmt.Errorf("loom.yml has no schema path")
-	}
-	return loadSchemas(path, cfg.Schema)
+	return project.LoadSchema(path, cfg.Schema)
 }

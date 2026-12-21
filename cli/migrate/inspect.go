@@ -7,13 +7,11 @@ import (
 	"flag"
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/gen"
 	"github.com/go-apis/loom/internal/project"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"gopkg.in/yaml.v3"
 )
 
 func inspect(ctx context.Context, args []string, out io.Writer) error {
@@ -61,9 +59,8 @@ func inspect(ctx context.Context, args []string, out io.Writer) error {
 func migrationSchema(path, dir string) (loom.MigrationSchema, error) {
 	var schema loom.MigrationSchema
 	if dir != "" {
-		raw, err := os.ReadFile(filepath.Join(dir, "loom.yml"))
-		var cfg struct{ Schema, Target string }
-		if err != nil || yaml.Unmarshal(raw, &cfg) != nil || cfg.Schema == "" {
+		cfg, err := project.ReadConfig(dir)
+		if err != nil {
 			return schema, errors.New("migrate: missing or invalid project configuration")
 		}
 		s, err := project.LoadSchema(dir, cfg.Schema)

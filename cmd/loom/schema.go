@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"gopkg.in/yaml.v3"
+	"github.com/go-apis/loom/internal/project"
 
 	"github.com/go-apis/loom/schema"
 	"github.com/go-apis/loom/sdl"
@@ -24,18 +24,11 @@ func runEmit(args []string, defaultOut string, emit func(*schema.Schema) ([]byte
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(filepath.Join(*dir, "loom.yml"))
-	if err != nil {
-		return fmt.Errorf("no loom.yml in %s: %w", *dir, err)
-	}
-	var cfg config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return fmt.Errorf("loom.yml: %w", err)
-	}
-	s, err := loadSchemas(*dir, cfg.Schema)
+	p, err := project.Load(*dir)
 	if err != nil {
 		return err
 	}
+	s := p.Schema
 	data, err := emit(s)
 	if err != nil {
 		return err
