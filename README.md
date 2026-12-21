@@ -147,6 +147,12 @@ myservice/
   registry.go           # impl.X(&aggregates.X{}), impl.Y(&processes.Y{}), …
 ```
 
+**Reducing merge conflicts:** set `split_generated: true` in `loom.yml` to
+split shared Go declarations and SQL by name instead of sharing
+`<schema file>_types_gen.go` and `tables_gen.sql`. This is independent of
+`layout` and `wire`. [Rollout, examples and limits](docs/notes/split-generated.md).
+The layout shown above remains the default.
+
 Each aggregate and record has its own `loomgen/<snake name>_gen.go`
 (`LedgerEntry` → `ledger_entry_gen.go`). It holds the aggregate's commands,
 the events only it emits, its state and fold, its `Handlers` interface, and
