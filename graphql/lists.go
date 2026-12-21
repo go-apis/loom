@@ -1,0 +1,155 @@
+package graphql
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	gql "github.com/graphql-go/graphql"
+
+	"github.com/go-apis/loom"
+)
+
+func listArgs() gql.FieldConfigArgument {
+	return gql.FieldConfigArgument{
+		"namespace": {Type: gql.NewNonNull(scalarNamespace)},
+		"where":     {Type: gql.NewList(gql.NewNonNull(filterInput))},
+		"order":     {Type: gql.String},
+		"limit":     {Type: gql.Int},
+		// the page after a row: that row's `cursor`, as an earlier page
+		// of the same list (same order and filters) gave it (ADR 0014)
+		"after": {Type: gql.String, Description: "Page past a row: the `cursor` of the last row of the previous page of this same list (same order and filters)."},
+	}
+}
+
+// encodeCursor is a row's page boundary as the gateway hands it out:
+// opaque to the caller, and only good for the list and order it came
+// from.
+func encodeCursor(c loom.Cursor) string {
+	raw, _ := json.Marshal([]any{c.Value, c.Null, c.ID})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeCursor(s string) (*loom.Cursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	var parts []any
+	if err == nil {
+		err = json.Unmarshal(raw, &parts)
+	}
+	if err != nil || len(parts) != 3 {
+		return nil, fmt.Errorf("after: not a cursor this gateway gave out — pass a row's `cursor` as it was returned")
+	}
+	value, _ := parts[0].(string)
+	null, _ := parts[1].(bool)
+	id, _ := parts[2].(string)
+	if id == "" {
+		return nil, fmt.Errorf("after: not a cursor this gateway gave out — pass a row's `cursor` as it was returned")
+	}
+	return &loom.Cursor{Value: value, Null: null, ID: id}, nil
+}
+
+func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
+	args := p.Args
+	ns := fmt.Sprint(args["namespace"])
+	if err := decide(p.Context, Decision{Kind: opKind(p), Field: p.Info.FieldName, Namespace: ns, Args: args, Fields: selectedFields(p), Roles: g.roles, Rules: g.rules, List: true}); err != nil {
+		return loom.Query{}, err
+	}
+	if ns == AllNamespaces {
+		ns = ""
+	}
+	q := loom.Query{Namespace: ns, AllNamespaces: ns == ""}
+	if order, ok := args["order"].(string); ok {
+		// ordering by a field it is not shown would read the field back
+		// through the order of the rows
+		if err := hiddenListField(p.Context, strings.TrimPrefix(order, "-"), g.fields, "order"); err != nil {
+			return loom.Query{}, err
+		}
+		q.OrderBy = order
+	}
+	if limit, ok := args["limit"].(int); ok {
+		q.Limit = limit
+	}
+	if after, ok := args["after"].(string); ok && after != "" {
+		c, err := decodeCursor(after)
+		if err != nil {
+			return loom.Query{}, err
+		}
+		q.After = c
+	}
+	if where, ok := args["where"].([]any); ok {
+		for _, w := range where {
+			f, _ := w.(map[string]any)
+			if f == nil {
+				continue
+			}
+			// and filtering by one, a comparison at a time
+			if err := hiddenListField(p.Context, fmt.Sprint(f["field"]), g.fields, "filter"); err != nil {
+				return loom.Query{}, err
+			}
+			q.Filters = append(q.Filters, loom.Filter{
+				Field: fmt.Sprint(f["field"]),
+				Op:    fmt.Sprint(f["op"]),
+				Value: fmt.Sprint(f["value"]),
+			})
+		}
+	}
+	// the caller's @allow rule narrows the rows: whatever the caller
+	// filtered by, it sees only what the rule says it owns
+	q.Filters = append(q.Filters, ownFilters(p.Context, g.rules)...)
+	return q, nil
+}
+
+// rowDocs renders a list's rows. Each carries its cursor for the order
+// the list was read in: what `after` takes to read the page past it.
+func rowDocs(rows []loom.Row, orderBy string) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		doc := map[string]any{}
+		_ = json.Unmarshal(r.Data, &doc)
+		doc["id"] = r.ID
+		doc["namespace"] = r.Namespace
+		doc["updatedAt"] = r.UpdatedAt.Format(time.RFC3339Nano)
+		if c, err := r.Cursor(orderBy); err == nil {
+			doc["cursor"] = encodeCursor(c)
+		}
+		out = append(out, doc)
+	}
+	return out
+}
+
+// withOrderField keeps the order column among the fields a narrowed
+// read fetches: a row's cursor is built from its value.
+func withOrderField(fields []string, orderBy string) []string {
+	field := strings.TrimPrefix(orderBy, "-")
+	if fields == nil || field == "" || field == "updated_at" {
+		return fields
+	}
+	for _, f := range fields {
+		if f == field {
+			return fields
+		}
+	}
+	return append(fields, field)
+}
+
+func docList(obj *gql.Object, g gate, query func(ctx context.Context, q loom.Query) ([]loom.Row, error), narrow func([]string) []string) *gql.Field {
+	return &gql.Field{
+		Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
+		Args: listArgs(),
+		Resolve: func(p gql.ResolveParams) (any, error) {
+			q, err := queryFromArgs(p, g)
+			if err != nil {
+				return nil, err
+			}
+			q.Fields = withOrderField(narrow(listFields(p)), q.OrderBy)
+			rows, err := query(p.Context, q)
+			if err != nil {
+				return nil, err
+			}
+			return rowDocs(rows, q.OrderBy), nil
+		},
+	}
+}
