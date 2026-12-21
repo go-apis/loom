@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -25,5 +26,20 @@ func TestEnumExtensionFilesSourceOrder(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"first", "second", "third"}) {
 		t.Fatal(got)
+	}
+}
+
+func TestStableSourceKeys(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "service")
+	for file, want := range map[string]string{
+		filepath.Join(root, "a", "feature.loom"):     "../a/feature.loom",
+		filepath.Join(root, "b", "feature.loom"):     "../b/feature.loom",
+		filepath.Join(dir, "schema", "feature.loom"): "schema/feature.loom",
+		"logical/feature.loom":                       "logical/feature.loom",
+	} {
+		if got := enumSourceKey(dir, file); got != want {
+			t.Errorf("%s: got %q, want %q", file, got, want)
+		}
 	}
 }
