@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
+	"github.com/go-apis/loom/internal/retry"
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -50,12 +50,7 @@ func retryKey(process string, evt *Event) string {
 // backoff is the wait before durable attempt n (1-based): full jitter over
 // [Min, min(Min·2^(n-1), MaxBackoff)].
 func (r *RetryPolicy) backoff(n int) time.Duration {
-	ceil := r.Min
-	for i := 1; i < n && ceil < r.MaxBackoff; i++ {
-		ceil *= 2
-	}
-	ceil = min(ceil, r.MaxBackoff)
-	return r.Min + rand.N(ceil-r.Min+1)
+	return retry.Jitter(r.Min, r.MaxBackoff, n)
 }
 
 // exhausted handles a reaction whose immediate attempts all failed: park

@@ -60,6 +60,9 @@ projection that can lag the log.
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
+| Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |
+| Stalled projection delay | [delays](../../internal/retry/backoff.go) | `StallBackoff` |
+| Append rate from observed heads | [telemetry](../../internal/telemetry/rate.go) | `Rate` |
 | Process reactions | [process](../../runner_process.go) | `processStep` |
 | In-memory position | [position](../../runner_checkpoint.go) | `runnerPos` |
 | Durable checkpoint | [store](../../runner_checkpoint_store.go) | `saveCheckpoint` |

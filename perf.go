@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	metrics "github.com/go-apis/loom/internal/telemetry"
 )
 
 // Performance history for the console's Performance tab. It is kept in
@@ -58,18 +60,13 @@ type perfSlotData struct {
 	runners   map[string]*perfRunnerSlot
 }
 
-type perfHeadSample struct {
-	at   time.Time
-	head int64
-}
-
 type perfRecorder struct {
 	mu      sync.Mutex
 	started time.Time
 	now     func() time.Time
 	slots   [perfSlots]perfSlotData
-	heads   []perfHeadSample // ring-trimmed to the hour
-	sampled time.Time        // last lag observation
+	heads   []metrics.HeadSample // ring-trimmed to the hour
+	sampled time.Time            // last lag observation
 }
 
 func newPerfRecorder() *perfRecorder {
@@ -137,12 +134,12 @@ func (p *perfRecorder) observe(head int64, runners []RunnerStatus) {
 	defer p.mu.Unlock()
 	now := p.now()
 	p.sampled = now
-	if len(p.heads) == 0 || now.Sub(p.heads[len(p.heads)-1].at) >= perfMinSample {
-		p.heads = append(p.heads, perfHeadSample{at: now, head: head})
+	if len(p.heads) == 0 || now.Sub(p.heads[len(p.heads)-1].At) >= perfMinSample {
+		p.heads = append(p.heads, metrics.HeadSample{At: now, Head: head})
 	}
 	cut := now.Add(-perfSlots * perfSlot)
 	i := 0
-	for i < len(p.heads) && p.heads[i].at.Before(cut) {
+	for i < len(p.heads) && p.heads[i].At.Before(cut) {
 		i++
 	}
 	p.heads = p.heads[i:]
@@ -348,7 +345,7 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 			b.Appended = ptr(appended)
 		}
 		fill(&b, all, counted)
-		b.LogRate = p.rate(bs, be)
+		b.LogRate = metrics.Rate(p.heads, bs, be, perfSlot)
 		doc.Buckets = append(doc.Buckets, b)
 	}
 
@@ -392,29 +389,6 @@ func (p *perfRecorder) window(w time.Duration, drill string, status []RunnerStat
 	}
 	sort.Slice(doc.Runners, func(i, j int) bool { return doc.Runners[i].Runner < doc.Runners[j].Runner })
 	return doc
-}
-
-// rate is the service-wide append rate over [bs, be) from the head
-// samples: the last sample in the bucket against the one before it,
-// provided that one is recent enough to describe this bucket. nil when
-// the samples cannot say.
-func (p *perfRecorder) rate(bs, be time.Time) *float64 {
-	last := -1
-	for i, h := range p.heads {
-		if h.at.Before(be) && !h.at.Before(bs) {
-			last = i
-		}
-	}
-	if last < 1 {
-		return nil
-	}
-	prev, cur := p.heads[last-1], p.heads[last]
-	dt := cur.at.Sub(prev.at)
-	if dt <= 0 || dt > 2*be.Sub(bs)+perfSlot {
-		return nil // a gap: the samples straddle unobserved time
-	}
-	r := float64(cur.head-prev.head) / dt.Seconds()
-	return &r
 }
 
 func ptr[T any](v T) *T { return &v }
