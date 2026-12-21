@@ -73,3 +73,43 @@ Propagate the dispatcher's result with `os.Exit` in main. Pass a signal-aware co
 - Each stored event is decoded twice into fresh inputs and folded into two fresh states. Both canonical states must match each other and the independent expected digest. The check covers persisted aggregate JSON at the cut. It cannot prove every intermediate payload was identical, or determinism across all executions.
 - PII checks cover the current registry's declared event fields and resolve fork key aliases from the restore. Known erasures exercise absent effective keys and zero-value replay. They cannot prove physical deletion from other backups or key systems. The checker does not inspect snapshot payloads, projections, record contents, effects, uploads or unreferenced objects.
 - Work scales with the selected event prefix and manifest. The checker holds a database snapshot for the run and streams ordered event rows, retaining one cold block at a time per stream. Application folds, archive readers and wrapper implementations execute in process and must return for cancellation to finish. The checker issues no repair, restore, dispatch or deployment operations.
+
+## Synthetic GCS restore drill
+
+Run the loopback exercise first. It uses the real `gblob` client with an
+in-process JSON API endpoint, no credentials or cloud requests.
+
+```sh
+go test ./gblob -run '^TestGCSRecoveryDrill' -race -count=1 -v
+```
+
+For a **live** exercise, independently confirm an isolated non-production
+project and a dedicated disposable archive bucket. The project **number**
+is the numeric owner returned by the bucket API, not the project ID. Use
+staging-only application default credentials with `storage.buckets.get`,
+`storage.objects.create` and `storage.objects.get`. Require uniform bucket
+access and enforced public access prevention. Do not attach upload triggers.
+Use a short lifecycle policy for the staging bucket: the test creates new
+encrypted objects under `loom-archive/v1/`, never overwrites or deletes them,
+and discards its temporary database and synthetic wrapping key. Storage and
+transfer charges may apply. Never use a production bucket.
+
+```sh
+go test ./gblob -run '^TestGCSRecoveryDrill$' -count=1 -v -timeout=3m -args \
+  -dr.staging-project-number="${STAGING_PROJECT_NUMBER:?}" \
+  -dr.staging-bucket="${STAGING_BUCKET:?}" -dr.confirm-upload
+```
+
+Check for `mode: live staging`, a passing test and a verified report with
+four offloaded events, two decrypted fields and two erased fields. Partial
+flags or a bucket owner mismatch fail before upload. Matching the supplied
+number establishes ownership, not whether the project is safe to use.
+
+The exercise dispatches two synthetic streams into a fresh SQLite database,
+shreds one stream key, archives both, then takes a consistent `VACUUM INTO`
+copy. A fresh store reader and independently expected state digests verify
+the copy. It also simulates missing keys, an unconfigured store and an
+unavailable block without deleting anything in GCS. Finally it restores the
+live stream **on the copy** and checks its state with no store configured.
+This tests the GCS data path, not a PostgreSQL backup, production KMS access,
+a full application recovery or a bucket outage.
