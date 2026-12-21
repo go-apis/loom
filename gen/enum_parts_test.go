@@ -43,3 +43,12 @@ func TestStableSourceKeys(t *testing.T) {
 		}
 	}
 }
+func TestStableLogicalKeys(t *testing.T) {
+	for _, dir := range []string{".", "service", t.TempDir()} {
+		for _, key := range []string{"schema/feature.loom", "../a/feature.loom", "../b/feature.loom"} {
+			if got := enumSourceKey(dir, key); got != key {
+				t.Errorf("%s: got %q, want %q", dir, got, key)
+			}
+		}
+	}
+}
