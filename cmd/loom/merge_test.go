@@ -13,7 +13,7 @@ import (
 // Make the same content conflict that occurs when two branches independently
 // add a value. Run inside a nested service so index paths aren't repo-relative.
 func TestMergeGenerated(t *testing.T) {
-	for _, scenario := range []string{"repair", "literal root", "handwritten stage", "executable stage", "modify delete", "handwritten source", "shared schema", "untracked constructor", "modified constructor", "ignored schema", "symlinked parent"} {
+	for _, scenario := range []string{"repair", "late config", "late staged", "late unstaged", "literal root", "handwritten stage", "executable stage", "modify delete", "handwritten source", "shared schema", "untracked constructor", "modified constructor", "ignored schema", "symlinked parent"} {
 		t.Run(scenario, func(t *testing.T) { testMergeGenerated(t, scenario) })
 	}
 }
@@ -142,6 +142,49 @@ func testMergeGenerated(t *testing.T, scenario string) {
 		t.Fatal("changed conflicts before source resolution")
 	}
 	git(true, "add", "shop.loom")
+	if strings.HasPrefix(scenario, "late ") {
+		// Interpose on the first ownership read after rendering. Record the
+		// complete index after our edit, before the command can stage outputs.
+		bin := t.TempDir()
+		real, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REAL_GIT", real)
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		want := `stage generation input "shop.loom" first`
+		edit := `printf '\nenum Extra { late }\n' >> shop.loom`
+		switch scenario {
+		case "late staged":
+			edit += `
+"$REAL_GIT" add shop.loom`
+			want = "generated output changed during repair; not staging"
+		case "late config":
+			edit = `printf 'schema: shop.loom\nmodule: example.com/changed\n' > loom.yml
+"$REAL_GIT" add loom.yml`
+			want = "generation configuration changed during repair; not staging"
+		}
+		script := `#!/bin/sh
+set -e
+if [ "$2" = cat-file ] && [ ! -e ../index.before ]; then
+` + edit + `
+"$REAL_GIT" ls-files -s > ../index.before
+fi
+exec "$REAL_GIT" "$@"
+`
+		if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		unmerged := git(true, "ls-files", "-u")
+		err = runMerge([]string{"--resolve-generated", "--dir", dir}, &report)
+		if err == nil || err.Error() != want {
+			t.Fatalf("expected %q, got %v", want, err)
+		}
+		if read(file) == original || unmerged == "" || git(true, "ls-files", "-u") != unmerged || git(true, "ls-files", "-s") != read("../index.before") {
+			t.Fatal("expected rewritten output and no index changes by repair")
+		}
+		return
+	}
 	if scenario != "repair" {
 		switch scenario {
 		case "handwritten stage", "executable stage":
