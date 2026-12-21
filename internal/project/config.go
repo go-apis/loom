@@ -14,6 +14,8 @@ type Config struct {
 	// package that wires implementations into the registry by
 	// convention, one file per declaration (`wire: wire`).
 	Wire string `yaml:"wire,omitempty"`
+	// SplitGenerated isolates shared model declarations and table DDL by name.
+	SplitGenerated bool `yaml:"split_generated,omitempty"`
 	// Target picks the SQL dialect tables_gen.sql is generated for:
 	// "postgres" (default) or "sqlite".
 	Target string `yaml:"target,omitempty"`

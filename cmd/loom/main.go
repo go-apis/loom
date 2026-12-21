@@ -526,13 +526,14 @@ func runGenerate(args []string, out io.Writer) error {
 		return fmt.Errorf("loom.yml: target must be postgres or sqlite, got %q", cfg.Target)
 	}
 	gcfg := gen.Config{
-		Dir:     *dir,
-		Package: cfg.Package,
-		GenDir:  cfg.Generated,
-		Module:  cfg.Module,
-		Layout:  cfg.Layout,
-		Wire:    cfg.Wire,
-		Target:  cfg.Target,
+		Dir:            *dir,
+		Package:        cfg.Package,
+		GenDir:         cfg.Generated,
+		Module:         cfg.Module,
+		Layout:         cfg.Layout,
+		Wire:           cfg.Wire,
+		Target:         cfg.Target,
+		SplitGenerated: cfg.SplitGenerated,
 	}
 	if *check {
 		stale, missing, err := gen.Check(s, gcfg)
