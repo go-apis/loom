@@ -895,7 +895,7 @@ generated switches, folds from generated assignments.
   `journal_mode=WAL` plus `synchronous=FULL`, so a crash or restart on
   the same file leaves the log, the outbox, and whatever was
   mid-processing intact. The rest of the package still writes one
-  dialect of SQL, Postgres'; `translateSQL` rewrites it for SQLite at
+  dialect of SQL, Postgres'; `sqlite.Translate` rewrites it for SQLite at
   the driver boundary (placeholders, `FOR UPDATE`/`SKIP LOCKED`/
   `CONCURRENTLY` dropped, an advisory lock becomes the literal a
   try-lock reports when it always succeeds, interval/cast syntax
