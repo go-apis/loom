@@ -48,6 +48,14 @@ declaration, severity, rule and sorted downstream IDs. Field findings have a
 members include the applicable `before` and `after` values. An identical
 contract produces `{"breaking":false,"changes":[]}` (whitespace aside).
 
+An ambiguous event owner on either side is an input error (exit 2). For
+example, a consumer with both `consume a.Created { count: int }` and
+`consume b.Created { count: int }` cannot be compared. Its subscriptions
+use the short name `Created` for lookup, even when qualified in SDL. The
+diagnostic identifies the conflicting input and source location on stderr,
+and stdout contains no comparison report. Separate services may use the
+same short name independently.
+
 ## Compatibility rules
 
 The check compares owner-declared event payloads, aggregate and record command

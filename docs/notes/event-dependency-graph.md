@@ -60,3 +60,17 @@ always include the owner's service name.
 Go callers can pass validated schemas from `sdl.ParseDir` or `sdl.ParsePaths`
 to `depgraph.Build(schemas...)`, call `g.Impact("orders.OrderPlaced")`, and
 render either graph with `g.Write(w, "json")` (or `"human"`, `"mermaid"`).
+
+For example, given these imports in one consumer, `loom graph` reports the
+file and line of the second import and writes no graph, even if every
+projection qualifies its subscription as `on b.Created`:
+
+```loom
+consume a.Created { count: int }
+consume b.Created { count: int }
+```
+
+With only the second import, `on Created` and `on b.Created` both subscribe
+to the event from service `b`. The rule spans all files in the consumer and
+also applies to local event declarations, qualified subscriptions and qualified
+upcasts. Separate services can each declare their own `Created`.
