@@ -112,11 +112,18 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
 
 ## Validation
 
+`internal/architecture` checks the runtime dependency tree for the active
+Go build configuration, excluding test imports. The retry, telemetry and
+storage dialect packages use only the standard library. Keep source rows in
+this map in the three-column format above, with one relative Go file link
+and a declaration name. Tests check local links and parse the named files.
+
 Use a **disposable** PostgreSQL test database. Set `LOOM_TEST_PG` to its
 DSN and verify connectivity first; a green run without a live database
 can skip coverage. From the module root:
 
 ```sh
+go test ./internal/architecture -count=1
 go test ./gen ./cmd/loom -run 'Test(Generation|Stable|MergeGenerated)' -count=1
 go test ./... -count=1
 LOOM_TEST_STORE=sqlite go test ./... -count=1
