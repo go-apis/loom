@@ -573,10 +573,42 @@ const insertEventSQL = `
 	RETURNING global_seq`
 
 func insertEventArgs(e *Event, data []byte) []any {
-	return []any{
-		e.Service, e.Namespace, e.AggregateType, e.AggregateID, e.Version, e.Type,
+	args := eventArgValues(e, data, e.Service, e.Namespace, e.AggregateType, e.AggregateID)
+	return args[:]
+}
+
+const eventArgCount = 13
+
+func eventArgValues(e *Event, data []byte, service, namespace, aggregateType, aggregateID any) [eventArgCount]any {
+	return [eventArgCount]any{
+		service, namespace, aggregateType, aggregateID, e.Version, e.Type,
 		e.SchemaVersion, e.At, e.Meta.CorrelationID, e.Meta.CausationID, e.Meta.Actor, data, e.Command,
 	}
+}
+
+func buildAppendBatch(events []*Event, sealed [][]byte) *pgx.Batch {
+	// Keep each query and its fixed-width argument list in one allocation.
+	// Tracers can retain either without keeping another row's payload alive.
+	type row struct {
+		query pgx.QueuedQuery
+		args  [eventArgCount]any
+	}
+	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, len(events))}
+	// Appends normally target one stream. Box its four immutable SQL values
+	// once per run, while still honoring the actual stream on every row.
+	var prev *Event
+	var service, namespace, aggregateType, aggregateID any
+	for i, e := range events {
+		if prev == nil || e.Service != prev.Service || e.Namespace != prev.Namespace ||
+			e.AggregateType != prev.AggregateType || e.AggregateID != prev.AggregateID {
+			service, namespace, aggregateType, aggregateID = e.Service, e.Namespace, e.AggregateType, e.AggregateID
+			prev = e
+		}
+		r := &row{args: eventArgValues(e, sealed[i], service, namespace, aggregateType, aggregateID)}
+		r.query = pgx.QueuedQuery{SQL: insertEventSQL, Arguments: r.args[:]}
+		batch.QueuedQueries[i] = &r.query
+	}
+	return batch
 }
 
 // Pipeline independent INSERTs on the same locked transaction. pgx returns
@@ -596,11 +628,7 @@ func (c *Client) insertEvents(ctx context.Context, tx Tx, events []*Event, seale
 				return err
 			}
 		} else {
-			var batch pgx.Batch
-			for i, e := range events[:n] {
-				batch.Queue(insertEventSQL, insertEventArgs(e, sealed[i])...)
-			}
-			results := pg.tx.SendBatch(ctx, &batch)
+			results := pg.tx.SendBatch(ctx, buildAppendBatch(events[:n], sealed[:n]))
 			for _, e := range events[:n] {
 				if err := c.scanAppended(ctx, e, results.QueryRow()); err != nil {
 					_ = results.Close()
