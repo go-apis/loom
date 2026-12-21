@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -286,5 +287,168 @@ func TestPGAppendCommitOrder(t *testing.T) {
 	}
 	if other[0].GlobalSeq <= batch[len(batch)-1].GlobalSeq {
 		t.Fatal("out of order append")
+	}
+}
+
+func TestRoadmapAllocAppendBatch(t *testing.T) {
+	for _, n := range []int{0, 2, 3, 127, 128} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			events := appendFixture(uuid.New(), n)
+			sealed := make([][]byte, n)
+			for i, e := range events {
+				// Change one stream component at a time, with runs of identical streams.
+				if i >= 2 {
+					e.Namespace = "beta"
+				}
+				if i >= 3 {
+					e.Service = "other"
+				}
+				if i >= 4 {
+					e.AggregateType = "Other"
+				}
+				if i >= 5 {
+					e.AggregateID = uuid.Nil
+				}
+				e.Meta.CorrelationID = fmt.Sprintf("corr-%d", i)
+				e.Meta.CausationID = fmt.Sprintf("cause-%d", i)
+				e.Command = fmt.Sprintf("cmd-%d", i)
+				sealed[i] = []byte(fmt.Sprintf(`{"n":%d}`, i))
+			}
+			batch := buildAppendBatch(events, sealed)
+			if batch.Len() != n || cap(batch.QueuedQueries) != n {
+				t.Fatalf("queued queries len/cap = %d/%d, want %d/%d", batch.Len(), cap(batch.QueuedQueries), n, n)
+			}
+			for i, q := range batch.QueuedQueries {
+				e := events[i]
+				want := []any{e.Service, e.Namespace, e.AggregateType, e.AggregateID, i + 1, e.Type,
+					e.SchemaVersion, e.At, e.Meta.CorrelationID, e.Meta.CausationID, fmt.Sprint(i), sealed[i], e.Command}
+				if q.SQL != insertEventSQL || q.Fn != nil || !reflect.DeepEqual(q.Arguments, want) {
+					t.Fatalf("incorrect insert at row %d: %+v", i, q)
+				}
+				// Extending one query's arguments must never overwrite the next query.
+				_ = append(q.Arguments, "extra")
+			}
+		})
+	}
+}
+
+func TestRoadmapAllocAppendBounds(t *testing.T) {
+	events := []*Event{{}, {}, {}}
+	payload := make([]byte, 1<<20)
+	sealed := [][]byte{nil, payload, nil}
+	for _, tc := range []struct {
+		name  string
+		actor string
+		want  int
+	}{
+		{"exact byte limit", "", 3},
+		{"one byte over", "a", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events[1].Meta.Actor = tc.actor
+			if got := appendGroupSize(events, sealed); got != tc.want {
+				t.Fatalf("group size %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+type appendArgsTracer struct {
+	appendTracer
+	args [][]any
+}
+
+func (tr *appendArgsTracer) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	if d.SQL == insertEventSQL {
+		tr.args = append(tr.args, d.Args)
+	}
+}
+
+func TestRoadmapAllocAppendTrace(t *testing.T) {
+	ctx := t.Context()
+	tr := new(appendArgsTracer)
+	c := appendClient(t, tr)
+	events := appendFixture(uuid.New(), 132)
+	for i, e := range events {
+		e.Meta.CorrelationID = fmt.Sprintf("corr-%d", i)
+		e.Meta.CausationID = fmt.Sprintf("cause-%d", i)
+		e.Command = fmt.Sprintf("cmd-%d", i)
+	}
+	for _, group := range [][]*Event{events[:130], events[130:]} {
+		tx, err := c.db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if err := c.appendEvents(ctx, tx, group); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(tr.sizes, []int{128, 2, 2}) || len(tr.args) != len(events) {
+		t.Fatalf("traced batches %v and %d inserts", tr.sizes, len(tr.args))
+	}
+	rows, err := c.db.Query(ctx, `SELECT global_seq, version, correlation_id, causation_id, actor, command
+		FROM loom_events ORDER BY global_seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for i, e := range events {
+		payload := []byte(fmt.Sprintf(`{"n":%d}`, i))
+		if !reflect.DeepEqual(tr.args[i], insertEventArgs(e, payload)) {
+			t.Fatalf("traced arguments changed for version %d: %v", e.Version, tr.args[i])
+		}
+		var seq int64
+		var version int
+		var meta Metadata
+		var command string
+		if !rows.Next() {
+			t.Fatalf("missing version %d: %v", e.Version, rows.Err())
+		}
+		if err := rows.Scan(&seq, &version, &meta.CorrelationID, &meta.CausationID, &meta.Actor, &command); err != nil {
+			t.Fatal(err)
+		}
+		if seq != e.GlobalSeq || version != i+1 || meta != e.Meta || command != e.Command {
+			t.Fatalf("unexpected stored envelope for version %d: %d %d %+v %q", e.Version, seq, version, meta, command)
+		}
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unexpected trailing rows or error: %v", rows.Err())
+	}
+}
+
+func BenchmarkBuildAppendBatch(b *testing.B) {
+	for _, size := range []int{2, 8, 32, 128} {
+		events := appendFixture(uuid.New(), size)
+		sealed := make([][]byte, size)
+		for i, e := range events {
+			e.Meta.CorrelationID = fmt.Sprintf("corr-%d", i)
+			e.Meta.CausationID = fmt.Sprintf("cause-%d", i)
+			sealed[i] = []byte(fmt.Sprintf(`{"n":%d}`, i))
+		}
+		for _, tc := range []struct {
+			name  string
+			build func([]*Event, [][]byte) *pgx.Batch
+		}{
+			{"queue", func(events []*Event, sealed [][]byte) *pgx.Batch {
+				var batch pgx.Batch
+				for i, e := range events {
+					batch.Queue(insertEventSQL, insertEventArgs(e, sealed[i])...)
+				}
+				return &batch
+			}},
+			{"sized", buildAppendBatch},
+		} {
+			b.Run(fmt.Sprintf("rows=%d/%s", size, tc.name), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					tc.build(events, sealed)
+				}
+				b.ReportMetric(float64(size), "events/op")
+			})
+		}
 	}
 }
