@@ -117,7 +117,7 @@ func (w processWalk) walk(ctx context.Context, seq int64, events []*Event, full 
 // after itself when the very next event is subscribed or there is none.
 //
 // One statement, so one snapshot. Appends to a service's log commit in
-// sequence order under its log lock (db.go lockLog), so an event the
+// sequence order under its log lock (db_append.go lockLog), so an event the
 // snapshot does not see is later than every one it does, exactly as for
 // readLog: nothing subscribed can turn up behind the answer.
 func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subscribed []string) (int64, error) {

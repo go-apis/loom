@@ -395,7 +395,7 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 		return
 	}
 	// its commands are a unit of work of their own, as react dispatches
-	// them (runner.go)
+	// them (runner_process.go)
 	meta := Metadata{
 		CorrelationID: e.evt.Meta.CorrelationID,
 		CausationID:   fmt.Sprintf("evt:%s:%d", e.evt.Service, e.evt.GlobalSeq),

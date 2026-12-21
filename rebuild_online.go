@@ -12,7 +12,7 @@ import (
 
 // Online projection rebuild.
 //
-// Rebuild (runner.go) empties a read model and resets its checkpoint, so
+// Rebuild (runner_projection.go) empties a read model and resets its checkpoint, so
 // readers see an empty, then partially refolded view until the runner
 // catches up. RebuildOnline instead folds the whole log into shadow rows
 // and switches them in atomically: readers see the old view until one
