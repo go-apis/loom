@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/adopt"
+	"github.com/go-apis/loom/diagnosticscli"
 	"github.com/go-apis/loom/gen"
 	"github.com/go-apis/loom/gkms"
 	"github.com/go-apis/loom/internal/project"
@@ -44,6 +45,8 @@ func main() {
 	switch os.Args[1] {
 	case "paging":
 		err = runPaging(context.Background(), os.Args[2:], os.Stdout)
+	case "diagnostics":
+		err = diagnosticscli.Run(context.Background(), nil, os.Args[2:], os.Stdout)
 	case "health":
 		err = runHealth(context.Background(), os.Args[2:], os.Stdout, http.DefaultClient)
 	case "perf":
@@ -101,6 +104,7 @@ func usage() {
 func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "usage: loom init <service>")
 	fmt.Fprintln(out, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
+	fmt.Fprintln(out, "       loom diagnostics [--require-ready] [--dir PROJECT] [--sqlite FILE [--sqlite-list-indexes]]")
 	fmt.Fprintln(out, "       loom health --url URL [--json]")
 	fmt.Fprintln(out, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
 	fmt.Fprintln(out, "       loom generate [--dir <service dir>] [--check]")
@@ -258,24 +262,7 @@ func runCheck(args []string) error {
 	return nil
 }
 
-// config is loom.yml. Everything except schema has a default.
-type config struct {
-	// Schema is a directory of .loom files, a single file, or a glob.
-	Schema    string `yaml:"schema"`
-	Module    string `yaml:"module,omitempty"`
-	Package   string `yaml:"package,omitempty"`
-	Generated string `yaml:"generated,omitempty"`
-	// Layout: "flat" (default) or "folders" (stubs in aggregates/,
-	// records/, policies/, processes/ packages).
-	Layout string `yaml:"layout,omitempty"`
-	// Wire, with layout folders, names a directory for a generated
-	// package that wires implementations into the registry by
-	// convention, one file per declaration (`wire: wire`).
-	Wire string `yaml:"wire,omitempty"`
-	// Target picks the SQL dialect tables_gen.sql is generated for:
-	// "postgres" (default) or "sqlite".
-	Target string `yaml:"target,omitempty"`
-}
+type config = project.Config
 
 func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)

@@ -299,6 +299,7 @@ type Client struct {
 	sqliteListIndexes bool
 	retention         time.Duration // Config.Retention
 	retentionDryRun   bool
+	lastArchivePage   atomic.Pointer[DiagnosticArchivePage]
 	archiveStore      ArchiveStore
 	archiveOffload    bool
 	maxPackedBytes    int

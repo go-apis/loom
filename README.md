@@ -35,6 +35,8 @@ process shipOnPayment {
 }
 ```
 
+Inspect a project offline with `loom diagnostics --dir .`. The [diagnostics guide](docs/notes/diagnostics.md) documents the versioned JSON contract, readiness checks and live operator API.
+
 ## The loop
 
 ```sh

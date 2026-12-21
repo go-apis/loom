@@ -7,6 +7,13 @@
   with `go build -o /dev/null ./cmd/...` when smoke-testing, or add a
   `.gitignore` entry for the binary's name, before committing.
 
+## Read-only diagnostics
+
+Use a trusted installed `loom diagnostics --dir PROJECT` for offline schema
+inspection. Use the bound client's report for live evidence. Check the report
+version and each required measurement before claiming readiness. Treat next
+steps as suggestions for an operator. See [the diagnostics contract](docs/notes/diagnostics.md).
+
 ## Validation and merging
 
 - Codex (or the coding agent making the change) runs tests and checks

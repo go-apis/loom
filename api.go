@@ -44,6 +44,7 @@ import (
 //	GET /dedup                           receipt and replay-guard counts
 //	GET /retention                       preview event archival (read only)
 //	POST /retention/{action}             archive by policy or restore a stream
+//	GET /diagnostics                     versioned redacted readiness report
 //	GET /perf                            recent throughput, fold time and lag
 //	POST /projections/{name}/rebuild    refold one read model; ?online=true streams NDJSON progress
 //	POST /runners/{name}/skip           park a stalled projection's failing event to dead letters and advance past it
@@ -101,6 +102,10 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, c.Health(r.Context()))
+	})
+	mux.HandleFunc("GET /diagnostics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, c.Diagnostics(r.Context()))
 	})
 	mux.HandleFunc("GET /perf", c.apiPerf)
 	mux.HandleFunc("GET /retention", c.apiRetention)

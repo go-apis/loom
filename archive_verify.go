@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -40,7 +41,14 @@ type ArchiveVerification struct {
 // VerifyArchives cold-reads one page for the configured service. Both shared
 // block caches are bypassed. Integrity failures are returned in the report.
 func (c *Client) VerifyArchives(ctx context.Context, page ArchiveVerifyPage) (ArchiveVerification, error) {
-	return c.verifyArchives(ctx, page, "", nil)
+	report, err := c.verifyArchives(ctx, page, "", nil)
+	if err == nil {
+		c.lastArchivePage.Store(&DiagnosticArchivePage{
+			At: time.Now().UTC(), After: page.After, LastSequence: report.LastSequence,
+			Checked: report.Checked, Verified: report.Verified,
+		})
+	}
+	return report, err
 }
 
 // VerifyArchiveScope cold-reads one page for an exact aggregate and namespace.
