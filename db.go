@@ -736,44 +736,65 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 	return c.foldState(ctx, q, agg, namespace, id, nil)
 }
 
+const streamSnapshotSQL = `
+	SELECT version, state FROM loom_snapshots
+	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4`
+
+// The scalar subquery still yields a lower bound when the stream has no
+// snapshot. Filter by version before selecting any archived payload.
+const snapshotTailSQL = `
+	WITH snap AS (` + streamSnapshotSQL + `)
+	SELECT true AS is_snapshot, 0 AS global_seq, version, '' AS type, 0 AS schema_version, state, NULL AS packed FROM snap
+	UNION ALL
+	SELECT false, global_seq, version, type, schema_version, ` + eventPayloadSQL + ` FROM loom_events
+	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+	  AND version > COALESCE((SELECT version FROM snap), 0)
+	ORDER BY is_snapshot DESC, version ASC`
+
 func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (AggregateState, int, error) {
 	state := agg.NewState()
 	version := 0
 
 	var snap []byte
 	var snapVersion int
-	// only an aggregate that declares @snapshot has one written
-	// (handleCommand); one left from a build that declared it is ignored,
-	// and folding every event gives the same state. Not asking saves a
-	// round trip on every load and dispatch.
-	err := pgx.ErrNoRows
-	if agg.SnapshotEvery > 0 {
-		err = q.QueryRow(ctx, `
-			SELECT version, state FROM loom_snapshots
-			WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4`,
-			c.reg.Service, namespace, agg.Name, id,
-		).Scan(&snapVersion, &snap)
-	}
-	switch {
-	case err == nil:
-		if snap, err = c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII); err != nil {
-			return nil, 0, fmt.Errorf("snapshot %s/%s: %w", agg.Name, id, err)
+	restore := func(snap []byte) error {
+		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII)
+		if err == nil {
+			err = json.Unmarshal(data, state)
 		}
-		if err := json.Unmarshal(snap, state); err != nil {
-			return nil, 0, fmt.Errorf("snapshot %s/%s: %w", agg.Name, id, err)
+		if err != nil {
+			return fmt.Errorf("snapshot %s/%s: %w", agg.Name, id, err)
 		}
-		version = snapVersion
-	case errors.Is(err, pgx.ErrNoRows):
-	default:
-		return nil, 0, err
+		return nil
 	}
 
-	rows, err := q.Query(ctx, `
-		SELECT global_seq, version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
-		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
-		ORDER BY version ASC`,
-		c.reg.Service, namespace, agg.Name, id, version,
-	)
+	_, native := q.(*pgTx)
+	combined := native && agg.SnapshotEvery > 0
+	if agg.SnapshotEvery > 0 && !combined {
+		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id).Scan(&snapVersion, &snap)
+		switch {
+		case err == nil:
+			if err := restore(snap); err != nil {
+				return nil, 0, err
+			}
+			version = snapVersion
+		case errors.Is(err, pgx.ErrNoRows):
+		default:
+			return nil, 0, err
+		}
+	}
+
+	var rows Rows
+	var err error
+	if combined {
+		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id)
+	} else {
+		rows, err = q.Query(ctx, `
+			SELECT global_seq, version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
+			WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
+			ORDER BY version ASC`,
+			c.reg.Service, namespace, agg.Name, id, version)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -783,13 +804,30 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		typ   string
 		data  []byte
 	}
+	type archive struct {
+		index  int
+		seq    int64
+		packed []byte
+	}
 	var evts []stored
+	var archives []archive
+	var hasSnapshot bool
 	for rows.Next() {
 		var e stored
-		var packed []byte
 		var seq int64
-		if err := rows.Scan(&seq, &e.v, &e.typ, &e.sv, &e.data, &packed); err != nil {
+		var packed []byte
+		var isSnapshot bool
+		if combined {
+			err = rows.Scan(&isSnapshot, &seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+		} else {
+			err = rows.Scan(&seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+		}
+		if err != nil {
 			return nil, 0, err
+		}
+		if isSnapshot {
+			hasSnapshot, snapVersion, snap = true, e.v, e.data
+			continue
 		}
 		if source != nil {
 			source.last = seq
@@ -797,19 +835,30 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 				source.protected = true
 			}
 		}
-		e.data, err = c.payload(ctx, seq, e.data, packed)
-		if err != nil {
-			return nil, 0, err
+		if e.data == nil {
+			archives = append(archives, archive{index: len(evts), seq: seq, packed: packed})
 		}
 		evts = append(evts, e)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	// Decrypt after the rows are closed: on a transaction a key read
-	// cannot run while rows are open, and on the pool it would take a
-	// second connection while holding the first (see readLog).
+	// Snapshot and event decryption can query the same transaction for a
+	// key. Drain and close the result before either, including on a pool
+	// limited to one connection.
 	rows.Close()
+	if hasSnapshot {
+		if err := restore(snap); err != nil {
+			return nil, 0, err
+		}
+		version = snapVersion
+	}
+	for _, archive := range archives {
+		evts[archive.index].data, err = c.payload(ctx, archive.seq, nil, archive.packed)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	p := c.perf()
 	var start time.Time
 	if p != nil && len(evts) > 0 {
