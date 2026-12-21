@@ -2,6 +2,7 @@
 //
 //	loom init <service>   scaffold loom.yml + schema/<service>.loom
 //	loom generate         regenerate loomgen (one file per aggregate/record + shared) + missing stubs
+//	loom generate --dry-run list pending changes without writing; --diff shows unified diffs
 //	loom generate --check write nothing; list stale/missing generated files, exit 1 if any
 //	loom skill            write the Claude Code skill for this loom version into the repo
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
@@ -93,7 +94,7 @@ func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "       loom health --url URL [--json]")
 	fmt.Fprintln(out, "       loom perf --url URL [--window 5m|15m|1h] [--json]")
 	fmt.Fprintln(out, "       loom merge (--check | --resolve-generated) [--dir <service dir>]")
-	fmt.Fprintln(out, "       loom generate [--dir <service dir>] [--check]")
+	fmt.Fprintln(out, "       loom generate [--dir <service dir>] [--check | --dry-run | --diff]")
 	fmt.Fprintln(out, "       loom check <schema.loom|schema dir ...>")
 	fmt.Fprintln(out, "       loom compat --old PATH --new PATH [--format human|json] (repeat paths per service)")
 	fmt.Fprintln(out, "       loom graph [--format human|json|mermaid] [--impact service.Event] [project|schema dir|file ...]")

@@ -160,7 +160,9 @@ func (g *generator) render() (map[string][]byte, error) {
 func (g *generator) genDirs() []string {
 	dirs := []string{filepath.Join(g.cfg.Dir, g.cfg.GenDir)}
 	if g.cfg.Wire != "" {
-		dirs = append(dirs, filepath.Join(g.cfg.Dir, g.cfg.Wire))
+		if wire := filepath.Join(g.cfg.Dir, g.cfg.Wire); wire != dirs[0] {
+			dirs = append(dirs, wire)
+		}
 	}
 	return dirs
 }
@@ -208,6 +210,13 @@ func orphanGenFiles(dir string, files map[string][]byte) ([]string, error) {
 		}
 		path := filepath.Join(dir, name)
 		if _, ok := files[path]; ok {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		content, err := os.ReadFile(path)
