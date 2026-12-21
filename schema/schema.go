@@ -485,6 +485,15 @@ type Enum struct {
 	// artifacts.
 	Doc    string   `yaml:"doc,omitempty" json:"-"`
 	Values []string `yaml:"values" json:"values"`
+	// Extensions records source boundaries in Values for split code generation.
+	// The merged Values slice is still the complete portable contract.
+	Extensions []EnumExtension `yaml:"-" json:"-"`
+}
+
+// EnumExtension identifies the first value contributed by an += block.
+type EnumExtension struct {
+	File  string
+	Start int
 }
 
 // Join declares a gateway edge from one entity to another, possibly in

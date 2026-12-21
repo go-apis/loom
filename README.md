@@ -119,7 +119,9 @@ at coercion), the SDL/OpenAPI contracts carry the value sets, and
 `1099-NEC` stays a plain string.
 
 An enum is declared once; any file may add members with
-`enum TinStatus += { disputed }`. Values keep declaration order (the home
+`enum TinStatus += { disputed }`. With `split_generated: true`, extensions in
+distinct feature files get [separate Go output](docs/notes/split-generated.md#two-features-extending-one-enum).
+Values keep declaration order (the home
 block's first, then each extension's in file-path order). An extension with
 no home, a second home block of the same name, a value declared twice
 across blocks, and an empty extension are refused with `path:line`.

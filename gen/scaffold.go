@@ -197,6 +197,9 @@ func checkDispatches(reactor, event string, allowed []string, cmds []loom.Comman
 	return nil
 }
 `)
+	if g.cfg.SplitGenerated {
+		b.WriteString(splitEnumSupport)
+	}
 	return b.String()
 }
 

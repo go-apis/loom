@@ -64,11 +64,17 @@ func (g *generator) commandDef(b *strings.Builder, c *schema.Command) {
 
 // enumDef generates the named string type, its constants, and Valid().
 func (g *generator) enumDef(b *strings.Builder, e *schema.Enum) {
-	fmt.Fprintf(b, "type %s string\n\nconst (\n", e.Name)
-	for _, v := range e.Values {
-		fmt.Fprintf(b, "\t%s%s %s = %q\n", e.Name, exported(v), e.Name, v)
+	fmt.Fprintf(b, "type %s string\n\n", e.Name)
+	values := e.Values
+	if g.cfg.SplitGenerated {
+		values = values[:enumHomeSize(e)]
 	}
-	b.WriteString(")\n\n")
+	enumConstants(b, e.Name, values)
+	if g.cfg.SplitGenerated {
+		fmt.Fprintf(b, "var loomEnum_%s = newLoomEnum(%s)\n\n", e.Name, stringSlice(values))
+		fmt.Fprintf(b, "func (v %s) Valid() bool { return loomEnum_%s.valid[string(v)] }\n\n", e.Name, e.Name)
+		return
+	}
 	fmt.Fprintf(b, "func (v %s) Valid() bool {\n\tswitch v {\n\tcase ", e.Name)
 	for i, v := range e.Values {
 		if i > 0 {

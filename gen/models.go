@@ -97,7 +97,7 @@ func (g *generator) settingDefs(b *strings.Builder, mine []*schema.Setting) {
 		def, _ := st.DefaultValue() // Validate has parsed it
 		typ, values := st.Type, ""
 		if enum := g.s.FindEnum(st.Type); enum != nil {
-			typ, values = "enum", fmt.Sprintf(" Values: %s,", stringSlice(enum.Values))
+			typ, values = "enum", fmt.Sprintf(" Values: %s,", g.enumValues(enum))
 		}
 		literal := fmt.Sprintf("%#v", def)
 		if n, ok := def.(int64); ok {
@@ -174,9 +174,9 @@ func (g *generator) typesStatics(b *strings.Builder, group *schema.Schema) {
 // enumEntry renders an enum's registry entry.
 func (g *generator) enumEntry(e *schema.Enum) string {
 	if e.Doc != "" {
-		return fmt.Sprintf("\t\t\t{Name: %q, Values: %s, Doc: %q},\n", e.Name, stringSlice(e.Values), e.Doc)
+		return fmt.Sprintf("\t\t\t{Name: %q, Values: %s, Doc: %q},\n", e.Name, g.enumValues(e), e.Doc)
 	}
-	return fmt.Sprintf("\t\t\t{Name: %q, Values: %s},\n", e.Name, stringSlice(e.Values))
+	return fmt.Sprintf("\t\t\t{Name: %q, Values: %s},\n", e.Name, g.enumValues(e))
 }
 
 // typeEntry renders a named type's registry entry: its required fields,
