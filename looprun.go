@@ -109,11 +109,13 @@ func (c *Client) noteLoopEvents(ctx context.Context, tx Tx, evts []*Event) error
 		seen[in] = true
 		outside := in != own
 		_, err := tx.Exec(ctx, `
-			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at)
-			VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END)
+			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, event_version, outside_version)
+			VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END, 1, CASE WHEN $6 THEN 1 ELSE 0 END)
 			ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
 			SET event_at = clock_timestamp(),
+			    event_version = COALESCE(loom_loop_due.event_version, 1) + 1,
 			    outside_at = CASE WHEN $6 THEN clock_timestamp() ELSE loom_loop_due.outside_at END,
+			    outside_version = CASE WHEN $6 THEN COALESCE(loom_loop_due.outside_version, 1) + 1 ELSE loom_loop_due.outside_version END,
 			    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $5 * interval '1 microsecond')`,
 			c.reg.Service, e.AggregateType, e.Namespace, e.AggregateID, LoopSoon.Microseconds(), outside)
 		if err != nil {
@@ -121,6 +123,42 @@ func (c *Client) noteLoopEvents(ctx context.Context, tx Tx, evts []*Event) error
 		}
 	}
 	return nil
+}
+
+// noteLoopAnswer brings a loop forward at once for an approval or agent answer.
+func (c *Client) noteLoopAnswer(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE loom_loop_due SET event_at = clock_timestamp(), outside_at = clock_timestamp(),
+		    event_version = COALESCE(event_version, 1) + 1,
+		    outside_version = COALESCE(outside_version, 1) + 1,
+		    next_look = LEAST(next_look, clock_timestamp())
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+		c.reg.Service, aggregate, namespace, id)
+	return err
+}
+
+type loopInput struct {
+	version int64
+	pending bool
+}
+
+func readLoopInput(version *int64, at, looked time.Time, observed *time.Time) loopInput {
+	if version == nil {
+		// A pre-upgrade row has no observation to compare with yet.
+		return loopInput{pending: at.After(looked)}
+	}
+	// A legacy writer can change the timestamp without advancing the version.
+	// Keep the raw version for comparisons against the claim snapshot.
+	return loopInput{version: *version, pending: *version != 0 || (observed != nil && !at.Equal(*observed))}
+}
+
+func (in loopInput) settledVersion(changed, succeeded bool) int64 {
+	if changed || (in.pending && !succeeded) {
+		// Carry legacy input forward as a pending version so recording the
+		// observed timestamp cannot consume it on a failed or overlapping turn.
+		return max(in.version, 1)
+	}
+	return 0
 }
 
 // startLoopRunner looks at due instances until ctx ends, once the
@@ -175,6 +213,8 @@ type dueLook struct {
 	notes         []ChildNote
 	parentUnknown bool // failed to load the state naming the supervisor
 	wakeVersion   int64
+	eventInput    loopInput
+	outsideInput  loopInput
 	inboxThrough  int64 // last cursor exposed to the callback, zero for an empty batch
 	inboxMore     bool
 }
@@ -204,31 +244,18 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 			UPDATE loom_loop_due d SET leased_until = now() + $3 * interval '1 second'
 			FROM due
 			WHERE d.service=$1 AND d.aggregate_type=due.aggregate_type AND d.namespace=due.namespace AND d.aggregate_id=due.aggregate_id
-			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes, d.leased_until, d.wake_version`,
+			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.leased_until, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes, d.wake_version,
+			          d.outside_at, d.event_version, d.outside_version, d.event_observed_at, d.outside_observed_at`,
 			c.reg.Service, limit, int(loopLease.Seconds()))
 		if err != nil {
 			return 0, err
 		}
 		for rows.Next() {
-			var (
-				l             dueLook
-				looked, event *time.Time
-				waits, fired  []byte
-				notes         []byte
-			)
-			if err := rows.Scan(&l.aggregate, &l.namespace, &l.id, &looked, &event, &waits, &fired, &notes, &l.leaseTo, &l.wakeVersion); err != nil {
+			var l dueLook
+			if err := l.scanClaim(rows, &l.aggregate, &l.namespace, &l.id, &l.leaseTo); err != nil {
 				rows.Close()
 				return 0, err
 			}
-			if looked != nil {
-				l.state.Looked = *looked
-			}
-			if event != nil {
-				l.state.Event = *event
-			}
-			_ = json.Unmarshal(waits, &l.state.Waits)
-			_ = json.Unmarshal(fired, &l.fired)
-			l.notes, _ = decodeChildNotes(notes)
 			due = append(due, l)
 		}
 		rows.Close()
@@ -313,32 +340,51 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 		if tag.RowsAffected() == 0 {
 			continue // claimed, or looked at and unleashed, since the read above
 		}
-		var (
-			l             dueLook
-			looked, event *time.Time
-			waits, fired  []byte
-			notes         []byte
-		)
-		l.aggregate, l.namespace, l.id, l.leaseTo = cand.aggregate, cand.namespace, cand.id, leaseTo
-		if err := c.db.QueryRow(ctx, `
-			SELECT looked_at, event_at, waits, deadlines_fired, child_notes, wake_version FROM loom_loop_due
+		l := dueLook{aggregate: cand.aggregate, namespace: cand.namespace, id: cand.id, leaseTo: leaseTo}
+		row := c.db.QueryRow(ctx, `
+			SELECT looked_at, event_at, waits, deadlines_fired, child_notes, wake_version, outside_at, event_version, outside_version,
+			       event_observed_at, outside_observed_at FROM loom_loop_due
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-			c.reg.Service, cand.aggregate, cand.namespace, cand.id).
-			Scan(&looked, &event, &waits, &fired, &notes, &l.wakeVersion); err != nil {
+			c.reg.Service, cand.aggregate, cand.namespace, cand.id)
+		if err := l.scanClaim(row); err != nil {
 			return append(due, l), err
 		}
-		if looked != nil {
-			l.state.Looked = *looked
-		}
-		if event != nil {
-			l.state.Event = *event
-		}
-		_ = json.Unmarshal(waits, &l.state.Waits)
-		_ = json.Unmarshal(fired, &l.fired)
-		l.notes, _ = decodeChildNotes(notes)
 		due = append(due, l)
 	}
 	return due, nil
+}
+
+func (l *dueLook) scanClaim(row ScanRow, prefix ...any) error {
+	var (
+		looked, event, outside         *time.Time
+		eventObserved, outsideObserved *time.Time
+		waits, fired, notes            []byte
+		eventVersion, outsideVersion   *int64
+	)
+	if err := row.Scan(append(prefix, &looked, &event, &waits, &fired, &notes, &l.wakeVersion, &outside, &eventVersion, &outsideVersion,
+		&eventObserved, &outsideObserved)...); err != nil {
+		return err
+	}
+	if looked != nil {
+		l.state.Looked = *looked
+	}
+	if event != nil {
+		l.state.Event = *event
+	}
+	if outside != nil {
+		l.state.Outside = *outside
+	}
+	l.eventInput = readLoopInput(eventVersion, l.state.Event, l.state.Looked, eventObserved)
+	l.outsideInput = readLoopInput(outsideVersion, l.state.Outside, l.state.Looked, outsideObserved)
+	// An older writer may change only outside_at if event_at repeats.
+	// Explicit wakes also change outside_at, with a separate wake version.
+	if l.wakeVersion == 0 && outsideObserved != nil && !l.state.Outside.Equal(*outsideObserved) {
+		l.eventInput.pending = true
+	}
+	_ = json.Unmarshal(waits, &l.state.Waits)
+	_ = json.Unmarshal(fired, &l.fired)
+	l.notes, _ = decodeChildNotes(notes)
+	return nil
 }
 
 // look makes one claimed look and writes when the next is. A look that
@@ -437,6 +483,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	turn.Mesh(def.Agents, c.mesh != nil, c.meshTenant)
 	told := &turn.Told
 	told.Aggregate, told.Namespace, told.ID = l.aggregate, l.namespace, l.id
+	told.Event = l.eventInput.pending
 	told.Woken = l.wakeVersion != 0
 	if told.Woken {
 		messages, err := c.readWorkflowInbox(work, l.aggregate, l.namespace, l.id, 0, workflowInboxBatch+1, true)
@@ -539,11 +586,11 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 // wait started from outside while it ran is kept), the look's outcome
 // when made (LoopState.AfterLook, then ParkPast the failure limit), the
 // declared deadlines that have fired, and the next look by
-// LoopState.NextLook — an event that arrived after start brings it to
+// LoopState.NextLook — an event that arrived after claim brings it to
 // within LoopSoon. A look not made (no loop in this build) leaves the
 // failures as they stand.
 // It answers the instance as the look left it and when it is next
-// looked at. A successful look consumes only the notes and messages it saw.
+// looked at. A successful look consumes only the input it saw.
 func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Looking, said *lookSaid, fired []string, made bool, lookErr error, parent *ChildRef, toldNotes int) (after lookedAs, err error) {
 	// On contention roll back first. Give the other transaction time to
 	// finish without changing any deadlines or charging a workflow failure.
@@ -593,19 +640,21 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 		}
 	}
 	var (
-		looked, event, outside *time.Time
-		held                   []byte
-		notes                  []byte
-		prior                  LoopState
-		priorParentType        *string
-		priorParentID          *uuid.UUID
-		wakeVersion            int64
+		event, outside               *time.Time
+		held                         []byte
+		notes                        []byte
+		prior                        LoopState
+		priorParentType              *string
+		priorParentID                *uuid.UUID
+		wakeVersion                  int64
+		eventVersion, outsideVersion int64
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT looked_at, event_at, outside_at, acting, acting_sent, waits, failures, last_error, parked, child_notes, parent_type, parent_id, wake_version FROM loom_loop_due
+		SELECT event_at, outside_at, acting, acting_sent, waits, failures, last_error, parked, child_notes, parent_type, parent_id, wake_version,
+		       coalesce(event_version,0), coalesce(outside_version,0) FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND leased_until=$5
 		FOR UPDATE`,
-		c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo).Scan(&looked, &event, &outside, &prior.Acting, &prior.Sent, &held, &prior.Failures, &prior.LastError, &prior.Parked, &notes, &priorParentType, &priorParentID, &wakeVersion)
+		c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo).Scan(&event, &outside, &prior.Acting, &prior.Sent, &held, &prior.Failures, &prior.LastError, &prior.Parked, &notes, &priorParentType, &priorParentID, &wakeVersion, &eventVersion, &outsideVersion)
 	if errors.Is(err, ErrNoRows) {
 		return lookedAs{superseded: true}, nil
 	}
@@ -615,9 +664,6 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 	var holding []Wait
 	_ = json.Unmarshal(held, &holding)
 	prior.Waits = holding
-	if looked != nil {
-		prior.Looked = *looked
-	}
 	if event != nil {
 		prior.Event = *event
 	}
@@ -665,6 +711,13 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 		}
 	}
 	newWake := wakeVersion != l.wakeVersion
+	newOutside := outsideVersion != l.outsideInput.version || !prior.Outside.Equal(l.state.Outside)
+	newEvent := eventVersion != l.eventInput.version || !prior.Event.Equal(l.state.Event) || (newOutside && !newWake)
+	activity := lookActivity{
+		outsideSinceLast: l.outsideInput.pending || newOutside,
+		newEvent:         newEvent,
+		newOutside:       newOutside,
+	}
 	if made && lookErr == nil && !newWake && !l.inboxMore {
 		wakeVersion = 0
 	}
@@ -675,7 +728,7 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 	// external wait does not stamp event_at, and news can arrive between
 	// claiming this batch and starting this look. Decide under the same
 	// row lock as normal settlement; never delete a replacement claim.
-	if said != nil && said.done && !newWake && !l.inboxMore && len(pending) == toldNotes && prior.Event.Equal(l.state.Event) && sameWaits(prior.Waits, l.state.Waits) {
+	if said != nil && said.done && !newWake && !newEvent && !l.inboxMore && len(pending) == toldNotes && sameWaits(prior.Waits, l.state.Waits) {
 		if err := notify(true, false, ""); err != nil {
 			return after, err
 		}
@@ -691,16 +744,11 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 		}
 		return lookedAs{done: true}, tx.Commit(ctx)
 	}
-	state, next := lookEnded(prior, start, told, said, made, lookErr, c.loopFails)
+	state, next := lookEnded(prior, start, told, said, made, lookErr, c.loopFails, activity)
 	if (newWake || (lookErr == nil && l.inboxMore)) && start.Before(next) {
 		next = start
 	}
-	// Events queued after the claim but before this callback and expired
-	// waits newly added by another writer were not in the turn's input.
-	// NextLook normally assumes everything at or before start was seen.
-	if !prior.Event.Equal(l.state.Event) && !prior.Event.After(start) && prior.Event.Add(LoopSoon).Before(next) {
-		next = prior.Event.Add(LoopSoon)
-	}
+	// Expired waits newly added by another writer were not in the turn's input.
 	for _, w := range state.Waits {
 		if w.Expired(start) && !slices.ContainsFunc(l.state.Waits, func(old Wait) bool { return old.Name == w.Name && old.Deadline.Equal(w.Deadline) }) && holdsWait(prior.Waits, w.Name) {
 			next = start
@@ -738,13 +786,22 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 	if err := notify(false, state.Parked && !prior.Parked, state.LastError); err != nil {
 		return after, err
 	}
+	succeeded := made && lookErr == nil
+	eventInput := loopInput{version: eventVersion, pending: l.eventInput.pending}
+	outsideInput := loopInput{version: outsideVersion, pending: l.outsideInput.pending}
+	pendingEvent := eventInput.settledVersion(newEvent, succeeded)
+	pendingOutside := outsideInput.settledVersion(newOutside, succeeded)
+	// A zero timestamp records that the row had no event. NULL means no
+	// upgraded settlement has established an observation for this row yet.
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_loop_due SET looked_at=$5, next_look=$6, waits=$7, leased_until=NULL,
 		       failures=$8, last_error=$9, parked=$10, deadlines_fired=$11, child_notes=$12,
-		       parent_type=coalesce($13, parent_type), parent_id=coalesce($14, parent_id), acting=$15, acting_sent=$16, wake_version=$17
+		       parent_type=coalesce($13, parent_type), parent_id=coalesce($14, parent_id), acting=$15, acting_sent=$16, wake_version=$17,
+		       event_version=$18, outside_version=$19,
+		       event_observed_at=coalesce(event_at,$20), outside_observed_at=coalesce(outside_at,$20)
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		AND leased_until >= clock_timestamp()`,
-		c.reg.Service, l.aggregate, l.namespace, l.id, start, next, raw, state.Failures, state.LastError, state.Parked, firedRaw, notesRaw, parentType, parentID, state.Acting, state.Sent, wakeVersion)
+		c.reg.Service, l.aggregate, l.namespace, l.id, start, next, raw, state.Failures, state.LastError, state.Parked, firedRaw, notesRaw, parentType, parentID, state.Acting, state.Sent, wakeVersion, pendingEvent, pendingOutside, time.Time{})
 	if err != nil {
 		return after, err
 	}

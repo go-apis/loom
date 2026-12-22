@@ -28,6 +28,50 @@ and the [backlog](workflow-backlog.md) for work beyond these guarantees.
   Make commands idempotent. For a remote offer, reuse the same operation key
   until acceptance is resolved. Never infer a failed offer from a timeout.
 
+### Reacting to an event
+
+Read `loom.LookingAt(ctx).Event` in the callback and check current aggregate
+state to decide which application wait to end with `loom.StopWaiting`.
+Events pending in the claim snapshot coalesce into a single flag. A successful
+settlement consumes that input, and a failed or superseded turn can see it
+again. An event committed after that snapshot stays pending for another look,
+even when the current callback calls `LookDone`. A payload-free `WakeLoop`
+sets `Woken`, while `Event` reports pending event input separately.
+
+For example, a look starts waits for the potter and carter at 12:00:01.
+The clock steps back and the potter's answer commits at 12:00:00. The next
+claim still reports `Event: true`, so the callback can stop the potter's
+wait. At the deadline, only the carter's wait expires and the callback sees
+`Event: false` if nothing else arrived.
+
+Run `Migrate`, then make the upgraded loop runners the newest generation
+before enabling upgraded writers. Older PostgreSQL instances can keep writing
+events while the upgraded generation runs the looks. Settlement records the
+event timestamps alongside the pending versions.
+A legacy event can be detected even when its timestamp moves backward. For
+example, if a runner claims a look at 12:00:01 and an older
+instance writes an event stamped 12:00:00 before the callback starts, even
+`LookDone` leaves the loop scheduled for another turn with `Event: true`.
+
+Rows with no event version initially use timestamp ordering. Until the first
+upgraded settlement establishes a baseline, an older write stamped at or
+before the last look can be missed. A legacy write that leaves both timestamps
+unchanged is indistinguishable. If only the outside timestamp changes and an
+explicit wake arrives, that change can look like the wake. Upgraded writers
+advance versions even when their timestamps match.
+
+During a rolling upgrade an older runner can handle an upgraded writer's
+event and leave the loop active. That runner leaves the pending version intact.
+For example, an upgraded writer commits an answer at 12:00:00 and an older
+look handles it at 12:00:01. The next upgraded look sees `Event: true` again.
+After a successful upgraded settlement, a payload-free wake reports
+`Woken: true` and `Event: false` if no new event has arrived.
+
+Due times, expiry and leases still use the database's wall clock. A clock step
+or polling delay can move when a callback runs relative to its deadline. An
+event arriving before a deadline does not by itself end an application wait,
+so check the domain state when handling expiry.
+
 ## Supervised children
 
 When the supervisor is known, completion, parking and wait-expiry notes

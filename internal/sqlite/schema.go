@@ -330,6 +330,10 @@ CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace
 `
 
 const LoopWakeColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN wake_version integer NOT NULL DEFAULT 0;`
+const LoopEventColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_version integer;`
+const LoopOutsideColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_version integer;`
+const LoopEventObservedColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_observed_at timestamp;`
+const LoopOutsideObservedColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_observed_at timestamp;`
 
 const (
 	EffectProviderKeyDDL = `ALTER TABLE loom_effects ADD COLUMN provider_key text;`
