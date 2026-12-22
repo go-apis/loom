@@ -73,7 +73,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   and show timer recovery. Test early delivery, reordering and cursor replay.
   [Child-to-parent handoff](temporal-lessons.md): [regressions](../../workflow_handoff_test.go)
   cover both stores. See the W04 PR below for the reverse handoff and inbox tests.
-- [ ] **W05 — Reconcile uncertain external effects.** Document where `Once`
+- [x] **W05 — Reconcile uncertain external effects.** Document where `Once`
   suffices. Persist intent and a stable provider key. Lose an acceptance reply,
   restart and reconcile by key before retrying. If remote state is unknowable,
   surface uncertainty, not a blind resubmission. Isolate notification retries.
@@ -248,3 +248,6 @@ W03: [#280 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:W04 -->
 W04: [#281 — implementation, tests and review](https://github.com/go-apis/loom/pull/281).
+
+<!-- shipped:W05 -->
+W05: [#282 — implementation, tests and review](https://github.com/go-apis/loom/pull/282).

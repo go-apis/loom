@@ -150,15 +150,15 @@ func (c *Client) LoopsStatus(ctx context.Context) (LoopsStatus, error) {
 	var st LoopsStatus
 	if err := c.db.QueryRow(ctx, `
 		SELECT count(*), count(*) FILTER (WHERE failures > 0), count(*) FILTER (WHERE parked),
-			count(*) FILTER (WHERE next_look <= now() AND (leased_until IS NULL OR leased_until < now())),
-			count(*) FILTER (WHERE next_look <= now() AND leased_until < now())
+			count(*) FILTER (WHERE next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady+`),
+			count(*) FILTER (WHERE next_look <= now() AND leased_until < now() AND `+loopRetryReady+`)
 		FROM loom_loop_due WHERE service=$1`, c.reg.Service).Scan(&st.Instances, &st.Failing, &st.Parked, &st.Ready, &st.ExpiredLeases); err != nil {
 		return st, err
 	}
 	if st.Ready > 0 {
 		var oldest ReadyLoop
 		err := c.db.QueryRow(ctx, `SELECT aggregate_type, namespace, aggregate_id, next_look FROM loom_loop_due
-			WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now())
+			WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady+`
 			ORDER BY next_look LIMIT 1`, c.reg.Service).Scan(&oldest.Aggregate, &oldest.Namespace, &oldest.ID, &oldest.NextLook)
 		if err == nil {
 			st.OldestReady = &oldest

@@ -120,7 +120,8 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		}
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
-		if err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
+		_, classified := workflowRetryAt(err)
+		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
 			return attempt + 1, err
 		}
 		select {

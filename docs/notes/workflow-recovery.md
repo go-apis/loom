@@ -28,6 +28,44 @@ and the [backlog](workflow-backlog.md) for work beyond these guarantees.
   Make commands idempotent. For a remote offer, reuse the same operation key
   until acceptance is resolved. Never infer a failed offer from a timeout.
 
+### Classifying a failure
+
+Return a `*loom.WorkflowFailure` from a look or process reaction. Set its
+class (work, infrastructure, capacity, dependency, permission, cancellation
+or invalid result), stable code, remedy and recovery owner. For example:
+
+```go
+return nil, &loom.WorkflowFailure{
+    Class: loom.FailureCapacity, Code: "no_worker",
+    RetryAt: retryAt, Owner: "worker-operations",
+    Remedy: "restore capacity for the required worker kind",
+}
+```
+
+- With a retry time, a look retries at or after that time and its normal
+  backoff, within `LoopFailureLimit`. Zero retry time parks immediately.
+  Classified looks use the default finite limit when legacy parking is disabled.
+  `LoopDue` reports the failure and effective retry time. When parked, the
+  operator wait carries the recovery owner and deadline. Incoming observations
+  remain durable while held. After resolving the cause, an authorized caller
+  can end `loom.LoopParkedWait` with `EndWait`, or the supervisor can use
+  `RestartChild`. The operator deadline is a review target.
+- A reaction uses its declared `@retry` budget for classified retries.
+  Without that policy or a retry time, it parks on the first failure.
+  Inspect the retry time and failure on `/timers` or the parked failure in
+  `DeadLetters`. Classified failures stop at the declared budget. After
+  remedying the cause, an operator can redrive the letter. An unresolved
+  `OnceReconciled` effect still requires provider reconciliation or verified
+  resolution after a delivery parks.
+- Read `AgentRecord.Failure()` for provider observations and use `Result`
+  to decode finalization. Missing, null and undecodable finalization return
+  errors. Validate the report's required fields, candidate and evidence in
+  the product. Agent offers use at most three transmissions on the original
+  provider key. The wait can still accept a signed finalization until its
+  deadline. `OfferAttempts`, `OfferFailure` and `OfferUncertain` distinguish
+  refused offers from unresolved acceptance. Authorization and severity
+  policy, required checks and repair counts belong to the product.
+
 ### Reacting to an event
 
 Read `loom.LookingAt(ctx).Event` in the callback and check current aggregate
@@ -88,11 +126,14 @@ commands idempotent.
 
 If loading a child fails, Loom can notify its last recorded supervisor about
 parking. On a first load failure there may be no such record; monitor parked
-instances directly too. A PostgreSQL handoff lock timeout rolls the turn back
-and logs the contention. The claim is shortened to at most two more seconds
-without changing the deadlines or increasing the failure count.
-SQLite reads adjacent arrays from older versions and rewrites them as a single
-list on the next successful append or settlement.
+instances directly too. Commands returned by a supervised turn commit
+together with its handoff. After three PostgreSQL lock-contention failures,
+Loom probes the blocking row every 30 seconds and resumes the turn when the
+lock clears. `LoopDue.Contention` shows the blocked target, operator, reason
+and next recovery deadline. Contention preserves pending input and uses a
+separate budget from look failures. SQLite serializes writers and reads
+adjacent arrays from older versions, rewriting them as a single list on the
+next successful append or settlement.
 
 ## Delivering external observations
 
@@ -150,6 +191,17 @@ The existing Mesh adapter checks signed callbacks and uses a deadline if a hook
 never arrives. Expiry is **not** proof the provider never finished. Ordered feed
 reconciliation, recovery of historical orphan rows and a durable remote cancel
 receipt are separate work. Do not use retries as a substitute for reconciliation.
+
+## Example recovery timeline
+
+The synthetic Runsheet fixture pins findings and finalization to an item,
+tenant, candidate and policy revision.
+
+| Input | Durable outcome |
+| --- | --- |
+| A receives two blocking findings, one duplicated. Its completion notification is lost. | Restart reads both findings and creates one repair for A. A rejected comment parks independently. |
+| B starts. A's late success arrives. B's finalization is missing, invalid or times out. | B remains held by delivery with a recovery deadline. There are zero integration decisions and the repair count stays at one. |
+| Delivery authorizes recovery and the interrupted check produces fresh evidence for B. | One integration decision for B. The comment can be redriven separately. |
 
 ## Reproduce
 

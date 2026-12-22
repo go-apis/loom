@@ -340,3 +340,11 @@ const (
 	EffectIntentDDL      = `ALTER TABLE loom_effects ADD COLUMN intent text;`
 	EffectSubmitUntilDDL = `ALTER TABLE loom_effects ADD COLUMN submit_until timestamp;`
 )
+
+const LoopFailureColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN workflow_failure text;`
+const LoopRetryAtColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN workflow_retry_at timestamp;`
+const LoopContentionColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN handoff_contention text;`
+const DeadLetterFailureColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN workflow_failure text;`
+const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_attempts integer NOT NULL DEFAULT 0;`
+const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
+const AgentOfferFailureColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_failure text;`

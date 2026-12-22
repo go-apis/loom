@@ -24,10 +24,14 @@ func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event
 	raw := c.sealedEnvelope(ctx, q, evt)
 	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
 	c.tel.count(ctx, c.tel.parked, 1, attribute.String("loom.runner", runner))
-	_, err := q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
-		VALUES ($1,$2,$3,$4,$5,$6)`,
-		c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause))
+	failureData, err := workflowFailureJSON(reactionWorkflowFailure(cause))
+	if err != nil {
+		return err
+	}
+	_, err = q.Exec(ctx, `
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause), failureData)
 	return err
 }
 
@@ -75,11 +79,12 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte) (*Even
 // DeadLetter is one parked delivery, as listed by DeadLetters and the
 // /dead_letters endpoint.
 type DeadLetter struct {
-	ID       int64           `json:"id"`
-	Runner   string          `json:"runner"`
-	Envelope json.RawMessage `json:"envelope"`
-	Error    string          `json:"error"`
-	Attempts int             `json:"attempts"`
+	ID       int64            `json:"id"`
+	Runner   string           `json:"runner"`
+	Envelope json.RawMessage  `json:"envelope"`
+	Error    string           `json:"error"`
+	Attempts int              `json:"attempts"`
+	Failure  *WorkflowFailure `json:"failure,omitempty"`
 	// Redrives is how many times Config.RedriveLadder has redriven it.
 	Redrives int       `json:"redrives"`
 	ParkedAt time.Time `json:"parked_at"`
@@ -91,7 +96,7 @@ func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, erro
 		limit = 100
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT id, runner, envelope, error, attempts, redrives, parked_at
+		SELECT id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure
 		FROM loom_dead_letters
 		WHERE service=$1
 		ORDER BY id ASC
@@ -104,8 +109,14 @@ func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, erro
 	var out []DeadLetter
 	for rows.Next() {
 		var d DeadLetter
-		if err := rows.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt); err != nil {
+		var failure []byte
+		if err := rows.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure); err != nil {
 			return nil, err
+		}
+		if len(failure) > 0 {
+			if err := json.Unmarshal(failure, &d.Failure); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, d)
 	}

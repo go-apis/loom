@@ -49,8 +49,8 @@ const (
 	// LoopFailureLimit is how many looks in a row may fail before the
 	// instance is parked (Config.LoopFailureLimit sets another).
 	LoopFailureLimit = 10
-	// LoopParkFor is how long a parked instance waits on its operators
-	// before it is looked at once more: nothing waits for ever.
+	// LoopParkFor sets the operator recovery deadline. Legacy failures
+	// are looked at by that time; classified holds need an explicit resume.
 	LoopParkFor = 24 * time.Hour
 	// LoopParkedWait names the wait a parked instance holds, and
 	// LoopParkedOwner who is to answer it: ending it (Client.EndWait)
@@ -148,9 +148,13 @@ type LoopState struct {
 	Failures int
 	// LastError is why the last look failed; empty once one succeeds.
 	LastError string
-	// Parked is whether the instance is parked: its looks failed
-	// LoopFailureLimit times in a row, and it is looked at again only
-	// for an event, its LoopParkedWait answered, or a deadline.
+	// Failure is the latest classified turn failure. RetryAt is the effective
+	// lower bound for its next turn; a classified parked row needs a resume.
+	Failure *WorkflowFailure `json:"failure,omitempty"`
+	RetryAt *time.Time       `json:"retry_at,omitempty"`
+	// Parked indicates recovery is required. A classified parked loop waits
+	// for an operator or supervisor to resume it. Unclassified failures
+	// retain the legacy event and deadline scheduling behavior.
 	Parked bool
 }
 
@@ -163,8 +167,11 @@ func (s LoopState) AfterLook(at time.Time, err error) LoopState {
 	if err != nil {
 		s.Failures++
 		s.LastError = err.Error()
+		s.Failure = classifiedWorkflowFailure(err)
+		s.RetryAt = nil
 	} else {
 		s.Failures, s.LastError, s.Parked = 0, "", false
+		s.Failure, s.RetryAt = nil, nil
 		s.Waits = withoutWait(s.Waits, LoopParkedWait)
 	}
 	return s
@@ -212,7 +219,11 @@ func (s LoopState) ActingWithoutProgress() bool { return s.Acting >= LoopActingF
 // only the event and the deadlines, LoopParkedWait's among them. A loop
 // never looked at is due at once: the zero time.
 func (s LoopState) NextLook() time.Time {
-	return s.nextLook(s.Event.After(s.Looked), s.Outside.After(s.Looked))
+	next := s.nextLook(s.Event.After(s.Looked), s.Outside.After(s.Looked))
+	if s.RetryAt != nil && next.Before(*s.RetryAt) {
+		return *s.RetryAt
+	}
+	return next
 }
 
 func (s LoopState) nextLook(eventPending, outsidePending bool) time.Time {
