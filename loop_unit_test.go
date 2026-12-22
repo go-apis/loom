@@ -76,7 +76,7 @@ func TestActingAfter(t *testing.T) {
 		{"parked", held, parked, sent, nil, 1},
 		{"done", held, same, &lookSaid{sent: 1, sentAs: "poll", done: true}, nil, 1},
 	} {
-		if got := actingAfter(tc.held, tc.state, tc.said, tc.err); got != tc.want {
+		if got := actingAfter(tc.held, tc.state, tc.said, tc.err, tc.held.Outside.After(tc.held.Looked)); got != tc.want {
 			t.Errorf("%s: acting %d, want %d", tc.name, got, tc.want)
 		}
 	}

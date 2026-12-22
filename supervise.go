@@ -202,11 +202,13 @@ func (c *Client) noteParent(ctx context.Context, tx Tx, parent ChildRef, notes [
 		return err
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, child_notes)
-		VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), clock_timestamp(), $5)
+		INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, child_notes, event_version, outside_version)
+		VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), clock_timestamp(), $5, 1, 1)
 		ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
 		SET child_notes = `+appendNotes+`,
 		    event_at = clock_timestamp(), outside_at = clock_timestamp(),
+		    event_version = COALESCE(loom_loop_due.event_version, 1) + 1,
+		    outside_version = COALESCE(loom_loop_due.outside_version, 1) + 1,
 		    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $6 * interval '1 microsecond')`,
 		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, raw, LoopSoon.Microseconds())
 	return handoffError(err)

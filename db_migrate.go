@@ -38,7 +38,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	if c.pool == nil {
-		if err := c.migrateSQLiteLoopWake(ctx); err != nil {
+		if err := c.migrateSQLiteLoopColumns(ctx); err != nil {
 			return err
 		}
 	}
@@ -71,14 +71,21 @@ func (c *Client) Migrate(ctx context.Context) error {
 	return c.checkLogTypes(ctx)
 }
 
-func (c *Client) migrateSQLiteLoopWake(ctx context.Context) error {
-	var exists bool
-	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_loop_due') WHERE name='wake_version')`).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		_, err := c.db.Exec(ctx, sqlitedialect.LoopWakeColumnDDL)
-		return err
+func (c *Client) migrateSQLiteLoopColumns(ctx context.Context) error {
+	for _, col := range []struct{ name, ddl string }{
+		{"wake_version", sqlitedialect.LoopWakeColumnDDL},
+		{"event_version", sqlitedialect.LoopEventColumnDDL},
+		{"outside_version", sqlitedialect.LoopOutsideColumnDDL},
+	} {
+		var exists bool
+		if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_loop_due') WHERE name=$1)`, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := c.db.Exec(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
