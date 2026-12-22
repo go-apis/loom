@@ -225,9 +225,11 @@ hand; a status field on an aggregate recording that a call was made.
 Use `OnceReconciled` for process effects whose provider can accept a
 request even if the reply is lost. Loom's effects journal stores `intent`,
 `provider_key`, and `submit_until`. The reaction looks up acceptance by
-that key after an interrupted submission. A restarted delivery waits
-durably for a live lease to expire. Use `@retry` or `RedriveLadder` to
-retry inconclusive lookups. The provider must deduplicate by the key.
+that key after an interrupted submission. The process timer and redrive
+ladder wait durably for a live lease to expire without spending an
+attempt or ladder step. Use `@retry` or `RedriveLadder` to retry
+inconclusive lookups. The provider must deduplicate by the key.
+`ReplayProcess` parks blocked replay deliveries for inspection.
 [Usage and recovery timeline](../README.md#recovering-uncertain-provider-acceptance).
 
 ### Durable retries and `NotYet`

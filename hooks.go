@@ -138,15 +138,15 @@ func collectRows[T any](rows Rows, scan func(ScanRow) (T, error)) ([]T, error) {
 	return out, rows.Err()
 }
 
-// redriveDue redrives the letters whose ladder step is due. A failure
-// takes the next step, or — the ladder spent, or the error Persistent —
-// leaves the letter for notifyDeadLetters.
+// redriveDue redrives the letters whose ladder step is due. A live
+// submission lease defers the same step. Other failures take the next
+// step or leave the letter for notifyDeadLetters.
 func (c *Client) redriveDue(ctx context.Context) error {
 	if len(c.ladder) == 0 {
 		return nil
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT id, redrives FROM loom_dead_letters
+		SELECT id, redrives, redrive_at FROM loom_dead_letters
 		WHERE service=$1 AND redrive_at <= now()
 		ORDER BY id LIMIT 50`, c.reg.Service)
 	if err != nil {
@@ -155,10 +155,11 @@ func (c *Client) redriveDue(ctx context.Context) error {
 	type due struct {
 		id       int64
 		redrives int
+		at       time.Time
 	}
 	letters, err := collectRows(rows, func(r ScanRow) (due, error) {
 		var d due
-		return d, r.Scan(&d.id, &d.redrives)
+		return d, r.Scan(&d.id, &d.redrives, &d.at)
 	})
 	if err != nil {
 		return err
@@ -170,15 +171,22 @@ func (c *Client) redriveDue(ctx context.Context) error {
 			continue
 		}
 		var next *time.Time
-		if n := d.redrives + 1; n < len(c.ladder) && !IsPersistent(cause) {
-			at := time.Now().Add(c.ladder[n])
+		redrives := d.redrives
+		if at, pending := submissionRetryAt(cause); pending && !IsPersistent(cause) {
 			next = &at
+			c.log.InfoContext(ctx, "dead letter waiting for effect submission lease", "id", d.id, "until", at)
+		} else {
+			redrives++
+			if redrives < len(c.ladder) && !IsPersistent(cause) {
+				at := time.Now().Add(c.ladder[redrives])
+				next = &at
+			}
+			c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", redrives, "error", cause)
 		}
-		c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", d.redrives+1, "error", cause)
 		if _, err := c.db.Exec(ctx, `
-			UPDATE loom_dead_letters SET redrives=redrives+1, error=$3, redrive_at=$4
-			WHERE service=$1 AND id=$2`,
-			c.reg.Service, d.id, cause.Error(), next); err != nil {
+			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5
+			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7`,
+			c.reg.Service, d.id, redrives, cause.Error(), next, d.redrives, d.at); err != nil {
 			return err
 		}
 	}

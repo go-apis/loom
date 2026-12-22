@@ -65,6 +65,9 @@ const replayBatch = 500
 //     so loom.Once does not answer them from the first pass — calling
 //     the outside world again is the point — while a retry inside this
 //     replay still finds its own.
+//   - A live OnceReconciled submission lease parks the replay delivery.
+//     Replay has no durable retry timer, and dead-letter redrive cannot
+//     resume the replay's effect scope.
 //
 // A reaction is at-least-once in any case, so one that converges —
 // commands that no-op on a state already reached, effects that are
@@ -117,7 +120,7 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 			if err != nil {
 				return res, err
 			}
-			if err := c.reactWithRetry(withReplay(ctx, res.ID), p, decoded); err != nil {
+			if _, err := c.reactWithRetry(withReplay(ctx, res.ID), p, decoded, processRetries); err != nil {
 				if ctx.Err() != nil {
 					return res, ctx.Err()
 				}

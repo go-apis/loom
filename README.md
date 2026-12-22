@@ -879,18 +879,26 @@ Lookup errors also leave the effect in doubt.
 | --- | --- |
 | First reaction | Loom commits the intent and provider key. The provider accepts the job and the worker stops before recording the receipt. |
 | Restart during the submission lease | The journal shows the effect in doubt. Loom schedules a durable reaction retry at lease expiry, then advances the checkpoint. |
-| Timer fires at or after lease expiry | The reaction looks up the same key. An accepted receipt settles the journal with one submission. |
+| Timer fires at or after lease expiry | The reaction looks up the same key. If the receipt write fails once, the next immediate attempt of a process without `@retry` can look it up again and settle the journal with one submission. |
+| A worker stops during the final redrive step | If the next watchdog sweep finds a live submission lease, it moves the letter's `redrive_at` to the lease expiry. The same step can look up acceptance when due. |
 | Lookup is inconclusive or fails | The journal stays in doubt. Configured `@retry` or `RedriveLadder` can repeat the lookup. The reaction parks for operator review when there are no retries left. |
 | Provider proves non-acceptance | Loom can submit again with the same key. |
 
 Waiting out the 30-second submission lease requires no retry policy.
-The lease wait uses no immediate or durable retry attempts. `GET /timers`
-shows when the durable retry is due.
+The lease wait uses no immediate attempts, durable attempts, or redrive
+steps. A timer resuming a process without `@retry` gets up to three
+immediate reaction attempts. With `@retry` it uses a single durable
+attempt per firing. `GET /timers` shows when the reaction timer is due.
 `GET /effects?status=running` shows the `provider_key`, `in_doubt_at`, and
 last error. `Config.OnEffectInDoubt` can report an unsettled effect.
 Redrive a parked reaction to look up the key again. `ResolveEffect` and
 `POST /effects/resolve` support resolution after independently verifying
 the provider outcome and after the submission lease expires.
+`ReplayProcess` uses a separate journal scope for each replay. If a
+replay encounters a live submission lease, it parks under
+`process:<name> (replay)` for operator inspection. Replay letters have
+no automatic retry timer, and dead-letter redrive cannot resume the
+original replay scope.
 Use a separate reaction and effect key
 for notifications that need independent retries. When a notification
 depends on acceptance, have the work reaction emit an acceptance event
@@ -1089,7 +1097,7 @@ GET  /console                                  the ops console (see below)
 GET  /registry                                 the service as its schema sees it
 GET  /runners                                  checkpoint lag per projection/process, and a stalled projection's failing seq/error
 POST /runners/projection:{name}/skip           park a stalled projection's failing event to dead letters and move past it
-GET  /timers                                   pending schedule and @retry rows (overdue flagged)
+GET  /timers                                   pending schedules, reaction retries and effect lease waits (overdue flagged)
 GET  /batches                                  recent batches
 ```
 

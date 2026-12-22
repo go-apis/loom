@@ -80,8 +80,8 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				if err != nil || pending {
 					return err
 				}
-				if err := c.reactWithRetry(ctx, p, decoded); err != nil {
-					return c.exhausted(ctx, runner, p, decoded, err)
+				if attempts, err := c.reactWithRetry(ctx, p, decoded, processRetries); err != nil {
+					return c.exhausted(ctx, runner, p, decoded, err, attempts)
 				}
 				return nil
 			},
@@ -106,34 +106,30 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 	}
 }
 
-func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event) error {
+// reactWithRetry counts reaction attempts that can proceed. A reaction
+// blocked by a live submission lease can resume without spending one.
+func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, limit int) (int, error) {
 	var err error
-	for attempt := 0; attempt < processRetries; attempt++ {
+	for attempt := 0; attempt < limit; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return attempt, err
 		}
 		err = c.react(ctx, p, evt)
-		if err == nil {
-			return nil
+		if _, pending := submissionRetryAt(err); pending && !IsPersistent(err) {
+			return attempt, err
 		}
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
-		if IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
-			return err
-		}
-		if _, pending := submissionRetryAt(err); pending {
-			return err
-		}
-		if attempt+1 == processRetries {
-			break
+		if err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
+			return attempt + 1, err
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return attempt + 1, ctx.Err()
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
-	return err
+	return limit, err
 }
 
 func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
@@ -213,8 +209,8 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if pending, err := c.retryPending(ctx, p, evt); err != nil || pending {
 			return err // a durable retry owns it, and marks it processed
 		}
-		if err := c.reactWithRetry(ctx, p, evt); err != nil {
-			return c.exhausted(ctx, "process:"+p.Name, p, evt, err)
+		if attempts, err := c.reactWithRetry(ctx, p, evt, processRetries); err != nil {
+			return c.exhausted(ctx, "process:"+p.Name, p, evt, err, attempts)
 		}
 		return c.markProcessed(ctx, p.Name, key)
 	})

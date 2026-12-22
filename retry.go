@@ -21,7 +21,8 @@ import (
 // Max durable attempts have failed, and only then does the event park to
 // dead letters exactly as an undeclared process's would.
 // An active effect submission lease also arms a retry at lease expiry,
-// with or without @retry. Waiting for the lease spends no durable attempt.
+// with or without @retry. Waiting for the lease spends no attempt. Without
+// @retry, the resumed delivery gets the normal immediate attempts.
 //
 // Reusing loom_timers costs no new table or loop: the retry is leased
 // with the same SKIP LOCKED claim as a scheduled command, survives a
@@ -34,13 +35,15 @@ import (
 const retryTimerType = "loom:retry"
 
 // retryRecord is a durable retry's command column: which process, the
-// event as it would rest in a dead letter, the durable attempts made so
-// far, and the last failure.
+// event as it would rest in a dead letter, the durable and total attempts
+// made so far, whether the timer is waiting for a lease, and the last failure.
 type retryRecord struct {
-	Process   string          `json:"process"`
-	Attempts  int             `json:"attempts"`
-	LastError string          `json:"last_error"`
-	Event     json.RawMessage `json:"event"`
+	Process       string          `json:"process"`
+	Attempts      int             `json:"attempts"`
+	TotalAttempts *int            `json:"total_attempts,omitempty"` // absent in older @retry rows
+	LeaseWait     bool            `json:"lease_wait,omitempty"`
+	LastError     string          `json:"last_error"`
+	Event         json.RawMessage `json:"event"`
 }
 
 // retryKey keys a durable retry by (process, event): a redelivery or a
@@ -57,11 +60,11 @@ func (r *RetryPolicy) backoff(n int) time.Duration {
 
 // exhausted handles a reaction that cannot proceed: park it, or arm a
 // durable retry for an active submission lease or @retry policy.
-func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error) error {
+func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
 	at, pending := submissionRetryAt(cause)
 	switch {
 	case IsPersistent(cause):
-		return c.parkOn(ctx, c.db, runner, evt, cause, 1)
+		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
 	case pending:
 		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
 	case p.Retry == nil:
@@ -69,7 +72,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 			// loud, and once: there is nothing to look again with
 			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
 		}
-		return c.park(ctx, runner, evt, cause)
+		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
 	case IsNotYet(cause):
 		at = time.Now().Add(p.Retry.backoff(1))
 		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
@@ -77,7 +80,8 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 		at = time.Now().Add(p.Retry.backoff(1))
 		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
 	}
-	rec, err := json.Marshal(retryRecord{Process: p.Name, LastError: cause.Error(), Event: c.sealedEnvelope(ctx, c.db, evt)})
+	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending,
+		LastError: cause.Error(), Event: c.sealedEnvelope(ctx, c.db, evt)})
 	if err != nil {
 		return err
 	}
@@ -104,13 +108,11 @@ func (c *Client) retryPending(ctx context.Context, p *ReactorDef, evt *Event) (b
 	return err == nil, err
 }
 
-// fireRetry runs one durable attempt of a retry row the timer runner
-// leased (claimDueTimers) and committed: react once with no transaction
-// open, then record the outcome in a short transaction of its own — on
-// success clear the row (and mark a foreign event processed), on failure
-// re-arm it with the next backoff, or — the Max-th durable attempt failed
-// — park the event and clear the row, atomically. Every write is
-// conditional on the row still being the version the claim leased.
+// fireRetry delivers the retry row the timer runner leased and committed.
+// The reaction runs outside a transaction. Afterwards a short transaction
+// clears a successful delivery, re-arms a lease wait or a retry with
+// backoff, or parks the failed delivery and clears the row. Timer writes
+// are conditional on the row still being the version the claim leased.
 func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	var rec retryRecord
 	if err := json.Unmarshal(d.cmd, &rec); err != nil {
@@ -130,7 +132,11 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		attribute.Int64("loom.global_seq", evt.GlobalSeq), attribute.Int("loom.attempt", rec.Attempts+1))
 	defer func() { end(retErr) }()
 
-	cause := c.react(ctx, p, evt)
+	limit := 1
+	if rec.LeaseWait && p.Retry == nil {
+		limit = processRetries
+	}
+	attempts, cause := c.reactWithRetry(ctx, p, evt, limit)
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -148,8 +154,16 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		}
 		return tx.Commit(ctx)
 	}
+	total := processRetries + rec.Attempts // older @retry rows assumed three immediate attempts
+	if rec.TotalAttempts != nil {
+		total = *rec.TotalAttempts
+	}
+	total += attempts
+	rec.TotalAttempts = &total
 	rec.LastError = cause.Error()
-	if at, pending := submissionRetryAt(cause); pending && !IsPersistent(cause) {
+	at, pending := submissionRetryAt(cause)
+	rec.LeaseWait = pending && !IsPersistent(cause)
+	if rec.LeaseWait {
 		return c.rearmRetry(ctx, tx, d, rec, at)
 	}
 	rec.Attempts++
@@ -158,7 +172,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		if IsNotYet(cause) {
 			cause = fmt.Errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
 		}
-		if err := c.parkOn(ctx, tx, runner, evt, cause, processRetries+rec.Attempts); err != nil {
+		if err := c.parkOn(ctx, tx, runner, evt, cause, total); err != nil {
 			return err
 		}
 		if err := c.deleteClaimed(ctx, tx, d); err != nil {

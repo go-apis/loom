@@ -186,7 +186,8 @@ type dueTimer struct {
 //     (appendEvents' pg_advisory_xact_lock), and the poller waited on the
 //     dispatch — a cycle half in the application, which Postgres cannot
 //     see (runsheet on v0.50.0, 2026-09-25).
-//   - durable @retry rows (retry.go fireRetry): claimed in the same lease;
+//   - durable reaction retries and effect lease waits (retry.go fireRetry):
+//     claimed in the same lease;
 //     c.react runs with no transaction open, and only its outcome (clear,
 //     re-arm, park) is written, in a short transaction of its own.
 //   - batches (batch.go batchStep): already claim -> commit -> work; each

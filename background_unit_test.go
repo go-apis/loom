@@ -210,7 +210,10 @@ func TestReactionRetriesWithFakeTime(t *testing.T) {
 					return nil, nil
 				}}
 				start := time.Now()
-				err := (&Client{}).reactWithRetry(context.Background(), p, &Event{})
+				attempts, err := (&Client{}).reactWithRetry(context.Background(), p, &Event{}, processRetries)
+				if attempts != tc.wantCalls {
+					t.Fatalf("attempts=%d, want %d", attempts, tc.wantCalls)
+				}
 				if calls != tc.wantCalls || time.Since(start) != tc.elapsed {
 					t.Fatalf("calls=%d elapsed=%s, want %d/%s", calls, time.Since(start), tc.wantCalls, tc.elapsed)
 				}
@@ -238,7 +241,7 @@ func TestReactionRetryCancellation(t *testing.T) {
 				} else {
 					go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 				}
-				if err := (&Client{}).reactWithRetry(ctx, p, &Event{}); !errors.Is(err, context.Canceled) {
+				if _, err := (&Client{}).reactWithRetry(ctx, p, &Event{}, processRetries); !errors.Is(err, context.Canceled) {
 					t.Fatalf("error=%v", err)
 				}
 				want := 1

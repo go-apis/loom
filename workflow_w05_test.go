@@ -382,6 +382,214 @@ func TestWorkflowW05InconclusiveLookupUsesDurableRetry(t *testing.T) {
 	})
 }
 
+func TestWorkflowW05LeaseTimerImmediateRetries(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, name := range []string{"receipt-write-failure", "concurrent-settlement", "attempts-exhausted"} {
+			t.Run(name, func(t *testing.T) {
+				c := workflowClient(t, store)
+				c.reg = retentionTestRegistry(c.reg.Service)
+				ctx := t.Context()
+				crash := errors.New("worker stopped after acceptance")
+				var calls []string
+				var providerKey string
+				var winner *Client
+				var effect EffectRecord
+				p := w05Reaction(c, func(ctx context.Context, _ *Event) ([]Command, error) {
+					calls = append(calls, "react")
+					out, err := OnceReconciled(ctx, "submit", nil, func(_ context.Context, req EffectIntent) (string, error) {
+						calls = append(calls, "submit")
+						if providerKey != "" {
+							t.Fatal("recovery resubmitted accepted work")
+						}
+						providerKey = req.ProviderKey
+						panic(crash)
+					}, func(ctx context.Context, req EffectIntent) (string, EffectAcceptance, error) {
+						calls = append(calls, "lookup")
+						if req.ProviderKey != providerKey {
+							t.Fatalf("lookup used a different provider key: %q", req.ProviderKey)
+						}
+						if name == "concurrent-settlement" {
+							// Interleave another writer between this reaction's journal read and write.
+							if err := winner.ResolveEffect(ctx, effect.Scope, effect.Key, json.RawMessage(`"verified-job"`)); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return "provider-job", EffectAccepted, nil
+					})
+					if err != nil {
+						return nil, err
+					}
+					calls = append(calls, out)
+					if name == "attempts-exhausted" {
+						return nil, errors.New("reaction failed after recovering the receipt")
+					}
+					return nil, nil
+				})
+				_, seq := startWorkflow(t, ctx, c, "tenant-a", nowUTC())
+				w05Interrupt(t, crash, func() error {
+					_, err := w05Step(c, p)(ctx)
+					return err
+				})
+				c = w05Open(t, c, true)
+				if n, err := w05Step(c, p)(ctx); err != nil || n != 1 {
+					t.Fatalf("schedule lease wait: n=%d err=%v", n, err)
+				}
+				w05TimerAt(t, c, p, seq, calls)
+				effect = w05Record(t, c, "submit")
+				c = w05Open(t, c, true)
+				w05Exec(t, c, `UPDATE loom_effects SET submit_until=now() - interval '1 second' WHERE service=$1`, c.reg.Service)
+				w05Exec(t, c, `UPDATE loom_timers SET fire_at=now() - interval '1 second' WHERE service=$1`, c.reg.Service)
+				var fault *w05JournalFault
+				if name == "receipt-write-failure" {
+					fault = &w05JournalFault{Storage: c.db, statement: "SET status=$5, result=$6"}
+					c.db = fault
+				}
+				if name == "concurrent-settlement" {
+					winner = w05Open(t, c, false)
+				}
+				w05FireNextTimer(t, c)
+				if fault != nil && !fault.fired {
+					t.Fatal("receipt write failure was not injected")
+				}
+				letters, err := c.DeadLetters(ctx, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := []string{"react", "submit", "react", "react", "lookup"}
+				switch name {
+				case "attempts-exhausted":
+					want = append(want, "provider-job", "react", "provider-job", "react", "provider-job")
+					if len(letters) != 1 || letters[0].Attempts != processRetries || !strings.Contains(letters[0].Error, "failed after recovering") {
+						t.Fatalf("exhausted timer: calls=%v dead letters=%+v, want %d attempts", calls, letters, processRetries)
+					}
+				case "receipt-write-failure":
+					want = append(want, "react", "lookup", "provider-job")
+				case "concurrent-settlement":
+					want = append(want, "react", "verified-job")
+				}
+				after := w05Record(t, c, "submit")
+				if !slices.Equal(calls, want) || (name != "attempts-exhausted" && len(letters) != 0) ||
+					after.Status != "done" || after.Attempts != 1 || after.ProviderKey != providerKey || after.InDoubtAt != nil {
+					t.Fatalf("timer recovery: calls=%v want=%v journal=%+v dead letters=%+v", calls, want, after, letters)
+				}
+				var timers int
+				if err := c.db.QueryRow(ctx, `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&timers); err != nil || timers != 0 {
+					t.Fatalf("retry timer remained after delivery: timers=%d err=%v", timers, err)
+				}
+			})
+		}
+	})
+}
+
+func w05Interrupt(t *testing.T, interruption error, run func() error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != interruption {
+			t.Fatalf("worker did not stop at the interruption: %v", r)
+		}
+	}()
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowW05FinalRedriveWaitsForLeaseAcrossRestart(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c := workflowClient(t, store)
+		c.reg = retentionTestRegistry(c.reg.Service)
+		ctx := t.Context()
+		crash := errors.New("redrive worker stopped after acceptance")
+		var providerKey string
+		var calls []string
+		submits, lookups, notifications := 0, 0, 0
+		ladder := []time.Duration{time.Millisecond}
+		hook := func(context.Context, DeadLetter) { notifications++ }
+		c.ladder, c.onDeadLetter = ladder, hook
+		p := w05Reaction(c, func(ctx context.Context, _ *Event) ([]Command, error) {
+			calls = append(calls, "react")
+			out, err := OnceReconciled(ctx, "submit", nil, func(_ context.Context, req EffectIntent) (string, error) {
+				calls = append(calls, "submit")
+				submits++
+				if submits == 1 {
+					providerKey = req.ProviderKey
+					return "", errors.New("first reply lost")
+				}
+				if req.ProviderKey != providerKey || submits != 2 {
+					t.Fatalf("unexpected redrive submission: key=%q attempt=%d", req.ProviderKey, submits)
+				}
+				panic(crash)
+			}, func(_ context.Context, req EffectIntent) (string, EffectAcceptance, error) {
+				calls = append(calls, "lookup")
+				lookups++
+				if req.ProviderKey != providerKey {
+					t.Fatalf("lookup used a different provider key: %q", req.ProviderKey)
+				}
+				switch lookups {
+				case 1:
+					return "", EffectUnknown, nil
+				case 2:
+					return "", EffectAbsent, nil
+				default:
+					return "provider-job", EffectAccepted, nil
+				}
+			})
+			if err == nil && out != "provider-job" {
+				t.Fatalf("receipt=%q", out)
+			}
+			return nil, err
+		})
+		startWorkflow(t, ctx, c, "tenant-a", nowUTC())
+		if n, err := w05Step(c, p)(ctx); err != nil || n != 1 {
+			t.Fatalf("reaction: n=%d err=%v", n, err)
+		}
+		letters, err := c.DeadLetters(ctx, 0)
+		if err != nil || len(letters) != 1 || letters[0].Redrives != 0 {
+			t.Fatalf("before the final step: letters=%+v err=%v", letters, err)
+		}
+		id := letters[0].ID
+		w05Exec(t, c, `UPDATE loom_dead_letters SET redrive_at=now() - interval '1 second' WHERE id=$1`, id)
+		w05Interrupt(t, crash, func() error { return c.redriveDue(ctx) })
+		c = w05Open(t, c, true)
+		c.ladder, c.onDeadLetter = ladder, hook
+		if err := c.redriveDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.notifyDeadLetters(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var lease, redriveAt *time.Time
+		var redrives int
+		if err := c.db.QueryRow(ctx, `SELECT submit_until FROM loom_effects WHERE service=$1`, c.reg.Service).Scan(&lease); err != nil {
+			t.Fatal(err)
+		}
+		err = c.db.QueryRow(ctx, `SELECT redrive_at, redrives FROM loom_dead_letters WHERE id=$1`, id).Scan(&redriveAt, &redrives)
+		if err != nil || lease == nil || redriveAt == nil || !redriveAt.Equal(*lease) || redrives != 0 || notifications != 0 || lookups != 2 {
+			t.Fatalf("waiting on the final step: lease=%v redrive_at=%v redrives=%d notifications=%d calls=%v err=%v",
+				lease, redriveAt, redrives, notifications, calls, err)
+		}
+		c = w05Open(t, c, true)
+		c.ladder, c.onDeadLetter = ladder, hook
+		if err := c.redriveDue(ctx); err != nil || len(calls) != 8 {
+			t.Fatalf("redrive ran before its persisted deadline: calls=%v err=%v", calls, err)
+		}
+		w05Exec(t, c, `UPDATE loom_effects SET submit_until=now() - interval '1 second' WHERE service=$1`, c.reg.Service)
+		w05Exec(t, c, `UPDATE loom_dead_letters SET redrive_at=now() - interval '1 second' WHERE id=$1`, id)
+		if err := c.redriveDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.notifyDeadLetters(ctx); err != nil {
+			t.Fatal(err)
+		}
+		letters, err = c.DeadLetters(ctx, 0)
+		want := []string{"react", "submit", "react", "lookup", "react", "lookup", "submit", "react", "react", "lookup"}
+		settled := w05Record(t, c, "submit")
+		if err != nil || len(letters) != 0 || notifications != 0 || !slices.Equal(calls, want) || settled.Status != "done" ||
+			settled.Attempts != 2 || settled.ProviderKey != providerKey || string(settled.Result) != `"provider-job"` {
+			t.Fatalf("after the final step: calls=%v journal=%+v letters=%+v notifications=%d err=%v", calls, settled, letters, notifications, err)
+		}
+	})
+}
+
 func TestWorkflowW05KnownNonExecution(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		for _, throughLookup := range []bool{false, true} {
