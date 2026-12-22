@@ -118,10 +118,13 @@ type AgentRecord struct {
 	// finished or failed one; none for an expired one.
 	EndedAt *time.Time    `json:"ended_at,omitempty"`
 	Outcome *mesh.Outcome `json:"outcome,omitempty"`
-	// OfferAttempts counts transport attempts against one provider key.
+	// OfferAttempts counts offer attempts against one provider key, including
+	// slow probes and attempts interrupted before an answer was recorded.
 	OfferAttempts  int              `json:"offer_attempts,omitempty"`
 	OfferUncertain bool             `json:"offer_uncertain,omitempty"`
 	OfferFailure   *WorkflowFailure `json:"offer_failure,omitempty"`
+	// OfferRetryAt is the earliest next offer, when one fits before the deadline.
+	OfferRetryAt *time.Time `json:"offer_retry_at,omitempty"`
 }
 
 // Settled reports whether the agent has answered, failed or run out of
@@ -151,8 +154,13 @@ func (r AgentRecord) Failure() *WorkflowFailure {
 	switch r.Status {
 	case AgentRequested, AgentExpired:
 		if r.OfferUncertain {
-			return &WorkflowFailure{Class: FailureDependency, Code: "offer_acceptance_unknown", Owner: AgentOwner,
-				Remedy: "reconcile the offer with the provider using the same key"}
+			failure.Class, failure.Code = FailureDependency, "offer_acceptance_unknown"
+			failure.Remedy = "check acceptance with the provider using the original key"
+			if r.OfferRetryAt != nil && r.Status == AgentRequested {
+				failure.RetryAt = *r.OfferRetryAt
+				failure.Remedy = "check provider availability while Loom retries with the original key"
+			}
+			return failure
 		}
 		if r.OfferFailure != nil {
 			return r.OfferFailure
@@ -315,14 +323,14 @@ type AgentAsked struct {
 
 // --- the runtime ---
 
-const agentColumns = `aggregate_type, namespace, aggregate_id, name, kind, attempt, ask, job_id, status, deadline, asked_at, ended_at, outcome, offer_attempts, offer_uncertain, offer_failure`
+const agentColumns = `aggregate_type, namespace, aggregate_id, name, kind, attempt, ask, job_id, status, deadline, asked_at, ended_at, outcome, offer_attempts, offer_uncertain, offer_failure, offer_retry_at`
 
 func scanAgent(row ScanRow) (*AgentRecord, error) {
 	var (
 		r                          AgentRecord
 		ask, outcome, offerFailure []byte
 	)
-	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.Kind, &r.Attempt, &ask, &r.JobID, &r.Status, &r.Deadline, &r.AskedAt, &r.EndedAt, &outcome, &r.OfferAttempts, &r.OfferUncertain, &offerFailure)
+	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.Kind, &r.Attempt, &ask, &r.JobID, &r.Status, &r.Deadline, &r.AskedAt, &r.EndedAt, &outcome, &r.OfferAttempts, &r.OfferUncertain, &offerFailure, &r.OfferRetryAt)
 	if errors.Is(err, ErrNoRows) {
 		return nil, nil
 	}
@@ -334,9 +342,15 @@ func scanAgent(row ScanRow) (*AgentRecord, error) {
 		r.Outcome = &mesh.Outcome{}
 		_ = json.Unmarshal(outcome, r.Outcome)
 	}
+	if r.OfferRetryAt != nil && !r.OfferRetryAt.Before(r.Deadline) {
+		r.OfferRetryAt = nil
+	}
 	if len(offerFailure) > 0 {
 		if err := json.Unmarshal(offerFailure, &r.OfferFailure); err != nil {
 			return nil, err
+		}
+		if r.OfferFailure != nil && r.OfferRetryAt != nil {
+			r.OfferFailure.RetryAt = *r.OfferRetryAt
 		}
 	}
 	return &r, nil
@@ -394,7 +408,7 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 			ON CONFLICT (service, aggregate_type, namespace, aggregate_id, name) DO UPDATE
 			SET kind = EXCLUDED.kind, attempt = loom_agents.attempt + 1, ask = EXCLUDED.ask, deadline = EXCLUDED.deadline,
 			    asked_at = EXCLUDED.asked_at, status = 'requested', job_id = '', ended_at = NULL, outcome = NULL,
-			    offer_attempts = 0, offer_uncertain = false, offer_failure = NULL
+			    offer_attempts = 0, offer_uncertain = false, offer_failure = NULL, offer_retry_at = NULL
 			WHERE loom_agents.status <> 'requested'
 			RETURNING attempt`,
 			c.reg.Service, aggregate, namespace, id, a.def.Name, a.def.Kind, ask, deadline, start).Scan(&attempt)
@@ -411,16 +425,16 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 
 // offerAgents offers a job for each of the instance's open requests
 // that has none yet. The idempotency key is the request's, so an offer
-// repeated after a lost answer is the same job. The transport retry
-// budget is independent from product attempts and leaves the answer wait
-// in place even when the budget is exhausted.
+// repeated after a lost answer is the same job. Faster retries give way
+// to slower probes until the existing answer deadline.
 func (c *Client) offerAgents(ctx context.Context, aggregate, namespace string, id uuid.UUID) {
 	if c.mesh == nil {
 		return
 	}
 	rows, err := c.db.Query(ctx, `SELECT `+agentColumns+` FROM loom_agents
-		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND status='requested' AND job_id='' AND offer_attempts<$5 AND deadline > clock_timestamp()`,
-		c.reg.Service, aggregate, namespace, id, AgentOfferLimit)
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND status='requested' AND job_id=''
+		  AND deadline > clock_timestamp() AND (offer_retry_at IS NULL OR offer_retry_at <= clock_timestamp())`,
+		c.reg.Service, aggregate, namespace, id)
 	if err != nil {
 		c.log.ErrorContext(ctx, "reading agent requests to offer failed", "error", err)
 		return
@@ -448,16 +462,29 @@ func (c *Client) offerAgents(ctx context.Context, aggregate, namespace string, i
 	}
 }
 
-// AgentOfferLimit caps transmissions for one request, including interrupted
-// transmissions. A signed finalization can still settle the request.
+// AgentOfferLimit is the number of attempts before Loom slows to periodic
+// probes on the same key, only while the request is open and before its deadline.
 const AgentOfferLimit = 3
+
+const agentOfferProbeEvery = 30 * time.Second
+
+func agentOfferDelay(attempts int) time.Duration {
+	if attempts >= AgentOfferLimit {
+		return agentOfferProbeEvery
+	}
+	return time.Duration(attempts) * 2 * time.Second
+}
 
 func (c *Client) offerAgent(ctx context.Context, r AgentRecord) error {
 	args := []any{c.reg.Service, r.Aggregate, r.Namespace, r.ID, r.Name, r.Attempt, r.OfferAttempts}
+	// Persist the reservation before sending. If recording the response is
+	// interrupted, later looks wait for this reservation to age out.
 	tag, err := c.db.Exec(ctx, `
-		UPDATE loom_agents SET offer_attempts=offer_attempts+1, offer_uncertain=true
+		UPDATE loom_agents SET offer_attempts=offer_attempts+1, offer_uncertain=true,
+		    offer_retry_at=LEAST(deadline, clock_timestamp() + $8 * interval '1 microsecond')
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6
-		  AND offer_attempts=$7 AND status='requested' AND job_id='' AND deadline > clock_timestamp()`, args...)
+		  AND offer_attempts=$7 AND status='requested' AND job_id='' AND deadline > clock_timestamp()
+		  AND (offer_retry_at IS NULL OR offer_retry_at <= clock_timestamp())`, append(args, agentOfferProbeEvery.Microseconds())...)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
@@ -482,10 +509,6 @@ func (c *Client) offerAgent(ctx context.Context, r AgentRecord) error {
 			uncertain = uncertain || ambiguous
 		}
 	}
-	raw, err := workflowFailureJSON(failure)
-	if err != nil {
-		return err
-	}
 	record, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if receipt.JobID != "" && offerErr == nil {
@@ -493,7 +516,7 @@ func (c *Client) offerAgent(ctx context.Context, r AgentRecord) error {
 		// attempt started while this reply was in flight.
 		var status string
 		err = c.db.QueryRow(record, `
-			UPDATE loom_agents SET job_id=$7, offer_uncertain=false, offer_failure=NULL
+			UPDATE loom_agents SET job_id=$7, offer_uncertain=false, offer_failure=NULL, offer_retry_at=NULL
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6
 			  AND status IN ('requested','expired') AND job_id=''
 			RETURNING status`, append(args[:6], receipt.JobID)...).Scan(&status)
@@ -504,17 +527,61 @@ func (c *Client) offerAgent(ctx context.Context, r AgentRecord) error {
 			err = c.mesh.CancelJob(record, receipt.JobID, "loom: the agent's deadline passed")
 		}
 	} else {
-		_, err = c.db.Exec(record, `
-			UPDATE loom_agents SET offer_uncertain=$8, offer_failure=$9
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6
-			  AND offer_attempts=$7+1 AND status='requested' AND job_id=''`, append(args, uncertain, raw)...)
+		err = c.recordAgentOfferFailure(record, r, failure, uncertain)
 	}
 	return errors.Join(offerErr, err)
+}
+
+func (c *Client) recordAgentOfferFailure(ctx context.Context, r AgentRecord, failure *WorkflowFailure, uncertain bool) error {
+	raw, err := workflowFailureJSON(failure)
+	if err != nil {
+		return err
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var retryAt, deadline time.Time
+	err = tx.QueryRow(ctx, `UPDATE loom_agents SET offer_uncertain=$8, offer_failure=$9,
+		    offer_retry_at=LEAST(deadline, clock_timestamp() + $10 * interval '1 microsecond')
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6
+		  AND offer_attempts=$7+1 AND status='requested' AND job_id=''
+		RETURNING offer_retry_at, deadline`, c.reg.Service, r.Aggregate, r.Namespace, r.ID, r.Name, r.Attempt,
+		r.OfferAttempts, uncertain, raw, agentOfferDelay(r.OfferAttempts+1).Microseconds()).Scan(&retryAt, &deadline)
+	if errors.Is(err, ErrNoRows) {
+		return nil // a newer probe, receipt or terminal outcome won
+	}
+	if err != nil {
+		return err
+	}
+	// Advance the existing loop timer without manufacturing an event or wake.
+	if retryAt.Before(deadline) {
+		if _, err := tx.Exec(ctx, `UPDATE loom_loop_due SET next_look=$5
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
+			  AND failures=0 AND NOT parked AND acting < $6 AND next_look > $5`,
+			c.reg.Service, r.Aggregate, r.Namespace, r.ID, retryAt, LoopActingFrom); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func agentOfferFailure(err error) (*WorkflowFailure, bool) {
 	failure := &WorkflowFailure{Class: FailureInfrastructure, Code: "offer_transport", Owner: AgentOwner,
 		Remedy: "check provider availability and reconcile acceptance"}
+	var preSend *mesh.PreSendError
+	if errors.As(err, &preSend) {
+		switch {
+		case preSend.Token:
+			failure.Class, failure.Code, failure.Remedy = FailurePermission, "offer_product_token", "restore access to the provider token"
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			failure.Class, failure.Code, failure.Remedy = FailureCancellation, "offer_cancelled_before_send", "check why the offer was interrupted"
+		default:
+			failure.Class, failure.Code, failure.Remedy = FailureInvalidResult, "invalid_offer_request", "check the request and provider URL"
+		}
+		return failure, false
+	}
 	var api *mesh.APIError
 	if !errors.As(err, &api) {
 		return failure, true
@@ -547,7 +614,7 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 		}
 		var jobID string
 		err := c.db.QueryRow(ctx, `
-			UPDATE loom_agents SET status='expired', ended_at=$6
+			UPDATE loom_agents SET status='expired', ended_at=$6, offer_retry_at=NULL
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5
 			  AND status='requested' AND deadline <= $6
 			RETURNING job_id`,
@@ -592,7 +659,7 @@ func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o 
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_agents SET status=$7, outcome=$8, ended_at=clock_timestamp(), job_id=CASE WHEN job_id='' THEN $9 ELSE job_id END,
-		       offer_uncertain=false, offer_failure=NULL
+		       offer_uncertain=false, offer_failure=NULL, offer_retry_at=NULL
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6 AND status='requested'
 		  AND (job_id='' OR job_id=$9) AND deadline > clock_timestamp()`,
 		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, ref.Agent, ref.Attempt, status, outcome, jobID)

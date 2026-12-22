@@ -140,11 +140,14 @@ func w06ContendedHandoff(t *testing.T, store string, realLock bool) {
 	for attempt := 1; attempt <= HandoffContentionLimit+2; attempt++ {
 		advance()
 		pollWorkflow(t, c, 1, 1)
+		if events := countEvents(); events != 0 {
+			t.Fatalf("locked handoff, turn %d: committed %d command events, want 0", attempt, events)
+		}
 		d, ok, err := c.LoopDue(ctx, "Item", "ns", id)
 		if err != nil || !ok || d.Failures != 0 || d.Parked || d.Contention == nil ||
 			d.Contention.Attempts != min(attempt, HandoffContentionLimit) ||
 			d.Contention.Target.ID != parent || d.Contention.Owner == "" || d.Contention.Reason == "" ||
-			!d.Contention.Deadline.After(nowUTC()) || countEvents() != 0 {
+			!d.Contention.Deadline.After(nowUTC()) {
 			t.Fatalf("locked handoff, turn %d: %+v %v", attempt, d, err)
 		}
 		if attempt == HandoffContentionLimit {
@@ -446,7 +449,7 @@ func TestWorkflowW06FailureMigration(t *testing.T) {
 		for table, columns := range map[string][]string{
 			"loom_loop_due":     {"workflow_failure", "workflow_retry_at", "handoff_contention"},
 			"loom_dead_letters": {"workflow_failure"},
-			"loom_agents":       {"offer_attempts", "offer_uncertain", "offer_failure"},
+			"loom_agents":       {"offer_attempts", "offer_uncertain", "offer_failure", "offer_retry_at"},
 		} {
 			for _, name := range columns {
 				w05Exec(t, c, "ALTER TABLE "+table+" DROP COLUMN "+name)
@@ -458,7 +461,7 @@ func TestWorkflowW06FailureMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if d := r.pending("build"); d.JobID != a.JobID || d.OfferAttempts != 0 || d.OfferUncertain || d.OfferFailure != nil {
+		if d := r.pending("build"); d.JobID != a.JobID || d.OfferAttempts != 0 || d.OfferUncertain || d.OfferFailure != nil || d.OfferRetryAt != nil {
 			t.Fatalf("migration changed legacy job or wait: %+v", d)
 		}
 		if letters, err := r.c.DeadLetters(t.Context(), 10); err != nil || len(letters) != 0 {

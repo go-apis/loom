@@ -856,6 +856,24 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 			break
 		}
 	}
+	if c.mesh != nil && made && lookErr == nil && !state.Parked && !state.ActingWithoutProgress() && slices.ContainsFunc(told.Agents, func(a AgentRecord) bool {
+		return a.Status == AgentRequested && a.JobID == ""
+	}) {
+		// A wake can claim and settle a look before a pending offer is due.
+		// Preserve its timer without using it as a floor for other inputs.
+		var offerRetryAt time.Time
+		err := tx.QueryRow(ctx, `SELECT offer_retry_at FROM loom_agents
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND status='requested' AND job_id=''
+			  AND offer_retry_at > $5 AND offer_retry_at < deadline
+			ORDER BY offer_retry_at LIMIT 1`,
+			c.reg.Service, l.aggregate, l.namespace, l.id, start).Scan(&offerRetryAt)
+		if err != nil && !errors.Is(err, ErrNoRows) {
+			return after, err
+		}
+		if err == nil && offerRetryAt.Before(next) {
+			next = offerRetryAt
+		}
+	}
 	if state.RetryAt != nil && next.Before(*state.RetryAt) {
 		next = *state.RetryAt
 	}

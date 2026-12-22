@@ -292,6 +292,9 @@ func TestWorkflowW06AgentOfferBudgetAndLateReceipt(t *testing.T) {
 		r.m.loseReceipt = false
 		r.m.offerErr = &mesh.APIError{Status: 403}
 		r.restart()
+		for range AgentOfferLimit - 1 {
+			w06FireOfferTimer(t, r)
+		}
 		for range AgentOfferLimit + 2 {
 			r.wake()
 		}
@@ -397,9 +400,13 @@ func TestWorkflowW06ExpiryRacesOfferReceipt(t *testing.T) {
 			t.Fatal("offer did not start")
 		}
 		a := r.agent("build")
+		if a.OfferRetryAt == nil || !a.Failure().RetryAt.Equal(*a.OfferRetryAt) {
+			t.Fatalf("in-flight offer has no durable recovery time: %+v", a)
+		}
+		r.wake()
 		r.overdue(a)
 		r.poll()
-		if a = r.agent("build"); a.Status != AgentExpired || !a.OfferUncertain || a.JobID != "" {
+		if a = r.agent("build"); a.Status != AgentExpired || !a.OfferUncertain || a.JobID != "" || a.OfferRetryAt != nil {
 			t.Fatalf("expiry guessed outcome of in-flight offer: %+v", a)
 		}
 		close(blocking.release)

@@ -51,6 +51,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_agents", "offer_attempts", sqlitedialect.AgentOfferAttemptsColumnDDL},
 			{"loom_agents", "offer_uncertain", sqlitedialect.AgentOfferUncertainColumnDDL},
 			{"loom_agents", "offer_failure", sqlitedialect.AgentOfferFailureColumnDDL},
+			{"loom_agents", "offer_retry_at", sqlitedialect.AgentOfferRetryAtColumnDDL},
 			{"loom_effects", "provider_key", sqlitedialect.EffectProviderKeyDDL},
 			{"loom_effects", "intent", sqlitedialect.EffectIntentDDL},
 			{"loom_effects", "submit_until", sqlitedialect.EffectSubmitUntilDDL},

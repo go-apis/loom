@@ -60,11 +60,44 @@ return nil, &loom.WorkflowFailure{
 - Read `AgentRecord.Failure()` for provider observations and use `Result`
   to decode finalization. Missing, null and undecodable finalization return
   errors. Validate the report's required fields, candidate and evidence in
-  the product. Agent offers use at most three transmissions on the original
-  provider key. The wait can still accept a signed finalization until its
-  deadline. `OfferAttempts`, `OfferFailure` and `OfferUncertain` distinguish
-  refused offers from unresolved acceptance. Authorization and severity
-  policy, required checks and repair counts belong to the product.
+  the product. Check `Settled()` before reading the result. In earlier
+  versions, returning a result decoding error from a look triggered ordinary
+  backoff. Returning the classified error from `Result` now parks the look
+  on the first terminal or decoding failure, with `mesh` as the owner,
+  until explicitly resumed. The clock example's `DecideTicket` follows this
+  pattern. Handle the result in your look if your product needs a different
+  recovery decision.
+
+### Recovering a Mesh offer
+
+Run `Migrate` before starting the upgraded agent loops. Inspect the request
+with `client.Agent(ctx, aggregate, namespace, id, name)`. `OfferAttempts`
+counts offer attempts, including probes. `OfferFailure` shows the latest
+failure and `OfferUncertain` tracks unresolved acceptance from any earlier
+offer. A failure obtaining the product token is a definite permission
+failure. `Failure()` continues to report acceptance uncertainty when an
+earlier attempt might have reached Mesh. A successful same-key receipt
+resolves acceptance. A signed finalization can still settle the matching
+open attempt before its deadline.
+
+After a failed offer, the next attempt is eligible in 2 seconds, then 4
+seconds. After `AgentOfferLimit` (three attempts), Loom probes at intervals
+of at least 30 seconds while the loop is runnable. `OfferRetryAt` and the
+structured failure's `RetryAt` report the next eligible time when it fits
+before the original deadline. The loop timer drives retries after recorded
+failures. Wakes can run the look earlier and the offer stays gated. If a
+runner stops mid-offer before recording a response, the request holds a
+30-second reservation and a later eligible look can recover it under the
+same key. Polling, time spent performing an offer, loop backoff and holds
+can delay recovery. At expiry, the retry schedule ends with the attempt.
+
+For example, a synthetic candidate requests build attempt 1 at 12:00:00
+with a 12:05:00 deadline. Mesh returns 403 at 12:00:00, 12:00:02 and 12:00:06.
+Earlier W06 code left attempt 1 stranded at three offers. With paced
+recovery, restoring authorization at 12:00:20 lets the 12:00:36 probe
+obtain the job under attempt 1's original key. The candidate waits for
+valid signed finalization before starting its next check. Authorization,
+severity policy, required checks and repair counts belong to the product.
 
 ### Reacting to an event
 

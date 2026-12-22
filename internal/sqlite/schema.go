@@ -348,3 +348,4 @@ const DeadLetterFailureColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN wor
 const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_attempts integer NOT NULL DEFAULT 0;`
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
 const AgentOfferFailureColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_failure text;`
+const AgentOfferRetryAtColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_retry_at timestamp;`
