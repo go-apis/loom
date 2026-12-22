@@ -21,9 +21,8 @@ import (
 //   - calls Config.OnRunnerLag once when a projection or local-event
 //     process runner falls behind by more than Config.RunnerLagThreshold,
 //     and again only after it has caught up;
-//   - calls Config.OnEffectInDoubt once for each effect a reaction found
-//     claimed and never settled, that neither @idempotent nor a
-//     Config.Reconcile hook could settle.
+//   - calls Config.OnEffectInDoubt once for each effect a reaction recorded
+//     as in doubt and that is still unsettled.
 //
 // "Once" is kept in the store, not in memory (loom_dead_letters.notified_at,
 // loom_checkpoints.lag_notified_at, loom_effects.doubt_notified_at): each
@@ -312,21 +311,17 @@ func (c *Client) notifyInDoubt(ctx context.Context) error {
 		return nil
 	}
 	rows, err := c.db.Query(ctx, `
-		UPDATE loom_effects e SET doubt_notified_at=now()
-		FROM (
+		UPDATE loom_effects SET doubt_notified_at=now()
+		WHERE service=$1 AND (scope, key) IN (
 			SELECT scope, key FROM loom_effects
 			WHERE service=$1 AND status='running' AND in_doubt_at IS NOT NULL AND doubt_notified_at IS NULL
 			LIMIT 100
-			FOR UPDATE SKIP LOCKED) d
-		WHERE e.service=$1 AND e.scope=d.scope AND e.key=d.key
-		RETURNING e.scope, e.key, e.status, e.result, e.error, e.attempts, e.started_at, e.settled_at`, c.reg.Service)
+			FOR UPDATE SKIP LOCKED)
+		RETURNING scope, key, status, result, error, attempts, started_at, settled_at, COALESCE(provider_key,''), in_doubt_at`, c.reg.Service)
 	if err != nil {
 		return err
 	}
-	effects, err := collectRows(rows, func(r ScanRow) (EffectRecord, error) {
-		var e EffectRecord
-		return e, r.Scan(&e.Scope, &e.Key, &e.Status, &e.Result, &e.Error, &e.Attempts, &e.StartedAt, &e.SettledAt)
-	})
+	effects, err := collectRows(rows, scanEffectRecord)
 	if err != nil {
 		return err
 	}

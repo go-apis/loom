@@ -38,8 +38,15 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	if c.pool == nil {
-		if err := c.migrateSQLiteLoopWake(ctx); err != nil {
-			return err
+		for _, col := range []struct{ table, name, ddl string }{
+			{"loom_loop_due", "wake_version", sqlitedialect.LoopWakeColumnDDL},
+			{"loom_effects", "provider_key", sqlitedialect.EffectProviderKeyDDL},
+			{"loom_effects", "intent", sqlitedialect.EffectIntentDDL},
+			{"loom_effects", "submit_until", sqlitedialect.EffectSubmitUntilDDL},
+		} {
+			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	if err := c.migrateArchive(ctx); err != nil {
@@ -71,13 +78,13 @@ func (c *Client) Migrate(ctx context.Context) error {
 	return c.checkLogTypes(ctx)
 }
 
-func (c *Client) migrateSQLiteLoopWake(ctx context.Context) error {
+func (c *Client) migrateSQLiteColumn(ctx context.Context, table, name, ddl string) error {
 	var exists bool
-	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_loop_due') WHERE name='wake_version')`).Scan(&exists); err != nil {
+	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info($1) WHERE name=$2)`, table, name).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
-		_, err := c.db.Exec(ctx, sqlitedialect.LoopWakeColumnDDL)
+		_, err := c.db.Exec(ctx, ddl)
 		return err
 	}
 	return nil

@@ -841,6 +841,63 @@ POST /effects/resolve
 → {"status": "resolved", "redriven": 7}
 ```
 
+### Recovering uncertain provider acceptance
+
+Use `Once` or `Do` when a returned error proves the call did not execute,
+or when repeating the call is safe. A timeout or dropped reply can mean
+the provider accepted the request. For those calls, declare the effect
+on the process as usual and use `OnceReconciled`.
+
+```go
+receipt, err := loom.OnceReconciled(ctx, "submit_job/build-42", intentJSON,
+    func(ctx context.Context, req loom.EffectIntent) (string, error) {
+        return jobs.Submit(ctx, req.ProviderKey, req.Payload)
+    },
+    func(ctx context.Context, req loom.EffectIntent) (string, loom.EffectAcceptance, error) {
+        return jobs.LookupAcceptance(ctx, req.ProviderKey)
+    },
+)
+```
+
+Apply `Client.Migrate` before deploying the handler. Supply stable JSON
+for the same event and effect key. Loom commits the intent and provider
+key before calling the adapter. The key covers the service, process
+event, namespace, aggregate type and ID, and full effect key. The
+provider must deduplicate by that key for the lifetime of possible
+redrives, including delayed requests. Keep secrets and sensitive
+payloads out of the journal. Use durable references when necessary.
+
+A nil submit error records the acceptance receipt. Use
+`loom.EffectNotExecuted(err)` only for a definite rejection before
+acceptance. Other submit errors leave the journal in doubt. On retry or
+redrive, return `EffectAccepted` with the receipt, `EffectAbsent` when the
+provider can prove non-acceptance, or `EffectUnknown` for inconclusive
+lookups. An eventually consistent “missing” result is inconclusive.
+Lookup errors also leave the effect in doubt.
+
+| Synthetic build-42 timeline | Journal and provider activity |
+| --- | --- |
+| First reaction | Intent and provider key commit. The worker accepts the job, but its reply is lost. |
+| Restart | The reaction looks up the same key. An accepted receipt settles the journal with one submission. |
+| Provider cannot confirm | The reaction parks. `GET /effects?status=running` shows the `provider_key`, `in_doubt_at`, and last error. |
+| Provider confirms no acceptance | Loom can submit again with the same key. |
+
+After an interrupted worker leaves a live claim, recovery waits for
+the 30-second submission lease to expire. If the reaction parked,
+redrive it to look up the provider again. `ResolveEffect` and
+`POST /effects/resolve` also support resolution after independently
+verifying the provider outcome. Use a separate reaction and effect key
+for notifications that need independent retries. When a notification
+depends on acceptance, have the work reaction emit an acceptance event
+for the notification reaction to consume.
+
+This API is available inside process reactions. It records acceptance,
+while completion and cancellation remain the application's responsibility.
+Completed `Once` receipts can replay after an upgrade. Settle pending
+legacy effects with their original handler before switching that key
+to `OnceReconciled`. Keep old workers away from active keys already
+using the new API during a rollout.
+
 ## Event versions and upcasts
 
 The log is append-only, so event shapes are forever — unless you migrate

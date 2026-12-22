@@ -67,13 +67,12 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 - [x] **W03 — Bound slow turns** (W01). Exercise a stalled callback and ownership
   transfer. Cancel ahead of expiry, fence late writes even if cancellation is
   ignored, and move long work outside the lease. Demonstrate progress or parking.
-- [ ] **W04 — Durable wake and inbox** (W01). Persist before acknowledging;
+- [x] **W04 — Durable wake and inbox** (W01). Persist before acknowledging;
   deduplicate by namespace, source and delivery ID. Coalesce 1,000 wakes, keep
   one arriving mid-turn, never defer an earlier deadline. Drop all notifications
   and show timer recovery. Test early delivery, reordering and cursor replay.
   [Child-to-parent handoff](temporal-lessons.md): [regressions](../../workflow_handoff_test.go)
-  cover both stores. Still needed: durable child restart, the external inbox
-  and replay tests above. Do not start G02 on a partial handoff.
+  cover both stores. See the W04 PR below for the reverse handoff and inbox tests.
 - [ ] **W05 — Reconcile uncertain external effects.** Document where `Once`
   suffices. Persist intent and a stable provider key. Lose an acceptance reply,
   restart and reconcile by key before retrying. If remote state is unknowable,
@@ -246,3 +245,6 @@ W02: [#280 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:W03 -->
 W03: [#280 — implementation, tests and review](https://github.com/go-apis/loom/pull/280).
+
+<!-- shipped:W04 -->
+W04: [#281 — implementation, tests and review](https://github.com/go-apis/loom/pull/281).
