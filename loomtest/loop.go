@@ -215,7 +215,11 @@ func (s *LoopScenario) Done() bool {
 // Waiting starts a wait from outside a look, as Client.Wait does: it is
 // added, or replaces its namesake. An instance a look said was done is
 // given its looks again, the next a minute on (the clock's now).
+// Managed wait names are ignored; ask for an agent or approval instead.
 func (s *LoopScenario) Waiting(w loom.Wait) *LoopScenario {
+	if loom.ManagedWait(w.Name) {
+		return s
+	}
 	if s.done {
 		s.restart()
 		s.state.Looked = time.Now()
@@ -227,9 +231,9 @@ func (s *LoopScenario) Waiting(w loom.Wait) *LoopScenario {
 // EndWait ends the wait of that name from outside a look, as
 // Client.EndWait does: it has been answered. Ending a parked instance's
 // loom.LoopParkedWait unparks it, its failures cleared, and makes it due
-// at once (the clock's now).
+// at once (the clock's now). Managed waits are left unchanged.
 func (s *LoopScenario) EndWait(name string) *LoopScenario {
-	if s.done {
+	if s.done || loom.ManagedWait(name) {
 		return s
 	}
 	var now bool
@@ -352,6 +356,9 @@ func (s *LoopScenario) Look(now time.Time) *LoopScenario {
 	s.told = turn.Told
 
 	s.cmds, s.err = s.call(turn.Context(loom.WithStateReader(context.Background(), s.reader)))
+	if s.err == nil {
+		s.err = turn.Validate()
+	}
 	s.events = nil
 	s.looking = true
 	if s.err == nil {
@@ -635,7 +642,7 @@ func (s *LoopScenario) settleFromMesh(now time.Time) {
 		return
 	}
 	for name, rec := range s.agents {
-		if rec.Settled() || rec.JobID == "" {
+		if rec.Settled() || rec.JobID == "" || !now.Before(rec.Deadline) {
 			continue
 		}
 		o, ok := s.mesh.Ended(rec.JobID)

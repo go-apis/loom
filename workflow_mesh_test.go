@@ -709,3 +709,38 @@ func TestWorkflowRejectedWrite(t *testing.T) {
 		})
 	}
 }
+
+// The claim clock just reached the deadline. Subsequent database reads are
+// behind it, as after a backwards clock step. The wait and its request must
+// expire together even if a later read would still consider the job open.
+func TestWorkflowAgentExpiryClockStep(t *testing.T) {
+	for _, store := range []string{"postgres", "sqlite"} {
+		t.Run(store, func(t *testing.T) {
+			ctx := t.Context()
+			c := workflowClient(t, store)
+			r := newItemRig(t, c)
+			r.poll()
+			a := r.pending("build")
+			d, ok, err := c.LoopDue(ctx, "Item", "ns", r.id)
+			if err != nil || !ok {
+				t.Fatalf("read due: %v %v", ok, err)
+			}
+			start := a.Deadline
+			claim := dueLook{aggregate: "Item", namespace: "ns", id: r.id, state: d.LoopState, leaseTo: start.Add(loopLease)}
+			if _, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=$1 WHERE aggregate_id=$2`, claim.leaseTo, r.id); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.runLook(ctx, claim, start, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.agent("build"); got.Status != AgentExpired || got.EndedAt == nil || !got.EndedAt.Equal(start) {
+				d, _, _ := c.LoopDue(ctx, "Item", "ns", r.id)
+				t.Fatalf("after deadline: status=%s ended=%v waits=%v", got.Status, got.EndedAt, d.Waits)
+			}
+			r.wait("resolve:build", "delivery")
+			if _, ok := r.m.Cancelled(a.JobID); !ok {
+				t.Fatal("job not cancelled")
+			}
+		})
+	}
+}

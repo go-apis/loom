@@ -40,7 +40,8 @@ still a separate write after the parent turn.
 If loading a child fails, Loom can notify its last recorded supervisor about
 parking. On a first load failure there may be no such record; monitor parked
 instances directly too. A PostgreSQL parent lock timeout rolls the turn back
-and releases the claim for another poll without increasing the failure count.
+and logs the contention. The claim is shortened to at most two more seconds
+without changing the deadlines or increasing the failure count.
 SQLite reads adjacent arrays from older versions and rewrites them as a single
 list on the next successful append or settlement.
 

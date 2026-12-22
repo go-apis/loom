@@ -376,8 +376,9 @@ func (c *Client) offerAgents(ctx context.Context, aggregate, namespace string, i
 
 // expireAgents marks each open request whose wait has expired as
 // expired, before the look that is told so, and cancels its job: an
-// answer that comes later is not read.
-func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, id uuid.UUID, expired []Wait) error {
+// answer that comes later is not read. Use the same instant as StartLook:
+// a backward clock step must not leave a request open without its wait.
+func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, id uuid.UUID, at time.Time, expired []Wait) error {
 	for _, w := range expired {
 		name, ok := strings.CutPrefix(w.Name, agentPrefix)
 		if !ok {
@@ -385,11 +386,11 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 		}
 		var jobID string
 		err := c.db.QueryRow(ctx, `
-			UPDATE loom_agents SET status='expired', ended_at=clock_timestamp()
+			UPDATE loom_agents SET status='expired', ended_at=$6
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5
-			  AND status='requested' AND deadline <= clock_timestamp()
+			  AND status='requested' AND deadline <= $6
 			RETURNING job_id`,
-			c.reg.Service, aggregate, namespace, id, name).Scan(&jobID)
+			c.reg.Service, aggregate, namespace, id, name, at).Scan(&jobID)
 		if errors.Is(err, ErrNoRows) {
 			continue
 		}

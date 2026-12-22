@@ -455,7 +455,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	// an agent that did not answer in time is expired before the look
 	// that is told its wait has
 	if len(def.Agents) > 0 {
-		if err := c.expireAgents(work, l.aggregate, l.namespace, l.id, told.Expired); err != nil {
+		if err := c.expireAgents(work, l.aggregate, l.namespace, l.id, start, told.Expired); err != nil {
 			return fail(err)
 		}
 		if told.Agents, err = c.agentsOf(work, l.aggregate, l.namespace, l.id); err != nil {
@@ -479,8 +479,8 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		if err == nil {
 			err = work.Err()
 		}
-		if err == nil && turn.said.done && (len(turn.said.agents) > 0 || len(turn.said.approvals) > 0) {
-			return errors.New("loom: a completed look cannot open an agent request or approval")
+		if err == nil {
+			err = turn.Validate()
 		}
 		if err == nil && len(cmds) > 0 {
 			sent = make([]string, len(cmds))
@@ -535,11 +535,19 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 // It answers the instance as the look left it and when it is next
 // looked at. A successful look consumes only the toldNotes it saw.
 func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Looking, said *lookSaid, fired []string, made bool, lookErr error, parent *ChildRef, toldNotes int) (after lookedAs, err error) {
-	// On contention roll back first, then release only our claim for
-	// another poll. Do not charge a workflow failure for a busy parent.
+	// On contention roll back first. Give the other transaction time to
+	// finish without changing any deadlines or charging a workflow failure.
 	defer func() {
 		if errors.Is(err, errParentBusy) {
-			c.releaseLooks([]dueLook{l})
+			// PostgreSQL only. Shorten our own lease rather than clearing it:
+			// otherwise the runner can repeat the same commands every poll.
+			retry, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			_, releaseErr := c.db.Exec(retry, `UPDATE loom_loop_due
+				SET leased_until = LEAST(leased_until, clock_timestamp() + interval '2 seconds')
+				WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND leased_until=$5`,
+				c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo)
+			c.log.WarnContext(ctx, "workflow handoff busy; retry after lease expires", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id, "error", err, "release_error", releaseErr)
 			after, err = lookedAs{superseded: true}, nil
 		}
 	}()
@@ -638,8 +646,7 @@ func (c *Client) looked(ctx context.Context, l dueLook, start time.Time, told Lo
 	// external wait does not stamp event_at, and news can arrive between
 	// claiming this batch and starting this look. Decide under the same
 	// row lock as normal settlement; never delete a replacement claim.
-	if said != nil && said.done && len(pending) == toldNotes && prior.Event.Equal(l.state.Event) && sameWaits(prior.Waits, l.state.Waits) &&
-		!slices.ContainsFunc(told.Waiting, func(w Wait) bool { return managedWait(w.Name) }) {
+	if said != nil && said.done && len(pending) == toldNotes && prior.Event.Equal(l.state.Event) && sameWaits(prior.Waits, l.state.Waits) {
 		if err := notify(true, false, ""); err != nil {
 			return after, err
 		}

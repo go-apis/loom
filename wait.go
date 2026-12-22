@@ -23,16 +23,16 @@ import (
 // with StopWaiting. Code outside a look — a handler's caller, a process
 // — uses Client.Wait and Client.EndWait.
 
-// A managed wait belongs to its request. Only answering or expiring the
-// request may remove the deadline that wakes its loop.
-func managedWait(name string) bool {
+// ManagedWait reports whether a wait belongs to an agent or approval.
+// Only answering or expiring the request may remove its deadline.
+func ManagedWait(name string) bool {
 	return strings.HasPrefix(name, agentPrefix) || strings.HasPrefix(name, "approval:")
 }
 
 // check refuses a wait with no name, no owner or no deadline.
 func (w Wait) check() error {
 	switch {
-	case managedWait(w.Name):
+	case ManagedWait(w.Name):
 		return fmt.Errorf("loom: wait %q is reserved for agent and approval requests", w.Name)
 	case w.Name == "":
 		return errors.New("loom: a wait needs a name")
@@ -66,7 +66,7 @@ func WaitFor(ctx context.Context, w Wait) error {
 // at: it has been answered, and its deadline no longer calls the look.
 // Outside a look or for an agent or approval wait it does nothing.
 func StopWaiting(ctx context.Context, name string) {
-	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok && !managedWait(name) {
+	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok && !ManagedWait(name) {
 		s.stopped = append(s.stopped, name)
 	}
 }
@@ -137,7 +137,7 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 // instance's LoopParkedWait unparks it: its failures are cleared and it
 // is looked at again at once. Managed agent and approval waits are refused.
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
-	if managedWait(name) {
+	if ManagedWait(name) {
 		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)
 	}
 	return c.changeWaits(ctx, aggregate, namespace, id, false, func(s LoopState) (LoopState, bool) {

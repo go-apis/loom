@@ -271,6 +271,12 @@ func TestWorkflowParentHandoff(t *testing.T) {
 					if d, ok, err := c.LoopDue(ctx, "Item", "ns", id); !ok || err != nil || d.Failures != 0 {
 						t.Fatalf("lock contention counted as failure: %v %v", d, err)
 					}
+					// Contention must not re-run commands every poll. Simulate the
+					// retry delay passing without waiting for the wall clock.
+					pollWorkflow(t, c, 1, 0)
+					if _, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=$1 WHERE aggregate_id=$2`, past, id); err != nil {
+						t.Fatal(err)
+					}
 					pollWorkflow(t, c, 1, 1)
 					if _, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, pid); err != nil {
 						t.Fatal(err)

@@ -71,6 +71,14 @@ func (t *LookTurn) Context(ctx context.Context) context.Context {
 	return context.WithValue(WithLooking(ctx, t.Told), lookSaidKey{}, t.said)
 }
 
+// Validate checks a look's decisions before dispatching any commands.
+func (t *LookTurn) Validate() error {
+	if t.said.done && (len(t.said.agents) > 0 || len(t.said.approvals) > 0) {
+		return fmt.Errorf("loom: a completed look cannot open an agent request or approval")
+	}
+	return nil
+}
+
 // settle notes how the look came out: a look that failed started and
 // ended nothing, so what it said is dropped with it, and the waits it
 // was told had expired are told again.
@@ -79,6 +87,14 @@ func (t *LookTurn) settle(err error) {
 		return
 	}
 	t.ended = true
+	if t.said.done {
+		for _, w := range t.Told.Waiting {
+			if ManagedWait(w.Name) {
+				t.said.done = false
+				break
+			}
+		}
+	}
 	if err != nil {
 		t.Told, t.said, t.Fired = Looking{}, &lookSaid{}, t.prior
 	}
@@ -125,7 +141,7 @@ func CommandsDigest(cmds []Command) string {
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-// Done reports whether a look that ended without failing said LookDone.
+// Done reports a successful LookDone with no outstanding managed waits.
 func (t *LookTurn) Done() bool { return t.ended && t.said.done }
 
 // Approvals is what the look asked for (AskApproval), once it ended;
