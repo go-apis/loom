@@ -44,13 +44,25 @@ claim still reports `Event: true`, so the callback can stop the potter's
 wait. At the deadline, only the carter's wait expires and the callback sees
 `Event: false` if nothing else arrived.
 
-Run `Migrate` and upgrade loop runners and event writers together. Older
-rows initially infer pending input from their recorded timestamps, so the
-upgrade cannot recover an event already indistinguishable from one consumed
-by an older runner. Due times, expiry and leases still use the database's wall
-clock. A clock step or polling delay can move when a callback runs relative
-to its deadline. An event arriving before a deadline does not by itself end
-an application wait, so check the domain state when handling expiry.
+Run `Migrate` before starting the upgraded loop runners. Older PostgreSQL
+instances can keep writing events while the newest generation runs the
+looks. Settlement records the event timestamps alongside the pending versions.
+A legacy event can be detected even when its timestamp moves backward. For
+example, if a runner claims a look at 12:00:01 and an older
+instance writes an event stamped 12:00:00 before the callback starts, even
+`LookDone` leaves the loop scheduled for another turn with `Event: true`.
+
+Rows last handled by an older runner initially use timestamp ordering. Until
+the first upgraded settlement establishes a baseline, an older write stamped
+at or before the last look can be missed. A legacy write that leaves both
+timestamps unchanged is indistinguishable. If only the outside timestamp
+changes and an explicit wake arrives, that change can look like the wake.
+Upgraded writers advance versions even when their timestamps match.
+
+Due times, expiry and leases still use the database's wall clock. A clock step
+or polling delay can move when a callback runs relative to its deadline. An
+event arriving before a deadline does not by itself end an application wait,
+so check the domain state when handling expiry.
 
 ## Supervised children
 

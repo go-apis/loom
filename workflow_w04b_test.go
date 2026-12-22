@@ -168,6 +168,180 @@ func TestWorkflowW04BEventBetweenClaimAndStart(t *testing.T) {
 	}
 }
 
+// Append an event with the noteLoopEvents upsert from before W04B. Only the
+// test clock updates that follow it differ from the old writer's transaction.
+func w04bLegacyAppend(t *testing.T, c *Client, ref ChildRef, version int, stamp time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	events := []*Event{{Service: c.reg.Service, Namespace: ref.Namespace, AggregateType: ref.Aggregate,
+		AggregateID: ref.ID, Version: version, Type: "Answered", SchemaVersion: 1, At: stamp}}
+	if err := c.lockLog(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.recordFloors(ctx, tx, events); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.insertEvents(ctx, tx, events, [][]byte{[]byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at)
+		VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END)
+		ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
+		SET event_at = clock_timestamp(),
+		    outside_at = CASE WHEN $6 THEN clock_timestamp() ELSE loom_loop_due.outside_at END,
+		    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $5 * interval '1 microsecond')`,
+		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, LoopSoon.Microseconds(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE loom_loop_due SET event_at=$5, outside_at=$5, next_look=LEAST(next_look,$6)
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, stamp, stamp.Add(LoopSoon)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowW04BLegacyWriterAfterSettlement(t *testing.T) {
+	for _, store := range w04bStores {
+		t.Run(store, func(t *testing.T) {
+			for _, scenario := range []string{"forward", "rollback", "rollback and retry"} {
+				t.Run(scenario, func(t *testing.T) {
+					c := workflowClient(t, store)
+					ref := ChildRef{"Item", "ns", uuid.New()}
+					past := nowUTC().Add(-time.Hour)
+					var events, wakes []bool
+					c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+						told := LookingAt(ctx)
+						events, wakes = append(events, told.Event), append(wakes, told.Woken)
+						if scenario == "rollback and retry" && len(events) == 2 {
+							return nil, errors.New("interrupted legacy event turn")
+						}
+						return nil, nil
+					}
+					w04bAppend(t, c, ref.ID, 1)
+					w04Exec(t, c, `UPDATE loom_loop_due SET event_at=$1, outside_at=$1, next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+					pollWorkflow(t, c, 1, 1)
+					if scenario == "forward" {
+						w04Exec(t, c, `UPDATE loom_loop_due SET looked_at=$1 WHERE aggregate_id=$2`, past, ref.ID)
+					}
+					stamp := past.Add(-time.Second)
+					if scenario == "forward" {
+						stamp = past.Add(time.Second)
+					}
+					w04bLegacyAppend(t, c, ref, 2, stamp)
+					pollWorkflow(t, c, 1, 1)
+					wantEvents, wantWakes := []bool{true, true, false}, []bool{false, false, true}
+					if scenario == "rollback and retry" {
+						d, ok := w04Due(t, c, ref)
+						if !ok || d.Failures != 1 || !d.NextLook.Equal(d.Looked.Add(LoopBackoffFirst)) {
+							t.Fatalf("legacy event turn lost retry backoff: %+v", d)
+						}
+						c = w04Reopen(t, c)
+						w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+						pollWorkflow(t, c, 1, 1)
+						wantEvents, wantWakes = []bool{true, true, true, false}, []bool{false, false, false, true}
+					}
+					w04Exec(t, c, `UPDATE loom_loop_due SET looked_at=$1 WHERE aggregate_id=$2`, stamp.Add(-time.Second), ref.ID)
+					if err := c.WakeLoop(t.Context(), ref.Aggregate, ref.Namespace, ref.ID); err != nil {
+						t.Fatal(err)
+					}
+					w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+					pollWorkflow(t, c, 1, 1)
+					if !slices.Equal(events, wantEvents) || !slices.Equal(wakes, wantWakes) {
+						t.Fatalf("Event flags: %v, want %v; Woken flags: %v, want %v", events, wantEvents, wakes, wantWakes)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestWorkflowW04BLegacyWriterBetweenClaimAndStart(t *testing.T) {
+	for _, store := range w04bStores {
+		t.Run(store, func(t *testing.T) {
+			for _, scenario := range []string{"keep", "done", "pending NULL versions", "same timestamp with versioned writer", "only outside timestamp changes", "wake only"} {
+				t.Run(scenario, func(t *testing.T) {
+					c := workflowClient(t, store)
+					ref := ChildRef{"Item", "ns", uuid.New()}
+					past := nowUTC().Truncate(time.Microsecond).Add(-time.Hour)
+					w04bLegacyAppend(t, c, ref, 1, past)
+					legacy := scenario == "pending NULL versions"
+					versioned := scenario == "same timestamp with versioned writer"
+					if legacy {
+						w04Exec(t, c, `UPDATE loom_loop_due SET looked_at=$1 WHERE aggregate_id=$2`, past.Add(-2*time.Second), ref.ID)
+					} else {
+						pollWorkflow(t, c, 1, 1)
+					}
+					stamp := past.Add(-time.Second)
+					if versioned {
+						w04bLegacyAppend(t, c, ref, 2, stamp)
+					}
+					w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+					var events, wakes []bool
+					c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+						told := LookingAt(ctx)
+						events, wakes = append(events, told.Event), append(wakes, told.Woken)
+						if len(events) == 1 && scenario != "keep" {
+							LookDone(ctx)
+						}
+						return nil, nil
+					}
+					injected := &w04bBeforeLookStore{Storage: c.db, arrive: func() {
+						switch scenario {
+						case "wake only":
+							if err := c.WakeLoop(t.Context(), ref.Aggregate, ref.Namespace, ref.ID); err != nil {
+								t.Fatal(err)
+							}
+						case "same timestamp with versioned writer":
+							w04bAppend(t, c, ref.ID, 3)
+							w04Exec(t, c, `UPDATE loom_loop_due SET event_at=$1, outside_at=$1 WHERE aggregate_id=$2`, stamp, ref.ID)
+						default:
+							w04bLegacyAppend(t, c, ref, 2, stamp)
+							if scenario == "only outside timestamp changes" {
+								w04Exec(t, c, `UPDATE loom_loop_due SET event_at=$1 WHERE aggregate_id=$2`, past, ref.ID)
+							}
+						}
+					}}
+					c.db = injected
+					pollWorkflow(t, c, 1, 1)
+					c.db = injected.Storage
+					d, ok := w04Due(t, c, ref)
+					wantNext := stamp.Add(LoopSoon)
+					wantEvents, wantWakes := []bool{legacy || versioned, true, false}, []bool{false, false, false}
+					if scenario == "only outside timestamp changes" {
+						wantNext = past.Add(LoopSoon)
+					}
+					if scenario == "wake only" {
+						wantNext = d.Looked
+						wantEvents[1], wantWakes[1] = false, true
+					}
+					if injected.arrive != nil || !ok || !d.NextLook.Equal(wantNext) {
+						t.Fatalf("input committed after claim: loop exists=%v, next look=%v, want %v", ok, d.NextLook, wantNext)
+					}
+					if scenario == "wake only" {
+						w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+					}
+					pollWorkflow(t, c, 1, 1)
+					w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+					pollWorkflow(t, c, 1, 1)
+					if !slices.Equal(events, wantEvents) || !slices.Equal(wakes, wantWakes) {
+						t.Fatalf("Event flags: %v, want %v; Woken flags: %v, want %v", events, wantEvents, wakes, wantWakes)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestWorkflowW04BEventRecovery(t *testing.T) {
 	for _, store := range w04bStores {
 		t.Run(store, func(t *testing.T) {
@@ -234,14 +408,16 @@ func TestWorkflowW04BEventMigration(t *testing.T) {
 			past := nowUTC().Add(-time.Hour)
 			seen := seedWorkflow(t, c, past)
 			pending := seedWorkflow(t, c, past.Add(time.Second))
-			w04Exec(t, c, `ALTER TABLE loom_loop_due DROP COLUMN outside_version`)
-			w04Exec(t, c, `ALTER TABLE loom_loop_due DROP COLUMN event_version`)
+			columns := []string{"event_version", "outside_version", "event_observed_at", "outside_observed_at"}
+			for _, col := range columns {
+				w04Exec(t, c, `ALTER TABLE loom_loop_due DROP COLUMN `+col)
+			}
 			w04Exec(t, c, `UPDATE loom_loop_due SET looked_at=$1, event_at=next_look, outside_at=next_look`, past)
 			plan, err := c.MigrationPlan(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, col := range []string{"event_version", "outside_version"} {
+			for _, col := range columns {
 				if !slices.ContainsFunc(plan.Changes, func(change MigrationChange) bool {
 					return change.Object == "loom_loop_due."+col && change.Action == "add_column"
 				}) {

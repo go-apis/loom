@@ -187,6 +187,8 @@ ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS acting_sent text NOT NULL DEF
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS wake_version bigint NOT NULL DEFAULT 0;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS event_version bigint;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_version bigint;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS event_observed_at timestamptz;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_observed_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,

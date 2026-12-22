@@ -70,14 +70,17 @@ func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
 	}
 	// bring moves the kiln's row back in time by however long it has
 	// left to its next look, so the look is due now: the hour is walked
-	// without waiting for it. A row a runner holds is left alone.
+	// without waiting for it. Shift the observed timestamps by the same
+	// amount so the test clock does not simulate a new event write.
+	// A row a runner holds is left alone.
 	bring := func() {
 		t.Helper()
 		var by float64
 		err := pool.QueryRow(ctx, `
 			UPDATE loom_loop_due d SET
 				looked_at = looked_at - w.by, event_at = event_at - w.by,
-				outside_at = outside_at - w.by, next_look = next_look - w.by
+				outside_at = outside_at - w.by, next_look = next_look - w.by,
+				event_observed_at = event_observed_at - w.by, outside_observed_at = outside_observed_at - w.by
 			FROM (SELECT next_look - clock_timestamp() AS by FROM loom_loop_due
 			      WHERE service='clock' AND aggregate_id=$1) w
 			WHERE d.service='clock' AND d.aggregate_id=$1 AND d.leased_until IS NULL AND w.by > interval '0'

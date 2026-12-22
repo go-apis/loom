@@ -76,6 +76,8 @@ func (c *Client) migrateSQLiteLoopColumns(ctx context.Context) error {
 		{"wake_version", sqlitedialect.LoopWakeColumnDDL},
 		{"event_version", sqlitedialect.LoopEventColumnDDL},
 		{"outside_version", sqlitedialect.LoopOutsideColumnDDL},
+		{"event_observed_at", sqlitedialect.LoopEventObservedColumnDDL},
+		{"outside_observed_at", sqlitedialect.LoopOutsideObservedColumnDDL},
 	} {
 		var exists bool
 		if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_loop_due') WHERE name=$1)`, col.name).Scan(&exists); err != nil {
