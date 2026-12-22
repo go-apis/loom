@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS loom_loop_due (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
 );
 CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_look);
+CREATE INDEX IF NOT EXISTS loom_loop_due_namespace_next ON loom_loop_due (service, namespace, next_look);
 CREATE INDEX IF NOT EXISTS loom_loop_due_parent ON loom_loop_due (service, parent_type, parent_id) WHERE parent_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
@@ -349,3 +350,5 @@ const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_at
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
 const AgentOfferFailureColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_failure text;`
 const AgentOfferRetryAtColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_retry_at timestamp;`
+const LoopWorkerColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker text;`
+const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker_until timestamp;`

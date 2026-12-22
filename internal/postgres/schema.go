@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS loom_loop_due (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
 );
 CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_look);
+CREATE INDEX IF NOT EXISTS loom_loop_due_namespace_next ON loom_loop_due (service, namespace, next_look);
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS deadlines_fired jsonb NOT NULL DEFAULT '[]';
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS parent_type text;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS parent_id uuid;
@@ -193,6 +194,8 @@ ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_observed_at timestamp
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS workflow_retry_at timestamptz;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS handoff_contention jsonb;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS lease_worker text;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS lease_worker_until timestamptz;
 
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,

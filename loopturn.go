@@ -315,7 +315,7 @@ func (s LoopState) WaitEnded(name string) (out LoopState, now bool) {
 	}
 	s.Waits = settleWaits(s.Waits, Looking{}, &lookSaid{stopped: []string{name}})
 	if s.Parked && !holdsWait(s.Waits, LoopParkedWait) {
-		s.Parked, s.Failures = false, 0
+		s.Parked, s.Failures, s.LastError = false, 0, ""
 		s.Failure, s.RetryAt = nil, nil
 		return s, true
 	}

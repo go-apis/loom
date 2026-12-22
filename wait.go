@@ -133,9 +133,10 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 }
 
 // EndWait ends an instance's wait of that name: it has been answered.
-// Ending a wait that is not there does nothing. Ending a parked
-// instance's LoopParkedWait unparks it: its failures are cleared and it
-// is looked at again at once. Managed agent and approval waits are refused.
+// Ending an instance's LoopParkedWait clears the hold and its failure state
+// and durably schedules a fresh look. A parked legacy row with no parking
+// wait can also resume. Live claims and handoff pacing continue. Callers
+// authorize the target and action. Managed agent and approval waits are refused.
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
 	if ManagedWait(name) {
 		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)
@@ -193,7 +194,9 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 		return err
 	}
 	var held LoopState
-	_ = json.Unmarshal(raw, &held.Waits)
+	if err := json.Unmarshal(raw, &held.Waits); err != nil {
+		return fmt.Errorf("loom: invalid workflow wait metadata: %w", err)
+	}
 	held.Parked = parked
 	held.Acting = acting
 	changed, lookNow := change(held)
@@ -217,7 +220,8 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 	if lookNow {
 		// its operators answered: look again now, from a clean count
 		if _, err := tx.Exec(ctx, `
-			UPDATE loom_loop_due SET parked=false, failures=0, next_look=clock_timestamp(),
+			UPDATE loom_loop_due SET parked=false, failures=0, last_error='',
+			    next_look=LEAST(next_look, clock_timestamp()), wake_version=wake_version+1,
 			       workflow_failure=NULL, workflow_retry_at=NULL
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 			c.reg.Service, aggregate, namespace, id); err != nil {

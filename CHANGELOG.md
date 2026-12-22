@@ -30,6 +30,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   owner. Mesh retries offers on a durable schedule under the original key
   until the request deadline. Uncertain acceptance stays visible until
   provider evidence resolves it. [Workflow failure recovery](docs/notes/workflow-recovery.md)
+- `loom workflow status`, `loom workflow inspect`, and
+  `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
+  Lease workers are tracked separately from recovery owners. Run
+  `Client.Migrate` for the additive worker columns and namespace schedule
+  index on PostgreSQL and SQLite. [Inspection guide](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.
@@ -66,6 +71,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- Ending a parking wait clears the recorded failure and durably schedules
+  another look. Inspection and resume report malformed wait metadata.
 - SQLite document-backed entity/record queries now bind timestamp cursors
   using the stored time representation, keep custom scalar pagination and
   NULL ordering consistent, support Unicode case-insensitive LIKE filters,

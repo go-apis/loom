@@ -53,7 +53,7 @@ func (c *Client) deferHandoff(ctx context.Context, l dueLook, busy *handoffBusy)
 		return err
 	}
 	tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due
-		SET leased_until=$6, handoff_contention=$7
+		SET leased_until=$6, handoff_contention=$7, lease_worker=NULL, lease_worker_until=NULL
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		AND leased_until=$5 AND leased_until >= clock_timestamp()`,
 		c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo, recovery.Deadline, raw)

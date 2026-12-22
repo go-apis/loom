@@ -1178,9 +1178,9 @@ Shred deletes a stream's files along with its data key.
 
 Some aggregates need looking after, not just reacting to: a goal that
 must keep moving, an order that must not sit unpaid. Mark the aggregate
-`@loop` and loom calls its look for every live instance — at once when
-it is created, within a second of any event for it, and at least every
-minute:
+`@loop` and loom calls its look for every live instance. The normal schedule
+starts at creation, looks within a second of an event, and polls at least
+every minute. Failure backoff, holds and handoff contention can delay a look.
 
 ```
 aggregate Order @loop {
@@ -1246,6 +1246,10 @@ approval's role in the namespace.
 
 `loomtest.Loop` tests a look with no database: when it would next be
 called, what it is told, and what it decides.
+
+Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
+for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
+for database flags, lease and retry fields, migration, and authorized resume.
 
 ## Testing: given/when/then
 
