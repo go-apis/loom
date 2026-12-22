@@ -154,6 +154,13 @@ func TestTheNewestBuildPublishesAndConsumes(t *testing.T) {
 	// would be: the event is the newest build's to publish and handle
 	second := placeAcmeOrder(t, ctx, older.orders)
 	waitFor(t, ctx, "the new build to raise the invoice", func() bool { return invoiced(second) })
+	// The invoice is visible before the consumer writes its receipt and the
+	// synchronous relay commits publication. Finish both before stopping the
+	// newer build, so the handoff exercises only the next order.
+	waitFor(t, ctx, "the new build to commit publication", func() bool {
+		depth, _, err := newer.orders.OutboxDepth(ctx)
+		return err == nil && depth == 0
+	})
 	if got := newer.raise.handled.Load(); got != 1 {
 		t.Errorf("the new build handled %d events; want 1", got)
 	}
