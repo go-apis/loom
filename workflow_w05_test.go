@@ -11,19 +11,20 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"testing"
 )
 
 func w05Stores(t *testing.T, test func(*testing.T, string)) {
 	t.Helper()
-	for _, store := range []string{"sqlite", "postgres"} {
+	stores := []string{"sqlite", "postgres"}
+	if os.Getenv("LOOM_TEST_STORE") == "sqlite" {
+		stores = []string{"sqlite"}
+	}
+	for _, store := range stores {
 		t.Run(store, func(t *testing.T) {
-			if store == "postgres" && os.Getenv("LOOM_TEST_STORE") == "sqlite" {
-				t.Skip("PostgreSQL case is reserved for the PostgreSQL suite")
-			}
 			test(t, store)
 		})
 	}
