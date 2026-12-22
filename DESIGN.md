@@ -609,7 +609,7 @@ generated switches, folds from generated assignments.
   Success deletes the row (and marks a foreign event processed in
   `loom_dedup`); failure re-arms it with the next backoff; the `max`-th
   failure parks the event to `loom_dead_letters` in park's shape
-  (attempts = 3 + max, runner `process:<name>`, redrivable as ever) and
+  (actual immediate and durable attempts, runner `process:<name>`) and
   deletes the row in the same transaction. Keying by (process, event) makes it converge: arming
   inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
@@ -621,10 +621,16 @@ generated switches, folds from generated assignments.
   each failed attempt logs `durable retry failed; re-arming` at WARN with
   the attempt and max, and each fire is a `loom.retry.fire` span. No
   schema change: the rows reuse `loom_timers`' columns.
+  A reaction blocked by a live `OnceReconciled` submission lease uses the
+  same timer row with `fire_at` set to lease expiry, even without `@retry`.
+  Lease waits spend no attempts. A lease timer resuming a process without
+  `@retry` runs the normal immediate attempts, while an `@retry` delivery
+  makes one attempt per firing. `ReplayProcess` parks a blocked replay
+  delivery for operator inspection.
 - **Persistent errors** (`loom.Persistent(err)`, `IsPersistent`): a
   reaction failing with an error so marked will not pass by trying again,
   so it skips the immediate attempts, `@retry`'s backoff and the redrive
-  ladder: it parks at once (attempts = 1) and is reported to
+  ladder: it parks at once and is reported to
   `OnDeadLetter`. Every other error retries as before.
 - **Background-work hooks** (`hooks.go`): `Config.OnDeadLetter`,
   `OnRunnerLag` and `OnEffectInDoubt` tell a service its background work
@@ -638,9 +644,10 @@ generated switches, folds from generated assignments.
     process or timer letter parks with `redrive_at = now + ladder[0]`;
     the watchdog redrives due letters (`RedriveDeadLetter`), and each
     failure bumps `redrives` and sets the next step, or `NULL` when the
-    ladder is spent (or the error is Persistent). A letter whose redrive
-    succeeds is deleted — the failure passed, nobody is told. Empty ladder
-    (the default): no automatic redrive.
+    ladder is spent (or the error is Persistent). A live submission lease
+    moves `redrive_at` to lease expiry without spending the step. A letter
+    whose redrive succeeds is deleted. An empty ladder (the default)
+    disables automatic redrive.
   - **OnDeadLetter(ctx, DeadLetter)**: called once for each letter with
     `redrive_at IS NULL` (ladder spent, Persistent, no ladder, or a runner
     with no redrive such as a skipped projection event), marking
@@ -653,13 +660,11 @@ generated switches, folds from generated assignments.
     `loom_checkpoints.lag_notified_at` set; back within it the mark clears
     and a later crossing is reported again. Projections and local-event
     processes; foreign (bus) subscriptions have no checkpoint.
-  - **OnEffectInDoubt(ctx, EffectRecord)**: `Config.Reconcile` already
-    settles an in-doubt effect (it asks the other side; `@idempotent`
-    re-runs it), so this is the only new piece for effects. When a
-    reaction finds a claim neither can settle it marks
-    `loom_effects.in_doubt_at`; the watchdog reports each marked,
-    still-running row once (`doubt_notified_at`). A re-claim clears both
-    marks; `ResolveEffect` ends the doubt.
+  - **OnEffectInDoubt(ctx, EffectRecord)**: the effects journal marks
+    unsettled calls with `loom_effects.in_doubt_at`. The watchdog reports
+    each marked, still-running row once (`doubt_notified_at`). A new
+    submission claim clears both marks, and `ResolveEffect` can settle
+    the journal after an operator verifies the outcome.
   Schema: `loom_dead_letters` gains `redrives`, `redrive_at`,
   `notified_at`; `loom_checkpoints` gains `lag_notified_at`;
   `loom_effects` gains `in_doubt_at`, `doubt_notified_at`. All additive.
@@ -762,8 +767,8 @@ generated switches, folds from generated assignments.
   that lock while holding the namespace append lock, and the poller waited
   on the dispatch, which is a cycle Postgres cannot detect (runsheet,
   2026-09-25). A leased row shows on `GET /timers` with its lease expiry
-  as `fire_at`. The same claim carries `@retry` processes' durable retry
-  rows (`loom:retry`, above).
+  as `fire_at`. The same claim carries durable reaction retries and
+  effect submission lease waits (`loom:retry`, above).
 - **Batches** (`loom_batches`/`loom_batch_items`): durable chunked fan-out
   of many commands (CopyFrom insert, SKIP LOCKED chunk claims, stale-claim
   reclaim). Per-item outcomes are recorded (at-least-once per item — use
@@ -799,6 +804,14 @@ generated switches, folds from generated assignments.
   At-most-once with loud ambiguity, the strongest guarantee non-idempotent
   APIs admit. Failed settles re-run on retry: an error return is the
   handler asserting the call did not happen.
+  `loom.OnceReconciled` uses the same journal for calls that can be accepted
+  despite an error. It commits the request intent, a scoped provider key,
+  and a submission lease before calling the adapter. An explicit
+  `EffectNotExecuted` settles a definite rejection as failed. After an
+  interruption or ambiguous reply, the adapter looks up the same provider
+  key once the lease clears. Acceptance records the receipt, confirmed
+  absence allows a fenced resubmission with the same key, and inconclusive
+  results leave the effect in doubt for retry or operator resolution.
 - **PII encryption** (`loom_keys`): `@pii` fields are sealed with
   AES-256-GCM under a per-stream data key wrapped by a `KeyWrapper`
   (`LocalKeys` master key today; a KMS wrapper is the same interface).

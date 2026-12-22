@@ -334,3 +334,9 @@ const LoopEventColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_version i
 const LoopOutsideColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_version integer;`
 const LoopEventObservedColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_observed_at timestamp;`
 const LoopOutsideObservedColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_observed_at timestamp;`
+
+const (
+	EffectProviderKeyDDL = `ALTER TABLE loom_effects ADD COLUMN provider_key text;`
+	EffectIntentDDL      = `ALTER TABLE loom_effects ADD COLUMN intent text;`
+	EffectSubmitUntilDDL = `ALTER TABLE loom_effects ADD COLUMN submit_until timestamp;`
+)

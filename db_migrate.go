@@ -38,8 +38,19 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	if c.pool == nil {
-		if err := c.migrateSQLiteLoopColumns(ctx); err != nil {
-			return err
+		for _, col := range []struct{ table, name, ddl string }{
+			{"loom_loop_due", "wake_version", sqlitedialect.LoopWakeColumnDDL},
+			{"loom_loop_due", "event_version", sqlitedialect.LoopEventColumnDDL},
+			{"loom_loop_due", "outside_version", sqlitedialect.LoopOutsideColumnDDL},
+			{"loom_loop_due", "event_observed_at", sqlitedialect.LoopEventObservedColumnDDL},
+			{"loom_loop_due", "outside_observed_at", sqlitedialect.LoopOutsideObservedColumnDDL},
+			{"loom_effects", "provider_key", sqlitedialect.EffectProviderKeyDDL},
+			{"loom_effects", "intent", sqlitedialect.EffectIntentDDL},
+			{"loom_effects", "submit_until", sqlitedialect.EffectSubmitUntilDDL},
+		} {
+			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	if err := c.migrateArchive(ctx); err != nil {
@@ -71,23 +82,14 @@ func (c *Client) Migrate(ctx context.Context) error {
 	return c.checkLogTypes(ctx)
 }
 
-func (c *Client) migrateSQLiteLoopColumns(ctx context.Context) error {
-	for _, col := range []struct{ name, ddl string }{
-		{"wake_version", sqlitedialect.LoopWakeColumnDDL},
-		{"event_version", sqlitedialect.LoopEventColumnDDL},
-		{"outside_version", sqlitedialect.LoopOutsideColumnDDL},
-		{"event_observed_at", sqlitedialect.LoopEventObservedColumnDDL},
-		{"outside_observed_at", sqlitedialect.LoopOutsideObservedColumnDDL},
-	} {
-		var exists bool
-		if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_loop_due') WHERE name=$1)`, col.name).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			if _, err := c.db.Exec(ctx, col.ddl); err != nil {
-				return err
-			}
-		}
+func (c *Client) migrateSQLiteColumn(ctx context.Context, table, name, ddl string) error {
+	var exists bool
+	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info($1) WHERE name=$2)`, table, name).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		_, err := c.db.Exec(ctx, ddl)
+		return err
 	}
 	return nil
 }

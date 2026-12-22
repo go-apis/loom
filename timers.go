@@ -186,7 +186,8 @@ type dueTimer struct {
 //     (appendEvents' pg_advisory_xact_lock), and the poller waited on the
 //     dispatch — a cycle half in the application, which Postgres cannot
 //     see (runsheet on v0.50.0, 2026-09-25).
-//   - durable @retry rows (retry.go fireRetry): claimed in the same lease;
+//   - durable reaction retries and effect lease waits (retry.go fireRetry):
+//     claimed in the same lease;
 //     c.react runs with no transaction open, and only its outcome (clear,
 //     re-arm, park) is written, in a short transaction of its own.
 //   - batches (batch.go batchStep): already claim -> commit -> work; each
@@ -330,7 +331,7 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 
 // fireClaimed fires one leased timer. Nothing here runs inside the claim.
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
-	if d.cmdType == retryTimerType { // a @retry reaction (retry.go)
+	if d.cmdType == retryTimerType { // a durable reaction retry (retry.go)
 		return c.fireRetry(ctx, d)
 	}
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)

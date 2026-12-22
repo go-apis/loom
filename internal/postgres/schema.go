@@ -335,6 +335,9 @@ CREATE INDEX IF NOT EXISTS loom_effects_unsettled ON loom_effects (service, stat
 -- a reaction found the effect in doubt; OnEffectInDoubt was told (hooks.go)
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS in_doubt_at timestamptz;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS doubt_notified_at timestamptz;
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS provider_key text;
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS intent text;
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_until timestamptz;
 
 CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

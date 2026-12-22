@@ -53,14 +53,13 @@ import (
 // iris_transmit` in its process block); an undeclared key is an error, not
 // a fresh journal identity.
 
-// EffectInDoubtError means a previous attempt claimed the effect and never
-// settled it — the external call may or may not have happened. It is not
-// retryable by the runtime; an operator resolves it.
+// EffectInDoubtError means the journal has no definite outcome for an
+// attempt. A provider lookup or an operator can resolve the uncertainty.
 type EffectInDoubtError struct {
 	Scope string
 	Key   string
-	// Reconcile is the error the effect's Reconcile hook returned, when it
-	// had one and could not tell what happened.
+	// Reconcile is the error from a provider lookup or a Reconcile hook
+	// that could not tell what happened.
 	Reconcile error
 }
 
@@ -84,9 +83,10 @@ func (e *EffectInDoubtError) Error() string {
 type ReconcileFunc func(ctx context.Context, scope, key string) (result json.RawMessage, executed bool, err error)
 
 type effectScope struct {
-	c     *Client
-	p     *ReactorDef
-	scope string
+	c      *Client
+	p      *ReactorDef
+	scope  string
+	target EffectIntent
 	// plan is set while a plan runs the reaction: the calls it reaches
 	// are noted and not made (plans.go)
 	plan *plannedEffects
@@ -101,36 +101,52 @@ func withEffectScope(ctx context.Context, c *Client, p *ReactorDef, evt *Event) 
 	if id, ok := ctx.Value(replayKey{}).(string); ok {
 		scope = "replay:" + id + "/" + scope
 	}
-	return context.WithValue(ctx, effectScopeKey{}, &effectScope{c: c, p: p, scope: scope})
+	return context.WithValue(ctx, effectScopeKey{}, &effectScope{
+		c: c, p: p, scope: scope,
+		target: EffectIntent{Namespace: evt.Namespace, AggregateType: evt.AggregateType, AggregateID: evt.AggregateID},
+	})
 }
 
-// Once executes fn at most once for the current reaction step, keyed by the
-// event being reacted to plus key. The result must be JSON-serializable —
-// replays decode it back. Use a "name/suffix" key (declared name, dynamic
-// suffix) when one reaction makes several calls of the same kind.
-func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
-	var zero T
+func effectCallScope(ctx context.Context, api, key string) (*effectScope, error) {
 	es, ok := ctx.Value(effectScopeKey{}).(*effectScope)
 	if !ok {
-		return zero, fmt.Errorf("loom: Once(%q) outside a process reaction — effects belong to processes", key)
+		return nil, fmt.Errorf("loom: %s(%q) outside a process reaction — effects belong to processes", api, key)
 	}
 	if !es.p.declaresEffect(key) {
-		return zero, fmt.Errorf("loom: process %s does not declare effect %q — add `effect %s` to its schema block", es.p.Name, key, effectName(key))
+		return nil, fmt.Errorf("loom: process %s does not declare effect %q — add `effect %s` to its schema block", es.p.Name, key, effectName(key))
 	}
 
 	// a plan makes no outside call: it notes the one it reached, and the
 	// reaction ends here
 	if es.plan != nil {
 		es.plan.reached = append(es.plan.reached, key)
-		return zero, &errPlannedEffect{key: key}
+		return nil, &errPlannedEffect{key: key}
 	}
+	return es, nil
+}
 
+func (es *effectScope) startEffect(ctx context.Context, key string) (context.Context, func(string, error)) {
 	tel := es.c.tel
 	ctx, end := tel.span(ctx, "loom.effect", attribute.String("loom.effect", effectName(key)))
-	outcome := func(o string, err error) {
-		tel.count(ctx, tel.effects, 1, attribute.String("loom.effect", effectName(key)), attribute.String("loom.outcome", o))
+	return ctx, func(o string, err error) {
+		if o != "" {
+			tel.count(ctx, tel.effects, 1, attribute.String("loom.effect", effectName(key)), attribute.String("loom.outcome", o))
+		}
 		end(err)
 	}
+}
+
+// Once executes fn at most once for the current reaction step, keyed by the
+// event being reacted to plus key. The result must be JSON-serializable.
+// A callback error asserts non-execution. Use OnceReconciled when acceptance
+// can be ambiguous. A "name/suffix" key separates calls of the same kind.
+func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	es, err := effectCallScope(ctx, "Once", key)
+	if err != nil {
+		return zero, err
+	}
+	ctx, outcome := es.startEffect(ctx, key)
 
 	replay, run, err := es.c.claimEffect(ctx, es.p, es.scope, key)
 	if err != nil {
@@ -138,7 +154,7 @@ func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 		if errors.As(err, &doubt) {
 			outcome("in_doubt", err)
 		} else {
-			end(err)
+			outcome("", err)
 		}
 		return zero, err
 	}
@@ -227,11 +243,15 @@ func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key stri
 
 	var status string
 	var result []byte
+	var providerKey *string
 	err = c.db.QueryRow(ctx, `
-		SELECT status, result FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
-		c.reg.Service, scope, key).Scan(&status, &result)
+		SELECT status, result, provider_key FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
+		c.reg.Service, scope, key).Scan(&status, &result, &providerKey)
 	if err != nil {
 		return nil, false, err
+	}
+	if providerKey != nil && status != "done" {
+		return nil, false, Persistent(fmt.Errorf("loom: effect %s %s requires OnceReconciled", scope, key))
 	}
 	switch status {
 	case "done":
@@ -297,7 +317,7 @@ func (c *Client) settleEffect(ctx context.Context, scope, key string, result []b
 		status = "failed"
 	}
 	_, err := c.db.Exec(ctx, `
-		UPDATE loom_effects SET status=$4, result=$5, error=$6, settled_at=now()
+		UPDATE loom_effects SET status=$4, result=$5, error=$6, settled_at=now(), in_doubt_at=NULL, doubt_notified_at=NULL
 		WHERE service=$1 AND scope=$2 AND key=$3`,
 		c.reg.Service, scope, key, status, result, errMsg)
 	return err
@@ -306,14 +326,23 @@ func (c *Client) settleEffect(ctx context.Context, scope, key string, result []b
 // EffectRecord is one journal row, as listed by Effects and the /effects
 // endpoint.
 type EffectRecord struct {
-	Scope     string          `json:"scope"`
-	Key       string          `json:"key"`
-	Status    string          `json:"status"`
-	Result    json.RawMessage `json:"result,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	Attempts  int             `json:"attempts"`
-	StartedAt time.Time       `json:"started_at"`
-	SettledAt *time.Time      `json:"settled_at,omitempty"`
+	Scope       string          `json:"scope"`
+	Key         string          `json:"key"`
+	Status      string          `json:"status"`
+	Result      json.RawMessage `json:"result,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	Attempts    int             `json:"attempts"`
+	StartedAt   time.Time       `json:"started_at"`
+	SettledAt   *time.Time      `json:"settled_at,omitempty"`
+	ProviderKey string          `json:"provider_key,omitempty"`
+	InDoubtAt   *time.Time      `json:"in_doubt_at,omitempty"`
+}
+
+func scanEffectRecord(row ScanRow) (r EffectRecord, err error) {
+	var result []byte
+	err = row.Scan(&r.Scope, &r.Key, &r.Status, &result, &r.Error, &r.Attempts, &r.StartedAt, &r.SettledAt, &r.ProviderKey, &r.InDoubtAt)
+	r.Result = result
+	return r, err
 }
 
 // Effects lists journal rows, optionally filtered by status
@@ -323,7 +352,7 @@ func (c *Client) Effects(ctx context.Context, status string, limit int) ([]Effec
 		limit = 100
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT scope, key, status, result, error, attempts, started_at, settled_at
+		SELECT scope, key, status, result, error, attempts, started_at, settled_at, COALESCE(provider_key,''), in_doubt_at
 		FROM loom_effects
 		WHERE service=$1 AND ($2 = '' OR status=$2)
 		ORDER BY started_at DESC
@@ -332,16 +361,7 @@ func (c *Client) Effects(ctx context.Context, status string, limit int) ([]Effec
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []EffectRecord
-	for rows.Next() {
-		var r EffectRecord
-		if err := rows.Scan(&r.Scope, &r.Key, &r.Status, &r.Result, &r.Error, &r.Attempts, &r.StartedAt, &r.SettledAt); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, scanEffectRecord)
 }
 
 // ResolveOptions tunes ResolveEffect.
@@ -433,13 +453,17 @@ func (c *Client) resolveEffect(ctx context.Context, scope, key string, result js
 	var err error
 	if result != nil {
 		tag, err = c.db.Exec(ctx, `
-			UPDATE loom_effects SET status='done', result=$4, error='', settled_at=now()
-			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'`,
+			UPDATE loom_effects SET status='done', result=$4, error='', settled_at=now(),
+				submit_until=NULL, in_doubt_at=NULL, doubt_notified_at=NULL
+			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'
+				AND (submit_until IS NULL OR submit_until <= now())`,
 			c.reg.Service, scope, key, []byte(result))
 	} else {
 		tag, err = c.db.Exec(ctx, `
-			UPDATE loom_effects SET status='failed', error='resolved by operator: call did not execute', settled_at=now()
-			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'`,
+			UPDATE loom_effects SET status='failed', error='resolved by operator: call did not execute', settled_at=now(),
+				submit_until=NULL, in_doubt_at=NULL, doubt_notified_at=NULL
+			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'
+				AND (submit_until IS NULL OR submit_until <= now())`,
 			c.reg.Service, scope, key)
 	}
 	if err != nil {
@@ -449,14 +473,19 @@ func (c *Client) resolveEffect(ctx context.Context, scope, key string, result js
 		return nil
 	}
 	var status string
+	var until *time.Time
 	err = c.db.QueryRow(ctx, `
-		SELECT status FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
-		c.reg.Service, scope, key).Scan(&status)
+		SELECT status, submit_until FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
+		c.reg.Service, scope, key).Scan(&status, &until)
 	if errors.Is(err, ErrNoRows) {
 		return fmt.Errorf("loom: no effect %s %s", scope, key)
 	}
 	if err != nil {
 		return err
+	}
+	if status == "running" && until != nil {
+		return fmt.Errorf("loom: effect %s %s has an active submission lease until %s",
+			scope, key, until.UTC().Format(time.RFC3339Nano))
 	}
 	return fmt.Errorf("loom: effect %s %s is %s, not in doubt", scope, key, status)
 }
