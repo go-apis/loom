@@ -49,7 +49,30 @@ func seedWorkflow(t testing.TB, c *Client, at time.Time) uuid.UUID {
 
 func pollWorkflow(t testing.TB, c *Client, limit, want int) {
 	t.Helper()
-	if n, err := c.lookDue(t.Context(), limit); err != nil || n != want {
+	ctx := t.Context()
+	n, err := c.lookDue(ctx, limit)
+	if err == nil && n == 0 && want == 1 {
+		// On a VM the wall clock can step backwards between a committed
+		// wake and the next poll. Retry only for an already recorded
+		// immediate wake whose event is still in the database's future.
+		// Never rewrite the deadline or retry missing/ordinary late wakes.
+		var future bool
+		if err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_loop_due
+			WHERE service=$1 AND leased_until IS NULL AND event_at > clock_timestamp()
+			AND next_look <= event_at + $2 * interval '1 microsecond')`,
+			c.reg.Service, time.Millisecond.Microseconds()).Scan(&future); err != nil {
+			t.Fatal(err)
+		}
+		if future {
+			t.Log("wall clock moved behind a recorded wake; polling until it catches up")
+			until := time.Now().Add(2 * time.Second)
+			for n == 0 && err == nil && time.Now().Before(until) {
+				time.Sleep(10 * time.Millisecond)
+				n, err = c.lookDue(ctx, limit)
+			}
+		}
+	}
+	if err != nil || n != want {
 		t.Fatalf("poll: claimed %d, want %d, err=%v", n, want, err)
 	}
 }
