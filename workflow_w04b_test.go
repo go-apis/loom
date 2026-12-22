@@ -342,6 +342,57 @@ func TestWorkflowW04BLegacyWriterBetweenClaimAndStart(t *testing.T) {
 	}
 }
 
+func TestWorkflowW04BLegacySettlementReplaysOnce(t *testing.T) {
+	for _, store := range w04bStores {
+		t.Run(store, func(t *testing.T) {
+			c := workflowClient(t, store)
+			ctx := t.Context()
+			ref := ChildRef{"Item", "ns", uuid.New()}
+			now := nowUTC().Truncate(time.Microsecond)
+			stamp, leaseTo := now.Add(-time.Hour), now.Add(loopLease)
+			w04bAppend(t, c, ref.ID, 1)
+			// Put the upgraded write and the legacy look on a fixed timeline.
+			w04Exec(t, c, `UPDATE loom_loop_due SET event_at=$1, outside_at=$1, next_look=$1, leased_until=$2 WHERE aggregate_id=$3`,
+				stamp, leaseTo, ref.ID)
+			due, ok := w04Due(t, c, ref)
+			if !ok {
+				t.Fatal("upgraded writer did not create the loop")
+			}
+			legacy := StartLook(due.LoopState, nil, nil, nil, stamp.Add(time.Second))
+			if !legacy.Told.Event {
+				t.Fatal("legacy callback would not have seen the event")
+			}
+			state, next := legacy.End(due.LoopState, c.loopFails, nil)
+			// The pre-W04B successful settlement of an idle callback updates
+			// looked_at and the schedule but leaves both version columns intact.
+			tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET looked_at=$5, next_look=$6, leased_until=NULL
+				WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
+				AND leased_until=$7 AND leased_until >= clock_timestamp()`,
+				c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, state.Looked, next, leaseTo)
+			if err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("legacy settlement failed: %v", err)
+			}
+
+			var events, wakes []bool
+			c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+				told := LookingAt(ctx)
+				events, wakes = append(events, told.Event), append(wakes, told.Woken)
+				return nil, nil
+			}
+			pollWorkflow(t, c, 1, 1)
+			c = w04Reopen(t, c)
+			if err := c.WakeLoop(ctx, ref.Aggregate, ref.Namespace, ref.ID); err != nil {
+				t.Fatal(err)
+			}
+			w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, stamp, ref.ID)
+			pollWorkflow(t, c, 1, 1)
+			if !slices.Equal(events, []bool{true, false}) || !slices.Equal(wakes, []bool{false, true}) {
+				t.Fatalf("upgraded Event flags: %v, want [true false]; Woken flags: %v, want [false true]", events, wakes)
+			}
+		})
+	}
+}
+
 func TestWorkflowW04BEventRecovery(t *testing.T) {
 	for _, store := range w04bStores {
 		t.Run(store, func(t *testing.T) {

@@ -3,6 +3,7 @@ package loomtest_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -202,6 +203,31 @@ func TestALookThatSucceedsAfterFailuresResetsThem(t *testing.T) {
 	}
 	if wait := loop.NextLook().Sub(at); wait != time.Minute {
 		t.Errorf("after a look that succeeded the next look is %s after it, want the minute", wait)
+	}
+}
+
+func TestWorkflowW04BScenarioRetriesPendingEvent(t *testing.T) {
+	var events []bool
+	loop := loomtest.Loop(t, clock.NewRegistry(), func(ctx context.Context) ([]loom.Command, error) {
+		events = append(events, loom.LookingAt(ctx).Event)
+		if len(events) <= 2 {
+			return nil, errBlip
+		}
+		return nil, nil
+	}).LookedAt(noon).EventAt(noon.Add(time.Second))
+
+	at := loop.NextLook()
+	for i, backoff := range []time.Duration{time.Second, 2 * time.Second, time.Minute} {
+		loop.Look(at)
+		next := loop.NextLook()
+		if !next.Equal(at.Add(backoff)) {
+			t.Fatalf("after turn %d next look is in %s, want %s", i+1, next.Sub(at), backoff)
+		}
+		at = next
+	}
+	loop.Look(at)
+	if want := []bool{true, true, true, false}; !slices.Equal(events, want) {
+		t.Fatalf("Event flags: %v, want %v", events, want)
 	}
 }
 

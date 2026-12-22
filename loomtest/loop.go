@@ -22,7 +22,8 @@ import (
 // the declared deadlines, the waits a look starts and ends, LookAgain,
 // LookDone, AskApproval, the backoff, the parking and the holding back
 // of a look that keeps acting without progress all follow the runtime's
-// own rule. The commands a look answers with are run through
+// own rule. Event input is carried over from a failed look to its retry.
+// The commands a look answers with are run through
 // the registry's handlers and their events folded into the reader's
 // state, so a second look sees what the first one did, as it would in
 // the store; a command scheduled with loom.At or loom.After is held
@@ -59,11 +60,12 @@ type LoopScenario struct {
 	ns  string
 	id  uuid.UUID
 
-	limit     int
-	state     loom.LoopState
-	asked     time.Time // a look due sooner than the rule says: LookAgain, or an answer
-	fired     []string
-	approvals map[string]loom.ApprovalRecord
+	limit      int
+	state      loom.LoopState
+	asked      time.Time // a look due sooner than the rule says: LookAgain, or an answer
+	retryEvent bool      // input already seen by a failed look
+	fired      []string
+	approvals  map[string]loom.ApprovalRecord
 	// the instance's agent requests, the agents its last look asked, and
 	// the fake Mesh their jobs are offered to (Mesh)
 	agents  map[string]loom.AgentRecord
@@ -331,6 +333,7 @@ func (s *LoopScenario) Look(now time.Time) *LoopScenario {
 		}
 	}
 	turn := loom.StartLook(s.state, s.fired, defs, agg, now)
+	turn.Told.Event = turn.Told.Event || s.retryEvent
 	if s.def != nil {
 		turn.Told.Aggregate, turn.Told.Namespace, turn.Told.ID = s.def.Name, s.ns, s.id
 	}
@@ -375,6 +378,7 @@ func (s *LoopScenario) Look(now time.Time) *LoopScenario {
 	turn.Sent(s.cmds...)
 	var next time.Time
 	s.state, next = turn.End(s.state, s.limit, s.err)
+	s.retryEvent = s.err != nil && s.told.Event
 	s.asked = time.Time{}
 	if next.Before(s.state.NextLook()) {
 		s.asked = next
