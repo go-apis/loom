@@ -121,6 +121,12 @@ type RunnerStatus struct {
 // LoopsStatus counts the service's @loop instances with looks due.
 type LoopsStatus struct {
 	Instances int64 `json:"instances"`
+	// Ready counts looks due without a live lease. ExpiredLeases is
+	// the subset ready for recovery after a lease ran out. Neither
+	// implies a failed job: use OldestReady.NextLook to measure delay.
+	Ready         int64      `json:"ready"`
+	ExpiredLeases int64      `json:"expired_leases"`
+	OldestReady   *ReadyLoop `json:"oldest_ready,omitempty"`
 	// Failing is the instances whose last look failed, parked or not.
 	Failing int64 `json:"failing"`
 	// Parked is the instances parked on their operators, and Parked
@@ -129,13 +135,36 @@ type LoopsStatus struct {
 	ParkedLoops []LoopDue `json:"parked_loops,omitempty"`
 }
 
-// loopsStatus reads LoopsStatus: up to 20 parked instances listed.
-func (c *Client) loopsStatus(ctx context.Context) (LoopsStatus, error) {
+// ReadyLoop identifies one overdue look without exposing its payload.
+type ReadyLoop struct {
+	Aggregate string    `json:"aggregate"`
+	Namespace string    `json:"namespace"`
+	ID        uuid.UUID `json:"id"`
+	NextLook  time.Time `json:"next_look"`
+}
+
+// LoopsStatus reports this service's durable workflow backlog on either
+// store, including up to 20 parked instances. The oldest ready look is
+// sampled after counting: a runner may have claimed it in the meantime.
+func (c *Client) LoopsStatus(ctx context.Context) (LoopsStatus, error) {
 	var st LoopsStatus
 	if err := c.db.QueryRow(ctx, `
-		SELECT count(*), count(*) FILTER (WHERE failures > 0), count(*) FILTER (WHERE parked)
-		FROM loom_loop_due WHERE service=$1`, c.reg.Service).Scan(&st.Instances, &st.Failing, &st.Parked); err != nil {
+		SELECT count(*), count(*) FILTER (WHERE failures > 0), count(*) FILTER (WHERE parked),
+			count(*) FILTER (WHERE next_look <= now() AND (leased_until IS NULL OR leased_until < now())),
+			count(*) FILTER (WHERE next_look <= now() AND leased_until < now())
+		FROM loom_loop_due WHERE service=$1`, c.reg.Service).Scan(&st.Instances, &st.Failing, &st.Parked, &st.Ready, &st.ExpiredLeases); err != nil {
 		return st, err
+	}
+	if st.Ready > 0 {
+		var oldest ReadyLoop
+		err := c.db.QueryRow(ctx, `SELECT aggregate_type, namespace, aggregate_id, next_look FROM loom_loop_due
+			WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now())
+			ORDER BY next_look LIMIT 1`, c.reg.Service).Scan(&oldest.Aggregate, &oldest.Namespace, &oldest.ID, &oldest.NextLook)
+		if err == nil {
+			st.OldestReady = &oldest
+		} else if !errors.Is(err, ErrNoRows) {
+			return st, err
+		}
 	}
 	if st.Parked == 0 {
 		return st, nil
@@ -188,7 +217,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	if st.Schedules, err = c.schedules(ctx); err != nil {
 		return nil, err
 	}
-	if st.Loops, err = c.loopsStatus(ctx); err != nil {
+	if st.Loops, err = c.LoopsStatus(ctx); err != nil {
 		return nil, err
 	}
 	for _, r := range runners {

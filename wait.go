@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,9 +23,17 @@ import (
 // with StopWaiting. Code outside a look — a handler's caller, a process
 // — uses Client.Wait and Client.EndWait.
 
+// A managed wait belongs to its request. Only answering or expiring the
+// request may remove the deadline that wakes its loop.
+func managedWait(name string) bool {
+	return strings.HasPrefix(name, agentPrefix) || strings.HasPrefix(name, "approval:")
+}
+
 // check refuses a wait with no name, no owner or no deadline.
 func (w Wait) check() error {
 	switch {
+	case managedWait(w.Name):
+		return fmt.Errorf("loom: wait %q is reserved for agent and approval requests", w.Name)
 	case w.Name == "":
 		return errors.New("loom: a wait needs a name")
 	case w.Owner == "":
@@ -55,9 +64,9 @@ func WaitFor(ctx context.Context, w Wait) error {
 
 // StopWaiting ends the wait of that name for the instance being looked
 // at: it has been answered, and its deadline no longer calls the look.
-// Outside a look the runtime is making it does nothing.
+// Outside a look or for an agent or approval wait it does nothing.
 func StopWaiting(ctx context.Context, name string) {
-	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
+	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok && !managedWait(name) {
 		s.stopped = append(s.stopped, name)
 	}
 }
@@ -66,9 +75,15 @@ func StopWaiting(ctx context.Context, name string) {
 // the ones the look was told had expired and the ones it stopped, with
 // the ones it started added or replacing their namesakes.
 func settleWaits(held []Wait, told Looking, said *lookSaid) []Wait {
-	gone := map[string]bool{}
+	// Compare instants without formatting timestamps for every held wait.
+	// Normalising to UTC also strips any monotonic clock reading.
+	type expiry struct {
+		name     string
+		deadline time.Time
+	}
+	gone := make(map[expiry]bool, len(told.Expired))
 	for _, w := range told.Expired {
-		gone[w.Name+"\x00"+w.Deadline.UTC().Format(time.RFC3339Nano)] = true
+		gone[expiry{w.Name, w.Deadline.UTC()}] = true
 	}
 	stopped := map[string]bool{}
 	started := map[string]Wait{}
@@ -80,9 +95,9 @@ func settleWaits(held []Wait, told Looking, said *lookSaid) []Wait {
 			started[w.Name] = w
 		}
 	}
-	out := []Wait{}
+	out := make([]Wait, 0, max(0, len(held)-len(told.Expired)))
 	for _, w := range held {
-		if _, replaced := started[w.Name]; replaced || stopped[w.Name] || gone[w.Name+"\x00"+w.Deadline.UTC().Format(time.RFC3339Nano)] {
+		if _, replaced := started[w.Name]; replaced || stopped[w.Name] || gone[expiry{w.Name, w.Deadline.UTC()}] {
 			continue
 		}
 		out = append(out, w)
@@ -120,8 +135,11 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 // EndWait ends an instance's wait of that name: it has been answered.
 // Ending a wait that is not there does nothing. Ending a parked
 // instance's LoopParkedWait unparks it: its failures are cleared and it
-// is looked at again at once.
+// is looked at again at once. Managed agent and approval waits are refused.
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
+	if managedWait(name) {
+		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)
+	}
 	return c.changeWaits(ctx, aggregate, namespace, id, false, func(s LoopState) (LoopState, bool) {
 		return s.WaitEnded(name)
 	})
@@ -137,6 +155,17 @@ func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, i
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := c.changeWaitsTx(ctx, tx, aggregate, namespace, id, create, change); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Client) endWaitTx(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, name string) error {
+	return c.changeWaitsTx(ctx, tx, aggregate, namespace, id, false, func(s LoopState) (LoopState, bool) { return s.WaitEnded(name) })
+}
+
+func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, create bool, change func(LoopState) (LoopState, bool)) error {
 	if create {
 		// due a minute on unless a wait or an event says sooner
 		if _, err := tx.Exec(ctx, `
@@ -152,7 +181,7 @@ func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, i
 		parked bool
 		acting int
 	)
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT waits, parked, acting FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		FOR UPDATE`,
@@ -180,7 +209,7 @@ func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, i
 		}
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE loom_loop_due SET waits=$5, next_look = LEAST(next_look, $6::timestamptz), acting=$7, acting_sent = CASE WHEN $7 = 0 THEN '' ELSE acting_sent END
+		UPDATE loom_loop_due SET waits=$5, next_look = LEAST(next_look, coalesce($6::timestamptz, next_look)), acting=$7, acting_sent = CASE WHEN $7 = 0 THEN '' ELSE acting_sent END
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 		c.reg.Service, aggregate, namespace, id, out, first, changed.Acting); err != nil {
 		return err
@@ -194,7 +223,7 @@ func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, i
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func holdsWait(waits []Wait, name string) bool {

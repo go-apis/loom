@@ -281,7 +281,7 @@ type Looking struct {
 	Approvals []ApprovalRecord
 	// Children is the live children of a supervisor's instance, as
 	// they stand (supervise.go); ChildNotes is what happened to its
-	// children since its last look, each told once.
+	// children since its last successful look. A failed turn sees them again.
 	Children   []Child
 	ChildNotes []ChildNote
 	// Agents is the instance's agent requests as they stand: open, or
@@ -341,7 +341,8 @@ type lookSaidKey struct{}
 
 // LookDone says the instance needs no more looks: it has reached an
 // end, and nothing is left for its loop to do. The runtime stops
-// looking at it. An event that arrives for it later starts the looks
+// looking at it when no agent or approval waits are outstanding. An
+// event that arrives for it later starts the looks
 // again. Outside a look run by the runtime it does nothing.
 func LookDone(ctx context.Context) {
 	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
