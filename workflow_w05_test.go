@@ -150,6 +150,238 @@ func TestWorkflowW05AcceptedReplyLost(t *testing.T) {
 	})
 }
 
+type w05ShortSubmissionLease struct{ Storage }
+
+func (s w05ShortSubmissionLease) Exec(ctx context.Context, q string, args ...any) (CommandTag, error) {
+	if strings.Contains(q, "INSERT INTO loom_effects") && strings.Contains(q, "submit_until") {
+		args[5] = (3 * time.Second).Microseconds()
+	}
+	return s.Storage.Exec(ctx, q, args...)
+}
+
+func w05TimerAt(t *testing.T, c *Client, p *ReactorDef, seq int64, calls []string) time.Time {
+	t.Helper()
+	var at time.Time
+	key := retryKey(p.Name, &Event{Service: c.reg.Service, GlobalSeq: seq})
+	if err := c.db.QueryRow(t.Context(), `SELECT fire_at FROM loom_timers WHERE service=$1 AND key=$2`,
+		c.reg.Service, key).Scan(&at); err != nil {
+		letters, listErr := c.DeadLetters(t.Context(), 0)
+		var reasons []string
+		for _, letter := range letters {
+			reasons = append(reasons, letter.Error)
+		}
+		t.Fatalf("missing durable retry: %v; calls=%v dead letters=%v (list error: %v)", err, calls, reasons, listErr)
+	}
+	return at
+}
+
+func w05FireNextTimer(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		n, err := c.fireDueTimers(ctx, 1)
+		if err != nil {
+			t.Fatalf("fire durable retry: %v", err)
+		}
+		if n == 1 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("durable retry did not become due: %v", ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func TestWorkflowW05CrashWithLiveSubmissionLease(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c := workflowClient(t, store)
+		c.reg = retentionTestRegistry(c.reg.Service)
+		ctx := t.Context()
+		crash := errors.New("worker interrupted before recording provider acceptance")
+		provider := map[string]string{}
+		var providerKey string
+		var calls []string
+		var leaseUntil time.Time
+		p := w05Reaction(c, func(ctx context.Context, _ *Event) ([]Command, error) {
+			calls = append(calls, "react")
+			out, err := OnceReconciled(ctx, "submit", nil, func(_ context.Context, req EffectIntent) (string, error) {
+				calls = append(calls, "submit")
+				providerKey = req.ProviderKey
+				provider[providerKey] = "job-7"
+				panic(crash) // Leave the committed claim without ever returning a provider reply.
+			}, func(_ context.Context, req EffectIntent) (string, EffectAcceptance, error) {
+				calls = append(calls, "lookup")
+				if req.ProviderKey != providerKey || time.Now().Before(leaseUntil) {
+					t.Fatalf("lookup used key %q before recovery was due at %s", req.ProviderKey, leaseUntil)
+				}
+				job, ok := provider[req.ProviderKey]
+				if !ok {
+					return "", EffectUnknown, nil
+				}
+				return job, EffectAccepted, nil
+			})
+			if err == nil && out != "job-7" {
+				t.Fatalf("receipt=%q", out)
+			}
+			return nil, err
+		})
+		_, seq := startWorkflow(t, ctx, c, "tenant-a", nowUTC())
+		func() {
+			original := c.db
+			c.db = w05ShortSubmissionLease{original}
+			defer func() {
+				c.db = original
+				if r := recover(); r != crash {
+					t.Fatalf("interrupted worker: %v", r)
+				}
+			}()
+			if _, err := w05Step(c, p)(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		before := w05Record(t, c, "submit")
+		if err := c.db.QueryRow(ctx, `SELECT submit_until FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
+			c.reg.Service, before.Scope, before.Key).Scan(&leaseUntil); err != nil {
+			t.Fatal(err)
+		}
+		if before.Status != "running" || before.InDoubtAt != nil || providerKey == "" || before.ProviderKey != providerKey ||
+			!time.Now().Before(leaseUntil) {
+			t.Fatalf("expected a live committed submission after interruption: %+v lease=%s", before, leaseUntil)
+		}
+
+		c = w05Open(t, c, true)
+		fault := &w05JournalFault{Storage: c.db, statement: "INSERT INTO loom_checkpoints"}
+		c.db = fault
+		_, checkpointErr := w05Step(c, p)(ctx)
+		c.db = fault.Storage
+		if checkpointErr == nil || !fault.fired || !strings.Contains(checkpointErr.Error(), "interrupted journal write") {
+			t.Fatalf("expected checkpoint fault after scheduling durable retry: %v", checkpointErr)
+		}
+		if at := w05TimerAt(t, c, p, seq, calls); !at.Equal(leaseUntil) {
+			t.Fatalf("timer at %s, submission lease expires at %s", at, leaseUntil)
+		}
+		if !slices.Equal(calls, []string{"react", "submit", "react"}) {
+			t.Fatalf("live lease consumed retries or called the provider: %v", calls)
+		}
+		c = w05Open(t, c, true)
+		if n, err := w05Step(c, p)(ctx); err != nil || n != 1 || len(calls) != 3 {
+			t.Fatalf("durable timer did not own checkpoint redelivery: n=%d calls=%v err=%v", n, calls, err)
+		}
+		if checkpoint, err := c.readCheckpoint(ctx, "process:"+p.Name); err != nil || checkpoint != seq {
+			t.Fatalf("checkpoint=%d want=%d err=%v", checkpoint, seq, err)
+		}
+		if letters, err := c.DeadLetters(ctx, 0); err != nil || len(letters) != 0 {
+			t.Fatalf("live claim parked: %+v err=%v", letters, err)
+		}
+		waiting := w05Record(t, c, "submit")
+		if waiting.InDoubtAt == nil || waiting.Status != "running" || waiting.Attempts != 1 {
+			t.Fatalf("waiting claim is not visibly uncertain: %+v", waiting)
+		}
+		if err := c.ResolveEffect(ctx, waiting.Scope, waiting.Key, nil); err == nil ||
+			!strings.Contains(err.Error(), "submission lease") || !strings.Contains(err.Error(), leaseUntil.UTC().Format(time.RFC3339Nano)) {
+			t.Fatalf("resolution during live lease: %v", err)
+		}
+		notifications := 0
+		c.onEffectInDoubt = func(_ context.Context, row EffectRecord) {
+			notifications++
+			if row.ProviderKey != providerKey || row.InDoubtAt == nil {
+				t.Errorf("in-doubt notification: %+v", row)
+			}
+		}
+		if err := c.notifyInDoubt(ctx); err != nil || notifications != 1 {
+			t.Fatalf("live claim notifications=%d err=%v", notifications, err)
+		}
+		if n, err := c.fireDueTimers(ctx, 1); err != nil || n != 0 {
+			t.Fatalf("timer fired during lease: n=%d err=%v", n, err)
+		}
+		// A previously armed retry can become due while a submission lease is live.
+		// Move only the timer to exercise this case. The lease expires on its own.
+		timerKey := retryKey(p.Name, &Event{Service: c.reg.Service, GlobalSeq: seq})
+		w05Exec(t, c, `UPDATE loom_timers SET fire_at=now() WHERE service=$1 AND key=$2`, c.reg.Service, timerKey)
+		if n, err := c.fireDueTimers(ctx, 1); err != nil || n != 1 || len(calls) != 4 {
+			t.Fatalf("early retry did not defer: n=%d calls=%v err=%v", n, calls, err)
+		}
+		var attempts int
+		if err := c.db.QueryRow(ctx, `SELECT (command->>'attempts')::int FROM loom_timers WHERE service=$1 AND key=$2`,
+			c.reg.Service, timerKey).Scan(&attempts); err != nil || attempts != 0 {
+			t.Fatalf("waiting consumed durable attempt: attempts=%d err=%v", attempts, err)
+		}
+		if at := w05TimerAt(t, c, p, seq, calls); !at.Equal(leaseUntil) {
+			t.Fatalf("early retry rearmed for %s, want lease expiry %s", at, leaseUntil)
+		}
+		c = w05Open(t, c, true)
+		w05FireNextTimer(t, c)
+		after := w05Record(t, c, "submit")
+		if !slices.Equal(calls, []string{"react", "submit", "react", "react", "react", "lookup"}) || after.Status != "done" ||
+			after.ProviderKey != providerKey || after.Attempts != 1 || after.InDoubtAt != nil || string(after.Result) != `"job-7"` {
+			t.Fatalf("after timer recovery: calls=%v journal=%+v", calls, after)
+		}
+		if n, err := w05Step(c, p)(ctx); err != nil || n != 0 {
+			t.Fatalf("settled delivery ran again: n=%d err=%v", n, err)
+		}
+		var timers int
+		if err := c.db.QueryRow(ctx, `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&timers); err != nil || timers != 0 {
+			t.Fatalf("timers remaining=%d err=%v", timers, err)
+		}
+	})
+}
+
+func TestWorkflowW05InconclusiveLookupUsesDurableRetry(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, name := range []string{"lookup-error", "unknown"} {
+			t.Run(name, func(t *testing.T) {
+				c := workflowClient(t, store)
+				c.reg = retentionTestRegistry(c.reg.Service)
+				var calls []string
+				var providerKey string
+				lookupAttempts := 0
+				p := w05Reaction(c, func(ctx context.Context, _ *Event) ([]Command, error) {
+					_, err := OnceReconciled(ctx, "submit", nil, func(_ context.Context, req EffectIntent) (string, error) {
+						calls = append(calls, "submit")
+						providerKey = req.ProviderKey
+						return "", errors.New("acceptance reply lost")
+					}, func(_ context.Context, req EffectIntent) (string, EffectAcceptance, error) {
+						if req.ProviderKey != providerKey {
+							t.Fatalf("lookup key %q changed from %q", req.ProviderKey, providerKey)
+						}
+						calls = append(calls, "lookup")
+						lookupAttempts++
+						if lookupAttempts == 1 {
+							if name == "lookup-error" {
+								return "", EffectAbsent, errors.New("lookup temporarily unavailable")
+							}
+							return "", EffectUnknown, nil
+						}
+						return "job-7", EffectAccepted, nil
+					})
+					return nil, err
+				})
+				p.Retry = &RetryPolicy{Max: 1, Min: 50 * time.Millisecond, MaxBackoff: 50 * time.Millisecond}
+				_, seq := startWorkflow(t, t.Context(), c, "tenant-a", nowUTC())
+				if n, err := w05Step(c, p)(t.Context()); err != nil || n != 1 {
+					t.Fatalf("process step: n=%d err=%v", n, err)
+				}
+				w05TimerAt(t, c, p, seq, calls)
+				waiting := w05Record(t, c, "submit")
+				if !slices.Equal(calls, []string{"submit", "lookup"}) || waiting.InDoubtAt == nil || waiting.Status != "running" {
+					t.Fatalf("awaiting durable retry: calls=%v journal=%+v", calls, waiting)
+				}
+				c = w05Open(t, c, true)
+				w05FireNextTimer(t, c)
+				after := w05Record(t, c, "submit")
+				letters, err := c.DeadLetters(t.Context(), 0)
+				if !slices.Equal(calls, []string{"submit", "lookup", "lookup"}) || after.Status != "done" || after.Attempts != 1 ||
+					after.InDoubtAt != nil || string(after.Result) != `"job-7"` || err != nil || len(letters) != 0 {
+					t.Fatalf("after lookup retry: calls=%v journal=%+v dead letters=%+v err=%v", calls, after, letters, err)
+				}
+			})
+		}
+	})
+}
+
 func TestWorkflowW05KnownNonExecution(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		for _, throughLookup := range []bool{false, true} {

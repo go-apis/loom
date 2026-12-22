@@ -330,7 +330,7 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 
 // fireClaimed fires one leased timer. Nothing here runs inside the claim.
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
-	if d.cmdType == retryTimerType { // a @retry reaction (retry.go)
+	if d.cmdType == retryTimerType { // a durable reaction retry (retry.go)
 		return c.fireRetry(ctx, d)
 	}
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)

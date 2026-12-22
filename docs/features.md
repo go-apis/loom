@@ -218,6 +218,18 @@ process; `@idempotent` or a `Reconcile` hook settles one left in doubt.
 Makes unnecessary: idempotency keys and "already sent?" tables kept by
 hand; a status field on an aggregate recording that a call was made.
 
+### Uncertain provider acceptance with `loom.OnceReconciled`
+
+**Since** unreleased
+
+Use `OnceReconciled` for process effects whose provider can accept a
+request even if the reply is lost. Loom's effects journal stores `intent`,
+`provider_key`, and `submit_until`. The reaction looks up acceptance by
+that key after an interrupted submission. A restarted delivery waits
+durably for a live lease to expire. Use `@retry` or `RedriveLadder` to
+retry inconclusive lookups. The provider must deduplicate by the key.
+[Usage and recovery timeline](../README.md#recovering-uncertain-provider-acceptance).
+
 ### Durable retries and `NotYet`
 
 **Since** v0.52.0 (`@retry`), v0.91.0 (`NotYet`) · **adopt rule** none yet

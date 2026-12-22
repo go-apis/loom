@@ -20,6 +20,8 @@ import (
 // is one reaction; a failure re-arms the row with the next backoff until
 // Max durable attempts have failed, and only then does the event park to
 // dead letters exactly as an undeclared process's would.
+// An active effect submission lease also arms a retry at lease expiry,
+// with or without @retry. Waiting for the lease spends no durable attempt.
 //
 // Reusing loom_timers costs no new table or loop: the retry is leased
 // with the same SKIP LOCKED claim as a scheduled command, survives a
@@ -53,41 +55,44 @@ func (r *RetryPolicy) backoff(n int) time.Duration {
 	return retry.Jitter(r.Min, r.MaxBackoff, n)
 }
 
-// exhausted handles a reaction whose immediate attempts all failed: park
-// it, or under @retry arm its durable retry.
+// exhausted handles a reaction that cannot proceed: park it, or arm a
+// durable retry for an active submission lease or @retry policy.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error) error {
-	if IsPersistent(cause) { // will not pass: no backoff to wait out (hooks.go)
+	at, pending := submissionRetryAt(cause)
+	switch {
+	case IsPersistent(cause):
 		return c.parkOn(ctx, c.db, runner, evt, cause, 1)
-	}
-	if p.Retry == nil {
+	case pending:
+		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
+	case p.Retry == nil:
 		if IsNotYet(cause) {
 			// loud, and once: there is nothing to look again with
 			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
 		}
 		return c.park(ctx, runner, evt, cause)
+	case IsNotYet(cause):
+		at = time.Now().Add(p.Retry.backoff(1))
+		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
+	default:
+		at = time.Now().Add(p.Retry.backoff(1))
+		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
 	}
 	rec, err := json.Marshal(retryRecord{Process: p.Name, LastError: cause.Error(), Event: c.sealedEnvelope(ctx, c.db, evt)})
 	if err != nil {
 		return err
-	}
-	if IsNotYet(cause) {
-		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
-	} else {
-		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
 	}
 	// DO NOTHING: an existing row is the same retry, further along
 	_, err = c.db.Exec(ctx, `
 		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at)
 		VALUES ($1,$2,$3,$4,$5,'{}',$6)
 		ON CONFLICT (service, key) DO NOTHING`,
-		c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec,
-		time.Now().Add(p.Retry.backoff(1)))
+		c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec, at)
 	return err
 }
 
 // retryPending reports whether a durable retry already owns evt for p.
 func (c *Client) retryPending(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
-	if p.Retry == nil {
+	if p.Retry == nil && len(p.Effects) == 0 {
 		return false, nil
 	}
 	var one int
@@ -143,8 +148,11 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		}
 		return tx.Commit(ctx)
 	}
-	rec.Attempts++
 	rec.LastError = cause.Error()
+	if at, pending := submissionRetryAt(cause); pending && !IsPersistent(cause) {
+		return c.rearmRetry(ctx, tx, d, rec, at)
+	}
+	rec.Attempts++
 	// a policy removed or tightened since the row was armed still ends
 	if p.Retry == nil || rec.Attempts >= p.Retry.Max || IsPersistent(cause) {
 		if IsNotYet(cause) {
@@ -165,6 +173,11 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		c.log.WarnContext(ctx, "durable retry failed; re-arming", "runner", runner, "type", evt.Type,
 			"attempt", rec.Attempts, "max", p.Retry.Max, "error", cause)
 	}
+	return c.rearmRetry(ctx, tx, d, rec, time.Now().Add(p.Retry.backoff(rec.Attempts+1)))
+}
+
+// rearmRetry moves this claim to its next deadline and commits the write.
+func (c *Client) rearmRetry(ctx context.Context, tx Tx, d dueTimer, rec retryRecord, at time.Time) error {
 	next, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -172,7 +185,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	if _, err := tx.Exec(ctx, `
 		UPDATE loom_timers SET command=$5, fire_at=$6
 		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-		c.reg.Service, d.key, d.leasedAt, d.cmd, next, time.Now().Add(p.Retry.backoff(rec.Attempts+1))); err != nil {
+		c.reg.Service, d.key, d.leasedAt, d.cmd, next, at); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -24,8 +24,8 @@ func (c *Client) splitSubscriptions(p *ReactorDef) (local, foreign []string) {
 
 // processStep runs a local-event process from the log: react, dispatch (its
 // own unit of work), advance the checkpoint. Failures retry, then park the
-// event to dead letters (or, under @retry, re-arm it as a durable timer —
-// see retry.go) and move on — at-least-once, no head-of-line block.
+// event to dead letters or re-arm it as a durable timer (for @retry or an
+// active submission lease, see retry.go) and move on.
 // The checkpoint is written after each event the process subscribes to;
 // the events it does not are passed in memory and written at most every
 // Config.CheckpointEvery (runner_checkpoint.go, skip.go).
@@ -74,7 +74,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				if err != nil {
 					return err
 				}
-				// a durable retry already owns this event (@retry): the
+				// a durable retry already owns this event: the
 				// redelivery converges on it rather than reacting twice
 				pending, err := c.retryPending(ctx, p, decoded)
 				if err != nil || pending {
@@ -116,13 +116,12 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event) 
 		if err == nil {
 			return nil
 		}
-		// not a failure: trying again at once would only ask the same
-		// question three times (notyet.go)
-		if IsNotYet(err) {
+		// These responses have already determined the next useful action.
+		var lookup *effectLookupUncertain
+		if IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
 			return err
 		}
-		// will not pass: dead-letter it now (hooks.go)
-		if IsPersistent(err) {
+		if _, pending := submissionRetryAt(err); pending {
 			return err
 		}
 		if attempt+1 == processRetries {
@@ -156,8 +155,7 @@ func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 }
 
 // subscribeForeign consumes foreign events off the bus for one process:
-// dedup, react with retries, park (or durably retry, under @retry) on
-// exhaustion.
+// dedup, react with retries, park or durably retry on exhaustion.
 func (c *Client) subscribeForeign(ctx context.Context, p *ReactorDef, foreign []string) error {
 	return c.subscribeForeignWhenReady(ctx, p, foreign, nil)
 }

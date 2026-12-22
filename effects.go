@@ -58,8 +58,8 @@ import (
 type EffectInDoubtError struct {
 	Scope string
 	Key   string
-	// Reconcile is the error the effect's Reconcile hook returned, when it
-	// had one and could not tell what happened.
+	// Reconcile is the error from a provider lookup or a Reconcile hook
+	// that could not tell what happened.
 	Reconcile error
 }
 
@@ -473,14 +473,19 @@ func (c *Client) resolveEffect(ctx context.Context, scope, key string, result js
 		return nil
 	}
 	var status string
+	var until *time.Time
 	err = c.db.QueryRow(ctx, `
-		SELECT status FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
-		c.reg.Service, scope, key).Scan(&status)
+		SELECT status, submit_until FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
+		c.reg.Service, scope, key).Scan(&status, &until)
 	if errors.Is(err, ErrNoRows) {
 		return fmt.Errorf("loom: no effect %s %s", scope, key)
 	}
 	if err != nil {
 		return err
+	}
+	if status == "running" && until != nil {
+		return fmt.Errorf("loom: effect %s %s has an active submission lease until %s",
+			scope, key, until.UTC().Format(time.RFC3339Nano))
 	}
 	return fmt.Errorf("loom: effect %s %s is %s, not in doubt", scope, key, status)
 }

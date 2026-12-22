@@ -877,16 +877,21 @@ Lookup errors also leave the effect in doubt.
 
 | Synthetic build-42 timeline | Journal and provider activity |
 | --- | --- |
-| First reaction | Intent and provider key commit. The worker accepts the job, but its reply is lost. |
-| Restart | The reaction looks up the same key. An accepted receipt settles the journal with one submission. |
-| Provider cannot confirm | The reaction parks. `GET /effects?status=running` shows the `provider_key`, `in_doubt_at`, and last error. |
-| Provider confirms no acceptance | Loom can submit again with the same key. |
+| First reaction | Loom commits the intent and provider key. The provider accepts the job and the worker stops before recording the receipt. |
+| Restart during the submission lease | The journal shows the effect in doubt. Loom schedules a durable reaction retry at lease expiry, then advances the checkpoint. |
+| Timer fires at or after lease expiry | The reaction looks up the same key. An accepted receipt settles the journal with one submission. |
+| Lookup is inconclusive or fails | The journal stays in doubt. Configured `@retry` or `RedriveLadder` can repeat the lookup. The reaction parks for operator review when there are no retries left. |
+| Provider proves non-acceptance | Loom can submit again with the same key. |
 
-After an interrupted worker leaves a live claim, recovery waits for
-the 30-second submission lease to expire. If the reaction parked,
-redrive it to look up the provider again. `ResolveEffect` and
-`POST /effects/resolve` also support resolution after independently
-verifying the provider outcome. Use a separate reaction and effect key
+Waiting out the 30-second submission lease requires no retry policy.
+The lease wait uses no immediate or durable retry attempts. `GET /timers`
+shows when the durable retry is due.
+`GET /effects?status=running` shows the `provider_key`, `in_doubt_at`, and
+last error. `Config.OnEffectInDoubt` can report an unsettled effect.
+Redrive a parked reaction to look up the key again. `ResolveEffect` and
+`POST /effects/resolve` support resolution after independently verifying
+the provider outcome and after the submission lease expires.
+Use a separate reaction and effect key
 for notifications that need independent retries. When a notification
 depends on acceptance, have the work reaction emit an acceptance event
 for the notification reaction to consume.

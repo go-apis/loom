@@ -40,6 +40,34 @@ const (
 // changed the journal since it was read. The reaction can retry.
 var ErrEffectInProgress = errors.New("loom: effect submission is in progress or changed concurrently")
 
+type effectSubmissionPending struct {
+	doubt *EffectInDoubtError
+	until time.Time
+}
+
+func (e *effectSubmissionPending) Error() string {
+	return fmt.Sprintf("loom: effect %s %s is in doubt: submission lease is active until %s",
+		e.doubt.Scope, e.doubt.Key, e.until.UTC().Format(time.RFC3339Nano))
+}
+
+func (e *effectSubmissionPending) Unwrap() []error {
+	return []error{e.doubt, ErrEffectInProgress}
+}
+
+func submissionRetryAt(err error) (time.Time, bool) {
+	var pending *effectSubmissionPending
+	if errors.As(err, &pending) {
+		return pending.until, true
+	}
+	return time.Time{}, false
+}
+
+// An inconclusive lookup should go straight to durable backoff or parking.
+// Asking again immediately would usually observe the same provider state.
+type effectLookupUncertain struct{ *EffectInDoubtError }
+
+func (e *effectLookupUncertain) Unwrap() error { return e.EffectInDoubtError }
+
 type effectNotExecutedError struct{ error }
 
 func (e *effectNotExecutedError) Unwrap() error { return e.error }
@@ -63,7 +91,9 @@ const effectSubmitLease = 30 * time.Second
 // provider idempotency key. A nil submit error records a receipt. Any submit
 // error other than EffectNotExecuted leaves acceptance uncertain. An
 // interrupted or uncertain attempt is looked up before another submission.
-// An unknown lookup, including any lookup error, parks the reaction in doubt.
+// An active submission lease delays delivery durably until it expires.
+// An inconclusive lookup leaves the effect in doubt and uses the process's
+// configured durable retry or dead-letter redrive policy, if any.
 //
 // Use the same JSON payload on retries. The provider must deduplicate
 // submissions by key for as long as Loom can retry. Callbacks run outside
@@ -98,8 +128,14 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		outcome = "replayed"
 		return out, nil
 	case "running":
+		if row.submitUntil != nil {
+			outcome = "in_doubt"
+			if err := e.markUnsettledSubmission(ctx); err != nil {
+				return out, err
+			}
+		}
 		if row.active {
-			return out, ErrEffectInProgress
+			return out, &effectSubmissionPending{doubt: &EffectInDoubtError{Scope: es.scope, Key: key}, until: *row.submitUntil}
 		}
 		// The adapter must see the stored bytes. Keep them intact if the
 		// lookup uses its copy as scratch space and then permits submission.
@@ -108,7 +144,11 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		receipt, state, lookupErr := lookup(ctx, query)
 		if lookupErr != nil || (state != EffectAccepted && state != EffectAbsent) {
 			outcome = "in_doubt"
-			return out, e.uncertain(ctx, false, lookupErr)
+			doubt := &EffectInDoubtError{Scope: es.scope, Key: key, Reconcile: lookupErr}
+			if err := e.recordUncertainty(ctx, false, lookupErr); err != nil {
+				return out, errors.Join(doubt, err)
+			}
+			return out, &effectLookupUncertain{doubt}
 		}
 		if state == EffectAccepted {
 			outcome = "replayed"
@@ -149,7 +189,7 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 	}
 	outcome = "in_doubt"
 	doubt := &EffectInDoubtError{Scope: es.scope, Key: key}
-	if err := e.writeOutcome(ctx, true, "running", nil, submitErr.Error()); err != nil {
+	if err := e.recordUncertainty(ctx, true, submitErr); err != nil {
 		return out, errors.Join(doubt, submitErr, err)
 	}
 	return out, errors.Join(doubt, submitErr)
@@ -163,9 +203,10 @@ type effectSubmission struct {
 }
 
 type effectSubmissionRow struct {
-	status string
-	result []byte
-	active bool
+	status      string
+	result      []byte
+	submitUntil *time.Time
+	active      bool
 }
 
 // reserve commits the request before either adapter callback sees it. Done
@@ -194,9 +235,9 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 	} else {
 		var storedKey, storedIntent *string
 		err := e.c.db.QueryRow(ctx, `
-			SELECT status, result, attempts, provider_key, intent, COALESCE(submit_until > now(), false)
+			SELECT status, result, attempts, provider_key, intent, submit_until, COALESCE(submit_until > now(), false)
 			FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`, service, e.scope, e.key).
-			Scan(&row.status, &row.result, &e.attempt, &storedKey, &storedIntent, &row.active)
+			Scan(&row.status, &row.result, &e.attempt, &storedKey, &storedIntent, &row.submitUntil, &row.active)
 		if err != nil {
 			return row, err
 		}
@@ -237,22 +278,39 @@ func (e *effectSubmission) reclaim(ctx context.Context, from string) error {
 	return nil
 }
 
-func (e *effectSubmission) uncertain(ctx context.Context, submitting bool, cause error) error {
-	doubt := &EffectInDoubtError{Scope: e.scope, Key: e.key, Reconcile: cause}
+// Keep the existing attempt and lease so the submitter can still settle it.
+func (e *effectSubmission) markUnsettledSubmission(ctx context.Context) error {
+	tag, err := e.c.db.Exec(ctx, `
+		UPDATE loom_effects SET in_doubt_at=coalesce(in_doubt_at, now()),
+			error='submission outcome has not been recorded'
+		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status='running' AND submit_until IS NOT NULL`,
+		e.c.reg.Service, e.scope, e.key, e.attempt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrEffectInProgress
+	}
+	return nil
+}
+
+func (e *effectSubmission) recordUncertainty(ctx context.Context, submitting bool, cause error) error {
 	message := "provider could not establish acceptance"
 	if cause != nil {
 		message = cause.Error()
 	}
-	if err := e.writeOutcome(ctx, submitting, "running", nil, message); err != nil {
-		return errors.Join(doubt, err)
-	}
-	return Persistent(doubt)
+	return e.writeOutcome(ctx, submitting, "running", nil, message)
 }
 
 func saveEffectReceipt[T any](ctx context.Context, e *effectSubmission, submitting bool, receipt T) error {
 	raw, err := json.Marshal(receipt)
 	if err != nil {
-		return e.uncertain(ctx, submitting, fmt.Errorf("receipt does not serialize: %w", err))
+		cause := fmt.Errorf("receipt does not serialize: %w", err)
+		doubt := &EffectInDoubtError{Scope: e.scope, Key: e.key, Reconcile: cause}
+		if err := e.recordUncertainty(ctx, submitting, cause); err != nil {
+			return errors.Join(doubt, err)
+		}
+		return Persistent(doubt)
 	}
 	return e.writeOutcome(ctx, submitting, "done", raw, "")
 }

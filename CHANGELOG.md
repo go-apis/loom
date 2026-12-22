@@ -21,6 +21,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   and projection waits. GraphQL single and list joins now batch across parents;
   gateway work budgets and per-tenant throttling are optional.
 - Range downloads and optional short-lived signed GET redirects for GCS/S3.
+- [`loom.OnceReconciled`](README.md#recovering-uncertain-provider-acceptance)
+  journals provider intent and acceptance for process effects. An interrupted
+  submission is looked up by key after its lease expires. `Client.Migrate`
+  adds nullable `provider_key`, `intent`, and `submit_until` columns to
+  `loom_effects` on PostgreSQL and SQLite.
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.
