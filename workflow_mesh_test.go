@@ -167,8 +167,14 @@ func newItemRig(t *testing.T, c *Client) *itemRig {
 func (r *itemRig) poll() { r.t.Helper(); pollWorkflow(r.t, r.c, 1, 1) }
 func (r *itemRig) wake() {
 	r.t.Helper()
-	if _, err := r.c.db.Exec(r.t.Context(), `UPDATE loom_loop_due SET next_look=now() WHERE aggregate_id=$1`, r.id); err != nil {
+	// Force this test turn unambiguously into the past. Two separate
+	// transactions sampling now() need not see a monotonic wall clock.
+	tag, err := r.c.db.Exec(r.t.Context(), `UPDATE loom_loop_due SET next_look=$2 WHERE aggregate_id=$1`, r.id, time.Now().UTC().Add(-time.Minute))
+	if err != nil {
 		r.t.Fatal(err)
+	}
+	if tag.RowsAffected() != 1 {
+		r.t.Fatalf("wake updated %d rows, want one", tag.RowsAffected())
 	}
 	r.poll()
 }
