@@ -22,6 +22,7 @@ type handoffStore struct {
 	loseAck, injected bool
 	expireAfterWrite  uuid.UUID
 	failLoad          bool
+	noteTimes         []time.Time
 }
 
 type handoffTx struct {
@@ -60,6 +61,11 @@ func (s *handoffStore) Exec(ctx context.Context, q string, args ...any) (Command
 
 func (tx *handoffTx) Exec(ctx context.Context, q string, args ...any) (CommandTag, error) {
 	if isParentNote(q) {
+		if len(tx.store.noteTimes) > 0 {
+			stamp := tx.store.noteTimes[0]
+			tx.store.noteTimes = tx.store.noteTimes[1:]
+			return tx.Tx.Exec(ctx, strings.ReplaceAll(q, "clock_timestamp()", "$7::timestamptz"), append(args, stamp)...)
+		}
 		if id := tx.store.expireAfterWrite; id != uuid.Nil {
 			tag, err := tx.Tx.Exec(ctx, q, args...)
 			if err != nil {
@@ -89,6 +95,81 @@ func (tx *handoffTx) Commit(ctx context.Context) error {
 	return nil
 }
 
+func registerHandoffPair(c *Client, pid uuid.UUID, notes *[]ChildNote) (item, group *AggregateDef) {
+	item = c.reg.Aggregates[0]
+	item.NewState = func() AggregateState { return &handoffState{} }
+	item.Parent = &ParentDef{Aggregate: "Group", ID: func(AggregateState) any { return pid }}
+	item.Look = func(ctx context.Context) ([]Command, error) { LookDone(ctx); return nil, nil }
+	group = &AggregateDef{Name: "Group", Look: func(ctx context.Context) ([]Command, error) {
+		*notes = append(*notes, LookingAt(ctx).ChildNotes...)
+		LookDone(ctx)
+		return nil, nil
+	}}
+	c.reg.Aggregates = append(c.reg.Aggregates, group)
+	return item, group
+}
+
+func checkSiblingHandoff(t *testing.T, c *Client, pid uuid.UUID, notes *[]ChildNote, past time.Time) (advancedWake bool) {
+	t.Helper()
+	ctx := t.Context()
+	first := seedWorkflow(t, c, past.Add(-time.Hour))
+	second := seedWorkflow(t, c, past)
+	if err := c.Wait(ctx, "Item", "ns", first, Wait{Name: "build", Owner: "worker", Deadline: past}); err != nil {
+		t.Fatal(err)
+	}
+	pollWorkflow(t, c, 2, 2)
+	// Siblings can update event_at on either side of a clock step. Check
+	// the parent's persisted wake and advance past it if the clock is behind.
+	var next, event time.Time
+	var future bool
+	if err := c.db.QueryRow(ctx, `SELECT next_look, event_at, next_look > now()
+		FROM loom_loop_due WHERE service=$1 AND aggregate_type='Group' AND namespace='ns'
+		AND aggregate_id=$2 AND leased_until IS NULL`, c.reg.Service, pid).Scan(&next, &event, &future); err != nil {
+		t.Fatalf("read scheduled parent wake: %v", err)
+	}
+	if next.After(event.Add(LoopSoon + time.Millisecond)) {
+		t.Fatalf("parent wake %s exceeds handoff window after %s", next, event)
+	}
+	if future {
+		tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET next_look=$3
+			WHERE service=$1 AND aggregate_type='Group' AND namespace='ns'
+			AND aggregate_id=$2 AND leased_until IS NULL AND next_look=$4`, c.reg.Service, pid, past, next)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("advance past scheduled parent wake %s: %v", next, err)
+		}
+	}
+	pollWorkflow(t, c, 1, 1)
+	pollWorkflow(t, c, 1, 0)
+	got := *notes
+	// PostgreSQL does not guarantee RETURNING order across siblings.
+	if len(got) == 3 && got[0].ID == second {
+		got = []ChildNote{got[1], got[2], got[0]}
+	}
+	if len(got) != 3 || got[0].ID != first || got[0].What != ChildWaitExpired || got[0].Wait != "build" || got[1].ID != first || got[1].What != ChildDone || got[2].ID != second || got[2].What != ChildDone {
+		t.Fatalf("expected expiry and both completions, got %v", got)
+	}
+	return future
+}
+
+func TestWorkflowW05SiblingHandoffClockRollback(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c := workflowClient(t, store)
+		pid := uuid.New()
+		var notes []ChildNote
+		registerHandoffPair(c, pid, &notes)
+		now := time.Now().UTC()
+		firstWrite := now.Add(time.Hour)
+		// Move the second writer's clock behind the first write. The second
+		// note updates event_at while the earlier deadline stays scheduled.
+		fault := &handoffStore{Storage: c.db, noteTimes: []time.Time{firstWrite, firstWrite.Add(-LoopSoon / 2)}}
+		c.db = fault
+		advanced := checkSiblingHandoff(t, c, pid, &notes, now.Add(-time.Minute))
+		if len(fault.noteTimes) != 0 || !advanced {
+			t.Fatalf("clock rollback did not leave a future parent wake: unstamped handoffs=%d, advanced=%t", len(fault.noteTimes), advanced)
+		}
+	})
+}
+
 func TestWorkflowParentHandoff(t *testing.T) {
 	for _, store := range []string{"postgres", "sqlite"} {
 		t.Run(store, func(t *testing.T) {
@@ -96,17 +177,8 @@ func TestWorkflowParentHandoff(t *testing.T) {
 			ctx := t.Context()
 			past := time.Now().UTC().Add(-time.Minute)
 			pid := uuid.New()
-			item := c.reg.Aggregates[0]
-			item.NewState = func() AggregateState { return &handoffState{} }
-			item.Parent = &ParentDef{Aggregate: "Group", ID: func(AggregateState) any { return pid }}
-			item.Look = func(ctx context.Context) ([]Command, error) { LookDone(ctx); return nil, nil }
 			var notes []ChildNote
-			group := &AggregateDef{Name: "Group", Look: func(ctx context.Context) ([]Command, error) {
-				notes = append(notes, LookingAt(ctx).ChildNotes...)
-				LookDone(ctx)
-				return nil, nil
-			}}
-			c.reg.Aggregates = append(c.reg.Aggregates, group)
+			item, group := registerHandoffPair(c, pid, &notes)
 			reset := func(t *testing.T) {
 				t.Helper()
 				notes = nil
@@ -374,21 +446,7 @@ func TestWorkflowParentHandoff(t *testing.T) {
 			}
 			t.Run("siblings and expiry", func(t *testing.T) {
 				reset(t)
-				first := seedWorkflow(t, c, past.Add(-time.Hour))
-				second := seedWorkflow(t, c, past)
-				if err := c.Wait(ctx, "Item", "ns", first, Wait{Name: "build", Owner: "worker", Deadline: past}); err != nil {
-					t.Fatal(err)
-				}
-				pollWorkflow(t, c, 2, 2)
-				pollWorkflow(t, c, 1, 1)
-				pollWorkflow(t, c, 1, 0)
-				// PostgreSQL does not guarantee RETURNING order across siblings.
-				if len(notes) == 3 && notes[0].ID == second {
-					notes = []ChildNote{notes[1], notes[2], notes[0]}
-				}
-				if len(notes) != 3 || notes[0].ID != first || notes[0].What != ChildWaitExpired || notes[0].Wait != "build" || notes[1].ID != first || notes[1].What != ChildDone || notes[2].ID != second || notes[2].What != ChildDone {
-					t.Fatalf("expected expiry and both completions, got %v", notes)
-				}
+				checkSiblingHandoff(t, c, pid, &notes, past)
 			})
 		})
 	}
