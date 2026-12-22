@@ -1,5 +1,8 @@
 # Loom — what's next
 
+Start with the [workflow, check groups and signing backlog](docs/notes/workflow-backlog.md)
+for the next reliability fixes, dependencies and acceptance scenarios.
+
 See the [cross-repo feature review](docs/notes/feature-review.md) for
 priorities, reproduced gaps and acceptance checks.
 

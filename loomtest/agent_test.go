@@ -82,3 +82,49 @@ func TestALookDecidesFromARecordedAgentOutcome(t *testing.T) {
 		t.Error("the look was not told the agent's wait expired")
 	}
 }
+
+func TestWorkflowManagedWaits(t *testing.T) {
+	ask := func(ctx context.Context) error {
+		return loom.AskApproval(ctx, loom.Approval{Name: "release", What: "Ship", Role: "owner", Deadline: noon.Add(time.Hour), AtDeadline: loom.AtDeadlineExpire})
+	}
+	t.Run("done with new request", func(t *testing.T) {
+		s := loomtest.Loop(t, clock.NewRegistry(), func(ctx context.Context) ([]loom.Command, error) { loom.LookDone(ctx); return nil, ask(ctx) }).Look(noon)
+		if _, ok := s.Approval("release"); ok || s.Done() || s.Failures() != 1 || len(s.State().Waits) != 0 {
+			t.Fatalf("invalid look committed: %+v", s.Looks())
+		}
+	})
+	t.Run("outstanding approval", func(t *testing.T) {
+		s := loomtest.Loop(t, clock.NewRegistry(), func(ctx context.Context) ([]loom.Command, error) {
+			if loom.LookingAt(ctx).At.Equal(noon) {
+				return nil, ask(ctx)
+			}
+			loom.LookDone(ctx)
+			return nil, nil
+		}).Look(noon)
+		s.Look(noon.Add(time.Minute))
+		if s.Done() {
+			t.Error("done with open approval")
+		}
+		s.EndWait(loom.ApprovalWait("release"))
+		if len(s.State().Waits) != 1 {
+			t.Fatal("EndWait removed managed deadline")
+		}
+		s.Look(noon.Add(time.Hour))
+		if a, ok := s.Approval("release"); !ok || a.Status != loom.ApprovalExpired || !s.Done() {
+			t.Fatalf("not completed on expiry: %+v", a)
+		}
+	})
+	t.Run("late finish", func(t *testing.T) {
+		_, s := openTicket(t)
+		f := &mesh.Fake{}
+		s.Mesh(f, "acme").Look(noon)
+		a := s.Agents()["triage"]
+		if err := f.Finish(t.Context(), a.JobID, json.RawMessage(`{"verdict":"duplicate"}`)); err != nil {
+			t.Fatal(err)
+		}
+		s.Look(a.Deadline)
+		if got, _ := s.Told().Agent("triage"); got.Status != loom.AgentExpired {
+			t.Fatalf("late finish: %s", got.Status)
+		}
+	})
+}

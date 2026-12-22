@@ -1,13 +1,17 @@
 package loom
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Supervision: a @loop aggregate that declares `@supervised_by(Parent,
@@ -17,8 +21,8 @@ import (
 // ChildNote on its parent's row and brings the parent's look to within
 // LoopSoon. The parent's look is told its live children (Looking.
 // Children) and the notes since its last look (Looking.ChildNotes, each
-// told once), and decides with ordinary commands, or restarts a child
-// with RestartChild. A parent that fails its own looks is parked and
+// retained until a successful look). It can issue ordinary commands or
+// restart a child with RestartChild. A parent that fails its own looks is parked and
 // told to its own supervisor the same way: escalation is failing.
 
 // ParentDef is a child aggregate's supervisor: the parent aggregate, and
@@ -129,26 +133,79 @@ func (c *Client) childrenOf(ctx context.Context, aggregate, namespace string, id
 	return out, rows.Err()
 }
 
+// Older SQLite builds appended JSON arrays as text (e.g. [][{...}]).
+// Decode each complete array, without replacing delimiters inside strings.
+// The next successful append or settlement writes a single array again.
+func decodeChildNotes(raw []byte) ([]ChildNote, error) {
+	var notes []ChildNote
+	if err := json.Unmarshal(raw, &notes); err == nil {
+		return notes, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	notes = nil
+	for {
+		var part []ChildNote
+		err := dec.Decode(&part)
+		if err == io.EOF {
+			return notes, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("loom: decode pending child notes: %w", err)
+		}
+		notes = append(notes, part...)
+	}
+}
+
+var errParentBusy = errors.New("loom: parent row busy")
+
 // noteParent leaves notes on a parent's row and brings its look to
-// within LoopSoon; a parent with no row is given one, due at once. It
-// runs on its own, outside the child's row lock, so a parent and a child
-// never wait on each other's rows.
-func (c *Client) noteParent(ctx context.Context, parent ChildRef, notes []ChildNote) error {
+// within LoopSoon, in the transaction settling the child. A parent
+// with no row is given one, due at once.
+func (c *Client) noteParent(ctx context.Context, tx Tx, parent ChildRef, notes []ChildNote) error {
 	if len(notes) == 0 || parent.ID == uuid.Nil {
 		return nil
+	}
+	appendNotes := `loom_loop_due.child_notes || EXCLUDED.child_notes`
+	if c.pool == nil {
+		// SQLite has one writer. Merge under the settlement transaction,
+		// including legacy adjacent arrays that json_each cannot read.
+		var raw []byte
+		err := tx.QueryRow(ctx, `SELECT child_notes FROM loom_loop_due
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+			c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID).Scan(&raw)
+		if err == nil {
+			prior, err := decodeChildNotes(raw)
+			if err != nil {
+				return err
+			}
+			notes = append(prior, notes...)
+		} else if !errors.Is(err, ErrNoRows) {
+			return err
+		}
+		appendNotes = `EXCLUDED.child_notes`
+	} else {
+		// A dispatch can hold the parent and then need this child. Bound
+		// the reverse lock wait, including a concurrently inserted parent.
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '100ms'`); err != nil {
+			return err
+		}
 	}
 	raw, err := json.Marshal(notes)
 	if err != nil {
 		return err
 	}
-	_, err = c.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, child_notes)
 		VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), clock_timestamp(), $5)
 		ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
-		SET child_notes = loom_loop_due.child_notes || EXCLUDED.child_notes,
+		SET child_notes = `+appendNotes+`,
 		    event_at = clock_timestamp(), outside_at = clock_timestamp(),
 		    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $6 * interval '1 microsecond')`,
 		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, raw, LoopSoon.Microseconds())
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01") {
+		return fmt.Errorf("%w: %w", errParentBusy, err)
+	}
 	return err
 }
 

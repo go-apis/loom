@@ -149,26 +149,39 @@ func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, i
 		return fmt.Errorf("loom: %s declares no @loop: an approval belongs to a loop", aggregate)
 	}
 	a.Deadline = a.Deadline.UTC()
-	if err := c.writeApprovals(ctx, c.db, aggregate, namespace, id, []Approval{a}); err != nil {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	return c.Wait(ctx, aggregate, namespace, id, a.wait())
+	defer tx.Rollback(ctx)
+	if _, err := c.writeApproval(ctx, tx, aggregate, namespace, id, a, nil); err != nil {
+		return err
+	}
+	if err := c.changeWaitsTx(ctx, tx, aggregate, namespace, id, true, func(s LoopState) (LoopState, bool) { return s.Waited(a.wait()), false }); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-// writeApprovals records approvals as open.
-func (c *Client) writeApprovals(ctx context.Context, q dbConn, aggregate, namespace string, id uuid.UUID, asked []Approval) error {
-	for _, a := range asked {
-		if _, err := q.Exec(ctx, `
-			INSERT INTO loom_approvals (service, aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-			ON CONFLICT (service, aggregate_type, namespace, aggregate_id, name) DO UPDATE
-			SET what = EXCLUDED.what, role = EXCLUDED.role, deadline = EXCLUDED.deadline, at_deadline = EXCLUDED.at_deadline,
-			    status = 'open', answered_by = '', reason = '', asked_at = now(), answered_at = NULL`,
-			c.reg.Service, aggregate, namespace, id, a.Name, a.What, a.Role, a.Deadline, a.AtDeadline); err != nil {
-			return err
-		}
+// An external request deliberately replaces its predecessor. A look may
+// replace only the exact version it read, never a newer answer or request.
+func (c *Client) writeApproval(ctx context.Context, q dbConn, aggregate, namespace string, id uuid.UUID, a Approval, told *Looking) (bool, error) {
+	var prior ApprovalRecord
+	if told != nil {
+		prior, _ = told.Approval(a.Name)
 	}
-	return nil
+	tag, err := q.Exec(ctx, `
+		INSERT INTO loom_approvals (service, aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (service, aggregate_type, namespace, aggregate_id, name) DO UPDATE
+		SET what = EXCLUDED.what, role = EXCLUDED.role, deadline = EXCLUDED.deadline, at_deadline = EXCLUDED.at_deadline,
+		    status = 'open', answered_by = '', reason = '', asked_at = now(), answered_at = NULL
+		WHERE $10 OR (loom_approvals.status=$11 AND loom_approvals.asked_at=$12)`,
+		c.reg.Service, aggregate, namespace, id, a.Name, a.What, a.Role, a.Deadline, a.AtDeadline, told == nil, prior.Status, prior.AskedAt)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() != 0, nil
 }
 
 // ApprovalAnswer is a yes or a no.
@@ -225,10 +238,10 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 		c.reg.Service, aggregate, namespace, id); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := c.endWaitTx(ctx, tx, aggregate, namespace, id, approvalWait(name)); err != nil {
 		return nil, err
 	}
-	if err := c.EndWait(ctx, aggregate, namespace, id, approvalWait(name)); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &answered, nil
@@ -257,8 +270,8 @@ func (c *Client) settleAtDeadline(ctx context.Context, aggregate, namespace stri
 		if _, err := c.db.Exec(ctx, `
 			UPDATE loom_approvals SET status=$6, answered_by=$7, answered_at=$8
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5
-			  AND status = 'open'`,
-			c.reg.Service, aggregate, namespace, id, name, settled.Status, settled.AnsweredBy, at); err != nil {
+			  AND status = 'open' AND deadline=$9 AND asked_at=$10 AND at_deadline=$11`,
+			c.reg.Service, aggregate, namespace, id, name, settled.Status, settled.AnsweredBy, at, rec.Deadline, rec.AskedAt, rec.AtDeadline); err != nil {
 			return err
 		}
 	}
