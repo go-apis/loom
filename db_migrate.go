@@ -37,6 +37,11 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
 		return err
 	}
+	if c.pool == nil {
+		if err := c.migrateSQLiteLoopWake(ctx); err != nil {
+			return err
+		}
+	}
 	if err := c.migrateArchive(ctx); err != nil {
 		return err
 	}
@@ -64,6 +69,18 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	return c.checkLogTypes(ctx)
+}
+
+func (c *Client) migrateSQLiteLoopWake(ctx context.Context) error {
+	var exists bool
+	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_loop_due') WHERE name='wake_version')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		_, err := c.db.Exec(ctx, sqlitedialect.LoopWakeColumnDDL)
+		return err
+	}
+	return nil
 }
 
 // migrating holds, for each pool, the turn of the one Migrate that runs

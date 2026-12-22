@@ -1,13 +1,10 @@
 // Package sqlite owns SQLite schema and SQL translation for Loom.
 package sqlite
 
-// DDL is the PostgreSQL schema folded for SQLite: every historical ALTER
-// TABLE ... ADD COLUMN IF NOT EXISTS is in the CREATE TABLE it follows
-// (SQLite's own ADD COLUMN cannot be made conditional, so there is
-// nothing to gain keeping them separate — this is the only shape of the
-// schema SQLite ever has); identity columns are INTEGER PRIMARY KEY
-// AUTOINCREMENT, uuid and jsonb columns are text, bytea is blob, and the
-// one boolean column is an integer. loom_events_at_brin, a BRIN index,
+// DDL is the base PostgreSQL schema folded for SQLite. Additive migrations
+// for existing SQLite files are applied separately. Identity columns are
+// INTEGER PRIMARY KEY AUTOINCREMENT, uuid and jsonb columns are text, and
+// bytea is blob. loom_events_at_brin, a BRIN index,
 // has no SQLite equivalent and is purely a time-range-scan optimization,
 // not a correctness requirement — omitted.
 const DDL = `
@@ -173,6 +170,23 @@ CREATE TABLE IF NOT EXISTS loom_loop_due (
 CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_look);
 CREATE INDEX IF NOT EXISTS loom_loop_due_parent ON loom_loop_due (service, parent_type, parent_id) WHERE parent_id IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	cursor         integer NOT NULL,
+	source         text NOT NULL,
+	delivery_id    text NOT NULL,
+	payload        blob NOT NULL,
+	handled        boolean NOT NULL DEFAULT false,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, cursor)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_workflow_inbox_delivery ON loom_workflow_inbox
+	(service, namespace, source, delivery_id);
+CREATE INDEX IF NOT EXISTS loom_workflow_inbox_pending ON loom_workflow_inbox
+	(service, aggregate_type, namespace, aggregate_id, cursor) WHERE NOT handled;
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
@@ -314,3 +328,5 @@ const ListIndexDDL = `
 CREATE INDEX IF NOT EXISTS loom_entities_newest ON loom_entities(service,namespace,entity_type,updated_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace,record_type,updated_at DESC,id DESC);
 `
+
+const LoopWakeColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN wake_version integer NOT NULL DEFAULT 0;`

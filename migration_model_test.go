@@ -6,7 +6,7 @@ func TestRoadmapMigrationPostgresIndexDefinitions(t *testing.T) {
 	// PostgreSQL expands IN to ANY and elides explicit default null ordering.
 	// Check literal values, direction and uniqueness against independent catalog strings.
 	owner := "loom_batch_items"
-	idx := migrationIndex{owner, "btree", "(service, batch_id, seq) WHERE status IN ('pending','working')"}
+	idx := migrationIndex{table: owner, method: "btree", body: "(service, batch_id, seq) WHERE status IN ('pending','working')"}
 	live := catalogObject{definition: "CREATE INDEX test ON public.loom_batch_items USING btree (service, batch_id, seq) WHERE (status = ANY (ARRAY['pending'::text, 'working'::text]))"}
 	if !indexMatches(idx, live, false) {
 		t.Fatal("equivalent partial index needs review")

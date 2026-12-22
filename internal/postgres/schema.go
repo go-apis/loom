@@ -184,6 +184,24 @@ ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS parked boolean NOT NULL DEFAU
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_at timestamptz;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS acting int NOT NULL DEFAULT 0;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS acting_sent text NOT NULL DEFAULT '';
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS wake_version bigint NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	cursor         bigint NOT NULL,
+	source         text NOT NULL,
+	delivery_id    text NOT NULL,
+	payload        bytea NOT NULL,
+	handled        boolean NOT NULL DEFAULT false,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, cursor)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_workflow_inbox_delivery ON loom_workflow_inbox
+	(service, namespace, source, delivery_id);
+CREATE INDEX IF NOT EXISTS loom_workflow_inbox_pending ON loom_workflow_inbox
+	(service, aggregate_type, namespace, aggregate_id, cursor) WHERE NOT handled;
 
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,

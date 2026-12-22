@@ -271,6 +271,11 @@ type Looking struct {
 	At time.Time
 	// Event is whether an event has arrived since the last look.
 	Event bool
+	// Woken reports a pending WakeLoop or inbox delivery at claim time.
+	Woken bool
+	// Inbox contains the oldest pending messages, up to 100 per look.
+	// Successful settlement handles this batch. A failed turn sees it again.
+	Inbox []WorkflowMessage
 	// Expired is the waits whose deadline has passed: whoever was to
 	// answer has not, and the loop decides what happens instead.
 	Expired []Wait

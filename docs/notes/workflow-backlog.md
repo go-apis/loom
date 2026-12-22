@@ -1,6 +1,6 @@
 # Loom backlog: workflows, check groups and signed evidence
 
-Proposed work, **not a list of shipped APIs**. Start with W01–W03. The first
+Unchecked items are proposals, not shipped APIs. Start with W01–W03. The first
 milestone is a repair that survives a restart, not a new workflow engine.
 Use the IDs in PRs. Tick a box only after the change lands; link the PR and
 its test or measurement here. Dependencies below are prerequisites, not a
@@ -56,17 +56,15 @@ and GitHub boundaries in the consuming products; a fake cannot prove those.
 ## P0 — keep unfinished work recoverable
 
 Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wait-is-built-in.md),
-[effects](../../effects.go) and [agent requests](../../agent.go). There is a
-[local recovery implementation](workflow-recovery.md) on
-`fix/workflow-wakeup-recovery`; keep these items open through review and merge.
+[effects](../../effects.go) and [agent requests](../../agent.go). See [workflow recovery](workflow-recovery.md) for the current guarantees.
 
-- [ ] **W01 — Fence loop completion and bound claims.** Reclaim a lease during a
+- [x] **W01 — Fence loop completion and bound claims.** Reclaim a lease during a
   batch. The old worker cannot delete a wait, overwrite a deadline or record a
   failure. Claim at most the batch limit. Drain the remainder after restart.
-- [ ] **W02 — Commit requests with their waits** (W01). Lose ownership between
+- [x] **W02 — Commit requests with their waits** (W01). Lose ownership between
   asking and saving. Agent and approval requests have a deadline in the same
   transaction or neither survives. No offer before commit. Race reply vs expiry.
-- [ ] **W03 — Bound slow turns** (W01). Exercise a stalled callback and ownership
+- [x] **W03 — Bound slow turns** (W01). Exercise a stalled callback and ownership
   transfer. Cancel ahead of expiry, fence late writes even if cancellation is
   ignored, and move long work outside the lease. Demonstrate progress or parking.
 - [ ] **W04 — Durable wake and inbox** (W01). Persist before acknowledging;
@@ -239,3 +237,12 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   durable result delivery, identity grants, deployment policy, reviewed knowledge
   and model training. Prove those integrations separately. No proposed gate here
   changes Loom's own merge policy.
+
+<!-- shipped:W01 -->
+W01: [#280 — implementation, tests and review](https://github.com/go-apis/loom/pull/280).
+
+<!-- shipped:W02 -->
+W02: [#280 — implementation, tests and review](https://github.com/go-apis/loom/pull/280).
+
+<!-- shipped:W03 -->
+W03: [#280 — implementation, tests and review](https://github.com/go-apis/loom/pull/280).
