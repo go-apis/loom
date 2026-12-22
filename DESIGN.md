@@ -393,7 +393,11 @@ generated switches, folds from generated assignments.
   `outside_at` only one that no look of the instance's own caused (the
   unit of work of a look's commands is marked on its context, and
   `noteLoopEvents` leaves `outside_at` alone for it; answers and child
-  notes set both). `acting` counts the looks in a row that sent the same
+  notes set both). `event_version` and `outside_version` track pending
+  input even when wall-clock times repeat or move backward. Settlement
+  compares versions and timestamps with the claim and records observed
+  timestamps so writes from older builds count too. `acting` counts
+  the looks in a row that sent the same
   commands and left what loom records as it was: the waits (name, owner,
   deadline) and the outcome (not failed, parked or done), with no event
   from outside in between (`actingAfter`, `loopturn.go`). "The same

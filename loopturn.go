@@ -110,7 +110,12 @@ func (t *LookTurn) settle(err error) {
 // LoopState.NextLook, or sooner when the look asked for it (LookAgain).
 func (t *LookTurn) End(held LoopState, limit int, err error) (LoopState, time.Time) {
 	t.settle(err)
-	return lookEnded(held, t.At, t.Told, t.said, true, err, limit)
+	activity := lookActivity{
+		outsideSinceLast: held.Outside.After(held.Looked),
+		newEvent:         held.Event.After(t.At),
+		newOutside:       held.Outside.After(t.At),
+	}
+	return lookEnded(held, t.At, t.Told, t.said, true, err, limit, activity)
 }
 
 // Sent notes the commands the look answered with. The runner says so
@@ -169,12 +174,18 @@ func (t *LookTurn) Agents() []AgentAsked {
 // ended; none when it failed.
 func (t *LookTurn) Restarts() []ChildRef { return t.said.restarts }
 
+type lookActivity struct {
+	outsideSinceLast bool // progress since the previous look
+	newEvent         bool // input to schedule for a later look
+	newOutside       bool // part of that input came from outside
+}
+
 // lookEnded is the state of an instance once a look made at start ended,
 // from the state held as it stands now: the waits settled by what the
 // look was told and said, the outcome noted when the look was made
 // (AfterLook, then ParkPast limit), and the next look. A look not made
 // (no loop in this build) leaves the failures as they stand.
-func lookEnded(held LoopState, start time.Time, told Looking, said *lookSaid, made bool, lookErr error, limit int) (LoopState, time.Time) {
+func lookEnded(held LoopState, start time.Time, told Looking, said *lookSaid, made bool, lookErr error, limit int, activity lookActivity) (LoopState, time.Time) {
 	state := LoopState{
 		Looked:    start,
 		Event:     held.Event,
@@ -188,13 +199,13 @@ func lookEnded(held LoopState, start time.Time, told Looking, said *lookSaid, ma
 	}
 	if made {
 		state = state.AfterLook(start, lookErr).ParkPast(limit)
-		state.Acting = actingAfter(held, state, said, lookErr)
+		state.Acting = actingAfter(held, state, said, lookErr, activity.outsideSinceLast)
 		state.Sent = ""
 		if state.Acting > 0 {
 			state.Sent = said.sentAs
 		}
 	}
-	next := state.NextLook()
+	next := state.nextLook(activity.newEvent, activity.newOutside)
 	if said != nil && said.again > 0 {
 		asked := start.Add(said.again)
 		if state.ActingWithoutProgress() {
@@ -220,12 +231,12 @@ func lookEnded(held LoopState, start time.Time, told Looking, said *lookSaid, ma
 // expired or given another owner or deadline, the instance parked,
 // unparked or done — and carries it on when it sent the same again and
 // nothing did.
-func actingAfter(held, state LoopState, said *lookSaid, lookErr error) int {
+func actingAfter(held, state LoopState, said *lookSaid, lookErr error, outsideSinceLast bool) int {
 	if lookErr != nil || said == nil || said.sent == 0 {
 		return 0
 	}
 	if held.Acting == 0 || said.sentAs != held.Sent || said.done || held.Parked != state.Parked ||
-		held.Outside.After(held.Looked) || !sameWaits(held.Waits, state.Waits) {
+		outsideSinceLast || !sameWaits(held.Waits, state.Waits) {
 		return 1
 	}
 	return held.Acting + 1

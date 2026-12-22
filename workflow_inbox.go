@@ -45,6 +45,7 @@ func (c *Client) wakeLoop(ctx context.Context, q executor, aggregate, namespace 
 	tag, err := q.Exec(ctx, `
 		UPDATE loom_loop_due
 		SET wake_version=wake_version+1, outside_at=clock_timestamp(),
+		    outside_version=COALESCE(outside_version, 1) + 1,
 		    next_look=LEAST(next_look, clock_timestamp())
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 		c.reg.Service, aggregate, namespace, id)

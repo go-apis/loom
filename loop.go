@@ -119,12 +119,12 @@ type LoopState struct {
 	// Looked is when the loop was last looked at; zero for never.
 	Looked time.Time
 	// Event is when the newest event the loop cares about arrived; zero
-	// for none. One at or before Looked has been seen already.
+	// for none. The store-free timing helpers compare it with Looked;
+	// the runner tracks which events were seen independently of these times.
 	Event time.Time
-	// Outside is when the newest event arrived that no look of the
-	// loop's own caused: one from a command somebody else sent, an
-	// answer, a child's note. Zero for none. The events a look's own
-	// commands emit move Event and not Outside.
+	// Outside is when the newest outside input arrived: an event from
+	// another sender, an answer, a child's note, or an explicit wake.
+	// Zero for none. A look's own commands move Event and leave Outside as is.
 	Outside time.Time
 	// Acting is how many looks in a row, up to the last one, sent the
 	// same commands (Sent) and left what loom records about the instance
@@ -212,6 +212,10 @@ func (s LoopState) ActingWithoutProgress() bool { return s.Acting >= LoopActingF
 // only the event and the deadlines, LoopParkedWait's among them. A loop
 // never looked at is due at once: the zero time.
 func (s LoopState) NextLook() time.Time {
+	return s.nextLook(s.Event.After(s.Looked), s.Outside.After(s.Looked))
+}
+
+func (s LoopState) nextLook(eventPending, outsidePending bool) time.Time {
 	if s.Looked.IsZero() {
 		return time.Time{}
 	}
@@ -219,9 +223,9 @@ func (s LoopState) NextLook() time.Time {
 	if s.Parked {
 		next = s.Looked.Add(LoopParkFor)
 	}
-	if s.Event.After(s.Looked) {
+	if eventPending {
 		soon := s.Event.Add(LoopSoon)
-		if s.ActingWithoutProgress() && !s.Outside.After(s.Looked) {
+		if s.ActingWithoutProgress() && !outsidePending {
 			// nothing has arrived but what the look's own commands
 			// emitted, and its looks keep acting to no effect: later
 			// each time, never later than the minute
@@ -269,7 +273,8 @@ type Looking struct {
 	ID        uuid.UUID
 	// At is the time of the look.
 	At time.Time
-	// Event is whether an event has arrived since the last look.
+	// Event reports pending event input at claim time. A successful turn
+	// consumes the input it saw. Failed turns can see it again.
 	Event bool
 	// Woken reports a pending WakeLoop or inbox delivery at claim time.
 	Woken bool
