@@ -1,6 +1,6 @@
 # Temporal lessons for Loom workflows
 
-Design review, not implemented guarantees. See the [workflow backlog](workflow-backlog.md).
+Design review and recovery evidence. See the [workflow backlog](workflow-backlog.md).
 Keep Loom's level-triggered model: a turn reads durable state and decides what
 is due. Temporal is a research reference only. Implement the selected patterns
 in Loom without a Temporal service, SDK or second event log.
@@ -50,10 +50,15 @@ adjacent arrays instead of one list. The SQLite append now preserves both
 arrays' elements and reads legacy adjacent arrays on upgrade. Pending notes
 are still delivered after removing a supervision declaration.
 
-These tests simulate faults, not process kills. Parent
-callbacks can be retried; effects must be idempotent. A durable reverse
-handoff for `RestartChild` and the general W04 inbox are separate work.
-Never deduplicate by child ID alone: a child can finish a later run.
+The tests inject write and acknowledgement faults. Parent callbacks can be
+retried, so effects must be idempotent. Use an attempt identifier when
+deduplicating child outcomes because one child can finish multiple runs.
+
+The reverse handoff now commits `RestartChild` with the parent's successful
+settlement. The external inbox commits a deduplicated observation and wake
+together and gives the look a bounded batch. Its cursor permits replay in
+acceptance order. The inbox requires a live loop for each new delivery.
+[Workflow recovery](workflow-recovery.md) describes rollout and integration.
 
 ## What to apply next
 
@@ -62,7 +67,7 @@ W13 brings these states and decisions together in Loom’s operator console.
 | Temporal pattern | Loom application and test |
 | --- | --- |
 | [Activity failure detection](https://docs.temporal.io/encyclopedia/detecting-activity-failures) | **W06/W07/W08:** distinguish queue age, attempt runtime, time since progress and total time across retries. A live lease with a frozen step is not progress. Test a worker renewing indefinitely and a job with no eligible worker. A queue delay should not cause a second submission to the same queue. |
-| [Signals, queries and updates](https://docs.temporal.io/sending-messages) | **W04/W10/G06:** a wake is not approval. Store the observation and wake atomically; return an explicit result for decisions; keep status reads side-effect free. Test an early delivery, duplicate approval and a late result after closure. Only create a missing workflow for an authorised start, never for a stale callback. |
+| [Signals, queries and updates](https://docs.temporal.io/sending-messages) | **W10/G06:** build authorised start and operator decisions on the W04 inbox. Require explicit authorization to create a missing workflow, return a decision result, and keep status reads side-effect free. Test duplicate decisions and late delivery after closure. |
 | [Nexus operations](https://docs.temporal.io/nexus/operations) | **W05/W11/A01:** assume at-least-once delivery. Keep a stable operation ID, persisted intent, status, cancellation and receipt. Reconcile ambiguous acceptance before retrying. Extend [Once and reconciliation](../../effects.go); do not replace them with a second effects journal. |
 | [Parent close policy](https://docs.temporal.io/parent-close-policy) | **G02/G03:** decide separately whether a group has a verdict and what happens to unfinished children. Test cancellation, waiting for evidence and explicit transfer to another owner. Late results must not reopen a superseded candidate. |
 | [Worker versioning](https://docs.temporal.io/worker-versioning) and [history replay](https://docs.temporal.io/develop/go/testing-suite) | **G01/W09/T04:** pin the plan and decision version. Resume old fixtures on a new build and compare next commands, deadlines, effects and repair IDs without live calls. Refuse incompatible changes or migrate explicitly. [Generation election](../adr/0010-a-newer-generation-takes-the-process-lease.md) and [aggregate replay](replay-verification.md) alone do not test those decisions. |

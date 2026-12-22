@@ -132,7 +132,7 @@ type failLoopReadStorage struct {
 }
 
 func (s *failLoopReadStorage) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	if strings.Contains(sql, "SELECT looked_at, event_at, waits, deadlines_fired, child_notes FROM loom_loop_due") {
+	if strings.Contains(sql, "SELECT looked_at, event_at, waits, deadlines_fired, child_notes") {
 		return failedLoopRow{s.err}
 	}
 	return s.Storage.QueryRow(ctx, sql, args...)

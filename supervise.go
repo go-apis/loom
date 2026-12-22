@@ -67,11 +67,10 @@ type ChildNote struct {
 	At        time.Time `json:"at"`
 }
 
-// RestartChild, in a parent's look, starts a child of its again: the
-// child's failures are cleared, it is unparked (its wait on operators
-// ended) and looked at at once, and its row records who restarted it.
-// Only the parent's own children are restarted. Outside a look the
-// runtime is making it does nothing.
+// RestartChild queues a restart of an existing child in the parent's
+// namespace. A successful parent turn commits the restart with its
+// settlement. The child is unparked and due at once, with its other
+// waits intact. Outside a look RestartChild does nothing.
 func RestartChild(ctx context.Context, child ChildRef) {
 	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
 		s.restarts = append(s.restarts, child)
@@ -156,7 +155,15 @@ func decodeChildNotes(raw []byte) ([]ChildNote, error) {
 	}
 }
 
-var errParentBusy = errors.New("loom: parent row busy")
+var errLoopHandoffBusy = errors.New("loom: workflow handoff row busy")
+
+func handoffError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01") {
+		return fmt.Errorf("%w: %w", errLoopHandoffBusy, err)
+	}
+	return err
+}
 
 // noteParent leaves notes on a parent's row and brings its look to
 // within LoopSoon, in the transaction settling the child. A parent
@@ -202,29 +209,53 @@ func (c *Client) noteParent(ctx context.Context, tx Tx, parent ChildRef, notes [
 		    event_at = clock_timestamp(), outside_at = clock_timestamp(),
 		    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $6 * interval '1 microsecond')`,
 		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, raw, LoopSoon.Microseconds())
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01") {
-		return fmt.Errorf("%w: %w", errParentBusy, err)
-	}
-	return err
+	return handoffError(err)
 }
 
 // restartChildren starts again the children a parent's look asked to
 // restart: only its own, each cleared, unparked and due at once.
-func (c *Client) restartChildren(ctx context.Context, parent ChildRef, children []ChildRef) error {
+func (c *Client) restartChildren(ctx context.Context, tx Tx, parent ChildRef, children []ChildRef) error {
+	if c.pool != nil {
+		// The child may hold its own row while trying to notify this parent.
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '100ms'`); err != nil {
+			return err
+		}
+	}
 	by := parent.Aggregate + "/" + parent.ID.String()
+	const owned = `WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
+			  AND parent_type=$5 AND parent_id=$6`
+	seen := make(map[ChildRef]bool, len(children))
 	for _, ch := range children {
-		_, err := c.db.Exec(ctx, `
-			UPDATE loom_loop_due SET
-				failures = 0, last_error = '', parked = false,
-				waits = (SELECT coalesce(jsonb_agg(w), '[]'::jsonb) FROM jsonb_array_elements(waits) w WHERE w->>'name' <> $7),
-				next_look = clock_timestamp(),
-				restarted_at = clock_timestamp(), restarted_by = $8
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
-			  AND parent_type=$5 AND parent_id=$6`,
-			c.reg.Service, ch.Aggregate, ch.Namespace, ch.ID, parent.Aggregate, parent.ID, LoopParkedWait, by)
+		if ch.Namespace != parent.Namespace || ch == parent || seen[ch] {
+			continue
+		}
+		seen[ch] = true
+		args := []any{c.reg.Service, ch.Aggregate, ch.Namespace, ch.ID, parent.Aggregate, parent.ID}
+		var raw []byte
+		err := tx.QueryRow(ctx, `SELECT waits FROM loom_loop_due `+owned+` FOR UPDATE`, args...).Scan(&raw)
+		if errors.Is(err, ErrNoRows) {
+			continue
+		}
 		if err != nil {
-			return fmt.Errorf("loom: restart %s %s: %w", ch.Aggregate, ch.ID, err)
+			return handoffError(err)
+		}
+		var waits []Wait
+		if err := json.Unmarshal(raw, &waits); err != nil {
+			return err
+		}
+		raw, err = json.Marshal(withoutWait(waits, LoopParkedWait))
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `
+			UPDATE loom_loop_due SET
+				failures = 0, last_error = '', parked = false, leased_until = NULL,
+				waits = $7, next_look = LEAST(next_look, clock_timestamp()),
+				acting = 0, acting_sent = '',
+				restarted_at = clock_timestamp(), restarted_by = $8
+			`+owned, append(args, raw, by)...)
+		if err != nil {
+			return fmt.Errorf("loom: restart %s %s: %w", ch.Aggregate, ch.ID, handoffError(err))
 		}
 	}
 	return nil

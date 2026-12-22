@@ -12,7 +12,7 @@ var (
 	identPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 	tablePattern = regexp.MustCompile(`(?is)^CREATE TABLE IF NOT EXISTS ("?[a-z_][a-z0-9_]*"?)\s*\((.*)\)$`)
 	alterPattern = regexp.MustCompile(`(?is)^ALTER TABLE ([a-z_][a-z0-9_]*) ADD COLUMN (?:IF NOT EXISTS )?(.+)$`)
-	indexPattern = regexp.MustCompile(`(?is)^CREATE INDEX (?:CONCURRENTLY )?(?:IF NOT EXISTS )?([a-z_][a-z0-9_]*) ON ([a-z_][a-z0-9_]*)(?: USING (btree|brin))?\s*(\(.+)$`)
+	indexPattern = regexp.MustCompile(`(?is)^CREATE (UNIQUE )?INDEX (?:CONCURRENTLY )?(?:IF NOT EXISTS )?([a-z_][a-z0-9_]*) ON ([a-z_][a-z0-9_]*)(?: USING (btree|brin))?\s*(\(.+)$`)
 	ddlComment   = regexp.MustCompile(`(?m)^\s*--[^\n]*`)
 )
 
@@ -30,7 +30,10 @@ type migrationTable struct {
 	partitioned                      bool
 	createDetail                     string
 }
-type migrationIndex struct{ table, method, body string }
+type migrationIndex struct {
+	table, method, body string
+	unique              bool
+}
 type migrationModel struct {
 	tables  map[string]*migrationTable
 	indexes map[string]migrationIndex
@@ -49,7 +52,7 @@ func (m migrationModel) readDDL(sql string) error {
 			if _, _, err := m.table(stmt); err != nil {
 				return err
 			}
-		case strings.HasPrefix(stmt, "CREATE INDEX"):
+		case strings.HasPrefix(stmt, "CREATE INDEX"), strings.HasPrefix(stmt, "CREATE UNIQUE INDEX"):
 			if err := m.index(stmt, "", ""); err != nil {
 				return err
 			}
@@ -181,18 +184,19 @@ func (m migrationModel) register(r migrationRelation, source string, sqlite, typ
 
 func (m migrationModel) index(stmt, name, table string) error {
 	a := indexPattern.FindStringSubmatch(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
-	if a == nil || table != "" && (name != a[1] || table != a[2]) {
+	if a == nil || table != "" && (a[1] != "" || name != a[2] || table != a[3]) {
 		return fmt.Errorf("unsupported or inconsistent index declaration %q", name)
 	}
-	if _, exists := m.indexes[a[1]]; exists {
-		return fmt.Errorf("conflicting index declarations for %s", a[1])
+	indexName := a[2]
+	if _, exists := m.indexes[indexName]; exists {
+		return fmt.Errorf("conflicting index declarations for %s", indexName)
 	}
-	keys, pred, _ := strings.Cut(a[4], " WHERE ")
+	keys, pred, _ := strings.Cut(a[5], " WHERE ")
 	if !indexKeysPattern.MatchString(keys) || (pred != "" && (name != "" || strings.ContainsAny(pred, ";\""))) {
-		return fmt.Errorf("unsupported index definition for %s", a[1])
+		return fmt.Errorf("unsupported index definition for %s", indexName)
 	}
-	if _, exists := m.tables[a[1]]; exists {
-		return fmt.Errorf("index %s conflicts with a table", a[1])
+	if _, exists := m.tables[indexName]; exists {
+		return fmt.Errorf("index %s conflicts with a table", indexName)
 	}
 	if table != "" && m.tables[table] == nil {
 		return fmt.Errorf("unknown index owner %s", table)
@@ -205,11 +209,11 @@ func (m migrationModel) index(stmt, name, table string) error {
 			}
 		}
 	}
-	method := a[3]
+	method := a[4]
 	if method == "" {
 		method = "btree"
 	}
-	m.indexes[a[1]] = migrationIndex{a[2], method, a[4]}
+	m.indexes[indexName] = migrationIndex{table: a[3], method: method, body: a[5], unique: a[1] != ""}
 	return nil
 }
 
@@ -238,11 +242,15 @@ func indexTokens(sql string) string {
 func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 	if sqlite {
 		a := indexPattern.FindStringSubmatch(live.definition)
-		return a != nil && indexTokens(a[4]) == indexTokens(idx.body)
+		return a != nil && (a[1] != "") == idx.unique && indexTokens(a[5]) == indexTokens(idx.body)
 	}
 	// pg_get_indexdef qualifies the owner; owner and validity were checked
 	// separately. Keep uniqueness, access method, keys, sort and predicate.
-	if !strings.HasPrefix(live.definition, "CREATE INDEX ") {
+	prefix := "CREATE INDEX "
+	if idx.unique {
+		prefix = "CREATE UNIQUE INDEX "
+	}
+	if !strings.HasPrefix(live.definition, prefix) {
 		return false
 	}
 	_, body, ok := strings.Cut(live.definition, " USING ")
