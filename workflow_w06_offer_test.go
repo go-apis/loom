@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"testing"
@@ -202,7 +203,11 @@ func BenchmarkWorkflowW06AgentOffer(b *testing.B) {
 					id := seedWorkflow(b, c, past)
 					if rejected {
 						provider.offerErr = &mesh.APIError{Status: http.StatusTooManyRequests}
+						// Keep the expected setup warning out of the benchmark result line.
+						logger := c.log
+						c.log = slog.New(slog.DiscardHandler)
 						pollWorkflow(b, c, 1, 1)
+						c.log = logger
 						w05Exec(b, c, `UPDATE loom_agents SET offer_retry_at=$1 WHERE aggregate_id=$2`, nowUTC().Add(5*time.Minute), id)
 					}
 					b.ReportAllocs()

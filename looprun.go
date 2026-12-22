@@ -31,10 +31,10 @@ import (
 //
 // A look that fails — it errs, a command it answers with is refused, or
 // it panics, which is recovered and never kills the process — is
-// counted (failures, last_error): the next is LoopBackoff away, and
-// once Config.LoopFailureLimit fail in a row the instance is parked
-// with a wait on its operators (LoopState.ParkPast). A look that
-// succeeds clears the count and unparks it.
+// counted (failures, last_error). LoopBackoff and Config.LoopFailureLimit
+// pace retries. A classified failure without a retry time parks
+// immediately. Classified holds require an explicit resume. A successful
+// look clears the failure count.
 //
 // A look that keeps sending the same commands while nothing recorded
 // about its instance changes is held back (LoopState.Acting, loop.go): the events
@@ -985,7 +985,9 @@ type LoopDue struct {
 	Aggregate string    `json:"aggregate"`
 	Namespace string    `json:"namespace"`
 	ID        uuid.UUID `json:"id"`
-	// NextLook is when it is next looked at.
+	// NextLook is the scheduled time for the next look. For a classified
+	// hold it is for review only. Use Client.EndWait or RestartChild to
+	// resume the loop. The parking wait carries the owner's review deadline.
 	NextLook time.Time `json:"next_look"`
 	// Parent is the instance's supervisor, once a look has read it from
 	// the state (@supervised_by); RestartedAt and RestartedBy are its
@@ -997,9 +999,9 @@ type LoopDue struct {
 	LoopState
 }
 
-// LoopDue reads when an instance of a @loop aggregate is next looked
-// at, and what has been noted about it since its last look. ok is false
-// for an instance with no looks due: never created, or done.
+// LoopDue reads the schedule and recorded state of a @loop instance,
+// including any classified hold. ok is false if the instance has yet
+// to be created or its loop is done.
 func (c *Client) LoopDue(ctx context.Context, aggregate, namespace string, id uuid.UUID) (due LoopDue, ok bool, err error) {
 	var (
 		parentType *string
