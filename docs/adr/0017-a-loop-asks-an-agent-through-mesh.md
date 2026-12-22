@@ -54,12 +54,14 @@ which are the same shape for a person (a record plus a wait).
 - **Exactly one job, by the idempotency key.** The key is
   `loom/<service>/<aggregate>/<namespace>/<id>/<agent>/<attempt>`
   (hashed past Mesh's 200 characters). An ask while the request is open
-  changes nothing, so a level-triggered look may ask on every look. A
-  request with no job id yet is offered again at each look under the
-  same key, so a crash between recording and offering, or a lost answer,
-  converges on the same job. `loom.Once` was not used: the request row
-  already is the journal, and Mesh's own idempotency is the guarantee
-  across the network.
+  changes nothing, so a level-triggered look may ask on every look. An
+  open request with no job id is eligible for another offer when its
+  recorded retry time arrives. After three attempts the loop probes every
+  30 seconds when runnable, up to the original deadline. Every offer uses
+  the same key, so a lost answer converges on the same job. The request
+  row is the journal and Mesh's idempotency is the guarantee across the
+  network. See [workflow recovery](../notes/workflow-recovery.md) for
+  failure classes and inspection.
 - **The hook settles; the deadline expires.** `Client.MeshHook`
   verifies the signature under `Config.MeshHookSecret` (401), requires a
   feed entry (400), and reads `job.refs.loom`, which loom put on the

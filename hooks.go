@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -83,7 +84,8 @@ func redrivable(runner string) bool {
 // firstRedrive is when a letter parked now by runner with cause takes
 // its first turn on the ladder; nil means none: it is reported at once.
 func (c *Client) firstRedrive(runner string, cause error) *time.Time {
-	if len(c.ladder) == 0 || !redrivable(runner) || IsPersistent(cause) {
+	_, classified := workflowRetryAt(cause)
+	if len(c.ladder) == 0 || !redrivable(runner) || IsPersistent(cause) || classified {
 		return nil
 	}
 	at := time.Now().Add(c.ladder[0])
@@ -177,16 +179,21 @@ func (c *Client) redriveDue(ctx context.Context) error {
 			c.log.InfoContext(ctx, "dead letter waiting for effect submission lease", "id", d.id, "until", at)
 		} else {
 			redrives++
-			if redrives < len(c.ladder) && !IsPersistent(cause) {
+			_, classified := workflowRetryAt(cause)
+			if redrives < len(c.ladder) && !IsPersistent(cause) && !classified {
 				at := time.Now().Add(c.ladder[redrives])
 				next = &at
 			}
 			c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", redrives, "error", cause)
 		}
+		failure, err := workflowFailureJSON(reactionWorkflowFailure(cause))
+		if err != nil {
+			return err
+		}
 		if _, err := c.db.Exec(ctx, `
-			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5
+			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5, workflow_failure=$8
 			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7`,
-			c.reg.Service, d.id, redrives, cause.Error(), next, d.redrives, d.at); err != nil {
+			c.reg.Service, d.id, redrives, cause.Error(), next, d.redrives, d.at, failure); err != nil {
 			return err
 		}
 	}
@@ -205,13 +212,18 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 			WHERE service=$1 AND redrive_at IS NULL AND notified_at IS NULL
 			ORDER BY id LIMIT 100
 			FOR UPDATE SKIP LOCKED)
-		RETURNING id, runner, envelope, error, attempts, redrives, parked_at`, c.reg.Service)
+		RETURNING id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure`, c.reg.Service)
 	if err != nil {
 		return err
 	}
 	letters, err := collectRows(rows, func(r ScanRow) (DeadLetter, error) {
 		var d DeadLetter
-		return d, r.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt)
+		var failure []byte
+		err := r.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure)
+		if err == nil && len(failure) > 0 {
+			err = json.Unmarshal(failure, &d.Failure)
+		}
+		return d, err
 	})
 	if err != nil {
 		return err

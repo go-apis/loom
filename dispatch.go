@@ -29,7 +29,12 @@ type Validator interface {
 	Validate() error
 }
 
-func (c *Client) Dispatch(ctx context.Context, cmds ...Command) (err error) {
+func (c *Client) Dispatch(ctx context.Context, cmds ...Command) error {
+	return c.dispatch(ctx, nil, nil, cmds...)
+}
+
+// A supervised turn can commit its handoff together with its commands.
+func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Context, Tx) error, cmds ...Command) (err error) {
 	// a handler or reaction a plan is running returns its commands; one
 	// that dispatched them itself would do what the plan only works out
 	if Planning(ctx) {
@@ -54,7 +59,7 @@ func (c *Client) Dispatch(ctx context.Context, cmds ...Command) (err error) {
 	}()
 
 	for attempt := 0; attempt <= c.retries; attempt++ {
-		err = c.dispatchOnce(ctx, cmds)
+		err = c.dispatchOnce(ctx, cmds, prepare, settle)
 		var stuck *LogLockError
 		if errors.As(err, &stuck) {
 			// the unit's transaction is rolled back and its connection
@@ -75,7 +80,7 @@ func (c *Client) Dispatch(ctx context.Context, cmds ...Command) (err error) {
 	return err
 }
 
-func (c *Client) dispatchOnce(ctx context.Context, cmds []Command) error {
+func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, settle func(context.Context, Tx) error) error {
 	meta := MetaFrom(ctx)
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
@@ -94,13 +99,28 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command) error {
 
 	// a repeat of a dispatch that already committed under the caller's
 	// key does nothing (idempotency.go)
-	if run, err := c.claimIdempotency(ctx, tx, cmds); err != nil || !run {
+	run, err := c.claimIdempotency(ctx, tx, cmds)
+	if err != nil || (!run && settle == nil) {
 		return err
 	}
 
-	published, batched, err := c.runUnit(ctx, tx, cmds, meta, nil)
-	if err != nil {
-		return err
+	if prepare != nil {
+		if err := prepare(ctx, tx); err != nil {
+			return err
+		}
+	}
+
+	var published, batched bool
+	if run {
+		published, batched, err = c.runUnit(ctx, tx, cmds, meta, nil)
+		if err != nil {
+			return err
+		}
+	}
+	if settle != nil {
+		if err := settle(ctx, tx); err != nil {
+			return err
+		}
 	}
 
 	// No NOTIFY inside the transaction: a transaction that has queued one

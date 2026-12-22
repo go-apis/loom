@@ -205,6 +205,17 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("mesh %s %s: %d %s", e.Method, e.Path, e.Status, strings.TrimSpace(e.Body))
 }
 
+// PreSendError means the HTTP client did not hand the request to the transport.
+// Token is true if obtaining the product token failed.
+type PreSendError struct {
+	Token bool
+	Err   error
+}
+
+func (e *PreSendError) Error() string { return e.Err.Error() }
+
+func (e *PreSendError) Unwrap() error { return e.Err }
+
 // OfferJob is POST /v1/jobs.
 func (c *HTTPClient) OfferJob(ctx context.Context, o Offer) (Offered, error) {
 	var out Offered
@@ -229,13 +240,13 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, in, out any) e
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return &PreSendError{Err: err}
 		}
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, body)
 	if err != nil {
-		return err
+		return &PreSendError{Err: err}
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -244,9 +255,12 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, in, out any) e
 	if c.Tokens != nil {
 		tok, err := c.Tokens.Token(ctx)
 		if err != nil {
-			return fmt.Errorf("mesh %s %s: product token: %w", method, path, err)
+			return &PreSendError{Token: true, Err: fmt.Errorf("mesh %s %s: product token: %w", method, path, err)}
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if err := ctx.Err(); err != nil {
+		return &PreSendError{Err: err}
 	}
 	hc := c.HTTP
 	if hc == nil {

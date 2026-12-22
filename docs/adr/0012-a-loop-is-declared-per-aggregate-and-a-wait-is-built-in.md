@@ -145,11 +145,16 @@ DESIGN.md's "Not yet built").
   `Config.LoopFailureLimit` (10 unless set) fail in a row the instance
   is parked: it holds the wait `loom.looks-failing`, owned by
   `operators`, until `LoopParkFor` (a day) after its last look, and has
-  no minute — only an event, that wait ended with `Client.EndWait`
-  (which clears the count and looks at once), or its deadline brings a
-  look. A look that succeeds clears the count and unparks it.
-  `Client.LoopDue` and `Status.Loops` report the count, the last error
-  and the parked instances.
+  no minute. An event, the wait deadline, or ending the wait with
+  `Client.EndWait` brings back a loop parked by unclassified errors. A
+  classified failure without a retry time parks immediately. Classified
+  failures with a retry time honor it and park when their budget runs
+  out. A classified hold keeps pending input and resumes when an
+  authorized caller ends the operator wait or a supervisor restarts the
+  child. Its deadline is a review target for the owner. `Client.EndWait`
+  clears the count and makes the loop due immediately. A successful
+  look clears the failure count. `Client.LoopDue` and `Status.Loops`
+  report the count, the last error and the parked instances.
 - **A loop supervises its children** (amended 2026-11-17, the second half
   of a supervisor for loops). `@supervised_by(Parent, field)` on a `@loop`
   aggregate makes each instance a child of the Parent instance whose id

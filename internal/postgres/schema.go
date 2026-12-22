@@ -190,6 +190,10 @@ ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_version bigint;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS event_observed_at timestamptz;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS outside_observed_at timestamptz;
 
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS workflow_retry_at timestamptz;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS handoff_contention jsonb;
+
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
@@ -243,6 +247,11 @@ CREATE TABLE IF NOT EXISTS loom_agents (
 	outcome        jsonb,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
 );
+
+ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_attempts int NOT NULL DEFAULT 0;
+ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_uncertain boolean NOT NULL DEFAULT false;
+ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_failure jsonb;
+ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_retry_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS loom_instances (
 	service    text NOT NULL,
@@ -353,5 +362,6 @@ CREATE TABLE IF NOT EXISTS loom_dead_letters (
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrives int NOT NULL DEFAULT 0;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS notified_at timestamptz;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
 `

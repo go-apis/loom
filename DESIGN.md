@@ -132,11 +132,11 @@ Rules enforced at parse/validate time:
   and a once-only stub, the same shape as `EventUpcasts`/`Upcasts`; the
   wait between calls is the runtime's to keep, not the implementation's to
   hand-roll ([ADR 0012](docs/adr/0012-a-loop-is-declared-per-aggregate-and-a-wait-is-built-in.md)).
-  When to look is one rule that reads no clock and no store
-  (`loom.LoopState.NextLook`, `loop.go`): no later than `LoopEvery` (a
-  minute) after the last look, within `LoopSoon` (a second) of an event
-  that has arrived since, and at the first deadline among the loop's
-  `Wait`s (a name, an owner, a deadline). A `@loop` aggregate may declare
+  The base schedule (`loom.LoopState.NextLook`) reads no clock and no store.
+  An active loop is normally due within `LoopEvery` (a minute) of its last
+  look, within `LoopSoon` (a second) of a new event, or at its earliest
+  wait deadline. Each wait has a name, an owner and a deadline.
+  A `@loop` aggregate may declare
   `deadline <name> after <d> while <field> in (<values>)` on its own
   state: loom keeps that wait itself (`DeadlineWait(name)`, owner
   `loom`) — the look that finds the field in the values starts it, After
@@ -151,30 +151,33 @@ Rules enforced at parse/validate time:
   the Parent instance whose id `field` holds (the runner records it on the
   child's row at each look). A child that is parked, reaches its end
   (`LookDone`) or is told a wait ran out leaves a `ChildNote` on its
-  parent's row and brings the parent's look to within `LoopSoon`, outside
-  its own row lock so parent and child never wait on each other. The
-  parent's look is told `Looking.Children` (its live children: failures,
-  parked, last error, waits) and `Looking.ChildNotes` (each note once),
-  and decides with ordinary commands, or `loom.RestartChild` (failures
-  cleared, unparked, looked at at once, `restarted_at`/`restarted_by` on
-  the child's row). A parent that fails its own looks is parked and told
-  to its own supervisor: escalation is failing. A look reads why it was called
-  `Wait`s (a name, an owner, a deadline). After looks that failed in a
-  row the minute shortens to `loom.LoopBackoff(failures)`: a second after
-  the first failure, doubling with each one after, never past the minute;
-  `LoopState.AfterLook` counts them, and a look that succeeds clears
-  them. A look that panics is recovered and counted like any failure.
-  Past `Config.LoopFailureLimit` (10) failures in a row the instance is
-  parked (`LoopState.ParkPast`): it holds the wait `loom.looks-failing`
-  on its `operators` for a day and has no minute, so only an event, that
-  wait's deadline, or `Client.EndWait` on it (which clears the count and
-  looks at once) brings a look. `Client.LoopDue` and `Status.Loops`
-  report the count, the last error and what is parked. A look reads why it was called
-  with `loom.LookingAt(ctx)`: whether an event arrived, and which waits
-  have expired. The part of a look that reads no clock and no store is
-  one `loom.LookTurn` (`StartLook`, `Context`, `End`): the declared
-  deadlines kept, what the look is told, what it says, and the state and
-  next look after it. The runner makes every look through one, and
+  parent's row in the same transaction as the child settlement and brings
+  the parent's scheduled look to within `LoopSoon`. The parent's look is
+  told `Looking.Children` (its live children: failures,
+  parked, last error, waits) and `Looking.ChildNotes` (pending notes since
+  its last successful look). It decides with ordinary commands or
+  `loom.RestartChild`, which clears the child's failures, makes it due
+  immediately, and records `restarted_at` and `restarted_by`.
+  A parked parent reports its failure to its own supervisor.
+  Failed looks, including recovered panics, count toward the failure limit.
+  `loom.LoopBackoff(failures)` starts at one second and doubles up to a
+  minute. A successful look clears the count. Unclassified failures park
+  at `Config.LoopFailureLimit` (default 10) and can resume on an event,
+  the one-day `loom.looks-failing` wait deadline, or `Client.EndWait`.
+  A classified failure parks immediately if it has no retry time or is
+  marked persistent. Classified retries honor both the retry time and
+  backoff and park at the failure limit. A negative `LoopFailureLimit`
+  disables parking for unclassified failures and falls back to the default
+  limit for classified retries.
+  A classified hold keeps pending input and resumes only when an authorized
+  caller ends `loom.looks-failing` with `Client.EndWait` or the supervisor
+  calls `RestartChild`. The hold's deadline is a review target for its
+  owner. `Client.LoopDue` reports the failure and hold, and `Status.Loops`
+  counts parked loops. A look reads `loom.LookingAt(ctx)` to learn whether
+  an event arrived and which waits expired. The part of a look that reads
+  no clock and no store is one `loom.LookTurn` (`StartLook`, `Context`,
+  `End`). It handles declared deadlines, what the look sees and says, and
+  the resulting state and schedule. The runner makes every look through one, and
   `loomtest.Loop` / `loomtest.LoopOf` make the same turns with no
   database. Their `RunFor` / `RunUntil` sleep to each look the rule
   makes due and to each timer (`loomtest.Timers`, which holds what
@@ -382,8 +385,13 @@ generated switches, folds from generated assignments.
   events count as arrived since it began, so it is looked at once more
   and finds nothing to do. `LookDone(ctx)` ends an instance's looks until
   an event arrives for it; `LookAgain(ctx, d)` asks for the next sooner
-  than the minute. A look that fails is logged and looked at again by
-  the rule (ADR 0012).
+  than the minute. Failure scheduling follows the rules above (ADR 0012).
+  A supervised turn commits its commands with any parent or child handoff.
+  On PostgreSQL,
+  after three contended turns Loom probes the blocked row every 30 seconds
+  until the lock clears. `Client.LoopDue` reports the blocked target, owner,
+  reason and next recovery deadline. Contention preserves pending input and
+  has its own budget for full turns.
 - **A loop that keeps acting without progress is backed off.** A look's
   own events call it again within `LoopSoon`, which is right once — it
   sees what its commands did — and wrong for ever: a look that sends a
@@ -464,11 +472,16 @@ generated switches, folds from generated assignments.
   and offers one Mesh job (`Config.Mesh`, `POST /v1/jobs`) under an
   idempotency key naming the service, instance, agent and attempt, with
   `refs.loom` naming them too. An ask while the request is open changes
-  nothing, so a level-triggered look may ask on every look; a request
-  with no job yet — the offer failed, or the process died between
-  recording and offering — is offered again at each look under the same
-  key, and Mesh converges on the same job. `Client.MeshHook` (mounted at
-  the gateway with `graphql.MeshHooks`, routed by `refs.loom.service`)
+  nothing, so a level-triggered look may ask on every look. For an open
+  request with no job, `offer_retry_at` gates the next offer on the
+  original key. After a failed offer, retry intervals are 2 seconds,
+  then 4 seconds, then at least 30 seconds while the loop is runnable
+  and before the original deadline. An interrupted offer keeps its
+  30-second reservation. A same-key receipt resolves uncertain acceptance,
+  and a matching signed finalization can settle the open attempt.
+  See [workflow recovery](docs/notes/workflow-recovery.md#recovering-a-mesh-offer).
+  `Client.MeshHook` (mounted at the gateway with `graphql.MeshHooks`, routed
+  by `refs.loom.service`)
   verifies `X-Mesh-Signature` under `Config.MeshHookSecret` (401 if
   not; 400 for a body that is not a feed entry); a `job.ended` entry for
   an open request records it `finished` (end `finished`) or `failed`

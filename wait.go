@@ -217,7 +217,8 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 	if lookNow {
 		// its operators answered: look again now, from a clean count
 		if _, err := tx.Exec(ctx, `
-			UPDATE loom_loop_due SET parked=false, failures=0, next_look=clock_timestamp()
+			UPDATE loom_loop_due SET parked=false, failures=0, next_look=clock_timestamp(),
+			       workflow_failure=NULL, workflow_retry_at=NULL
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 			c.reg.Service, aggregate, namespace, id); err != nil {
 			return err

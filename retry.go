@@ -38,12 +38,13 @@ const retryTimerType = "loom:retry"
 // event as it would rest in a dead letter, the durable and total attempts
 // made so far, whether the timer is waiting for a lease, and the last failure.
 type retryRecord struct {
-	Process       string          `json:"process"`
-	Attempts      int             `json:"attempts"`
-	TotalAttempts *int            `json:"total_attempts,omitempty"` // absent in older @retry rows
-	LeaseWait     bool            `json:"lease_wait,omitempty"`
-	LastError     string          `json:"last_error"`
-	Event         json.RawMessage `json:"event"`
+	Process       string           `json:"process"`
+	Attempts      int              `json:"attempts"`
+	TotalAttempts *int             `json:"total_attempts,omitempty"` // absent in older @retry rows
+	LeaseWait     bool             `json:"lease_wait,omitempty"`
+	LastError     string           `json:"last_error"`
+	Failure       *WorkflowFailure `json:"failure,omitempty"`
+	Event         json.RawMessage  `json:"event"`
 }
 
 // retryKey keys a durable retry by (process, event): a redelivery or a
@@ -62,12 +63,13 @@ func (r *RetryPolicy) backoff(n int) time.Duration {
 // durable retry for an active submission lease or @retry policy.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
 	at, pending := submissionRetryAt(cause)
+	requested, classified := workflowRetryAt(cause)
 	switch {
 	case IsPersistent(cause):
 		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
 	case pending:
 		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
-	case p.Retry == nil:
+	case p.Retry == nil || (classified && (requested.IsZero() || p.Retry.Max <= 0)):
 		if IsNotYet(cause) {
 			// loud, and once: there is nothing to look again with
 			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
@@ -80,8 +82,11 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 		at = time.Now().Add(p.Retry.backoff(1))
 		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
 	}
+	if classified && requested.After(at) {
+		at = requested
+	}
 	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending,
-		LastError: cause.Error(), Event: c.sealedEnvelope(ctx, c.db, evt)})
+		LastError: cause.Error(), Failure: reactionWorkflowFailure(cause), Event: c.sealedEnvelope(ctx, c.db, evt)})
 	if err != nil {
 		return err
 	}
@@ -161,6 +166,8 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	total += attempts
 	rec.TotalAttempts = &total
 	rec.LastError = cause.Error()
+	rec.Failure = reactionWorkflowFailure(cause)
+	requested, classified := workflowRetryAt(cause)
 	at, pending := submissionRetryAt(cause)
 	rec.LeaseWait = pending && !IsPersistent(cause)
 	if rec.LeaseWait {
@@ -168,7 +175,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	rec.Attempts++
 	// a policy removed or tightened since the row was armed still ends
-	if p.Retry == nil || rec.Attempts >= p.Retry.Max || IsPersistent(cause) {
+	if p.Retry == nil || rec.Attempts >= p.Retry.Max || IsPersistent(cause) || (classified && requested.IsZero()) {
 		if IsNotYet(cause) {
 			cause = fmt.Errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
 		}
@@ -187,7 +194,11 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		c.log.WarnContext(ctx, "durable retry failed; re-arming", "runner", runner, "type", evt.Type,
 			"attempt", rec.Attempts, "max", p.Retry.Max, "error", cause)
 	}
-	return c.rearmRetry(ctx, tx, d, rec, time.Now().Add(p.Retry.backoff(rec.Attempts+1)))
+	at = time.Now().Add(p.Retry.backoff(rec.Attempts + 1))
+	if classified && requested.After(at) {
+		at = requested
+	}
+	return c.rearmRetry(ctx, tx, d, rec, at)
 }
 
 // rearmRetry moves this claim to its next deadline and commits the write.

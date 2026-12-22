@@ -195,10 +195,40 @@ func lookEnded(held LoopState, start time.Time, told Looking, said *lookSaid, ma
 		Waits:     settleWaits(held.Waits, told, said),
 		Failures:  held.Failures,
 		LastError: held.LastError,
+		Failure:   held.Failure,
+		RetryAt:   held.RetryAt,
 		Parked:    held.Parked,
 	}
 	if made {
-		state = state.AfterLook(start, lookErr).ParkPast(limit)
+		state = state.AfterLook(start, lookErr)
+		if state.Failure != nil {
+			failure := *state.Failure
+			if failure.Owner == "" {
+				failure.Owner = LoopParkedOwner
+			}
+			state.Failure = &failure
+			if limit <= 0 {
+				limit = LoopFailureLimit
+			}
+			if failure.RetryAt.IsZero() || IsPersistent(lookErr) {
+				limit = state.Failures
+			}
+			if state.Failures < limit {
+				at := start.Add(LoopBackoff(state.Failures))
+				if failure.RetryAt.After(at) {
+					at = failure.RetryAt
+				}
+				state.RetryAt = &at
+			}
+		}
+		state = state.ParkPast(limit)
+		if state.Parked && state.Failure != nil {
+			for i := range state.Waits {
+				if state.Waits[i].Name == LoopParkedWait {
+					state.Waits[i].Owner = state.Failure.Owner
+				}
+			}
+		}
 		state.Acting = actingAfter(held, state, said, lookErr, activity.outsideSinceLast)
 		state.Sent = ""
 		if state.Acting > 0 {
@@ -218,6 +248,9 @@ func lookEnded(held LoopState, start time.Time, told Looking, said *lookSaid, ma
 		if asked.Before(next) {
 			next = asked
 		}
+	}
+	if state.RetryAt != nil && next.Before(*state.RetryAt) {
+		next = *state.RetryAt
 	}
 	return state, next
 }
@@ -283,6 +316,7 @@ func (s LoopState) WaitEnded(name string) (out LoopState, now bool) {
 	s.Waits = settleWaits(s.Waits, Looking{}, &lookSaid{stopped: []string{name}})
 	if s.Parked && !holdsWait(s.Waits, LoopParkedWait) {
 		s.Parked, s.Failures = false, 0
+		s.Failure, s.RetryAt = nil, nil
 		return s, true
 	}
 	return s, false

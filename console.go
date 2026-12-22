@@ -2,6 +2,7 @@ package loom
 
 import (
 	_ "embed"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"time"
@@ -179,28 +180,37 @@ func (c *Client) apiTimers(w http.ResponseWriter, r *http.Request) {
 		limit = 100
 	}
 	rows, err := c.db.Query(r.Context(), `
-		SELECT key, namespace, command_type, fire_at, created_at FROM loom_timers
-		WHERE service=$1 ORDER BY fire_at ASC LIMIT $2`, c.reg.Service, limit)
+		SELECT key, namespace, command_type, fire_at, created_at,
+		       CASE WHEN command_type=$3 THEN command->'failure' END FROM loom_timers
+		WHERE service=$1 ORDER BY fire_at ASC LIMIT $2`, c.reg.Service, limit, retryTimerType)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer rows.Close()
 	type timer struct {
-		Key         string    `json:"key"`
-		Namespace   string    `json:"namespace"`
-		CommandType string    `json:"command_type"`
-		FireAt      time.Time `json:"fire_at"`
-		CreatedAt   time.Time `json:"created_at"`
-		Overdue     bool      `json:"overdue"`
+		Key         string           `json:"key"`
+		Namespace   string           `json:"namespace"`
+		CommandType string           `json:"command_type"`
+		FireAt      time.Time        `json:"fire_at"`
+		CreatedAt   time.Time        `json:"created_at"`
+		Overdue     bool             `json:"overdue"`
+		Failure     *WorkflowFailure `json:"failure,omitempty"`
 	}
 	out := []timer{}
 	now := time.Now()
 	for rows.Next() {
 		var t timer
-		if err := rows.Scan(&t.Key, &t.Namespace, &t.CommandType, &t.FireAt, &t.CreatedAt); err != nil {
+		var failure []byte
+		if err := rows.Scan(&t.Key, &t.Namespace, &t.CommandType, &t.FireAt, &t.CreatedAt, &failure); err != nil {
 			apiError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if len(failure) > 0 {
+			if err := json.Unmarshal(failure, &t.Failure); err != nil {
+				apiError(w, http.StatusInternalServerError, "unreadable timer failure")
+				return
+			}
 		}
 		// due timers fire within a poll tick; a minute late means stuck
 		t.Overdue = now.Sub(t.FireAt) > time.Minute

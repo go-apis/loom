@@ -26,6 +26,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   submission is looked up by key after its lease expires. `Client.Migrate`
   adds nullable `provider_key`, `intent`, and `submit_until` columns to
   `loom_effects` on PostgreSQL and SQLite.
+- Workflow inspection includes failure class, code, retry time, remedy and
+  owner. Mesh retries offers on a durable schedule under the original key
+  until the request deadline. Uncertain acceptance stays visible until
+  provider evidence resolves it. [Workflow failure recovery](docs/notes/workflow-recovery.md)
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.
@@ -37,6 +41,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- Returning an `AgentRecord.Result` decoding error from a look now parks it
+  immediately. Previous releases applied ordinary backoff to these errors.
+  Classified failures still park with a negative `Config.LoopFailureLimit`.
+  Use `EndWait` on `loom.looks-failing` or `RestartChild` to resume a
+  classified hold.
+- Commands from supervised turns now commit atomically with their parent
+  or child handoff. Lock contention has a separate budget for full turns
+  and a visible recovery deadline.
+- Run `Client.Migrate` before starting upgraded agent loops. The additive
+  migration adds eight columns across `loom_loop_due`, `loom_dead_letters`
+  and `loom_agents` on PostgreSQL and SQLite.
 - **Breaking:** `gblob`, `gkms`, `gpub` and `s3blob` moved to `providers/gcs`,
   `providers/gkms`, `providers/pubsub` and `providers/s3`, respectively. The old
   import paths are removed. See the [provider migration guide](docs/migrations/provider-imports.md)

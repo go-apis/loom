@@ -72,8 +72,9 @@ type Config struct {
 
 	// LoopFailureLimit is how many looks in a row of a @loop instance
 	// may fail before it is parked with a wait on its operators
-	// (LoopState.ParkPast). Zero takes LoopFailureLimit (10); a
-	// negative value never parks.
+	// (LoopState.ParkPast). Zero takes LoopFailureLimit (10). A negative
+	// value disables parking for unclassified errors. Classified failures
+	// still park, using the default limit when they request retries.
 	LoopFailureLimit int
 
 	// StepConcurrency caps how many projection/process runner steps may

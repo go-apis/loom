@@ -389,6 +389,10 @@ func TestWorkflowMesh(t *testing.T) {
 					r.m.loseReceipt = false
 					r.m.offerErr = nil
 					r.wake()
+					if a := r.agent("build"); a.JobID != "" || a.OfferAttempts != 1 {
+						t.Fatalf("wake bypassed offer pacing: %+v", a)
+					}
+					w06FireOfferTimer(t, r)
 					r.pending("build")
 					if len(r.m.keys) != 2 || r.m.keys[0] != r.m.keys[1] || len(r.m.Offers()) != 1 {
 						t.Fatalf("non-idempotent retry: %v", r.m.keys)

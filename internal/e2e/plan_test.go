@@ -2,10 +2,12 @@ package e2e_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	loomgql "github.com/go-apis/loom/graphql"
 	"github.com/go-apis/loom/internal/e2e/orders"
 	ordersgen "github.com/go-apis/loom/internal/e2e/orders/loomgen"
+	"github.com/go-apis/loom/loomtest"
 )
 
 // TestPlanThenRun: a @plan command's mutation runs nothing and answers
@@ -24,11 +27,26 @@ import (
 // and for a caller the command's own gate refuses — and a Policy that
 // reads the stage lets one caller plan what only another may run.
 func TestPlanThenRun(t *testing.T) {
+	stores := []string{"sqlite", "postgres"}
+	if os.Getenv("LOOM_TEST_STORE") == "sqlite" {
+		stores = []string{"sqlite"}
+	}
+	for _, store := range stores {
+		t.Run(store, func(t *testing.T) { testPlanThenRun(t, store) })
+	}
+}
+
+func testPlanThenRun(t *testing.T, store string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pool := testDB(t, ctx)
-	cli, err := loom.New(loom.Config{DB: pool, Bus: loom.NewMemoryBus(), Registry: orders.NewRegistry(), Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")})
+	cfg := loom.Config{Bus: loom.NewMemoryBus(), Registry: orders.NewRegistry(), Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")}
+	if store == "sqlite" {
+		cfg.SQLitePath = loomtest.SQLitePath(t)
+	} else {
+		cfg.DB = testDB(t, ctx)
+	}
+	cli, err := loom.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,14 +214,54 @@ func TestPlanThenRun(t *testing.T) {
 	parcel = newParcel(north)
 	cmd := &ordersgen.DiscardParcel{}
 	cmd.Namespace, cmd.AggregateID = "acme", uuid.MustParse(parcel)
-	short, err := cli.Plan(ctx, cmd, time.Nanosecond)
+	p, err := cli.Plan(ctx, cmd, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.RunPlan(ctx, "acme", short.ID); !errors.Is(err, loom.ErrNoPlan) {
-		t.Errorf("running an expired plan: %v", err)
+	if _, err := cli.PlannedCommand(ctx, "acme", p.ID); err != nil {
+		t.Fatalf("reading a live plan: %v", err)
+	}
+	expireTestPlan(t, ctx, cfg, p.ID)
+	if err := cli.RunPlan(ctx, "acme", p.ID); !errors.Is(err, loom.ErrNoPlan) {
+		t.Fatalf("running an expired plan: %v", err)
+	}
+	if discarded(parcel) {
+		t.Fatal("an expired plan discarded the parcel")
 	}
 	if err := cli.Dispatch(ctx, cmd); err != nil || !discarded(parcel) {
 		t.Errorf("in-process dispatch of a @plan command: %v, discarded %v", err, discarded(parcel))
+	}
+}
+
+func expireTestPlan(t *testing.T, ctx context.Context, cfg loom.Config, id uuid.UUID) {
+	t.Helper()
+	// Age the stored deadline explicitly so the test can run even when no
+	// clock tick occurs between planning and RunPlan.
+	const update = `UPDATE loom_plans SET expires_at=$1 WHERE id=$2`
+	expiredAt := time.Unix(1, 0).UTC()
+	var rows int64
+	if cfg.SQLitePath != "" {
+		db, err := sql.Open("sqlite", cfg.SQLitePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		result, err := db.ExecContext(ctx, update, expiredAt.UnixMicro(), id.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err = result.RowsAffected()
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		result, err := cfg.DB.Exec(ctx, update, expiredAt, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = result.RowsAffected()
+	}
+	if rows != 1 {
+		t.Fatalf("expired %d plans, want 1", rows)
 	}
 }

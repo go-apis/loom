@@ -304,7 +304,7 @@ func (s *LoopScenario) Timers() *TimerScenario {
 // LookAgain or an answer made it due). The zero time is at once.
 func (s *LoopScenario) NextLook() time.Time {
 	next := s.state.NextLook()
-	if !s.asked.IsZero() && s.asked.Before(next) {
+	if !s.asked.IsZero() && s.asked.Before(next) && (s.state.RetryAt == nil || !s.asked.Before(*s.state.RetryAt)) {
 		next = s.asked
 	}
 	return next
@@ -490,7 +490,7 @@ func (s *LoopScenario) RunUntil(until time.Time) *LoopScenario {
 		if t, ok := s.timers.Next(); ok && !t.After(wake) {
 			wake, due = t, true
 		}
-		if !s.done {
+		if !s.done && !(s.state.Parked && s.state.Failure != nil) {
 			if n := s.NextLook(); !n.After(wake) {
 				wake, due = n, true
 			}
@@ -501,7 +501,7 @@ func (s *LoopScenario) RunUntil(until time.Time) *LoopScenario {
 		}
 		now := time.Now()
 		s.timers.fireDue(now)
-		if !s.done && !now.Before(s.NextLook()) {
+		if !s.done && !(s.state.Parked && s.state.Failure != nil) && !now.Before(s.NextLook()) {
 			s.Look(now)
 		}
 	}
@@ -650,7 +650,7 @@ func (s *LoopScenario) settleFromMesh(now time.Time) {
 			continue
 		}
 		o, ok := s.mesh.Ended(rec.JobID)
-		if !ok {
+		if !ok || o.End == "" {
 			continue
 		}
 		rec.Status = loom.AgentFailed

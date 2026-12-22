@@ -16,7 +16,7 @@ import (
 // noted since the last look — so it is the same rule under test and in
 // the runner (ADR 0012).
 //
-// Three things bring a look forward:
+// Three things bring a runnable look forward:
 //
 //   - time: a loop never goes longer than LoopEvery without a look;
 //   - an event: one that arrives since the last look brings the next to
@@ -46,11 +46,11 @@ const (
 	// LoopBackoffFirst is how soon a look that failed is looked at
 	// again. Each further failure in a row doubles it, up to LoopEvery.
 	LoopBackoffFirst = time.Second
-	// LoopFailureLimit is how many looks in a row may fail before the
-	// instance is parked (Config.LoopFailureLimit sets another).
+	// LoopFailureLimit is the default limit on consecutive failures before
+	// parking. A classified failure without a retry time parks immediately.
 	LoopFailureLimit = 10
-	// LoopParkFor is how long a parked instance waits on its operators
-	// before it is looked at once more: nothing waits for ever.
+	// LoopParkFor sets the operator recovery deadline. Legacy failures
+	// are looked at by that time; classified holds need an explicit resume.
 	LoopParkFor = 24 * time.Hour
 	// LoopParkedWait names the wait a parked instance holds, and
 	// LoopParkedOwner who is to answer it: ending it (Client.EndWait)
@@ -148,9 +148,13 @@ type LoopState struct {
 	Failures int
 	// LastError is why the last look failed; empty once one succeeds.
 	LastError string
-	// Parked is whether the instance is parked: its looks failed
-	// LoopFailureLimit times in a row, and it is looked at again only
-	// for an event, its LoopParkedWait answered, or a deadline.
+	// Failure is the latest classified turn failure. RetryAt is the effective
+	// lower bound for its next turn; a classified parked row needs a resume.
+	Failure *WorkflowFailure `json:"failure,omitempty"`
+	RetryAt *time.Time       `json:"retry_at,omitempty"`
+	// Parked indicates recovery is required. A classified parked loop waits
+	// for an operator or supervisor to resume it. Unclassified failures
+	// retain the legacy event and deadline scheduling behavior.
 	Parked bool
 }
 
@@ -163,18 +167,21 @@ func (s LoopState) AfterLook(at time.Time, err error) LoopState {
 	if err != nil {
 		s.Failures++
 		s.LastError = err.Error()
+		s.Failure = classifiedWorkflowFailure(err)
+		s.RetryAt = nil
 	} else {
 		s.Failures, s.LastError, s.Parked = 0, "", false
+		s.Failure, s.RetryAt = nil, nil
 		s.Waits = withoutWait(s.Waits, LoopParkedWait)
 	}
 	return s
 }
 
-// ParkPast parks the instance once its failures in a row reach limit:
-// it holds LoopParkedWait, owned by LoopParkedOwner, until LoopParkFor
-// after its last look, and is looked at no sooner unless an event
-// arrives or the wait is answered. A failure while parked waits again
-// from that look. Below the limit it changes nothing.
+// ParkPast parks the instance once its consecutive failures reach a positive
+// limit. It sets LoopParkedWait, initially owned by LoopParkedOwner, with a
+// deadline of LoopParkFor after the last look. An event or deadline can bring
+// back a loop parked by unclassified failures. For a classified hold the
+// deadline is a review target. Use Client.EndWait or RestartChild to resume it.
 func (s LoopState) ParkPast(limit int) LoopState {
 	if limit <= 0 || s.Failures < limit {
 		return s
@@ -203,16 +210,19 @@ func withoutWait(waits []Wait, name string) []Wait {
 // and changed nothing loom records about the instance.
 func (s LoopState) ActingWithoutProgress() bool { return s.Acting >= LoopActingFrom }
 
-// NextLook is when the loop is to be looked at next: the earliest of
-// LoopEvery after the last look (LoopBackoff of its failures, when the
-// last looks failed), LoopSoon after an event that has arrived since
-// (LoopActingBackoff after the look instead, while its looks keep acting
-// without progress and only their own events have arrived), and the
-// first deadline among its waits. A parked loop has no minute:
-// only the event and the deadlines, LoopParkedWait's among them. A loop
-// never looked at is due at once: the zero time.
+// NextLook computes the earliest time from the periodic look, a new event
+// and the first wait deadline, subject to RetryAt. The periodic look uses
+// LoopBackoff after failures and is omitted when parked. A new event uses
+// LoopSoon, or LoopActingBackoff after the last look when only the loop's own
+// events arrive and it keeps acting without progress. For a classified hold,
+// the returned time is for review only. The runtime waits for Client.EndWait
+// or RestartChild before claiming it. The zero time means immediately.
 func (s LoopState) NextLook() time.Time {
-	return s.nextLook(s.Event.After(s.Looked), s.Outside.After(s.Looked))
+	next := s.nextLook(s.Event.After(s.Looked), s.Outside.After(s.Looked))
+	if s.RetryAt != nil && next.Before(*s.RetryAt) {
+		return *s.RetryAt
+	}
+	return next
 }
 
 func (s LoopState) nextLook(eventPending, outsidePending bool) time.Time {
@@ -244,7 +254,8 @@ func (s LoopState) nextLook(eventPending, outsidePending bool) time.Time {
 	return next
 }
 
-// Due reports whether the loop is to be looked at now.
+// Due reports whether now has reached NextLook. The runtime also checks
+// for a classified hold before claiming the loop.
 func (s LoopState) Due(now time.Time) bool {
 	return !now.Before(s.NextLook())
 }

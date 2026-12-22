@@ -43,10 +43,12 @@ type ChildRef struct {
 // Child is how a live child stands, as its parent's look is told.
 type Child struct {
 	ChildRef
-	Failures  int    `json:"failures"`
-	LastError string `json:"last_error,omitempty"`
-	Parked    bool   `json:"parked"`
-	Waits     []Wait `json:"waits,omitempty"`
+	Failures  int              `json:"failures"`
+	LastError string           `json:"last_error,omitempty"`
+	Failure   *WorkflowFailure `json:"failure,omitempty"`
+	RetryAt   *time.Time       `json:"retry_at,omitempty"`
+	Parked    bool             `json:"parked"`
+	Waits     []Wait           `json:"waits,omitempty"`
 }
 
 // What a ChildNote says happened.
@@ -61,10 +63,11 @@ const (
 // out.
 type ChildNote struct {
 	ChildRef
-	What      string    `json:"what"`
-	Wait      string    `json:"wait,omitempty"`
-	LastError string    `json:"last_error,omitempty"`
-	At        time.Time `json:"at"`
+	What      string           `json:"what"`
+	Wait      string           `json:"wait,omitempty"`
+	LastError string           `json:"last_error,omitempty"`
+	Failure   *WorkflowFailure `json:"failure,omitempty"`
+	At        time.Time        `json:"at"`
 }
 
 // RestartChild queues a restart of an existing child in the parent's
@@ -107,7 +110,7 @@ func (c *Client) supervises(aggregate string) bool {
 // childrenOf reads the live children of a parent instance.
 func (c *Client) childrenOf(ctx context.Context, aggregate, namespace string, id uuid.UUID) ([]Child, error) {
 	rows, err := c.db.Query(ctx, `
-		SELECT aggregate_type, aggregate_id, failures, last_error, parked, waits
+		SELECT aggregate_type, aggregate_id, failures, last_error, parked, waits, workflow_failure, workflow_retry_at
 		FROM loom_loop_due
 		WHERE service=$1 AND namespace=$2 AND parent_type=$3 AND parent_id=$4
 		ORDER BY aggregate_type, aggregate_id`,
@@ -119,11 +122,16 @@ func (c *Client) childrenOf(ctx context.Context, aggregate, namespace string, id
 	var out []Child
 	for rows.Next() {
 		var (
-			ch    Child
-			waits []byte
+			ch             Child
+			waits, failure []byte
 		)
-		if err := rows.Scan(&ch.Aggregate, &ch.ID, &ch.Failures, &ch.LastError, &ch.Parked, &waits); err != nil {
+		if err := rows.Scan(&ch.Aggregate, &ch.ID, &ch.Failures, &ch.LastError, &ch.Parked, &waits, &failure, &ch.RetryAt); err != nil {
 			return nil, err
+		}
+		if len(failure) > 0 {
+			if err := json.Unmarshal(failure, &ch.Failure); err != nil {
+				return nil, err
+			}
 		}
 		ch.Namespace = namespace
 		_ = json.Unmarshal(waits, &ch.Waits)
@@ -155,12 +163,26 @@ func decodeChildNotes(raw []byte) ([]ChildNote, error) {
 	}
 }
 
-var errLoopHandoffBusy = errors.New("loom: workflow handoff row busy")
+type handoffBusy struct {
+	target ChildRef
+	cause  error
+}
 
-func handoffError(err error) error {
+func (e *handoffBusy) Error() string {
+	return fmt.Sprintf("loom: workflow handoff row busy: %v", e.cause)
+}
+func (e *handoffBusy) Unwrap() error { return e.cause }
+
+func asHandoffBusy(err error) *handoffBusy {
+	var busy *handoffBusy
+	_ = errors.As(err, &busy)
+	return busy
+}
+
+func handoffError(target ChildRef, err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01") {
-		return fmt.Errorf("%w: %w", errLoopHandoffBusy, err)
+		return &handoffBusy{target: target, cause: err}
 	}
 	return err
 }
@@ -211,7 +233,7 @@ func (c *Client) noteParent(ctx context.Context, tx Tx, parent ChildRef, notes [
 		    outside_version = COALESCE(loom_loop_due.outside_version, 1) + 1,
 		    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $6 * interval '1 microsecond')`,
 		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, raw, LoopSoon.Microseconds())
-	return handoffError(err)
+	return handoffError(parent, err)
 }
 
 // restartChildren starts again the children a parent's look asked to
@@ -239,7 +261,7 @@ func (c *Client) restartChildren(ctx context.Context, tx Tx, parent ChildRef, ch
 			continue
 		}
 		if err != nil {
-			return handoffError(err)
+			return handoffError(ch, err)
 		}
 		var waits []Wait
 		if err := json.Unmarshal(raw, &waits); err != nil {
@@ -252,12 +274,13 @@ func (c *Client) restartChildren(ctx context.Context, tx Tx, parent ChildRef, ch
 		_, err = tx.Exec(ctx, `
 			UPDATE loom_loop_due SET
 				failures = 0, last_error = '', parked = false, leased_until = NULL,
+				workflow_failure = NULL, workflow_retry_at = NULL,
 				waits = $7, next_look = LEAST(next_look, clock_timestamp()),
 				acting = 0, acting_sent = '',
 				restarted_at = clock_timestamp(), restarted_by = $8
 			`+owned, append(args, raw, by)...)
 		if err != nil {
-			return fmt.Errorf("loom: restart %s %s: %w", ch.Aggregate, ch.ID, handoffError(err))
+			return fmt.Errorf("loom: restart %s %s: %w", ch.Aggregate, ch.ID, handoffError(ch, err))
 		}
 	}
 	return nil
