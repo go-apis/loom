@@ -73,6 +73,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 - Ending a parking wait clears the recorded failure and durably schedules
   another look. Inspection and resume report malformed wait metadata.
+- PostgreSQL runners can refresh a still-live lease before starting a delayed
+  turn in a claimed batch. Inspection retains the worker recorded for that lease.
 - SQLite document-backed entity/record queries now bind timestamp cursors
   using the stored time representation, keep custom scalar pagination and
   NULL ordering consistent, support Unicode case-insensitive LIKE filters,

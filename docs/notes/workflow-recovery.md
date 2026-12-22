@@ -239,6 +239,11 @@ to return an error.
 
 - `finish_look` means a runner holds the claim. `reclaim_lease` means an
   expired claim is ready for another runner.
+  For example, a turn in a claimed batch can have a lease due at 12:00:10Z.
+  If the callback starts at 12:00:04Z, the runner refreshes the lease to
+  12:00:34Z. Inspection keeps the recorded worker and the wait's owner and
+  deadline. If the old claim lacks matching worker metadata, its worker
+  remains unavailable.
 - `run_look` means a turn is ready. `retry_look` follows a failed turn.
   A classified retry shows its failure class, recovery owner and effective
   retry time, even if another wait is pending.

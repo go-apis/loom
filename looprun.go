@@ -434,8 +434,9 @@ func (c *Client) look(ctx context.Context, l dueLook) error {
 	// extend a still-live claim, and use the new token for cleanup too.
 	if l.leaseTo.Sub(start) < loopLease-time.Second {
 		until := start.Add(loopLease)
-		tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=$6,
-			lease_worker_until=CASE WHEN lease_worker_until=leased_until THEN $6 END
+		// Give the parameter the same type in the assignment and CASE on PostgreSQL.
+		tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=$6::timestamptz,
+			lease_worker_until=CASE WHEN lease_worker_until=leased_until THEN $6::timestamptz END
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 			AND leased_until=$5 AND leased_until >= clock_timestamp()`,
 			c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo, until)

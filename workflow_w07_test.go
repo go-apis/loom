@@ -391,25 +391,45 @@ func TestWorkflowW07LeaseInspectionAcrossRestart(t *testing.T) {
 func TestWorkflowW07LeaseRefreshKeepsWorker(t *testing.T) {
 	for _, store := range w07Stores(t) {
 		t.Run(store, func(t *testing.T) {
-			c := workflowClient(t, store)
-			now := time.Now().UTC().Truncate(time.Microsecond)
-			id := seedWorkflow(t, c, now.Add(-time.Hour))
-			until := now.Add(10 * time.Second)
-			w04Exec(t, c, `UPDATE loom_loop_due
-				SET leased_until=$1, lease_worker_until=$1, lease_worker=$2 WHERE aggregate_id=$3`,
-				until, c.loopWorker, id)
-			seen := false
-			c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
-				due, ok, err := c.LoopDue(ctx, "Item", "ns", id)
-				if err != nil || !ok || !due.Leased || due.Worker != c.loopWorker ||
-					due.LeasedUntil == nil || !due.LeasedUntil.After(until) {
-					t.Fatalf("refreshed claim: %+v exists=%t err=%v", due, ok, err)
-				}
-				seen = true
-				return nil, nil
-			}
-			if err := c.look(t.Context(), dueLook{aggregate: "Item", namespace: "ns", id: id, leaseTo: until}); err != nil || !seen {
-				t.Fatalf("look refreshed=%t err=%v", seen, err)
+			for _, tc := range []struct {
+				name         string
+				workerOffset time.Duration
+			}{
+				{name: "matching worker"},
+				{name: "stale worker", workerOffset: -time.Second},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					c := workflowClient(t, store)
+					now := nowUTC().Truncate(time.Microsecond)
+					id := seedWorkflow(t, c, now.Add(-time.Hour))
+					ref := ChildRef{"Item", "ns", id}
+					until := now.Add(10 * time.Second)
+					wantWorker := c.loopWorker
+					if tc.workerOffset != 0 {
+						// An older runner can change the lease without updating the worker token.
+						wantWorker = ""
+					}
+					w04Exec(t, c, `UPDATE loom_loop_due
+						SET leased_until=$1, lease_worker_until=$2, lease_worker=$3 WHERE aggregate_id=$4`,
+						until, until.Add(tc.workerOffset), c.loopWorker, id)
+					seen := false
+					c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+						due, ok := w04Due(t, c, ref)
+						if !ok || !due.Leased || due.Worker != wantWorker || due.NextAction.Kind != "finish_look" ||
+							due.LeasedUntil == nil || !due.LeasedUntil.After(until) {
+							t.Fatalf("refreshed claim: %+v exists=%t", due, ok)
+						}
+						seen = true
+						LookDone(ctx)
+						return nil, nil
+					}
+					if err := c.look(t.Context(), dueLook{aggregate: ref.Aggregate, namespace: ref.Namespace, id: id, leaseTo: until}); err != nil || !seen {
+						t.Fatalf("look refreshed=%t err=%v", seen, err)
+					}
+					if due, ok := w04Due(t, c, ref); ok {
+						t.Fatalf("refreshed claim did not settle: %+v", due)
+					}
+				})
 			}
 		})
 	}
