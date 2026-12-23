@@ -94,7 +94,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 
 ## P1 — durable operations and grouped checks
 
-- [ ] **G01 — Freeze an operation plan** (W02). Version group and child IDs,
+- [x] **G01 — Freeze an operation plan** (W02). Version group and child IDs,
   dependencies, required/advisory flags, input digest, deadlines and policy.
   Reject cycles, duplicate IDs and accidental empty requirements. Renaming a
   heading or changing tomorrow's policy cannot change an active plan.
@@ -260,3 +260,6 @@ W07: [#285 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:W08 -->
 W08: [#286 — implementation, tests and review](https://github.com/go-apis/loom/pull/286).
+
+<!-- shipped:G01 -->
+G01: [#287 — implementation, tests and review](https://github.com/go-apis/loom/pull/287).

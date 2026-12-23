@@ -584,6 +584,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		if err == nil {
 			err = turn.Validate()
 		}
+		if err == nil && len(turn.said.operationCommands) > 0 {
+			cmds = slices.Concat(turn.said.operationCommands, cmds)
+		}
 		if err == nil && len(cmds) > 0 {
 			sent = make([]string, len(cmds))
 			for i, cmd := range cmds {
@@ -594,9 +597,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			// look's own: they do not count as news from outside
 			dctx := withOwnLook(work, loopInstance{l.aggregate, l.namespace, l.id})
 			dctx = WithMeta(dctx, Metadata{CausationID: "loop:" + l.aggregate + "/" + l.id.String()})
-			// A staged plan and its returned commands must share the fenced
+			// Staged operation decisions and their commands share the fenced
 			// settlement, just like a supervised handoff.
-			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil {
+			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 {
 				return c.Dispatch(dctx, cmds...)
 			}
 			if c.pool != nil {
@@ -637,6 +640,10 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	// a look that failed started and ended nothing: what it said is
 	// dropped with it, and the waits it was told had expired are told
 	// again
+	if errors.Is(lookErr, errOperationRunChanged) {
+		c.releaseLooks([]dueLook{l})
+		return nil
+	}
 	if errors.Is(lookErr, errLoopClaimLost) {
 		return nil
 	}
@@ -653,6 +660,10 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		turn.settle(lookErr)
 		var err error
 		after, err = c.looked(ctx, l, start, turn.Told, turn.said, turn.Fired, true, lookErr, parent, len(turn.Told.ChildNotes))
+		if errors.Is(err, errOperationRunChanged) {
+			c.releaseLooks([]dueLook{l})
+			return nil
+		}
 		if err != nil {
 			return fail(errors.Join(lookErr, err))
 		}
@@ -759,6 +770,21 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	if made && lookErr == nil && said != nil && said.plan != nil {
 		if err := c.writeOperationPlan(ctx, tx, l, said.plan); err != nil {
 			return after, err
+		}
+	}
+	if made && lookErr == nil && said != nil {
+		self := ChildRef{l.aggregate, l.namespace, l.id}
+		for _, operation := range said.operations {
+			if err := c.updateOperationRun(ctx, tx, self, operation); err != nil {
+				return after, err
+			}
+		}
+		if said.done {
+			active, err := c.operationRunsPending(ctx, tx, self)
+			if err != nil {
+				return after, err
+			}
+			said.done = !active
 		}
 	}
 	if !made && len(priorFailure) > 0 {

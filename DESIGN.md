@@ -449,8 +449,9 @@ generated switches, folds from generated assignments.
   row's lock, so a wait started while a look runs is kept. A wait's
   deadline is a time the instance is looked at: when it passes with the
   wait still open, the instance's look is called and told the wait has
-  expired (`Looking.Expired`), once, and the wait is dropped. A look that
-  fails is told again (`wait.go`, ADR 0012). An ordinary event leaves the
+  expired (`Looking.Expired`). An ordinary wait is dropped after a
+  successful look. An operation wait stays visible until the run advances
+  (`wait.go`, ADR 0012). An ordinary event leaves the
   wait open until application code ends it. If the answering look runs
   late, it can see both pending event input and the expired wait.
 - **An operation plan is frozen on its loop turn.** `FreezeOperationPlan`
@@ -459,9 +460,19 @@ generated switches, folds from generated assignments.
   with the turn's returned commands and requests with their waits. Resubmitting
   the same snapshot is idempotent. A different snapshot for the same ID fails
   the turn. The plan outlives its due row and is read through `LoadOperationPlan`
-  or `Client.OperationPlan`. Products supply policy and decide how to apply
-  pinned deadlines, dependencies, and requirements.
+  or `Client.OperationPlan`. Products supply policy and decide what the
+  required and advisory results mean.
   [Freezing a plan](docs/notes/workflow-recovery.md#freezing-an-operation-plan)
+- **A look can dispatch and join operation children.** `AdvanceOperation`
+  schedules ready children against the frozen dependencies and deadlines,
+  with a per-operation concurrency limit and per-child retry budget.
+  Fenced settlement commits product commands, the `loom_operation_runs`
+  state and its managed wait. Finishes update the run and wake the parent
+  under the same due row lock. The run revision prevents a stale look from
+  committing commands across an accepted finish. A committed join records
+  one parent transition. Early closure cancels, waits with a deadline, or
+  hands unfinished children off to a named owner.
+  [Dispatch and join](docs/notes/workflow-recovery.md#dispatching-and-joining-operation-children)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);

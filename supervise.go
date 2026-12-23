@@ -33,7 +33,7 @@ type ParentDef struct {
 	ID        func(AggregateState) any
 }
 
-// ChildRef names one child instance.
+// ChildRef names an aggregate instance in a namespace.
 type ChildRef struct {
 	Aggregate string    `json:"aggregate"`
 	Namespace string    `json:"namespace"`

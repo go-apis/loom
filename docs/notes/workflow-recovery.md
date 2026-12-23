@@ -16,16 +16,17 @@ and the [backlog](workflow-backlog.md) for work beyond these guarantees.
   happens after that commit. Use `LookingAt(ctx).Agent` and `.Approval` before
   asking again: an intentional request after settlement starts a new attempt.
   An answer arriving during a stale re-ask wins.
-- `agent:` and `approval:` are managed wait prefixes. Do not create or replace
-  them with `Wait` or `WaitFor`, or clear them with `EndWait` or `StopWaiting`.
-  `EndWait` returns an error and `StopWaiting` ignores them. Use the request's
-  answer or deadline. Rename any application waits using those prefixes.
-  `LookDone` cannot retire an instance while a managed wait remains active;
-  asking for new work and declaring completion together fails the turn.
+- `agent:`, `approval:` and `loom.operation:` are managed wait prefixes.
+  `Wait`, `WaitFor` and `EndWait` return an error for these names.
+  `StopWaiting` ignores them. Rename any application waits using these
+  prefixes. Use the agent or approval answer, its deadline, or the operation
+  APIs to settle the associated work. `LookDone` cannot retire an instance with
+  an active managed wait or operation run. Opening an agent or approval and
+  declaring completion together fails the turn.
 - The final transaction checks the lease token and live database time. A lost
   claim cannot commit new requests, delete the loop or overwrite its successor.
-  A turn that stages an operation plan commits its returned commands in this
-  transaction too. Make independently dispatched commands and external effects
+  A turn that freezes a plan or advances an operation commits its commands in
+  this transaction too. Make independently dispatched commands and external effects
   idempotent. For a remote offer, reuse the same operation key until acceptance
   is resolved. Never infer a failed offer from a timeout.
 
@@ -103,9 +104,103 @@ Use `Client.OperationPlan(ctx, aggregate, namespace, aggregateID, operationID)`
 for an authorized read outside a look, including after `LookDone`. Plan
 snapshots are stored separately from events and are absent from event exports.
 `loom workflow inspect` can show the waits recorded by the look. Read the plan
-itself through the Go API. Use Loom waits for wakeups at plan deadlines. The
-product applies dependencies, dispatches children, and decides outcomes.
-`LoadOperationPlan` requires a database-backed look.
+itself through the Go API. `LoadOperationPlan` requires a database-backed look.
+A product can use the snapshot with its own scheduler or opt in to Loom's
+child dispatch and join.
+
+### Dispatching and joining operation children
+
+Run `Client.Migrate` before deploying this version on PostgreSQL or SQLite.
+It adds `loom_operation_runs`. Existing plans stay readable and acquire
+execution state when a look first advances them. Copy the runtime tables
+along with the event log when moving an active deployment. Plan and run
+state are absent from event exports.
+
+In the parent look, call `AdvanceOperation` once per active operation ID on
+every turn. You can freeze a new plan in the same look. The first advance
+fixes the per-operation concurrency limit, per-child attempt budget and
+wait owner. On later looks, a zero `Dispatch` uses the stored settings.
+For example, a look can call:
+
+```go
+turn, err := loom.AdvanceOperation(ctx, candidateID, loom.OperationAdvance{
+    Dispatch: loom.OperationDispatch{
+        MaxConcurrent: 4, MaxAttempts: 2, Owner: "build-ops",
+    },
+}, commandForAction)
+if err != nil {
+    return nil, err
+}
+if turn.Run.Joined {
+    loom.LookDone(ctx) // when the enclosing workflow is also finished
+}
+if turn.Joining {
+    return []loom.Command{recordJoin(turn.Run)}, nil
+}
+return nil, nil
+```
+
+`commandForAction` constructs a product command for each start, stop or
+transfer. Use that command to commit a durable work request or update an
+existing child. The builder can run again after rollback, so keep I/O in
+the resulting event's process reaction. For remote work, use
+`OnceReconciled` with a stable key derived from the parent, operation,
+child, attempt and action. A parent command returned when `Joining` is
+true commits with the latch and the action commands. A failed turn retries
+these together. A restart after a committed join sees `Run.Joined` and
+`Joining == false`. The product decides how required and advisory results
+affect its next step.
+
+After authorizing a completion, call
+`Client.FinishOperationChild(ctx, parentRef, operationID, childID, attempt, finish)`
+from a callback or process reaction. For a local child, a reaction to its
+terminal event can deliver the finish after that event commits.
+The first valid finish for a running attempt commits with a wake. A replay
+returns `(false, nil)` even after a retry or closure. The store clock sets
+the acceptance cutoff at the effective deadline, and unstarted, expired,
+cancelled or transferred attempts reject new finishes. Supply non-null
+JSON on success or a `WorkflowFailure` when the attempt has ended. An
+explicit retry time before the child's deadline allows that child to retry
+within its budget. A zero retry time, exhausted budget or a retry time
+outside the deadline ends the child. Dependents start after successful
+prerequisites and settle as dependency failures when a prerequisite fails
+permanently. The per-operation limit counts outstanding Loom attempts.
+Remote acceptance, termination and provider concurrency still belong to
+the work provider. Reconcile ambiguous acceptance before reporting an
+attempt as failed.
+
+To close early, pass an `OperationClose` through `OperationAdvance.Close`.
+Once committed it survives restart and subsequent looks can omit it.
+
+| Mode | Unfinished children |
+| --- | --- |
+| `OperationCloseCancel` | Cancel queued work and issue a stop command for each running attempt. |
+| `OperationCloseWait` | Cancel queued work and pending retries. Let running attempts finish until the earlier of their child deadline and the absolute close deadline. Issue stop commands for attempts still running at expiry. |
+| `OperationCloseTransfer` | Issue a handoff command for every unfinished child to `Owner`. The action includes the prior child state and existing attempt number, or zero for unstarted work. The recipient continues the work through the product's own command or workflow. |
+
+Cancel and timeout settle Loom's responsibility and request a provider
+stop. A remote termination receipt is separate. After transfer, the
+original parent stops tracking the transferred children. `LookDone` leaves
+a parent with any open operation scheduled. While work is open,
+`loom workflow inspect` can show its `loom.operation:` wait, owner and next
+retry or deadline. Use `LoadOperationRun` in a database-backed look or
+`Client.OperationRun` for an authorized read, including after closure.
+The run gives the current attempt and its finish for each child. Record
+attempt history or product evidence in domain events if needed. Finish
+writes for a parent serialize on its loop row and update the run snapshot.
+The limit and snapshot are scoped per operation. Deployments needing a
+shared provider quota should enforce it in the execution provider.
+
+Synthetic candidate A for tenant north with three independent checks and a
+limit of two:
+
+| Point | Build | Quality | Parent |
+| --- | --- | --- | --- |
+| First turn | Compile and Unit running | Compatibility queued | Waiting on build-ops |
+| Unit finishes first. Restart before the next look. | Compile running, Unit succeeded | Compatibility queued | Durable wake pending |
+| Recovered look | Compile running, Unit succeeded | Compatibility starts | Waiting on build-ops |
+| Compile reports a retryable failure. Its retry timer fires. | Compile attempt 2 running, Unit still succeeded | Compatibility succeeded | Waiting on build-ops |
+| Compile succeeds. Its report is redelivered. | Both succeeded | Compatibility succeeded | One join and one committed parent transition |
 
 ### Classifying a failure
 
