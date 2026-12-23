@@ -1247,6 +1247,11 @@ approval's role in the namespace.
 `loomtest.Loop` tests a look with no database: when it would next be
 called, what it is told, and what it decides.
 
+Use `FreezeOperationPlan` in a look to pin a candidate's checks, dependencies,
+policy and deadlines across retries and restart. Read the committed snapshot
+with `LoadOperationPlan` or `Client.OperationPlan`.
+[Operation plans](docs/notes/workflow-recovery.md#freezing-an-operation-plan)
+
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
 for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.

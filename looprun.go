@@ -594,7 +594,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			// look's own: they do not count as news from outside
 			dctx := withOwnLook(work, loopInstance{l.aggregate, l.namespace, l.id})
 			dctx = WithMeta(dctx, Metadata{CausationID: "loop:" + l.aggregate + "/" + l.id.String()})
-			if parent == nil && len(turn.said.restarts) == 0 {
+			// A staged plan and its returned commands must share the fenced
+			// settlement, just like a supervised handoff.
+			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil {
 				return c.Dispatch(dctx, cmds...)
 			}
 			if c.pool != nil {
@@ -753,6 +755,11 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	}
 	if err != nil {
 		return after, err
+	}
+	if made && lookErr == nil && said != nil && said.plan != nil {
+		if err := c.writeOperationPlan(ctx, tx, l, said.plan); err != nil {
+			return after, err
+		}
 	}
 	if !made && len(priorFailure) > 0 {
 		if err := json.Unmarshal(priorFailure, &prior.Failure); err != nil {
