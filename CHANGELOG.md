@@ -43,6 +43,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   skip reports. A required check that settles without success blocks even
   while siblings are still running. The existing schema supports both modes.
   [Group outcomes](docs/notes/workflow-recovery.md#reading-group-outcomes)
+- Workflow looks can record one repair per rejected input, append late findings,
+  and freeze a changed replacement with the product transition. Run
+  `Client.Migrate` to create `loom_operation_repairs` on PostgreSQL and SQLite
+  before using the repair APIs. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
   Lease workers are tracked separately from recovery owners. Run

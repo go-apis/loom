@@ -480,6 +480,12 @@ generated switches, folds from generated assignments.
   It can block before the parent joins or the provider confirms cancellation.
   Products choose how to act on it.
   [Group outcomes](docs/notes/workflow-recovery.md#reading-group-outcomes)
+- **A repair is recorded once for an item and input digest.** A look stages
+  the obligation and immutable finding references in `loom_operation_repairs`.
+  The lease fences the journal, the repair command, and its product wait.
+  Later looks can append findings and freeze one changed replacement. The
+  product owns the active input, approval scope, and release decision.
+  [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);

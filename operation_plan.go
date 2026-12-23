@@ -27,7 +27,8 @@ var ErrOperationPlanConflict = errors.New("loom: operation plan already frozen")
 
 // OperationPlan is the immutable, versioned specification for one operation of
 // a loop instance. Give each distinct operation or input revision a new ID.
-// InputDigest is a product-supplied identifier for the exact input. Policy
+// InputDigest is a product-supplied identifier for the exact input. Workflows
+// that record repairs must use a canonical digest across IDs and policies. Policy
 // contains the product's JSON snapshot at PolicyRevision. Loom stores both
 // without interpreting them. The absolute deadline is recorded in UTC.
 type OperationPlan struct {
@@ -92,13 +93,17 @@ func FreezeOperationPlan(ctx context.Context, plan OperationPlan) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidOperationPlan, err)
 	}
+	return stageOperationPlan(said, operationPlanDraft{id: plan.ID, raw: raw})
+}
+
+func stageOperationPlan(said *lookSaid, draft operationPlanDraft) error {
 	if prior := said.plan; prior != nil {
-		if !bytes.Equal(prior.raw, raw) {
+		if !bytes.Equal(prior.raw, draft.raw) {
 			return ErrOperationPlanConflict
 		}
 		return nil
 	}
-	said.plan = &operationPlanDraft{id: plan.ID, raw: raw}
+	said.plan = &draft
 	return nil
 }
 
