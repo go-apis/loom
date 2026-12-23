@@ -363,6 +363,7 @@ type lookSaid struct {
 	plan              *operationPlanDraft
 	operations        []operationRunDraft
 	operationCommands []Command
+	repairs           []operationRepairDraft
 }
 
 type lookSaidKey struct{}

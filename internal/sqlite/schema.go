@@ -210,6 +210,19 @@ CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
 
+CREATE TABLE IF NOT EXISTS loom_operation_repairs (
+	service            text NOT NULL,
+	aggregate_type     text NOT NULL,
+	namespace          text NOT NULL,
+	aggregate_id       text NOT NULL,
+	input_digest       text NOT NULL,
+	replacement_digest text,
+	state              blob NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, input_digest)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_operation_repairs_replacement ON loom_operation_repairs
+	(service, aggregate_type, namespace, aggregate_id, replacement_digest);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,

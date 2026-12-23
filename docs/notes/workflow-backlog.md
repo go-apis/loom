@@ -104,7 +104,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   Give unfinished children an explicit policy when the parent closes: cancel,
   wait within a deadline or transfer to a named owner. Test each across restart
   and prove a failed child can retry alone.
-- [ ] **G03 — Define group outcomes** (G02). Start with all-required and
+- [x] **G03 — Define group outcomes** (G02). Start with all-required and
   all-settled. Test optional, cancelled, missing, skipped and superseded results.
   A skipped required check is not success. Add any, quorum and fail-fast only
   with explicit late-result and cancellation tests; never waive a required gate.
@@ -266,3 +266,6 @@ G01: [#287 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:G02 -->
 G02: [#288 — implementation, tests and review](https://github.com/go-apis/loom/pull/288).
+
+<!-- shipped:G03 -->
+G03: [#289 — implementation, tests and review](https://github.com/go-apis/loom/pull/289).

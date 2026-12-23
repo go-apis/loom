@@ -599,7 +599,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			dctx = WithMeta(dctx, Metadata{CausationID: "loop:" + l.aggregate + "/" + l.id.String()})
 			// Staged operation decisions and their commands share the fenced
 			// settlement, just like a supervised handoff.
-			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 {
+			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
 				return c.Dispatch(dctx, cmds...)
 			}
 			if c.pool != nil {
@@ -776,6 +776,11 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 		self := ChildRef{l.aggregate, l.namespace, l.id}
 		for _, operation := range said.operations {
 			if err := c.updateOperationRun(ctx, tx, self, operation); err != nil {
+				return after, err
+			}
+		}
+		for _, repair := range said.repairs {
+			if err := c.writeOperationRepair(ctx, tx, self, repair); err != nil {
 				return after, err
 			}
 		}

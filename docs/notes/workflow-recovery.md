@@ -257,6 +257,91 @@ caller because those structs have new fields. Upgrade writers before
 enabling explicit skips. An older writer can discard the skip reason when
 it rewrites a run snapshot.
 
+### Repairing a rejected input
+
+Run `Client.Migrate` before using the repair APIs. It adds
+`loom_operation_repairs` on both stores. Existing plans and runs keep their
+behavior, and the migration creates no repair obligations for old results.
+Deploy versions of your look that use the repair journal before enabling
+the new path for an item.
+
+Freeze each candidate under its own operation ID and give identical inputs
+the same canonical `InputDigest`. After the product rejects a committed
+plan, call `RecordOperationRepair` in its look with the original operation ID
+and the findings. When the decision uses child state, use the result of
+`AdvanceOperation` in that look so a racing finish can trigger a fresh
+decision. Use stable finding IDs and immutable evidence references. On the
+first call that returns `opened`, return a durable work command and record its
+owned wait in the same look.
+
+```go
+repair, opened, err := loom.RecordOperationRepair(ctx, rejectedID, findings)
+if err != nil || !opened {
+    return nil, err
+}
+err = loom.WaitFor(ctx, loom.Wait{
+    Name: "replacement-input", Owner: "delivery", Deadline: repairBy,
+})
+if err != nil {
+    return nil, err
+}
+return []loom.Command{requestRepair(repair)}, nil
+```
+
+Loom commits the obligation, command, wait, and handled inbox deliveries
+under the same lease. Retrying after a rollback can propose the same command.
+Replaying after commit returns `opened == false`. Keep external submission
+in a process reaction and use a provider key stable across retries. Send
+notifications from a separate reaction so a notification failure has its
+own retry or hold. Use the same original operation ID to append late
+findings in subsequent looks, including after a replacement starts.
+An identical finding is idempotent. An existing finding ID with a different
+reference returns `ErrOperationRepairConflict`.
+
+When a fix arrives, authorize it and call
+`StageOperationReplacement(ctx, rejectedID, replacementPlan)` in the look.
+It freezes the new plan and reserves the replacement input for that item.
+On `true`, record the new active candidate in product state, end the
+repair wait, and advance the replacement or leave a durable next action.
+These changes commit together. An unchanged digest returns
+`ErrUnchangedOperationInput`. A conflicting replacement or reuse of a
+previously rejected or reserved input returns `ErrOperationRepairConflict`.
+An exact replay returns `false, nil`. Keep the same frozen plan on replay,
+including its absolute deadlines.
+
+Use a distinct approval name for each candidate and policy revision.
+Validate reports against the namespace, item, candidate, policy and attempt
+before accepting them. A valid signature can authenticate a failed check.
+Track release eligibility, permissions and severity rules in product code.
+Use a classified hold on missing evidence and require authorized resume.
+Only retry the interrupted operation attempt once its prior termination is
+established and its retry window and budget permit it.
+
+`loom workflow inspect` shows the product wait or recovery hold, owner and
+deadline. Use `Client.OperationRepair(ctx, parentRef, inputDigest)` to read
+the committed obligation, findings and replacement after authorizing the
+item. The read works after `LookDone`. Appending a finding requires a look,
+so a product that accepts late findings after closure must arrange an
+authorized way to schedule one. The repair APIs apply to workflows that call
+them. Ordinary plan advances still follow their frozen dependencies and
+deadlines.
+
+The [store-backed loomtest fixture](../../loomtest/workflow_g04_test.go)
+produced this synthetic SQLite timeline.
+
+| Point | Observed state |
+| --- | --- |
+| Before restart | Two of three concurrent blocking deliveries for A were accepted. A had a durable wake and wait, with zero repair and integration decisions. |
+| After restart | Build 3/3, Review 1/1, Quality 1/3 with two blocking findings, Evidence 1/1, Integration 0/1 and blocked. One repair carried F1 and F2. The comment went to a separate dead letter. |
+| B starts | A late F3 appended to A's repair. A's late success and approval left B waiting. Reclaiming an expired lease exposed B's missing finalization and a `review_park` hold owned by delivery, with a review deadline. |
+| With recovery | Fresh B evidence on attempt 2 reused seven other checks. The validation completed and one integration decision committed for B. |
+| Without recovery | Restart and another wake left the hold visible, with eight starts for B and zero integration decisions. |
+| Read-only investigation | The renamed groups produced one follow-up and one recorded case, with no repair build, comment, or integration decision. |
+
+The fixture exercises local delivery, signature verification with a synthetic
+key, and a failed comment reaction. Validate provider delivery, production
+signing and GitHub access in the consuming product.
+
 ### Classifying a failure
 
 Return a `*loom.WorkflowFailure` from a look or process reaction. Set its

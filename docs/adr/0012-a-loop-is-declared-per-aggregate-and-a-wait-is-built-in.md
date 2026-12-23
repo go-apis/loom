@@ -143,6 +143,12 @@ DESIGN.md's "Not yet built").
   cancellation is pending. The product still decides how to close the run
   and what action to take.
   [Group outcomes](../notes/workflow-recovery.md#reading-group-outcomes)
+- **A look can record a repair obligation for a rejected input.** The journal
+  is keyed by the instance and its frozen input digest. The opening command
+  and its wait use the same fenced settlement. Late findings update that
+  obligation, and a changed replacement gets a new frozen plan. Products pin
+  approvals and evidence to the active input.
+  [Candidate repair](../notes/workflow-recovery.md#repairing-a-rejected-input)
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by
