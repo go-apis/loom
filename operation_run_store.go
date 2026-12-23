@@ -1,0 +1,196 @@
+package loom
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+	"unicode/utf8"
+)
+
+var errOperationRunChanged = errors.New("loom: operation changed during look")
+
+const operationWaitPrefix = "loom.operation:"
+
+// OperationRun reads the committed execution state for the supplied parent
+// and operation ID. It remains readable after join and LookDone. The caller
+// authorizes the namespace and parent. A plan without a run returns false.
+func (c *Client) OperationRun(ctx context.Context, parent ChildRef, operationID string) (OperationRun, bool, error) {
+	run, revision, _, err := c.readOperationRun(ctx, c.db, parent, operationID)
+	return run, revision != 0, err
+}
+
+// LoadOperationRun reads a committed run for the current look's instance.
+func LoadOperationRun(ctx context.Context, operationID string) (OperationRun, bool, error) {
+	c, ok := ctx.Value(readerKey{}).(*Client)
+	_, looking := ctx.Value(lookSaidKey{}).(*lookSaid)
+	if !ok || !looking {
+		return OperationRun{}, false, errors.New("loom: LoadOperationRun needs a runtime look context")
+	}
+	l := LookingAt(ctx)
+	return c.OperationRun(ctx, ChildRef{l.Aggregate, l.Namespace, l.ID}, operationID)
+}
+
+// FinishOperationChild accepts the first valid finish for the addressed
+// child attempt and durably wakes the parent in the same transaction. A valid
+// replay of an already accepted attempt returns false with no error, even
+// after retry or parent closure. Only a running attempt before its effective
+// deadline can accept a new finish. The caller authenticates the source and
+// authorizes the parent and attempt. Report a failure only after establishing
+// that the attempt has ended, including when retrying a provider operation.
+func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish) (bool, error) {
+	if attempt < 1 || !operationPlanKey(operationID) || !operationPlanKey(childID) {
+		return false, errors.New("loom: operation finish needs operation and child IDs and a positive attempt")
+	}
+	if err := finish.validate(); err != nil {
+		return false, err
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Serialize with turn settlement, including LookDone. The lock order
+	// matches W04's inbox writes. SQLite serializes these write transactions.
+	var one int
+	err = tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 FOR UPDATE`,
+		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID).Scan(&one)
+	if err != nil && !errors.Is(err, ErrNoRows) {
+		return false, err
+	}
+	active := err == nil
+	run, revision, _, err := c.readOperationRun(ctx, tx, parent, operationID)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(run.Children, func(child OperationChildRun) bool { return child.ID == childID })
+	if i < 0 {
+		return false, ErrOperationAttemptInactive
+	}
+	child := &run.Children[i]
+	if attempt < child.Attempt || (attempt == child.Attempt && child.Finish != nil) {
+		return false, nil // advancing an attempt required its accepted finish
+	}
+	if !active || child.Status != OperationRunning || child.Attempt != attempt {
+		return false, ErrOperationAttemptInactive
+	}
+	if ready, err := operationBefore(ctx, tx, run.childDeadline(*child)); err != nil {
+		return false, err
+	} else if !ready {
+		return false, ErrOperationAttemptInactive
+	}
+
+	child.Finish, child.Status = &finish, OperationSucceeded
+	if failure := finish.Failure; failure != nil {
+		child.Status = OperationFailed
+		if run.Close == nil && child.Attempt < run.Dispatch.MaxAttempts && !failure.RetryAt.IsZero() && failure.RetryAt.Before(child.Deadline) {
+			child.Status = OperationRetryWait
+		}
+	}
+	raw, err := json.Marshal(run)
+	if err != nil {
+		return false, err
+	}
+	if err := c.updateOperationRun(ctx, tx, parent, operationRunDraft{id: operationID, revision: revision, raw: raw}); err != nil {
+		return false, err
+	}
+	if err := c.wakeLoop(ctx, tx, parent.Aggregate, parent.Namespace, parent.ID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (f OperationFinish) validate() error {
+	if f.Failure == nil && utf8.Valid(f.Result) && json.Valid(f.Result) && !bytes.Equal(bytes.TrimSpace(f.Result), []byte("null")) {
+		return nil
+	}
+	if f.Failure != nil && len(f.Result) == 0 && operationPlanKey(f.Failure.Code) && operationPlanKey(f.Failure.Remedy) {
+		switch f.Failure.Class {
+		case FailureWork, FailureInfrastructure, FailureCapacity, FailureDependency, FailurePermission, FailureCancellation, FailureInvalidResult:
+			return nil
+		}
+	}
+	return errors.New("loom: operation finish needs either a non-null JSON result or a failure with class, code and remedy")
+}
+
+func (c *Client) readOperationRun(ctx context.Context, q querier, parent ChildRef, id string) (OperationRun, int64, []byte, error) {
+	var raw []byte
+	var revision int64
+	err := q.QueryRow(ctx, `SELECT revision, state FROM loom_operation_runs
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`,
+		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, id).Scan(&revision, &raw)
+	if errors.Is(err, ErrNoRows) {
+		return OperationRun{}, 0, nil, nil
+	}
+	if err != nil {
+		return OperationRun{}, 0, nil, err
+	}
+	var run OperationRun
+	if err := json.Unmarshal(raw, &run); err != nil {
+		return OperationRun{}, 0, nil, fmt.Errorf("loom: decode operation run: %w", err)
+	}
+	return run, revision, raw, nil
+}
+
+func operationBefore(ctx context.Context, q querier, deadline time.Time) (bool, error) {
+	var before bool
+	err := q.QueryRow(ctx, `SELECT clock_timestamp() < $1::timestamptz`, deadline).Scan(&before)
+	return before, err
+}
+
+// Called after locking the parent loop row. The revision fences decisions
+// read by the look before a finish was accepted. On mismatch all commands
+// and waits roll back, and the runner releases the still-due claim.
+func (c *Client) updateOperationRun(ctx context.Context, tx Tx, parent ChildRef, draft operationRunDraft) error {
+	if !draft.startBy.IsZero() {
+		if before, err := operationBefore(ctx, tx, draft.startBy); err != nil {
+			return err
+		} else if !before {
+			return errOperationRunChanged
+		}
+	}
+	args := []any{c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, draft.id}
+	var tag CommandTag
+	var err error
+	switch {
+	case draft.revision == 0:
+		tag, err = tx.Exec(ctx, `INSERT INTO loom_operation_runs
+			(service, aggregate_type, namespace, aggregate_id, operation_id, revision, joined, state)
+			VALUES ($1,$2,$3,$4,$5,1,$6,$7)
+			ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id) DO NOTHING`,
+			append(args, draft.joined, draft.raw)...)
+	case draft.raw == nil:
+		var one int
+		err := tx.QueryRow(ctx, `SELECT 1 FROM loom_operation_runs
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5 AND revision=$6`,
+			append(args, draft.revision)...).Scan(&one)
+		if errors.Is(err, ErrNoRows) {
+			return errOperationRunChanged
+		}
+		return err
+	default:
+		tag, err = tx.Exec(ctx, `UPDATE loom_operation_runs SET revision=revision+1, joined=$7, state=$8
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5 AND revision=$6`,
+			append(args, draft.revision, draft.joined, draft.raw)...)
+	}
+	if err == nil && tag.RowsAffected() == 0 {
+		return errOperationRunChanged
+	}
+	return err
+}
+
+func (c *Client) operationRunsPending(ctx context.Context, q querier, parent ChildRef) (bool, error) {
+	var active bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM loom_operation_runs
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND NOT joined)`,
+		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID).Scan(&active)
+	return active, err
+}

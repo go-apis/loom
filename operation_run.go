@@ -1,0 +1,409 @@
+package loom
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// ErrOperationNotFrozen means the operation has no committed or staged plan.
+var ErrOperationNotFrozen = errors.New("loom: operation plan is missing")
+
+// ErrOperationAttemptInactive means the addressed child attempt cannot accept
+// a new finish. It may be unstarted, past its deadline, cancelled or transferred.
+var ErrOperationAttemptInactive = errors.New("loom: operation child attempt is inactive")
+
+// OperationDispatch sets the per-operation limit on outstanding attempts, the
+// total attempt budget per child (including its first attempt), and who owns
+// the operation wait. The values are fixed when the run first commits.
+type OperationDispatch struct {
+	MaxConcurrent int    `json:"max_concurrent"`
+	MaxAttempts   int    `json:"max_attempts"`
+	Owner         string `json:"owner"`
+}
+
+// OperationCloseMode determines the disposition of unfinished children.
+type OperationCloseMode string
+
+const (
+	// OperationCloseCancel cancels unfinished children and requests a stop
+	// for each running attempt.
+	OperationCloseCancel OperationCloseMode = "cancel"
+	// OperationCloseWait cancels queued children and waits for running
+	// attempts until a fixed deadline, then requests a stop.
+	OperationCloseWait OperationCloseMode = "wait"
+	// OperationCloseTransfer hands unfinished children to a named owner.
+	OperationCloseTransfer OperationCloseMode = "transfer"
+)
+
+// OperationClose is an optional request to close before natural join. Wait
+// requires an absolute Deadline within the plan. Transfer requires an Owner.
+// Once committed, the request is reapplied on subsequent turns and cannot
+// change.
+type OperationClose struct {
+	Mode     OperationCloseMode `json:"mode"`
+	Deadline time.Time          `json:"deadline,omitzero"`
+	Owner    string             `json:"owner,omitempty"`
+}
+
+// OperationAdvance configures a look's operation turn. Dispatch is required
+// on the first turn. Leave it zero to reuse the stored settings thereafter.
+// A nil Close leaves any committed close request in effect.
+type OperationAdvance struct {
+	Dispatch OperationDispatch
+	Close    *OperationClose
+}
+
+// OperationChildStatus describes the runtime disposition of one planned child.
+type OperationChildStatus string
+
+const (
+	OperationQueued      OperationChildStatus = "queued"
+	OperationRunning     OperationChildStatus = "running"
+	OperationRetryWait   OperationChildStatus = "retry_wait"
+	OperationSucceeded   OperationChildStatus = "succeeded"
+	OperationFailed      OperationChildStatus = "failed"
+	OperationCancelled   OperationChildStatus = "cancelled"
+	OperationTransferred OperationChildStatus = "transferred"
+)
+
+func (s OperationChildStatus) unfinished() bool {
+	return s == OperationQueued || s == OperationRunning || s == OperationRetryWait
+}
+
+// OperationFinish explicitly reports a terminal attempt. Supply either a
+// non-null JSON result or a classified failure. A failure with a RetryAt
+// before the child deadline may be retried within the run's attempt budget.
+type OperationFinish struct {
+	Result  json.RawMessage  `json:"result,omitempty"`
+	Failure *WorkflowFailure `json:"failure,omitempty"`
+}
+
+// OperationChildRun is the current state of a planned child. Attempt is zero
+// until first dispatched. Finish is the accepted report for the current
+// attempt, when present. Reason describes a runtime disposition such as
+// deadline, dependency, or parent closure.
+type OperationChildRun struct {
+	ID       string               `json:"id"`
+	Status   OperationChildStatus `json:"status"`
+	Deadline time.Time            `json:"deadline"`
+	Attempt  int                  `json:"attempt"`
+	Finish   *OperationFinish     `json:"finish,omitempty"`
+	Reason   string               `json:"reason,omitempty"`
+}
+
+// OperationRun is the durable execution state of a frozen plan. Joined says
+// all children have a terminal disposition for this parent. It carries no
+// product verdict. Children are in frozen plan order.
+type OperationRun struct {
+	Dispatch OperationDispatch   `json:"dispatch"`
+	Close    *OperationClose     `json:"close,omitempty"`
+	Joined   bool                `json:"joined"`
+	Children []OperationChildRun `json:"children"`
+}
+
+// OperationActionKind describes a command the product must construct.
+type OperationActionKind string
+
+const (
+	OperationStartAttempt OperationActionKind = "start"
+	OperationStopAttempt  OperationActionKind = "stop"
+	OperationHandOffChild OperationActionKind = "transfer"
+)
+
+// OperationAction identifies the child and attempt for a start, stop or
+// transfer. Child shows the new attempt for a start and the prior state for
+// a stop or transfer. Owner is the receiving owner for a transfer. Reason
+// records why a stop or transfer was requested.
+type OperationAction struct {
+	Kind        OperationActionKind
+	OperationID string
+	Child       OperationChildRun
+	Owner       string
+	Reason      string
+}
+
+// OperationTurn contains the proposed result of AdvanceOperation. Joining is
+// true only on the turn that changes Run.Joined to true. Return any parent
+// transition commands from that turn's look to commit them with the join.
+type OperationTurn struct {
+	Run     OperationRun
+	Joining bool
+}
+
+type operationRunDraft struct {
+	id       string
+	revision int64
+	raw      []byte
+	joined   bool
+	startBy  time.Time
+}
+
+// AdvanceOperation proposes dispatch and join decisions from a frozen plan
+// in a runtime look. The plan may be staged by the same look. Call once per
+// operation ID per turn. Build returns an ordinary Loom command for each
+// action. It can run again after a rollback, so it only constructs commands.
+// Loom dispatches these before the commands returned by the look, in the
+// same fenced transaction as the operation state and wait. Return errors
+// from AdvanceOperation to fail the turn.
+func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdvance, build func(OperationAction) (Command, error)) (OperationTurn, error) {
+	c, ok := ctx.Value(readerKey{}).(*Client)
+	said, looking := ctx.Value(lookSaidKey{}).(*lookSaid)
+	if !ok || !looking {
+		return OperationTurn{}, errors.New("loom: AdvanceOperation needs a runtime look context")
+	}
+	if slices.ContainsFunc(said.operations, func(d operationRunDraft) bool { return d.id == operationID }) {
+		return OperationTurn{}, fmt.Errorf("loom: operation %q already advanced in this turn", operationID)
+	}
+	var plan OperationPlan
+	if said.plan != nil && said.plan.id == operationID {
+		if err := json.Unmarshal(said.plan.raw, &plan); err != nil {
+			return OperationTurn{}, err
+		}
+	} else {
+		var err error
+		if plan, ok, err = LoadOperationPlan(ctx, operationID); err != nil {
+			return OperationTurn{}, err
+		}
+		if !ok {
+			return OperationTurn{}, fmt.Errorf("%w: %q", ErrOperationNotFrozen, operationID)
+		}
+	}
+	l := LookingAt(ctx)
+	run, revision, prior, err := c.readOperationRun(ctx, c.db, ChildRef{l.Aggregate, l.Namespace, l.ID}, operationID)
+	if err != nil {
+		return OperationTurn{}, err
+	}
+	if revision == 0 {
+		if opts.Dispatch.MaxConcurrent < 1 || opts.Dispatch.MaxAttempts < 1 || !operationPlanKey(opts.Dispatch.Owner) {
+			return OperationTurn{}, errors.New("loom: operation dispatch needs a positive concurrency limit, attempt budget and owner")
+		}
+		run.Dispatch = opts.Dispatch
+		for _, group := range plan.Groups {
+			for _, child := range group.Children {
+				run.Children = append(run.Children, OperationChildRun{ID: child.ID, Deadline: child.Deadline, Status: OperationQueued})
+			}
+		}
+	} else if opts.Dispatch != (OperationDispatch{}) && opts.Dispatch != run.Dispatch {
+		return OperationTurn{}, errors.New("loom: operation dispatch settings are frozen")
+	}
+	if err := run.setClose(opts.Close, plan.Deadline); err != nil {
+		return OperationTurn{}, err
+	}
+	joining := !run.Joined
+	actions, next := run.advance(plan, l.At)
+	raw, startBy, cmds, err := operationCommands(run, actions, build)
+	if err != nil {
+		return OperationTurn{}, err
+	}
+	// A revision is checked even on a no-op turn. A concurrent finish can
+	// change which actions and commands this look should commit.
+	if bytes.Equal(prior, raw) {
+		raw = nil
+	}
+	said.operations = append(said.operations, operationRunDraft{operationID, revision, raw, run.Joined, startBy})
+	said.operationCommands = append(said.operationCommands, cmds...)
+	name := operationWaitPrefix + operationID
+	if run.Joined {
+		said.stopped = append(said.stopped, name)
+	} else {
+		said.waits = append(said.waits, Wait{Name: name, Owner: run.Dispatch.Owner, Deadline: next})
+	}
+	return OperationTurn{Run: run, Joining: joining && run.Joined}, nil
+}
+
+func operationCommands(run OperationRun, actions []OperationAction, build func(OperationAction) (Command, error)) ([]byte, time.Time, []Command, error) {
+	// Encode before handing action snapshots to product code.
+	raw, err := json.Marshal(run)
+	if err != nil {
+		return nil, time.Time{}, nil, err
+	}
+	var cmds []Command
+	var startBy time.Time
+	for _, action := range actions {
+		if build == nil {
+			return nil, time.Time{}, nil, errors.New("loom: operation action needs a command builder")
+		}
+		cmd, err := build(action)
+		if err != nil {
+			return nil, time.Time{}, nil, err
+		}
+		if cmd == nil {
+			return nil, time.Time{}, nil, errors.New("loom: operation action needs a command")
+		}
+		cmds = append(cmds, cmd)
+		if action.Kind == OperationStartAttempt {
+			startBy = earlierOperationTime(startBy, action.Child.Deadline)
+		}
+	}
+	return raw, startBy, cmds, nil
+}
+
+func (r *OperationRun) setClose(close *OperationClose, deadline time.Time) error {
+	if close == nil {
+		return nil
+	}
+	next := *close
+	next.Deadline = next.Deadline.UTC()
+	switch next.Mode {
+	case OperationCloseCancel:
+		if next.Owner != "" || !next.Deadline.IsZero() {
+			return errors.New("loom: cancel takes no close owner or deadline")
+		}
+	case OperationCloseWait:
+		if next.Owner != "" || next.Deadline.IsZero() || next.Deadline.After(deadline) {
+			return errors.New("loom: wait needs a close deadline within the plan and takes no owner")
+		}
+	case OperationCloseTransfer:
+		if !operationPlanKey(next.Owner) || !next.Deadline.IsZero() {
+			return errors.New("loom: transfer needs a close owner and takes no deadline")
+		}
+	default:
+		return errors.New("loom: unknown operation close mode")
+	}
+	if r.Close != nil && *r.Close != next {
+		return errors.New("loom: operation close request is frozen")
+	}
+	if !r.Joined {
+		r.Close = &next
+	}
+	return nil
+}
+
+func (r *OperationRun) advance(plan OperationPlan, at time.Time) ([]OperationAction, time.Time) {
+	if r.Joined {
+		return nil, time.Time{}
+	}
+	var actions []OperationAction
+	for i := range r.Children {
+		child := &r.Children[i]
+		if !child.Status.unfinished() {
+			continue
+		}
+		if action := r.disposition(plan.ID, child, at); action != nil {
+			actions = append(actions, *action)
+		}
+	}
+	if r.Close == nil {
+		actions = append(actions, r.dispatchReady(plan, at)...)
+	}
+	var next time.Time
+	running := 0
+	for _, child := range r.Children {
+		if child.Status.unfinished() {
+			next = earlierOperationTime(next, r.childDeadline(child))
+		}
+		if child.Status == OperationRunning {
+			running++
+		}
+	}
+	if running < r.Dispatch.MaxConcurrent {
+		for _, child := range r.Children {
+			if child.Status == OperationRetryWait {
+				next = earlierOperationTime(next, child.Finish.Failure.RetryAt)
+			}
+		}
+	}
+	r.Joined = next.IsZero()
+	return actions, next
+}
+
+func (r *OperationRun) childDeadline(child OperationChildRun) time.Time {
+	if r.Close != nil && r.Close.Mode == OperationCloseWait {
+		return earlierOperationTime(child.Deadline, r.Close.Deadline)
+	}
+	return child.Deadline
+}
+
+func (r *OperationRun) disposition(operationID string, child *OperationChildRun, at time.Time) *OperationAction {
+	before := *child
+	switch {
+	case r.Close != nil && r.Close.Mode == OperationCloseTransfer:
+		child.Status, child.Reason = OperationTransferred, "parent_transfer"
+		return &OperationAction{Kind: OperationHandOffChild, OperationID: operationID, Child: before, Owner: r.Close.Owner, Reason: child.Reason}
+	case r.Close != nil && r.Close.Mode == OperationCloseCancel:
+		child.Status, child.Reason = OperationCancelled, "parent_cancel"
+	case r.Close != nil && before.Status != OperationRunning:
+		child.Status, child.Reason = OperationCancelled, "parent_wait"
+	case r.Close != nil && !at.Before(r.Close.Deadline) && !r.Close.Deadline.After(before.Deadline):
+		child.Status, child.Reason = OperationCancelled, "parent_wait_deadline"
+	case !at.Before(before.Deadline):
+		child.Status, child.Reason = OperationFailed, "child_deadline"
+	default:
+		return nil
+	}
+	if before.Status == OperationRunning {
+		return &OperationAction{Kind: OperationStopAttempt, OperationID: operationID, Child: before, Reason: child.Reason}
+	}
+	return nil
+}
+
+func (r *OperationRun) dispatchReady(plan OperationPlan, at time.Time) []OperationAction {
+	children := make(map[string]*OperationChildRun, len(r.Children))
+	deps := make(map[string][]string, len(r.Children))
+	free := r.Dispatch.MaxConcurrent
+	for i := range r.Children {
+		child := &r.Children[i]
+		children[child.ID] = child
+		if child.Status == OperationRunning {
+			free--
+		}
+	}
+	for _, group := range plan.Groups {
+		for _, child := range group.Children {
+			deps[child.ID] = child.DependsOn
+		}
+	}
+
+	// Resolve failed dependencies before scheduling. The frozen graph is
+	// acyclic, and a child may precede its prerequisite in plan order.
+	checked := make(map[string]bool)
+	var check func(*OperationChildRun) bool
+	check = func(child *OperationChildRun) bool {
+		if child.Status == OperationQueued && !checked[child.ID] {
+			checked[child.ID] = true
+			for _, id := range deps[child.ID] {
+				if check(children[id]) {
+					child.Status, child.Reason = OperationFailed, "dependency_failed"
+					break
+				}
+			}
+		}
+		return !child.Status.unfinished() && child.Status != OperationSucceeded
+	}
+
+	var actions []OperationAction
+	for i := range r.Children {
+		child := &r.Children[i]
+		if check(child) || free <= 0 {
+			continue
+		}
+		switch child.Status {
+		case OperationRetryWait:
+			if child.Finish.Failure.RetryAt.After(at) {
+				continue
+			}
+		case OperationQueued:
+			if slices.ContainsFunc(deps[child.ID], func(id string) bool { return children[id].Status != OperationSucceeded }) {
+				continue
+			}
+		default:
+			continue
+		}
+		child.Status, child.Attempt, child.Finish = OperationRunning, child.Attempt+1, nil
+		actions = append(actions, OperationAction{Kind: OperationStartAttempt, OperationID: plan.ID, Child: *child})
+		free--
+	}
+	return actions
+}
+
+func earlierOperationTime(a, b time.Time) time.Time {
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
+}

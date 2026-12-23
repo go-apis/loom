@@ -360,16 +360,18 @@ type lookSaid struct {
 	meshOn     bool
 	meshTenant string
 	// plan is an immutable snapshot staged for the turn's settlement.
-	plan *operationPlanDraft
+	plan              *operationPlanDraft
+	operations        []operationRunDraft
+	operationCommands []Command
 }
 
 type lookSaidKey struct{}
 
 // LookDone says the instance needs no more looks: it has reached an
 // end, and nothing is left for its loop to do. The runtime stops
-// looking at it when no agent or approval waits are outstanding. An
-// event that arrives for it later starts the looks
-// again. Outside a look run by the runtime it does nothing.
+// looking at it when no agent or approval waits or operation runs are
+// outstanding. A later event starts the looks again. Outside a look run
+// by the runtime it does nothing.
 func LookDone(ctx context.Context) {
 	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
 		s.done = true

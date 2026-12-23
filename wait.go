@@ -23,17 +23,17 @@ import (
 // with StopWaiting. Code outside a look — a handler's caller, a process
 // — uses Client.Wait and Client.EndWait.
 
-// ManagedWait reports whether a wait belongs to an agent or approval.
-// Only answering or expiring the request may remove its deadline.
+// ManagedWait reports whether a wait belongs to an agent, approval or operation.
+// The runtime updates these waits as the underlying work settles.
 func ManagedWait(name string) bool {
-	return strings.HasPrefix(name, agentPrefix) || strings.HasPrefix(name, "approval:")
+	return strings.HasPrefix(name, agentPrefix) || strings.HasPrefix(name, "approval:") || strings.HasPrefix(name, operationWaitPrefix)
 }
 
 // check refuses a wait with no name, no owner or no deadline.
 func (w Wait) check() error {
 	switch {
 	case ManagedWait(w.Name):
-		return fmt.Errorf("loom: wait %q is reserved for agent and approval requests", w.Name)
+		return fmt.Errorf("loom: wait %q is reserved for managed workflow work", w.Name)
 	case w.Name == "":
 		return errors.New("loom: a wait needs a name")
 	case w.Owner == "":
@@ -83,7 +83,12 @@ func settleWaits(held []Wait, told Looking, said *lookSaid) []Wait {
 	}
 	gone := make(map[expiry]bool, len(told.Expired))
 	for _, w := range told.Expired {
-		gone[expiry{w.Name, w.Deadline.UTC()}] = true
+		// An operation deadline keeps its owner visible until AdvanceOperation
+		// updates or clears it. A look that ignores an overdue run still
+		// follows the ordinary periodic schedule.
+		if !strings.HasPrefix(w.Name, operationWaitPrefix) {
+			gone[expiry{w.Name, w.Deadline.UTC()}] = true
+		}
 	}
 	stopped := map[string]bool{}
 	started := map[string]Wait{}
@@ -136,7 +141,7 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 // Ending an instance's LoopParkedWait clears the hold and its failure state
 // and durably schedules a fresh look. A parked legacy row with no parking
 // wait can also resume. Live claims and handoff pacing continue. Callers
-// authorize the target and action. Managed agent and approval waits are refused.
+// authorize the target and action. Managed waits are refused.
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
 	if ManagedWait(name) {
 		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)

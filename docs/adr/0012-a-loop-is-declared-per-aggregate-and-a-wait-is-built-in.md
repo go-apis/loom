@@ -96,8 +96,9 @@ DESIGN.md's "Not yet built").
   clock and no store, so the runner and a test apply the same rule.
 - **A `Wait` has a name, an owner and a deadline.** A look is told why it
   was called through `loom.LookingAt(ctx)`: whether an event arrived, the
-  waits that have expired and those still running. An expired wait is
-  told once and then dropped.
+  waits that have expired and those still running. An ordinary expired
+  wait is dropped after a successful look. An operation wait stays visible
+  until its run advances.
 - **`loomtest.Loop`** runs a look that way with no database: it says when
   the look would next be made, calls it as the runtime would, runs the
   commands it answers with through the registry's handlers and folds
@@ -128,6 +129,13 @@ DESIGN.md's "Not yet built").
   turn's returned commands, requests, and waits commit under the same lease.
   The snapshot survives restart and closure. A new configuration applies to
   a new operation ID. See [freezing an operation plan](../notes/workflow-recovery.md#freezing-an-operation-plan).
+- **A look can advance the plan's children.** Dispatch respects frozen
+  dependencies, the concurrency limit, and deadlines. A child's first
+  valid finish per attempt wakes the parent in the same transaction.
+  Starts, stops, transfers, and the parent join commit with the look's
+  commands. The runtime keeps a managed wait for open work and retains
+  the run after join.
+  [Dispatch and join](../notes/workflow-recovery.md#dispatching-and-joining-operation-children)
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by

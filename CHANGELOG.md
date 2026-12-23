@@ -34,6 +34,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   requirements, input digest, deadlines and policy across retries and restart.
   Run `Client.Migrate` to add `loom_operation_plans` on PostgreSQL and SQLite.
   [Operation plans](docs/notes/workflow-recovery.md#freezing-an-operation-plan)
+- `AdvanceOperation` dispatches frozen plan children with bounded concurrency
+  and per-child retries, and commits one parent join. Early close supports
+  cancellation, bounded wait or transfer to a named owner. Run `Client.Migrate`
+  to create `loom_operation_runs` on PostgreSQL and SQLite before deployment.
+  [Dispatch and join](docs/notes/workflow-recovery.md#dispatching-and-joining-operation-children)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
   Lease workers are tracked separately from recovery owners. Run

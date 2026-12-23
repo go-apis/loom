@@ -198,6 +198,18 @@ CREATE TABLE IF NOT EXISTS loom_operation_plans (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
 
+CREATE TABLE IF NOT EXISTS loom_operation_runs (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	joined         boolean NOT NULL,
+	state          blob NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
+);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,

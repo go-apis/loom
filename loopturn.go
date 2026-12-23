@@ -66,7 +66,7 @@ func StartLook(s LoopState, fired []string, defs []DeadlineDef, agg AggregateSta
 
 // Context is ctx carrying what the look is told (LookingAt) and taking
 // what it says: LookDone, LookAgain, WaitFor, StopWaiting, AskApproval,
-// RestartChild and FreezeOperationPlan.
+// RestartChild, FreezeOperationPlan and AdvanceOperation.
 func (t *LookTurn) Context(ctx context.Context) context.Context {
 	return context.WithValue(WithLooking(ctx, t.Told), lookSaidKey{}, t.said)
 }
@@ -89,7 +89,9 @@ func (t *LookTurn) settle(err error) {
 	t.ended = true
 	if t.said.done {
 		for _, w := range t.Told.Waiting {
-			if ManagedWait(w.Name) {
+			// Operation runs can join with LookDone in the same turn.
+			// The store checks their state after applying the staged decisions.
+			if ManagedWait(w.Name) && !strings.HasPrefix(w.Name, operationWaitPrefix) {
 				t.said.done = false
 				break
 			}
@@ -146,7 +148,8 @@ func CommandsDigest(cmds []Command) string {
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-// Done reports a successful LookDone with no outstanding managed waits.
+// Done reports a successful LookDone with no outstanding agent or approval
+// waits. The runtime also checks for open operation runs during settlement.
 func (t *LookTurn) Done() bool { return t.ended && t.said.done }
 
 // Approvals is what the look asked for (AskApproval), once it ended;
