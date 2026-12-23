@@ -557,13 +557,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	if told.Approvals, err = c.approvalsOf(work, l.aggregate, l.namespace, l.id); err != nil {
 		return fail(err)
 	}
-	// an agent that did not answer in time is expired before the look
-	// that is told its wait has
+	// Expire timed-out agents before the callback reads their attempts.
 	if len(def.Agents) > 0 {
-		if err := c.expireAgents(work, l.aggregate, l.namespace, l.id, start, told.Expired); err != nil {
-			return fail(err)
-		}
-		if told.Agents, err = c.agentsOf(work, l.aggregate, l.namespace, l.id); err != nil {
+		if err := c.prepareLookAgents(work, told); err != nil {
 			return fail(err)
 		}
 	}
@@ -714,11 +710,9 @@ func (c *Client) prepareLookRequests(ctx context.Context, tx Tx, l dueLook, star
 	// back: a request can never be visible without its matching deadline.
 	if said != nil {
 		if len(said.agents) > 0 {
-			begin, err := c.openAgents(ctx, tx, l.aggregate, l.namespace, l.id, told, said.agents, start)
-			if err != nil {
+			if err := c.openAgents(ctx, tx, l.aggregate, l.namespace, l.id, told, said, start); err != nil {
 				return err
 			}
-			said.waits = append(said.waits, begin...)
 		}
 		// Last request of each name wins, as in settleWaits. If an answer
 		// raced this turn, do not resurrect its already cleared wait.

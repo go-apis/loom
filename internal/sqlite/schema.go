@@ -350,5 +350,6 @@ const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_at
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
 const AgentOfferFailureColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_failure text;`
 const AgentOfferRetryAtColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_retry_at timestamp;`
+const AgentTimingColumnDDL = `ALTER TABLE loom_agents ADD COLUMN timing text;`
 const LoopWorkerColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker text;`
 const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker_until timestamp;`

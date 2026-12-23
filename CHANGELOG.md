@@ -35,6 +35,24 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   Lease workers are tracked separately from recovery owners. Run
   `Client.Migrate` for the additive worker columns and namespace schedule
   index on PostgreSQL and SQLite. [Inspection guide](docs/notes/workflow-recovery.md#diagnosing-a-stall)
+- Opt-in agent timing tracks queue age, runtime, heartbeat silence and
+  product progress using the store clock. Retries keep one overall deadline
+  until a successful finish with a non-null JSON result closes the budget.
+  Products can start distinct work on the same agent with a higher
+  `AgentAsk.Operation` once prior termination is resolved. Inspection shows
+  the operation number when set. The number uses the existing ask JSON.
+  Claimed turns reconcile newer deadlines. When a timed deadline update
+  finds the managed wait gone, the signed Mesh `job.taken` hook acknowledges
+  it with HTTP 200 and leaves the request untouched. Signed `job.ended` hooks
+  with unfamiliar end values can settle an attempt or confirm late
+  termination. `loom workflow inspect --agent NAME` shows the limit and
+  reason, reports the SDL cap as `declared_deadline`, and measures expired
+  attempts through their deadline. Run `Client.Migrate` to add nullable
+  `loom_agents.timing` metadata on PostgreSQL and SQLite.
+  After a rollback, untimed attempts written by older runners keep their
+  stored deadlines, legacy cancellation reason and late termination handling
+  even when the row retains timing from a prior attempt.
+  [Operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation)
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.

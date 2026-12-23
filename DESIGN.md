@@ -473,7 +473,7 @@ generated switches, folds from generated assignments.
   `Ask<Aggregate><Agent>(ctx, loom.AgentAsk)` and a name constant. A
   look asks with it (or `loom.AskAgent(ctx, name, ask)`): after a look
   that did not fail, the runner records the request in `loom_agents`
-  (status `requested`, attempt n, the ask, the deadline from the look),
+  (status `requested`, attempt n, the ask, the effective deadline),
   starts a wait `AgentWait(name)` owned by `mesh` until the deadline,
   and offers one Mesh job (`Config.Mesh`, `POST /v1/jobs`) under an
   idempotency key naming the service, instance, agent and attempt, with
@@ -491,9 +491,8 @@ generated switches, folds from generated assignments.
   verifies `X-Mesh-Signature` under `Config.MeshHookSecret` (401 if
   not; 400 for a body that is not a feed entry); a `job.ended` entry for
   an open request records it `finished` (end `finished`) or `failed`
-  (any other end) with Mesh's outcome, ends the wait and brings the next
-  look to now; anything else is 200 and changes nothing, so a retried
-  hook settles once. A `job.confirm` ask is answered `run` while the
+  (any other nonempty end) with Mesh's outcome, ends the wait and brings the next
+  look to now. A retried hook settles once. A `job.confirm` ask is answered `run` while the
   request is open and `cancel` once it is not. At the deadline the runner
   marks an open request `expired` and cancels its job before the look
   that is told the wait expired. The look reads how it came out with
@@ -502,6 +501,34 @@ generated switches, folds from generated assignments.
   `mesh.Fake` takes offers the same way and posts signed hooks, and
   `loomtest.LoopScenario.Mesh`/`AgentAnswered` test a look's agent
   decisions with no database (`agent.go`, `mesh/`, ADR 0017).
+- **Agent operation timing is opt-in.** `AgentAsk.Timeouts` keeps the
+  earliest limit on the managed wait and records its cause in
+  `loom_agents.timing`. The request-opening transaction samples the store
+  clock for the ask and its per-attempt deadlines. A signed `job.taken`
+  or trusted start observation ends queue timing. If the new deadline needs a
+  wait that is gone, the hook returns HTTP 200 and rolls back the start.
+  Direct `ObserveAgent` calls return `ErrWorkflowInactive` in that case.
+  Sequenced heartbeat and product progress observations maintain independent
+  clocks. Retries keep the operation's original absolute overall deadline.
+  A valid non-null provider result closes the operation. Products can start
+  distinct work with a higher `AgentAsk.Operation` after the prior attempt
+  ends. Loom stores this number in the ask, ignores stale numbers and
+  replays of a successful numbered operation, and keeps the attempt counter
+  increasing. Zero follows the current operation, with implicit new work
+  after a successful finish on agents that have never been numbered. Timed
+  requests report the SDL deadline as `declared_deadline`. Elapsed durations for
+  expired attempts stop at the deadline.
+  The look reconciles agent deadlines updated between the claim and preparation.
+  Expiry fences results. A timed retry or a numbered ask can follow expiry
+  once provider termination or definite non-acceptance is recorded.
+  A matching signed `job.ended` with a nonempty end confirms termination even
+  when its end value is unfamiliar. Inspect the latest
+  attempt with `Client.Agent` or `loom workflow inspect --agent NAME`.
+  An older runner can replace the attempt while leaving its prior timing
+  metadata in the row. If the current ask lacks timeouts, inspection shows
+  its stored deadline as untimed. Expiry uses the legacy cancellation reason,
+  and a late signed end records termination evidence without scheduling a look.
+  See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation).
 - **An event type has a floor.** The release that first writes an event
   type is recorded with that event, in `loom_event_floors`, on the
   appending transaction: first write wins. `Start` refuses, with a

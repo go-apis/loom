@@ -47,7 +47,7 @@ which are the same shape for a person (a record plus a wait).
   `Ask<Aggregate><Agent>(ctx, loom.AgentAsk)` (or `loom.AskAgent`)
   notes the ask. After a look that did not fail, the runner writes the
   request to `loom_agents` (one row per instance and agent: status
-  `requested`, attempt, the ask, the deadline from the look), starts the
+  `requested`, attempt, the ask, the effective deadline), starts the
   wait `agent:<name>` owned by `mesh`, and offers the job. The record is
   the recorded fact, as `loom_approvals` is for approvals; no domain
   event is invented on the service's aggregate.
@@ -66,14 +66,40 @@ which are the same shape for a person (a record plus a wait).
   verifies the signature under `Config.MeshHookSecret` (401), requires a
   feed entry (400), and reads `job.refs.loom`, which loom put on the
   offer, to find the request. `job.ended` with end `finished` records
-  `finished`, any other end `failed`, with Mesh's outcome; the wait ends
+  `finished`, any other nonempty end `failed`, with Mesh's outcome. The wait ends
   and the next look is now. Only an open request of the same attempt is
-  settled, so a retried or replayed hook settles once and a late one
-  after expiry is not read. `job.confirm` asks are answered `run` while
+  settled, so a retried or replayed hook settles once. A late result
+  cannot settle an expired request. `job.confirm` asks are answered `run` while
   the request is open and `cancel` after. At the deadline the runner
   marks an open request `expired` and cancels its job before the look
   that is told the wait expired. `graphql.MeshHooks` routes hooks among
   several services by `refs.loom.service`, so services stay private.
+- **Timed requests add independent operation limits.** With
+  `AgentAsk.Timeouts`, the store clock at opening anchors the ask, queue and
+  SDL deadlines, and the first attempt's overall budget. Retries inherit the
+  absolute overall deadline. The first signed `job.taken` records start.
+  If the new deadline needs a wait that is gone, the hook returns HTTP 200
+  and rolls back the start so Mesh can deliver later hooks.
+  The product can also report start, heartbeat and meaningful progress
+  through `Client.ObserveAgent`. The earliest limit owns the managed wait.
+  The look reconciles updated agent deadlines after the claim.
+  The SDL deadline reports `declared_deadline`. Elapsed durations on expiry
+  stop at the deadline. A late `job.ended` with a nonempty end can confirm
+  termination while retaining the recorded timeout, including unfamiliar end
+  values. After a rollback, an older runner's ask can leave prior timing in
+  the row. An ask without timeouts uses its stored deadline and untimed
+  cancellation behavior. A late signed end records proof of termination for
+  that attempt without advancing the look schedule.
+  See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
+- **The product identifies distinct operations.** A higher `AgentAsk.Operation`
+  starts a separate operation after the current attempt has settled and any
+  expired job's termination is resolved. This applies when the earlier timing
+  budget is exhausted. On a numbered operation, the same number or zero
+  follows the current operation. A valid finish closes it, and a later ask
+  with the same number, zero or an older number does nothing. Zero on an
+  unnumbered agent keeps the original ask behavior. Loom stores the number
+  in the ask on the existing row. Mesh refs, path keys and attempt-based
+  idempotency keys retain their original format.
 - **Mesh is an interface.** `loom.Mesh` (`OfferJob`, `CancelJob`) is
   `mesh.HTTPClient` against Mesh, following its API as the mesh-api project
   declares it, and runsheet's client implements it (`external/meshv1`), or
@@ -92,9 +118,12 @@ which are the same shape for a person (a record plus a wait).
   reader is the next step if that proves too slow.
 - One open request per agent per instance: a look that wants two
   answers of one kind at once declares two agents.
-- Asking a settled agent again asks afresh (a new attempt and job), as
-  an approval asked again is; a look that asks unconditionally after an
-  answer would loop, and must read the outcome first.
+- Asking a settled agent again can start a new attempt and job. Read the
+  outcome before asking again. Timed retries share the original overall
+  deadline and require terminal evidence or definite non-acceptance after
+  expiry. After a provider finish with a valid non-null JSON result, the
+  next ask can start new work with its own limits or run untimed. Products
+  still validate the result and decide when to ask.
 - `TestALoopAsksAnAgentThroughMesh`, `TestAnAgentThatNeverAnswersExpires`
   and `TestTheMeshHookRefusesWhatIsNotAFeedEntry` (internal/e2e),
   `TestALookAsksAnAgentAndDecidesOnItsAnswer` and

@@ -255,6 +255,7 @@ ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_attempts int NOT NULL DEF
 ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_uncertain boolean NOT NULL DEFAULT false;
 ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_failure jsonb;
 ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS offer_retry_at timestamptz;
+ALTER TABLE loom_agents ADD COLUMN IF NOT EXISTS timing jsonb;
 
 CREATE TABLE IF NOT EXISTS loom_instances (
 	service    text NOT NULL,
