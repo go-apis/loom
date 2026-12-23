@@ -254,6 +254,8 @@ type AgentObservation struct {
 // attempt. The caller must authorize the service, namespace, target and
 // job. It reports false for stale, duplicate, legacy or expired attempts,
 // and for heartbeat or progress received before start.
+// A deadline change requires a matching agent wait. If the wait is gone,
+// ObserveAgent returns ErrWorkflowInactive.
 func (c *Client) ObserveAgent(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, observation AgentObservation) (bool, error) {
 	if observation.Attempt < 1 || observation.JobID == "" {
 		return false, errors.New("loom: an agent observation requires an attempt and job ID")

@@ -76,6 +76,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- Signed Mesh `job.taken` hooks now receive HTTP 200 when a timed deadline
+  update cannot find its agent wait. This leaves the request unchanged and
+  uses the existing timing migration.
 - Timed agent requests use the store clock when recorded. Claimed turns
   honor updated agent deadlines, including a runtime limit that has already
   expired. Upgrades keep stored deadlines and use the existing timing migration.

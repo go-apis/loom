@@ -505,12 +505,15 @@ generated switches, folds from generated assignments.
   earliest limit on the managed wait and records its cause in
   `loom_agents.timing`. The request-opening transaction samples the store
   clock for the ask and its per-attempt deadlines. A signed `job.taken`
-  or trusted start observation ends queue timing. Sequenced heartbeat and
-  product progress observations maintain independent clocks. Retries keep the
-  operation's original absolute overall deadline. A provider finish with a valid
-  non-null JSON result closes the budget, and the next ask can start new work
-  with its own limits. The SDL deadline is reported as `declared_deadline` on
-  timed requests. Elapsed durations for expired attempts stop at the deadline.
+  or trusted start observation ends queue timing. If the new deadline needs a
+  wait that is gone, the hook returns HTTP 200 and rolls back the start.
+  Direct `ObserveAgent` calls return `ErrWorkflowInactive` in that case.
+  Sequenced heartbeat and product progress observations maintain independent
+  clocks. Retries keep the operation's original absolute overall deadline.
+  A provider finish with a valid non-null JSON result closes the budget, and
+  the next ask can start new work with its own limits. The SDL deadline is
+  reported as `declared_deadline` on timed requests. Elapsed durations for
+  expired attempts stop at the deadline.
   The look reconciles agent deadlines updated between the claim and preparation.
   Expiry fences results and leaves retry blocked until provider termination or
   definite non-acceptance.

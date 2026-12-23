@@ -78,6 +78,8 @@ which are the same shape for a person (a record plus a wait).
   `AgentAsk.Timeouts`, the store clock at opening anchors the ask, queue and
   SDL deadlines, and the first attempt's overall budget. Retries inherit the
   absolute overall deadline. The first signed `job.taken` records start.
+  If the new deadline needs a wait that is gone, the hook returns HTTP 200
+  and rolls back the start so Mesh can deliver later hooks.
   The product can also report start, heartbeat and meaningful progress
   through `Client.ObserveAgent`. The earliest limit owns the managed wait.
   The look reconciles updated agent deadlines after the claim.

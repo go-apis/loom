@@ -145,6 +145,13 @@ recording time. After a backward clock step, Loom keeps a start at or after
 the ask and observations at or after the prior timestamp for their stream.
 Enable the signals your integration can deliver.
 
+If a signed `job.taken` would change the deadline after the managed wait
+is gone, Loom returns HTTP 200 and leaves the request unchanged. For example,
+if a take at 12:00:10 would move a 12:01:00 queue deadline to a 12:00:30
+runtime deadline, a missing wait leaves the start unset and the deadline at
+12:01:00. Mesh can deliver a subsequent `job.ended` as usual. A direct
+`ObserveAgent` call that needs the missing wait returns `ErrWorkflowInactive`.
+
 `Overall` is required. Zero disables the other optional limits. A timed
 operation keeps its original limits and absolute overall deadline across
 failed attempts, missing finalizations and expiry. Changing or omitting
@@ -190,8 +197,10 @@ Loom requests provider cancellation on expiry as a best-effort action. A
 successful cancel request still requires terminal evidence before retry.
 The read shows the latest attempt. Use a store-backed test for the clocks
 and provider observations. `loomtest.Loop` supports the look's decisions.
+The runner samples the store clock at the start of each turn to determine
+expiry. Finalization checks the store clock again when recording the outcome.
 For an open attempt, CLI elapsed values use the inspection machine's current
-time. Deadline enforcement uses the store clock.
+time, so clock skew can affect the displayed durations.
 
 ```sh
 loom workflow inspect --service workflow --namespace north --aggregate Item \

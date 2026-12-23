@@ -1,10 +1,14 @@
 package loom
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +43,77 @@ func TestWorkflowW08SignedTakeReplacesQueueDeadline(t *testing.T) {
 			!running.Deadline.Equal(running.Timing.StartedAt.Add(20*time.Second)) ||
 			!running.Timing.OverallDeadline.Equal(queued.Timing.OverallDeadline) {
 			t.Fatalf("runtime clock: %+v", running.Timing)
+		}
+	})
+}
+
+func TestWorkflowW08SignedTakeAcknowledgesMissingWait(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, state := range []string{"look_done", "active_without_wait"} {
+			t.Run(state, func(t *testing.T) {
+				ctx := t.Context()
+				r := w08Request(t, store, AgentTimeouts{Queue: 2 * time.Minute, Run: 20 * time.Second, Overall: time.Hour})
+				r.poll()
+				queued := r.pending("build")
+				target := ChildRef{queued.Aggregate, queued.Namespace, queued.ID}
+				wait := AgentWait(queued.Name)
+				// Public wait APIs preserve managed waits. Model a missing wait
+				// with the internal removal path, leaving the request open.
+				if err := r.c.changeWaits(ctx, target.Aggregate, target.Namespace, target.ID, false, func(s LoopState) (LoopState, bool) {
+					return s.WaitEnded(wait)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if state == "look_done" {
+					r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+						LookDone(ctx)
+						return nil, nil
+					}
+					r.wake()
+				}
+				due, active := w04Due(t, r.c, target)
+				if active != (state == "active_without_wait") || holdsWait(due.Waits, wait) {
+					t.Fatalf("expected %s with no agent wait: active=%t waits=%+v", state, active, due.Waits)
+				}
+				start := AgentObservation{Kind: AgentStarted, Attempt: queued.Attempt, JobID: queued.JobID}
+				if ok, err := r.c.ObserveAgent(ctx, target.Aggregate, target.Namespace, target.ID, queued.Name, start); ok || !errors.Is(err, ErrWorkflowInactive) {
+					t.Fatalf("direct start: accepted=%t err=%v, want ErrWorkflowInactive", ok, err)
+				}
+				offer, ok := r.m.Offer(queued.JobID)
+				if !ok {
+					t.Fatalf("missing offer for %s", queued.JobID)
+				}
+				body, err := json.Marshal(mesh.JobChange{Seq: 1, Event: mesh.EventJobTaken, Job: mesh.JobRef{ID: queued.JobID, Refs: offer.Refs}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for delivery := 1; delivery <= 2; delivery++ {
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/hooks/mesh", bytes.NewReader(body))
+					req.Header.Set(mesh.HeaderSignature, mesh.Sign(r.m.Secret, body))
+					req.Header.Set(mesh.HeaderEvent, mesh.EventJobTaken)
+					rec := httptest.NewRecorder()
+					r.c.MeshHook().ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Errorf("signed job.taken delivery %d: HTTP %d, want 200: %s", delivery, rec.Code, rec.Body.String())
+					}
+					if delivery == 1 {
+						r.restart()
+					}
+					after, exists := w04Due(t, r.c, target)
+					if exists != active || !after.NextLook.Equal(due.NextLook) || !reflect.DeepEqual(after.LoopState, due.LoopState) {
+						t.Fatalf("delivery %d changed loop state: before=%+v after=%+v", delivery, due, after)
+					}
+					if after := r.agent("build"); !reflect.DeepEqual(after, queued) || len(r.m.Offers()) != 1 {
+						t.Fatalf("delivery %d changed the request or job: before=%+v after=%+v", delivery, queued, after)
+					}
+				}
+				if err := r.deliver(queued, queued.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFinished, Result: json.RawMessage(`{"ok":true}`)}); err != nil {
+					t.Fatal(err)
+				}
+				if after := r.agent("build"); after.Status != AgentFinished || after.JobID != queued.JobID || len(r.m.Offers()) != 1 {
+					t.Fatalf("terminal hook did not settle the original job: %+v", after)
+				}
+			})
 		}
 	})
 }

@@ -878,9 +878,11 @@ func MeshHookService(body []byte) string {
 // A body not signed under Config.MeshHookSecret is 401 and one that is
 // not a feed entry 400 — both final for Mesh. A job.ended entry for an
 // agent's open request settles it (finished, or failed for any other
-// nonempty end). For timed requests job.taken records the first start and
-// a late job.ended with a nonempty end can confirm termination without
-// changing the timeout, even if the end value is unfamiliar.
+// nonempty end). For timed requests job.taken records the first start.
+// If a deadline change needs a wait that is already gone, the hook gets
+// 200 and the request stays unchanged. A late job.ended with a nonempty
+// end can confirm termination without changing the timeout, even if the
+// end value is unfamiliar.
 // Unrelated entries are acknowledged without changing the request. A job.confirm
 // ask is answered run while the request is open, cancel once it is not.
 // A failure to record is 500, which Mesh retries.
@@ -942,6 +944,11 @@ func (c *Client) MeshHook() http.Handler {
 		switch change.Event {
 		case mesh.EventJobTaken:
 			_, err = c.observeAgent(ctx, ref, AgentObservation{Kind: AgentStarted, JobID: change.Job.ID}, true)
+			if errors.Is(err, ErrWorkflowInactive) {
+				// The observation rolled back because its wait is gone. Acknowledge
+				// delivery so Mesh can move on to subsequent hooks.
+				err = nil
+			}
 		case mesh.EventJobEnded:
 			if change.Outcome != nil {
 				_, err = c.settleAgent(ctx, ref, change.Job.ID, *change.Outcome)
