@@ -185,12 +185,29 @@ func g02Actions(t *testing.T, c *Client, ref ChildRef) (actions []OperationActio
 	return actions, joins
 }
 
+// A manual poll can return while the PostgreSQL notifier is still using
+// c.db. Let it finish before installing or restoring a test adapter.
+func g02SetStorage(t *testing.T, c *Client, storage Storage) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	awaitBackground(t, ctx, "workflow log notifier to become idle", func() bool {
+		c.notifyMu.Lock()
+		defer c.notifyMu.Unlock()
+		if c.notifying {
+			return false
+		}
+		c.db = storage
+		return true
+	})
+}
+
 func g02TurnAt(t *testing.T, c *Client, ref ChildRef, at time.Time) {
 	t.Helper()
 	g01Due(t, c, ref)
 	db := c.db
-	c.db = w08TurnClock{Storage: db, at: func() time.Time { return at }}
-	defer func() { c.db = db }()
+	g02SetStorage(t, c, w08TurnClock{Storage: db, at: func() time.Time { return at }})
+	defer g02SetStorage(t, c, db)
 	pollWorkflow(t, c, 1, 1)
 }
 
@@ -409,9 +426,9 @@ func TestWorkflowG02RollbackAndCommitReplay(t *testing.T) {
 		fault := &w04FaultStore{Storage: db, match: func(q string, _ []any) bool {
 			return strings.Contains(q, "UPDATE loom_loop_due SET looked_at=")
 		}}
-		c.db = fault
+		g02SetStorage(t, c, fault)
 		pollWorkflow(t, c, 1, 1)
-		c.db = db
+		g02SetStorage(t, c, db)
 		if !fault.injected {
 			t.Fatal("dispatch settlement was not interrupted")
 		}
@@ -433,11 +450,11 @@ func TestWorkflowG02RollbackAndCommitReplay(t *testing.T) {
 		fault = &w04FaultStore{Storage: db, match: func(q string, _ []any) bool {
 			return strings.Contains(q, "SET wake_version=wake_version+1")
 		}}
-		c.db = fault
+		g02SetStorage(t, c, fault)
 		if ok, err := c.FinishOperationChild(t.Context(), ref, plan.ID, running[0], 1, g02Result); ok || err == nil || !fault.injected {
 			t.Fatalf("finish and wake interruption: ok=%t err=%v injected=%t", ok, err, fault.injected)
 		}
-		c.db = db
+		g02SetStorage(t, c, db)
 		if statuses := g02Status(g02Read(t, c, ref), OperationRunning); len(statuses) != 2 {
 			t.Fatalf("interrupted finish was recorded: still running %v", statuses)
 		}
@@ -448,9 +465,9 @@ func TestWorkflowG02RollbackAndCommitReplay(t *testing.T) {
 			fault = &w04FaultStore{Storage: c.db, loseAck: loseAck, match: func(q string, _ []any) bool {
 				return strings.Contains(q, "UPDATE loom_loop_due SET looked_at=") || strings.Contains(q, "DELETE FROM loom_loop_due")
 			}}
-			c.db = fault
+			g02SetStorage(t, c, fault)
 			pollWorkflow(t, c, 1, 1)
-			c.db = fault.Storage
+			g02SetStorage(t, c, fault.Storage)
 			if !fault.injected {
 				t.Fatalf("join fault not reached: lost ack=%t", loseAck)
 			}
@@ -620,9 +637,9 @@ func TestWorkflowG02ChildDeadlineAndInvalidFinish(t *testing.T) {
 		}
 		c = w05Open(t, c, true)
 		db := c.db
-		c.db = g02FinishClock{Storage: db, at: first.Deadline}
+		g02SetStorage(t, c, g02FinishClock{Storage: db, at: first.Deadline})
 		g02Report(t, c, ref, first.ID, 1, g02Result, false, ErrOperationAttemptInactive)
-		c.db = db
+		g02SetStorage(t, c, db)
 		if running := g02Status(g02Read(t, c, ref), OperationRunning); !slices.Equal(running, []string{first.ID}) {
 			t.Fatalf("late report changed the running attempt: %v", running)
 		}
