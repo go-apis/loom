@@ -7,6 +7,7 @@
 //	loom skill            write the Claude Code skill for this loom version into the repo
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
 //	loom rewrap           re-wrap sealed data keys under a new KeyWrapper
+//	loom workflow         inspect workflow status or one instance within a namespace
 package main
 
 import (
@@ -27,6 +28,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "workflow":
+		err = runWorkflow(context.Background(), os.Args[2:], os.Stdout)
 	case "paging":
 		err = runPaging(context.Background(), os.Args[2:], os.Stdout)
 	case "diagnostics":
@@ -90,6 +93,7 @@ func usage() {
 func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "usage: loom init <service>")
 	fmt.Fprintln(out, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
+	fmt.Fprintln(out, "       loom workflow <status|inspect> --help")
 	fmt.Fprintln(out, "       loom diagnostics [--require-ready] [--dir PROJECT] [--sqlite FILE [--sqlite-list-indexes]]")
 	fmt.Fprintln(out, "       loom health --url URL [--json]")
 	fmt.Fprintln(out, "       loom perf --url URL [--window 5m|15m|1h] [--json]")

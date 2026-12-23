@@ -78,8 +78,9 @@ func workflowRetryAt(cause error) (at time.Time, classified bool) {
 
 // A classified hold is resumed through the existing operator wait or
 // a supervised restart. Wake and event writes can record input throughout.
-const loopRetryReady = `(workflow_failure IS NULL OR
-	(NOT parked AND (workflow_retry_at IS NULL OR workflow_retry_at <= now())))`
+const loopRetryAllowed = `(workflow_failure IS NULL OR NOT parked)`
+
+const loopRetryReady = loopRetryAllowed + ` AND (workflow_failure IS NULL OR workflow_retry_at IS NULL OR workflow_retry_at <= now())`
 
 func workflowFailureJSON(failure *WorkflowFailure) ([]byte, error) {
 	if failure == nil {

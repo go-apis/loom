@@ -59,10 +59,9 @@ func openSQLite(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// registerSQLiteFuncs registers the clock functions and loom_lower once, process
-// wide, before the first connection opens — RegisterScalarFunction only
-// reaches connections the "sqlite" driver opens afterward. Both return a
-// plain int64 microsecond count (time.Time round-trips through a custom
+// registerSQLiteFuncs registers functions before the first connection opens.
+// RegisterScalarFunction only reaches connections the driver opens afterward.
+// The clock functions return a plain int64 microsecond count (time.Time round-trips through a custom
 // function do not: see sqlite_test.go's design notes), which is exactly
 // what a bound time.Time argument becomes under the DSN above, so
 // comparisons and arithmetic between the two are native integer ops.
@@ -90,6 +89,18 @@ var registerSQLiteFuncs = sync.OnceFunc(func() {
 	}
 	if err := modernsqlite.RegisterScalarFunction("clock_timestamp", 0, now); err != nil {
 		panic("loom: register sqlite clock_timestamp(): " + err.Error())
+	}
+	// Handoff recovery stores a time in JSON and uses the same instant as
+	// a pacing token. Compare them without discarding subsecond precision.
+	if err := modernsqlite.RegisterDeterministicScalarFunction("loom_rfc3339_micros", 1, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		raw, _ := args[0].(string)
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return nil, nil
+		}
+		return at.UnixMicro(), nil
+	}); err != nil {
+		panic("loom: register sqlite loom_rfc3339_micros(): " + err.Error())
 	}
 })
 

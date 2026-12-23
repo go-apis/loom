@@ -264,12 +264,13 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 				LIMIT $2
 				FOR UPDATE SKIP LOCKED
 			)
-			UPDATE loom_loop_due d SET leased_until = now() + $3 * interval '1 second'
+			UPDATE loom_loop_due d SET leased_until = now() + $3 * interval '1 second',
+			    lease_worker = $4, lease_worker_until = now() + $3 * interval '1 second'
 			FROM due
 			WHERE d.service=$1 AND d.aggregate_type=due.aggregate_type AND d.namespace=due.namespace AND d.aggregate_id=due.aggregate_id
 			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.leased_until, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes, d.wake_version,
 			          d.outside_at, d.event_version, d.outside_version, d.event_observed_at, d.outside_observed_at, d.handoff_contention`,
-			c.reg.Service, limit, int(loopLease.Seconds()))
+			c.reg.Service, limit, int(loopLease.Seconds()), c.loopWorker)
 		if err != nil {
 			return 0, err
 		}
@@ -308,7 +309,7 @@ func (c *Client) releaseLooks(due []dueLook) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, l := range due {
-		if _, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=NULL
+		if _, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=NULL, lease_worker=NULL, lease_worker_until=NULL
    WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND leased_until=$5`,
 			c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo); err != nil {
 			c.log.WarnContext(ctx, "loop claim release failed; lease will expire", "aggregate", l.aggregate, "id", l.id, "error", err)
@@ -353,10 +354,10 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 	leaseTo := nowUTC().Add(loopLease)
 	for _, cand := range candidates {
 		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_loop_due SET leased_until = $5
+			UPDATE loom_loop_due SET leased_until = $5, lease_worker = $6, lease_worker_until = $5
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 			  AND next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady,
-			c.reg.Service, cand.aggregate, cand.namespace, cand.id, leaseTo)
+			c.reg.Service, cand.aggregate, cand.namespace, cand.id, leaseTo, c.loopWorker)
 		if err != nil {
 			return append(due, dueLook{aggregate: cand.aggregate, namespace: cand.namespace, id: cand.id, leaseTo: leaseTo}), err
 		}
@@ -433,7 +434,9 @@ func (c *Client) look(ctx context.Context, l dueLook) error {
 	// extend a still-live claim, and use the new token for cleanup too.
 	if l.leaseTo.Sub(start) < loopLease-time.Second {
 		until := start.Add(loopLease)
-		tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=$6
+		// Give the parameter the same type in the assignment and CASE on PostgreSQL.
+		tag, err := c.db.Exec(ctx, `UPDATE loom_loop_due SET leased_until=$6::timestamptz,
+			lease_worker_until=CASE WHEN lease_worker_until=leased_until THEN $6::timestamptz END
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 			AND leased_until=$5 AND leased_until >= clock_timestamp()`,
 			c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo, until)
@@ -921,6 +924,7 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	// upgraded settlement has established an observation for this row yet.
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_loop_due SET looked_at=$5, next_look=$6, waits=$7, leased_until=NULL,
+		       lease_worker=NULL, lease_worker_until=NULL,
 		       failures=$8, last_error=$9, parked=$10, deadlines_fired=$11, child_notes=$12,
 		       parent_type=coalesce($13, parent_type), parent_id=coalesce($14, parent_id), acting=$15, acting_sent=$16, wake_version=$17,
 		       event_version=$18, outside_version=$19,
@@ -985,10 +989,19 @@ type LoopDue struct {
 	Aggregate string    `json:"aggregate"`
 	Namespace string    `json:"namespace"`
 	ID        uuid.UUID `json:"id"`
-	// NextLook is the scheduled time for the next look. For a classified
-	// hold it is for review only. Use Client.EndWait or RestartChild to
-	// resume the loop. The parking wait carries the owner's review deadline.
+	// NextLook includes automatic retry and handoff pacing floors. A classified
+	// hold requires Client.EndWait or RestartChild to resume. Its review
+	// deadline is carried by the parking wait.
 	NextLook time.Time `json:"next_look"`
+	// Ready and Leased describe claimability at the database observation.
+	// An expired claim can be ready. Its worker is the last recorded claimant
+	// for that lease. Handoff pacing has no worker or lease deadline.
+	Ready        bool       `json:"ready"`
+	Leased       bool       `json:"leased"`
+	LeaseExpired bool       `json:"lease_expired"`
+	LeasedUntil  *time.Time `json:"leased_until,omitempty"`
+	Worker       string     `json:"worker,omitempty"`
+	NextAction   LoopAction `json:"next_action"`
 	// Parent is the instance's supervisor, once a look has read it from
 	// the state (@supervised_by); RestartedAt and RestartedBy are its
 	// last restart by that parent (RestartChild).
@@ -999,35 +1012,57 @@ type LoopDue struct {
 	LoopState
 }
 
-// LoopDue reads the schedule and recorded state of a @loop instance,
-// including any classified hold. ok is false if the instance has yet
-// to be created or its loop is done.
-func (c *Client) LoopDue(ctx context.Context, aggregate, namespace string, id uuid.UUID) (due LoopDue, ok bool, err error) {
+// LoopAction describes what the runtime is waiting for or will do next.
+// Owner names the party accountable for a recorded wait or failure. Deadline
+// is its wait, review, or retry time. Reason is a workflow failure class,
+// "classified_failure" for an unknown class, or "lock_contention".
+type LoopAction struct {
+	Kind     string     `json:"kind"`
+	Reason   string     `json:"reason,omitempty"`
+	Wait     string     `json:"wait,omitempty"`
+	Owner    string     `json:"owner,omitempty"`
+	Deadline *time.Time `json:"deadline,omitempty"`
+}
+
+// LoopDue reads the schedule, lease, waits, and recorded recovery state of
+// a @loop instance. ok is false when no loop row exists in the exact scope.
+// Callers must authorize that scope and filter application data such as
+// LastError, Failure.Remedy and Contention.Target before sharing the result.
+func (c *Client) LoopDue(ctx context.Context, aggregate, namespace string, id uuid.UUID) (LoopDue, bool, error) {
+	due, err := scanLoopDue(c.db.QueryRow(ctx, c.loopInspectionSQL(" AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4")+loopDueSelect,
+		c.reg.Service, aggregate, namespace, id))
+	if errors.Is(err, ErrNoRows) {
+		return LoopDue{}, false, nil
+	}
+	return due, err == nil, err
+}
+
+// An older runner can update the lease without updating its worker. Only
+// report attribution if the stored worker was recorded for this lease token.
+const loopDueSelect = `
+	SELECT aggregate_type, namespace, aggregate_id, next_look, looked_at, event_at, outside_at, acting,
+	       acting_sent, waits, failures, last_error, parked, parent_type, parent_id, restarted_at, restarted_by,
+	       leased_until, ` + loopLiveClaim + `, (` + loopDueNow + loopUnclaimed + `), handoff_pacing,
+	       CASE WHEN lease_worker_until = leased_until THEN coalesce(lease_worker, '') ELSE '' END,
+	       workflow_failure, workflow_retry_at, handoff_contention
+	FROM inspected`
+
+func scanLoopDue(row ScanRow) (due LoopDue, err error) {
 	var (
-		parentType *string
-		parentID   *uuid.UUID
-	)
-	var (
+		parentType                 *string
+		parentID                   *uuid.UUID
 		looked, event, outside     *time.Time
 		waits, failure, contention []byte
+		pacing                     bool
 	)
-	err = c.db.QueryRow(ctx, `
-		SELECT next_look, looked_at, event_at, outside_at, acting, acting_sent, waits, failures, last_error, parked, parent_type, parent_id, restarted_at, restarted_by,
-		       workflow_failure, workflow_retry_at, handoff_contention FROM loom_loop_due
-		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-		c.reg.Service, aggregate, namespace, id).Scan(&due.NextLook, &looked, &event, &outside, &due.Acting, &due.Sent, &waits, &due.Failures, &due.LastError, &due.Parked, &parentType, &parentID, &due.RestartedAt, &due.RestartedBy, &failure, &due.RetryAt, &contention)
-	if errors.Is(err, ErrNoRows) {
-		return due, false, nil
-	}
+	err = row.Scan(&due.Aggregate, &due.Namespace, &due.ID, &due.NextLook, &looked, &event, &outside,
+		&due.Acting, &due.Sent, &waits, &due.Failures, &due.LastError, &due.Parked, &parentType, &parentID,
+		&due.RestartedAt, &due.RestartedBy, &due.LeasedUntil, &due.Leased, &due.Ready, &pacing, &due.Worker, &failure, &due.RetryAt, &contention)
 	if err != nil {
-		return due, false, err
-	}
-	due.Aggregate, due.Namespace, due.ID = aggregate, namespace, id
-	if due.RetryAt != nil && due.NextLook.Before(*due.RetryAt) {
-		due.NextLook = *due.RetryAt
+		return LoopDue{}, err
 	}
 	if parentType != nil && parentID != nil {
-		due.Parent = &ChildRef{Aggregate: *parentType, Namespace: namespace, ID: *parentID}
+		due.Parent = &ChildRef{Aggregate: *parentType, Namespace: due.Namespace, ID: *parentID}
 	}
 	if looked != nil {
 		due.Looked = *looked
@@ -1038,16 +1073,101 @@ func (c *Client) LoopDue(ctx context.Context, aggregate, namespace string, id uu
 	if outside != nil {
 		due.Outside = *outside
 	}
-	_ = json.Unmarshal(waits, &due.Waits)
 	if len(failure) > 0 {
 		if err := json.Unmarshal(failure, &due.Failure); err != nil {
-			return due, false, err
+			return LoopDue{}, err
 		}
 	}
 	if len(contention) > 0 {
 		if err := json.Unmarshal(contention, &due.Contention); err != nil {
-			return due, false, err
+			return LoopDue{}, err
 		}
 	}
-	return due, true, nil
+	if err := json.Unmarshal(waits, &due.Waits); err != nil {
+		return LoopDue{}, fmt.Errorf("loom: invalid workflow wait metadata: %w", err)
+	}
+	var pace, retry *time.Time
+	if pacing {
+		pace = due.LeasedUntil
+		due.LeasedUntil, due.Worker = nil, ""
+	}
+	if len(failure) > 0 {
+		retry = due.RetryAt
+	}
+	due.NextLook = effectiveLoopSchedule(due.NextLook, retry, pace)
+	due.LeaseExpired = due.LeasedUntil != nil && !due.Leased
+	due.NextAction = due.nextAction(pace)
+	return due, nil
+}
+
+func (d LoopDue) nextAction(pace *time.Time) LoopAction {
+	action := LoopAction{Kind: "scheduled_look"}
+	switch {
+	case d.Leased:
+		action.Kind = "finish_look"
+	case d.Ready && d.LeaseExpired:
+		action.Kind = "reclaim_lease"
+	case d.Parked && d.Failure != nil:
+		action.Kind = "review_park"
+	case d.Contention != nil && (pace != nil || d.Ready):
+		kind := "retry_handoff"
+		if d.Contention.Attempts >= HandoffContentionLimit {
+			kind = "probe_handoff"
+		}
+		if pace == nil {
+			pace = &d.NextLook
+		}
+		return LoopAction{Kind: kind, Reason: "lock_contention", Owner: d.Contention.Owner, Deadline: pace}
+	case d.Parked && !d.Ready:
+		action.Kind = "review_park"
+	case d.Failures > 0:
+		action.Kind = "retry_look"
+	case d.Ready:
+		action.Kind = "run_look"
+	}
+
+	if d.Failure != nil {
+		switch d.Failure.Class {
+		case FailureWork, FailureInfrastructure, FailureCapacity, FailureDependency, FailurePermission, FailureCancellation, FailureInvalidResult:
+			action.Reason = string(d.Failure.Class)
+		default:
+			action.Reason = "classified_failure"
+		}
+		action.Owner = d.Failure.Owner
+		if !d.Parked {
+			action.Deadline = &d.NextLook
+			return action
+		}
+	}
+
+	var wait *Wait
+	for i := range d.Waits {
+		w := &d.Waits[i]
+		if d.Parked {
+			if w.Name == LoopParkedWait {
+				wait = w
+				break
+			}
+			continue
+		}
+		if wait == nil || (!w.Deadline.IsZero() && (wait.Deadline.IsZero() || w.Deadline.Before(wait.Deadline))) {
+			wait = w
+		}
+	}
+	if wait != nil {
+		if action.Kind == "scheduled_look" {
+			action.Kind = "await_wait"
+		}
+		action.Wait = wait.Name
+		if wait.Owner != "" {
+			action.Owner = wait.Owner
+		}
+		if !wait.Deadline.IsZero() {
+			action.Deadline = &wait.Deadline
+		}
+	}
+	if action.Kind == "retry_look" {
+		action.Deadline = &d.NextLook
+	}
+	return action
 }

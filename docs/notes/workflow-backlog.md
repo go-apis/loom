@@ -77,7 +77,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   suffices. Persist intent and a stable provider key. Lose an acceptance reply,
   restart and reconcile by key before retrying. If remote state is unknowable,
   surface uncertainty, not a blind resubmission. Isolate notification retries.
-- [ ] **W06 — Classify failures and bound retries** (W05). Separate work,
+- [x] **W06 — Classify failures and bound retries** (W05). Separate work,
   infrastructure, capacity, dependency, permission, cancellation and invalid
   results. Carry code, retry time and remedy. Test hung jobs, malformed or absent
   finalization, rejection, cancellation races and exhausted budgets. The product
@@ -251,3 +251,6 @@ W04: [#281 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:W05 -->
 W05: [#282 — implementation, tests and review](https://github.com/go-apis/loom/pull/282).
+
+<!-- shipped:W06 -->
+W06: [#284 — implementation, tests and review](https://github.com/go-apis/loom/pull/284).

@@ -275,6 +275,7 @@ func (c *Client) restartChildren(ctx context.Context, tx Tx, parent ChildRef, ch
 			UPDATE loom_loop_due SET
 				failures = 0, last_error = '', parked = false, leased_until = NULL,
 				workflow_failure = NULL, workflow_retry_at = NULL,
+				lease_worker = NULL, lease_worker_until = NULL,
 				waits = $7, next_look = LEAST(next_look, clock_timestamp()),
 				acting = 0, acting_sent = '',
 				restarted_at = clock_timestamp(), restarted_by = $8

@@ -39,6 +39,8 @@ func (c *Client) Migrate(ctx context.Context) error {
 	}
 	if c.pool == nil {
 		for _, col := range []struct{ table, name, ddl string }{
+			{"loom_loop_due", "lease_worker", sqlitedialect.LoopWorkerColumnDDL},
+			{"loom_loop_due", "lease_worker_until", sqlitedialect.LoopWorkerUntilColumnDDL},
 			{"loom_loop_due", "wake_version", sqlitedialect.LoopWakeColumnDDL},
 			{"loom_loop_due", "event_version", sqlitedialect.LoopEventColumnDDL},
 			{"loom_loop_due", "outside_version", sqlitedialect.LoopOutsideColumnDDL},

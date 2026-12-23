@@ -29,7 +29,10 @@ func loopClockWith(t *testing.T, ctx context.Context, start bool, cfg loom.Confi
 	t.Helper()
 	clock.SetKilnLook(nil)
 	t.Cleanup(func() { clock.SetKilnLook(nil) })
-	pool := testDB(t, ctx)
+	var pool *pgxpool.Pool
+	if cfg.SQLitePath == "" {
+		pool = testDB(t, ctx)
+	}
 	cfg.DB, cfg.Registry = pool, clock.NewRegistry()
 	cli, err := loom.New(cfg)
 	if err != nil {

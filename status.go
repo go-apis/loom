@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,8 +45,7 @@ type Status struct {
 	// Schedules is the commands dispatched on an interval, and when
 	// each is next due.
 	Schedules []ScheduleStatus `json:"schedules"`
-	// Loops is the @loop instances with looks due: how many, how many
-	// are failing, and the parked ones.
+	// Loops is the durable backlog of active @loop instances.
 	Loops LoopsStatus `json:"loops"`
 	// EffectsRunning and EffectsFailed count journaled outside calls in
 	// flight and given up on.
@@ -118,24 +118,26 @@ type RunnerStatus struct {
 	StalledSince *time.Time `json:"stalled_since,omitempty"`
 }
 
-// LoopsStatus counts the service's @loop instances with looks due.
+// LoopsStatus counts durable @loop instances in the inspected scope.
 type LoopsStatus struct {
 	Instances int64 `json:"instances"`
-	// Ready counts looks due without a live lease. ExpiredLeases is
-	// the subset ready for recovery after a lease ran out. Neither
-	// implies a failed job: use OldestReady.NextLook to measure delay.
+	// Ready counts looks eligible to claim by their durable schedule.
+	// ExpiredLeases counts ready looks that still carry an expired claim.
+	// Leased counts live claims. Handoff pacing carries no claim.
 	Ready         int64      `json:"ready"`
+	Leased        int64      `json:"leased"`
 	ExpiredLeases int64      `json:"expired_leases"`
 	OldestReady   *ReadyLoop `json:"oldest_ready,omitempty"`
-	// Failing is the instances whose last look failed, parked or not.
-	Failing int64 `json:"failing"`
-	// Parked is the instances parked on their operators, and Parked
-	// lists the first of them by when they were last looked at.
+	// OldestDue includes due looks with live claims. Both oldest samples
+	// order by the effective schedule, including retry and pacing floors.
+	OldestDue *ReadyLoop `json:"oldest_due,omitempty"`
+	// Failing and Parked can overlap each other and the claim counts.
+	Failing     int64     `json:"failing"`
 	Parked      int64     `json:"parked"`
 	ParkedLoops []LoopDue `json:"parked_loops,omitempty"`
 }
 
-// ReadyLoop identifies one overdue look without exposing its payload.
+// ReadyLoop identifies one due look and its effective schedule.
 type ReadyLoop struct {
 	Aggregate string    `json:"aggregate"`
 	Namespace string    `json:"namespace"`
@@ -143,65 +145,131 @@ type ReadyLoop struct {
 	NextLook  time.Time `json:"next_look"`
 }
 
+const (
+	loopObservation = `WITH observation AS MATERIALIZED (SELECT clock_timestamp() AS at)`
+	loopLiveClaim   = `(NOT handoff_pacing AND coalesce(leased_until >= observed_at, false))`
+	loopDueNow      = `next_look <= observed_at AND ` + loopRetryAllowed + `
+		AND (workflow_failure IS NULL OR workflow_retry_at IS NULL OR workflow_retry_at <= observed_at)
+		AND (NOT handoff_pacing OR leased_until < observed_at)`
+	loopUnclaimed = ` AND (leased_until IS NULL OR leased_until < observed_at)`
+
+	loopRetrySchedule = `CASE WHEN workflow_failure IS NOT NULL AND workflow_retry_at > next_look
+		THEN workflow_retry_at ELSE next_look END`
+	loopEffectiveSchedule = `CASE WHEN handoff_pacing AND leased_until > (` + loopRetrySchedule + `)
+		THEN leased_until ELSE (` + loopRetrySchedule + `) END`
+)
+
+// W06 stored handoff pacing in leased_until. A later claim can retain
+// contention history, so the deadline must match the current token.
+func (c *Client) loopInspectionSQL(scope string) string {
+	deadline := `(handoff_contention->>'deadline')::timestamptz`
+	if c.pool == nil {
+		deadline = `CASE WHEN json_valid(handoff_contention)
+			THEN loom_rfc3339_micros(json_extract(handoff_contention, '$.deadline')) END`
+	}
+	return loopObservation + `, inspected AS (
+		SELECT loom_loop_due.*, observation.at AS observed_at,
+			CASE WHEN leased_until IS NOT NULL AND handoff_contention IS NOT NULL
+				THEN coalesce(leased_until = (` + deadline + `), false)
+				ELSE false END AS handoff_pacing
+		FROM loom_loop_due CROSS JOIN observation WHERE service=$1` + scope + `
+	)`
+}
+
+func effectiveLoopSchedule(next time.Time, retry, pace *time.Time) time.Time {
+	if retry != nil && retry.After(next) {
+		next = *retry
+	}
+	if pace != nil && pace.After(next) {
+		next = *pace
+	}
+	return next
+}
+
 // LoopsStatus reports this service's durable workflow backlog on either
-// store, including up to 20 parked instances. The oldest ready look is
-// sampled after counting: a runner may have claimed it in the meantime.
+// store, including up to 20 parked instances. Samples are read separately
+// from counts, so concurrent claims or settlements can change them.
 func (c *Client) LoopsStatus(ctx context.Context) (LoopsStatus, error) {
+	return c.loopsStatus(ctx, "", []any{c.reg.Service})
+}
+
+// NamespaceLoopsStatus reports the backlog for one exact namespace of this
+// service. The caller must authorize the namespace and any fields it returns.
+// ParkedLoops can contain application error text for trusted operators.
+func (c *Client) NamespaceLoopsStatus(ctx context.Context, namespace string) (LoopsStatus, error) {
+	if strings.TrimSpace(namespace) == "" || namespace == "*" {
+		return LoopsStatus{}, errors.New("loom: workflow status needs one exact namespace")
+	}
+	return c.loopsStatus(ctx, " AND namespace=$2", []any{c.reg.Service, namespace})
+}
+
+func (c *Client) loopsStatus(ctx context.Context, scope string, args []any) (LoopsStatus, error) {
 	var st LoopsStatus
-	if err := c.db.QueryRow(ctx, `
+	inspection := c.loopInspectionSQL(scope)
+	var due int64
+	err := c.db.QueryRow(ctx, inspection+`
 		SELECT count(*), count(*) FILTER (WHERE failures > 0), count(*) FILTER (WHERE parked),
-			count(*) FILTER (WHERE next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady+`),
-			count(*) FILTER (WHERE next_look <= now() AND leased_until < now() AND `+loopRetryReady+`)
-		FROM loom_loop_due WHERE service=$1`, c.reg.Service).Scan(&st.Instances, &st.Failing, &st.Parked, &st.Ready, &st.ExpiredLeases); err != nil {
+			count(*) FILTER (WHERE `+loopLiveClaim+`),
+			count(*) FILTER (WHERE `+loopDueNow+`),
+			count(*) FILTER (WHERE `+loopDueNow+loopUnclaimed+`),
+			count(*) FILTER (WHERE `+loopDueNow+` AND NOT handoff_pacing AND leased_until < observed_at)
+		FROM inspected`, args...).
+		Scan(&st.Instances, &st.Failing, &st.Parked, &st.Leased, &due, &st.Ready, &st.ExpiredLeases)
+	if err != nil {
 		return st, err
 	}
+	oldest := func(filter string) (*ReadyLoop, error) {
+		var sample ReadyLoop
+		var retry, lease *time.Time
+		var classified, pacing bool
+		err := c.db.QueryRow(ctx, inspection+`
+			SELECT aggregate_type, namespace, aggregate_id, next_look, workflow_retry_at, leased_until,
+				workflow_failure IS NOT NULL, handoff_pacing
+			FROM inspected WHERE `+loopDueNow+filter+`
+			ORDER BY `+loopEffectiveSchedule+`, aggregate_type, namespace, aggregate_id LIMIT 1`, args...).
+			Scan(&sample.Aggregate, &sample.Namespace, &sample.ID, &sample.NextLook, &retry, &lease, &classified, &pacing)
+		if errors.Is(err, ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !classified {
+			retry = nil
+		}
+		if !pacing {
+			lease = nil
+		}
+		sample.NextLook = effectiveLoopSchedule(sample.NextLook, retry, lease)
+		return &sample, nil
+	}
+	if due > 0 {
+		if st.OldestDue, err = oldest(""); err != nil {
+			return st, err
+		}
+	}
 	if st.Ready > 0 {
-		var oldest ReadyLoop
-		err := c.db.QueryRow(ctx, `SELECT aggregate_type, namespace, aggregate_id, next_look FROM loom_loop_due
-			WHERE service=$1 AND next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady+`
-			ORDER BY next_look LIMIT 1`, c.reg.Service).Scan(&oldest.Aggregate, &oldest.Namespace, &oldest.ID, &oldest.NextLook)
-		if err == nil {
-			st.OldestReady = &oldest
-		} else if !errors.Is(err, ErrNoRows) {
+		if st.OldestReady, err = oldest(loopUnclaimed); err != nil {
 			return st, err
 		}
 	}
 	if st.Parked == 0 {
 		return st, nil
 	}
-	rows, err := c.db.Query(ctx, `
-		SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
-		WHERE service=$1 AND parked ORDER BY looked_at LIMIT 20`, c.reg.Service)
+	rows, err := c.db.Query(ctx, inspection+loopDueSelect+` WHERE parked
+		ORDER BY looked_at, aggregate_type, namespace, aggregate_id LIMIT 20`, args...)
 	if err != nil {
 		return st, err
 	}
-	type key struct {
-		aggregate, namespace string
-		id                   uuid.UUID
-	}
-	var keys []key
+	defer rows.Close()
 	for rows.Next() {
-		var k key
-		if err := rows.Scan(&k.aggregate, &k.namespace, &k.id); err != nil {
-			rows.Close()
-			return st, err
-		}
-		keys = append(keys, k)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return st, err
-	}
-	for _, k := range keys {
-		due, ok, err := c.LoopDue(ctx, k.aggregate, k.namespace, k.id)
+		sample, err := scanLoopDue(rows)
 		if err != nil {
 			return st, err
 		}
-		if ok {
-			st.ParkedLoops = append(st.ParkedLoops, due)
-		}
+		st.ParkedLoops = append(st.ParkedLoops, sample)
 	}
-	return st, nil
+	return st, rows.Err()
 }
 
 // Status reads the service's background work.

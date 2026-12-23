@@ -120,8 +120,10 @@ DESIGN.md's "Not yet built").
   look, `Client.Wait` outside one; `StopWaiting(ctx, name)` and
   `Client.EndWait` for a wait that has been answered. A wait with no
   name, owner or deadline is refused. It lives in its instance's row, its
-  deadline is a time the instance is looked at, and an expiry is told to
-  the look once.
+  deadline is a time the instance is looked at, and a successful turn
+  consumes the expiry. An ordinary event can prompt the look to call
+  `StopWaiting`. Until that turn settles, the wait remains open, so a
+  delayed or retried look can see both the event and the expiry.
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by
@@ -152,9 +154,13 @@ DESIGN.md's "Not yet built").
   out. A classified hold keeps pending input and resumes when an
   authorized caller ends the operator wait or a supervisor restarts the
   child. Its deadline is a review target for the owner. `Client.EndWait`
-  clears the count and makes the loop due immediately. A successful
-  look clears the failure count. `Client.LoopDue` and `Status.Loops`
-  report the count, the last error and the parked instances.
+  clears the failure state and durably schedules the loop without revoking
+  a live claim. A successful look clears the failure count.
+  `Client.LoopDue` reports the next action and the owner and deadline
+  for failures or waits. Lease attribution records the worker and its
+  own expiration. `Status.Loops` and `Client.NamespaceLoopsStatus`
+  report the backlog using the effective retry schedule. Handoff pacing
+  appears as recovery work and does not count as a lease.
 - **A loop supervises its children** (amended 2026-11-17, the second half
   of a supervisor for loops). `@supervised_by(Parent, field)` on a `@loop`
   aggregate makes each instance a child of the Parent instance whose id

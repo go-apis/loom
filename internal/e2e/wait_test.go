@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/e2e/clock"
 	clockgen "github.com/go-apis/loom/internal/e2e/clock/loomgen"
+	"github.com/go-apis/loom/loomtest"
 )
 
 func kilnFired(t *testing.T, ctx context.Context, cli *loom.Client, kiln loom.CommandBase) bool {
@@ -96,7 +98,11 @@ func TestWaitExpiredCallsItsLoop(t *testing.T) {
 func TestWaitAnsweredNeverExpires(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	cli, _ := loopClock(t, ctx, true)
+	var cfg loom.Config
+	if os.Getenv("LOOM_TEST_STORE") == "sqlite" {
+		cfg.SQLitePath = loomtest.SQLitePath(t)
+	}
+	cli, _ := loopClockWith(t, ctx, true, cfg)
 
 	var expired atomic.Value // the names of waits told expired, joined
 	expired.Store("")
@@ -116,10 +122,12 @@ func TestWaitAnsweredNeverExpires(t *testing.T) {
 	if err := cli.Dispatch(ctx, &clockgen.LightKiln{CommandBase: kiln}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, ctx, "the first look", func() bool { n, _ := clock.KilnLooks(kiln.AggregateID.String()); return n >= 1 })
+	waitFor(t, ctx, "the first look to settle", func() bool {
+		return !dueOf(t, ctx, cli, kiln).Looked.IsZero()
+	})
 
-	// three waits from outside, a second and a half out
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	// Set a deadline inside the ordinary poll interval and beyond the test timeout.
+	deadline := time.Now().Add(45 * time.Second).UTC().Truncate(time.Microsecond)
 	for _, name := range []string{"potter", "glazer", "carter"} {
 		if err := cli.Wait(ctx, "Kiln", kiln.Namespace, kiln.AggregateID, loom.Wait{Name: name, Owner: "user:" + name, Deadline: deadline}); err != nil {
 			t.Fatal(err)
@@ -135,9 +143,27 @@ func TestWaitAnsweredNeverExpires(t *testing.T) {
 	if err := cli.EndWait(ctx, "Kiln", kiln.Namespace, kiln.AggregateID, "glazer"); err != nil {
 		t.Fatal(err)
 	}
-	// only the carter's wait runs out
-	waitFor(t, ctx, "the carter's wait to expire", func() bool { return strings.Contains(expired.Load().(string), "carter") })
-	time.Sleep(500 * time.Millisecond)
+	waitFor(t, ctx, "the potter's answer to settle", func() bool {
+		waits := dueOf(t, ctx, cli, kiln).Waits
+		return len(waits) == 1 && waits[0].Name == "carter"
+	})
+	// Bring only the unanswered wait due once both answers are durable.
+	if err := cli.Wait(ctx, "Kiln", kiln.Namespace, kiln.AggregateID, loom.Wait{
+		Name: "carter", Owner: "user:carter", Deadline: time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, ctx, "the carter's expiry to settle", func() bool {
+		return len(dueOf(t, ctx, cli, kiln).Waits) == 0
+	})
+	// Drive another committed look to check that the expiry is not repeated.
+	if err := cli.WakeLoop(ctx, "Kiln", kiln.Namespace, kiln.AggregateID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, ctx, "the look after expiry to settle", func() bool {
+		_, told := clock.KilnLooks(kiln.AggregateID.String())
+		return told.Woken && dueOf(t, ctx, cli, kiln).LeasedUntil == nil
+	})
 	if got := strings.TrimSpace(expired.Load().(string)); got != "carter" {
 		t.Errorf("waits told expired: %q, want carter alone", got)
 	}

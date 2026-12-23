@@ -211,14 +211,105 @@ for large or sensitive results.
 
 ## Diagnosing a stall
 
-Read `client.LoopsStatus(ctx)` from a trusted service context. `Ready` counts
-runnable rows, `ExpiredLeases` is the subset awaiting reclamation, and
-`OldestReady` is a separate sample that can be nil if another worker just took
-it. `Failing` and `Parked` can overlap those counts; do not sum them. Use
-`client.LoopDue(ctx, aggregate, namespace, id)` to inspect a known instance.
-Check its deadline, wait owner, failure count and last error before intervening.
-Look for sustained age, not a single expired lease. Do not expose service-wide
-status to an unscoped tenant.
+Run `Client.Migrate` before upgrading workflow readers and runners. On both
+stores it adds two nullable worker attribution columns and an index on
+service, namespace and next look. Existing records keep their schedules
+and waits. Inspect a namespace with `client.NamespaceLoopsStatus(ctx, namespace)` or one instance
+with `client.LoopDue(ctx, aggregate, namespace, id)`. `Ready` counts runnable
+looks, `Leased` counts live claims, and `ExpiredLeases` counts ready looks
+awaiting reclamation. `OldestDue` includes due looks with live claims.
+`OldestReady` samples runnable looks. Both use the effective schedule after
+retry and handoff pacing. Classified holds remain parked even after their
+review deadlines. `Failing` and `Parked` can overlap other counts. The
+status reads committed data and can change between the count and sample
+queries. PostgreSQL may skip an otherwise ready row when a concurrent
+transaction holds its lock. A status report includes up to 20 parked rows.
+
+`NextLook` includes effective automatic retry and handoff pacing floors.
+A wake can move `NextLook` earlier on a classified hold. The action's
+deadline remains the review target and the hold still requires explicit resume.
+`NextAction` shows the immediate action and the associated owner and
+deadline where available. For ordinary waits it shows the earliest recorded
+wait deadline. Read `Waits` for the full set. `Worker` identifies the Loom
+client that claimed the look, and an expired lease can show its last claimant.
+The owner identifies who is accountable for the wait or recovery. Older
+runners can leave the worker unavailable, and historical waits can lack
+owners or deadlines. Malformed wait data causes inspection and resume
+to return an error.
+
+- `finish_look` means a runner holds the claim. `reclaim_lease` means an
+  expired claim is ready for another runner.
+  For example, a turn in a claimed batch can have a lease due at 12:00:10Z.
+  If the callback starts at 12:00:04Z, the runner refreshes the lease to
+  12:00:34Z. Inspection keeps the recorded worker and the wait's owner and
+  deadline. If the old claim lacks matching worker metadata, its worker
+  remains unavailable.
+- `run_look` means a turn is ready. `retry_look` follows a failed turn.
+  A classified retry shows its failure class, recovery owner and effective
+  retry time, even if another wait is pending.
+- `review_park` shows the parking hold and its review deadline.
+  A legacy unclassified park can still retry
+  on a wake or a deadline. `await_wait` identifies another recorded wait,
+  and `scheduled_look` means a future look with no recorded wait.
+  An ordinary answer event leaves its wait visible until a look commits
+  `StopWaiting` or the application ends the wait through `Client.EndWait`.
+  A look that runs after the deadline can see both the event and the
+  expiry. The application decides how to handle them.
+- `retry_handoff` means a handoff turn will retry after lock contention.
+  `probe_handoff` means Loom will check the blocked row after the full-turn
+  budget is exhausted. The recovery deadline appears under the action.
+  While a handoff is paced there is no worker or lease to reclaim.
+
+An operator with database read access can use the CLI on either store.
+Pass `--postgres` to use the PostgreSQL environment in read-only mode, or
+`--sqlite FILE` to open an existing database read-only.
+
+```sh
+loom workflow status --service workflow --namespace north --sqlite workflow.db
+loom workflow inspect --service workflow --namespace north --aggregate Item \
+  --id 40000000-0000-4000-8000-000000000007 --sqlite workflow.db
+```
+
+The first `inspect` shows a synthetic item parked while its integration report
+is unavailable. This example uses an unclassified failure with a limit of one.
+
+```text
+service="workflow" namespace="north" aggregate="Item" id=40000000-0000-4000-8000-000000000007
+ready=false lease=none worker=none lease_until=none failures=1 parked=true
+next_look=2026-12-23T11:23:13Z next_action=review_park wait="loom.looks-failing" owner="operators" deadline=2026-12-23T11:23:13Z
+```
+
+After an authorized operator ends the parking wait, the next look is runnable.
+
+```text
+service="workflow" namespace="north" aggregate="Item" id=40000000-0000-4000-8000-000000000007
+ready=true lease=none worker=none lease_until=none failures=0 parked=false
+next_look=2026-12-22T11:23:14.190793Z next_action=run_look wait=unavailable owner=unavailable deadline=unavailable
+```
+
+`unavailable` means there is no recorded value for that field. `run_look`
+means a turn is ready to run. If the loop row is absent, the CLI reports
+that the outcome is unavailable and exits with an error. Use product state
+or recorded results to establish the outcome. The CLI displays the failure
+class or lock-contention reason when available. For example, a classified
+capacity retry at 12:30 shows `reason=capacity` and a 12:30 action deadline.
+At 12:30 a worker can claim it and a separate lease deadline appears. If that
+turn reaches the handoff contention limit, inspection shows `probe_handoff`,
+`reason=lock_contention` and the probe deadline while the lease fields show
+`none`. Raw failure text, provider codes and remedies, and the blocked row
+are available through trusted Go inspection.
+
+Keep `client.LoopsStatus(ctx)` and raw failure text in trusted service
+contexts. In tenant-facing code, authorize the exact service, namespace and
+target before calling the scoped methods, then return the fields the caller
+may see. A GraphQL deployment can use a namespaced `graphql.Field` for that
+read. To offer a resume mutation, grant it explicitly through product policy
+or the field's `Roles` and call
+`client.EndWait(ctx, aggregate, namespace, id, loom.LoopParkedWait)` after
+authorization. This clears the parking hold and failure state, preserves
+other waits, and schedules a fresh look. A live claim keeps its lease, and
+the resume records a durable wake for settlement or restart. A pending handoff
+backoff still paces the next claim.
 
 The existing Mesh adapter checks signed callbacks and uses a deadline if a hook
 never arrives. Expiry is **not** proof the provider never finished. Ordered feed
@@ -252,6 +343,10 @@ go test . -run '^$' -bench '^BenchmarkWorkflow(Turn|Store)$' -benchmem -count=5
 before commit and hides a successful commit reply.
 [Reverse handoff](../../workflow_w04_test.go) and [inbox](../../workflow_inbox_test.go)
 exercise failed settlement, reopened stores and recovery through the loop timer.
+[Scoped inspection](../../workflow_w07_test.go) covers legacy rows, reclaimed
+leases, interrupted resumes, classified retry floors and handoff pacing. The
+[CLI fixture](../../cmd/loom/workflow_test.go) exercises the same commands and
+tenant role checks through the existing gateway.
 [Lease and provider races](../../workflow_mesh_test.go) inject specific handoffs
 against both stores. [Candidate rework](../../workflow_nft_test.go) exercises a
 synthetic product policy. These use a fake provider, not a live Mesh node or

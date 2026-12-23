@@ -292,8 +292,10 @@ type Looking struct {
 	// Inbox contains the oldest pending messages, up to 100 per look.
 	// Successful settlement handles this batch. A failed turn sees it again.
 	Inbox []WorkflowMessage
-	// Expired is the waits whose deadline has passed: whoever was to
-	// answer has not, and the loop decides what happens instead.
+	// Expired contains waits that were still open in the claim snapshot
+	// and whose deadlines have passed. Event and Expired can both be set
+	// when a look runs after the deadline. The look decides how to handle
+	// the pending input and expiry.
 	Expired []Wait
 	// Waiting is the waits still running.
 	Waiting []Wait

@@ -172,8 +172,11 @@ Rules enforced at parse/validate time:
   A classified hold keeps pending input and resumes only when an authorized
   caller ends `loom.looks-failing` with `Client.EndWait` or the supervisor
   calls `RestartChild`. The hold's deadline is a review target for its
-  owner. `Client.LoopDue` reports the failure and hold, and `Status.Loops`
-  counts parked loops. A look reads `loom.LookingAt(ctx)` to learn whether
+  owner. `Client.LoopDue` reports the next action, recovery owner and deadline.
+  Worker attribution belongs to the lease. `Status.Loops` and
+  `Client.NamespaceLoopsStatus` count durable claims and applicable due looks
+  by their effective retry and handoff schedule. A look reads
+  `loom.LookingAt(ctx)` to learn whether
   an event arrived and which waits expired. The part of a look that reads
   no clock and no store is one `loom.LookTurn` (`StartLook`, `Context`,
   `End`). It handles declared deadlines, what the look sees and says, and
@@ -391,7 +394,8 @@ generated switches, folds from generated assignments.
   after three contended turns Loom probes the blocked row every 30 seconds
   until the lock clears. `Client.LoopDue` reports the blocked target, owner,
   reason and next recovery deadline. Contention preserves pending input and
-  has its own budget for full turns.
+  has its own budget for full turns. The recorded pacing token carries no
+  worker attribution and adds no live or expired lease to status.
 - **A loop that keeps acting without progress is backed off.** A look's
   own events call it again within `LoopSoon`, which is right once — it
   sees what its commands did — and wrong for ever: a look that sends a
@@ -446,7 +450,9 @@ generated switches, folds from generated assignments.
   deadline is a time the instance is looked at: when it passes with the
   wait still open, the instance's look is called and told the wait has
   expired (`Looking.Expired`), once, and the wait is dropped. A look that
-  fails is told again (`wait.go`, ADR 0012).
+  fails is told again (`wait.go`, ADR 0012). An ordinary event leaves the
+  wait open until application code ends it. If the answering look runs
+  late, it can see both pending event input and the expired wait.
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);

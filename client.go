@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -243,6 +244,7 @@ type Client struct {
 	notifyPending   bool
 	started         atomic.Bool                   // Start is called at most once successfully
 	loopFails       int                           // Config.LoopFailureLimit
+	loopWorker      string                        // identifies this client's workflow claims
 	leader          leaderFlag                    // this instance holds the service's process lease (election.go)
 	gen             generation                    // Config.Generation, Config.Revision as the election orders them
 	release         int64                         // Config.Release, or LOOM_RELEASE
@@ -419,6 +421,7 @@ func New(cfg Config) (*Client, error) {
 		tel:               newTelemetry(cfg.Registry.Service),
 		retries:           cfg.ConflictRetries,
 		loopFails:         cfg.LoopFailureLimit,
+		loopWorker:        uuid.NewString(),
 		reconcile:         cfg.Reconcile,
 		onDeadLetter:      cfg.OnDeadLetter,
 		onRunnerLag:       cfg.OnRunnerLag,
