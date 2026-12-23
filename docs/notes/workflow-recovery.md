@@ -180,11 +180,10 @@ Read `AgentRecord.Timing` and `ElapsedAt` through `Client.Agent` or
 `Failure()` gives its code and explanation when expiry is recorded. Ties
 prefer overall, then queue or runtime, then heartbeat, progress and the
 declared deadline. The SDL cap is reported as `declared_deadline` on timed
-attempts, including older timed rows stored as `finalization_timeout`.
-This label change needs no additional migration. Untimed expirations keep
-their existing failure classification. The loop timer delivers expiry on the
-next eligible turn. A parked loop, backoff or a live Loom claim can delay
-the turn. Expired attempts report elapsed durations through the deadline.
+attempts. Untimed expirations keep their existing failure classification.
+The loop timer delivers expiry on the next eligible turn. A parked loop,
+backoff or a live Loom claim can delay the turn. Expired attempts report
+elapsed durations through the deadline.
 `EndedAt` records the store time sampled for the turn that expired the attempt.
 Observations and finalizations use the stored deadline. A turn reconciles its
 claimed agent waits with observations committed during preparation. If a

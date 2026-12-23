@@ -370,11 +370,8 @@ func scanAgent(row ScanRow) (*AgentRecord, error) {
 		if err := json.Unmarshal(timing, &r.Timing); err != nil {
 			return nil, err
 		}
-		if r.Timing != nil {
-			if r.Ask.Timeouts == nil {
-				return nil, errors.New("loom: agent timing is missing its limits")
-			}
-			r.Timing.Limit = normalizeAgentLimit(r.Timing.Limit)
+		if r.Timing != nil && r.Ask.Timeouts == nil {
+			return nil, errors.New("loom: agent timing is missing its limits")
 		}
 	}
 	if len(outcome) > 0 && string(outcome) != "null" {
@@ -752,7 +749,7 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 		if jobID != "" && c.mesh != nil && !timing.RemoteEnded {
 			reason := "loom: the agent's deadline passed"
 			if timing.Limit != "" {
-				reason = "loom: " + string(normalizeAgentLimit(timing.Limit))
+				reason = "loom: " + string(timing.Limit)
 			}
 			if err := c.mesh.CancelJob(ctx, jobID, reason); err != nil {
 				c.log.WarnContext(ctx, "cancelling an expired agent's job failed", "agent", name, "job", jobID, "error", err)

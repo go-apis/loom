@@ -93,23 +93,32 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 				strings.Contains(after, "private") {
 				t.Errorf("delayed expiry view: %s err=%v", after, err)
 			}
-			// The original W08 code stored the declared deadline under the
-			// finalization label. Inspection should classify that stored clock too.
 			declared := asked.Add(time.Minute)
-			legacyTiming, err := json.Marshal(loom.AgentTiming{
-				OverallDeadline: asked.Add(5 * time.Minute), AnswerDeadline: declared,
-				Limit: "finalization_timeout", StartedAt: &started,
-			})
-			if err != nil {
-				t.Fatal(err)
+			setLimit := func(limit loom.AgentLimit) {
+				t.Helper()
+				timing, err := json.Marshal(loom.AgentTiming{
+					OverallDeadline: asked.Add(5 * time.Minute), AnswerDeadline: declared,
+					Limit: limit, StartedAt: &started,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := exec(`UPDATE loom_agents SET deadline=$1, timing=$2 WHERE aggregate_id=$3`, date(declared), string(timing), id); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := exec(`UPDATE loom_agents SET deadline=$1, timing=$2 WHERE aggregate_id=$3`, date(declared), string(legacyTiming), id); err != nil {
-				t.Fatal(err)
+			setLimit(loom.AgentDeclaredLimit)
+			declaredView, err := run("north")
+			if err != nil || !strings.Contains(declaredView, "limit=declared_deadline ") ||
+				!strings.Contains(declaredView, `timeout=declared_deadline reason="the attempt reached its declared agent deadline`) {
+				t.Errorf("stored declared deadline view: %s err=%v", declaredView, err)
 			}
-			oldLabel, err := run("north")
-			if err != nil || !strings.Contains(oldLabel, "limit=declared_deadline ") ||
-				!strings.Contains(oldLabel, `timeout=declared_deadline reason="the attempt reached its declared agent deadline`) {
-				t.Errorf("stored declared deadline view: %s err=%v", oldLabel, err)
+			// The timed limit used during development is unrecognized.
+			setLimit("finalization_timeout")
+			unknownView, err := run("north")
+			if err != nil || !strings.Contains(unknownView, "limit=finalization_timeout ") ||
+				!strings.Contains(unknownView, `timeout=finalization_timeout reason="check the provider`) {
+				t.Errorf("unrecognized timed limit should be reported as stored: %s err=%v", unknownView, err)
 			}
 			if out, err := run("south"); out != "" || !errors.Is(err, loom.ErrWorkflowInactive) {
 				t.Fatalf("read from wrong namespace: %s err=%v", out, err)

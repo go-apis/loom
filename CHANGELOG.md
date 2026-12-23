@@ -36,9 +36,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `Client.Migrate` for the additive worker columns and namespace schedule
   index on PostgreSQL and SQLite. [Inspection guide](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 - Opt-in agent timing tracks queue age, runtime, heartbeat silence and
-  product progress, with one overall deadline across retries. Inspect the
-  timed attempt and timeout reason with `loom workflow inspect --agent NAME`.
-  Run `Client.Migrate` to add nullable timing metadata on both stores.
+  product progress using the store clock. Retries keep one overall deadline
+  until a successful finish with a non-null JSON result closes the budget.
+  Claimed turns reconcile newer deadlines. When a timed deadline update
+  finds the managed wait gone, the signed Mesh `job.taken` hook acknowledges
+  it with HTTP 200 and leaves the request untouched. Signed `job.ended` hooks
+  with unfamiliar end values can settle an attempt or confirm late
+  termination. `loom workflow inspect --agent NAME` shows the limit and
+  reason, reports the SDL cap as `declared_deadline`, and measures expired
+  attempts through their deadline. Run `Client.Migrate` to add nullable
+  `loom_agents.timing` metadata on PostgreSQL and SQLite.
   [Operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation)
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
@@ -76,18 +83,6 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
-- Signed Mesh `job.taken` hooks now receive HTTP 200 when a timed deadline
-  update cannot find its agent wait. This leaves the request unchanged and
-  uses the existing timing migration.
-- Timed agent requests use the store clock when recorded. Claimed turns
-  honor updated agent deadlines, including a runtime limit that has already
-  expired. Upgrades keep stored deadlines and use the existing timing migration.
-- A successful timed agent finish lets the same agent start a new operation
-  with a fresh budget. Failed attempts keep their operation deadline. Timed
-  inspection reports `declared_deadline` for the SDL cap and measures expired
-  attempts through their deadline. Signed terminal hooks with unfamiliar end
-  values now settle timed attempts or confirm late termination. The existing
-  agent timing migration covers these changes.
 - A canceled process lease heartbeat releases the PostgreSQL session lock
   so a restarted client can resume its local event processes.
 - Ending a parking wait clears the recorded failure and durably schedules

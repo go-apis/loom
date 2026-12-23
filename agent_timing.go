@@ -48,17 +48,7 @@ const (
 	AgentProgressLimit  AgentLimit = "progress_timeout"
 	AgentOverallLimit   AgentLimit = "overall_timeout"
 	AgentDeclaredLimit  AgentLimit = "declared_deadline"
-	// Deprecated: timed requests now report AgentDeclaredLimit for the
-	// deadline in the agent declaration.
-	AgentFinalizationLimit AgentLimit = "finalization_timeout"
 )
-
-func normalizeAgentLimit(limit AgentLimit) AgentLimit {
-	if limit == AgentFinalizationLimit {
-		return AgentDeclaredLimit
-	}
-	return limit
-}
 
 // AgentTiming records the active limit, or the limit that fired on an
 // expired attempt. Opening the request and recording observations use the
@@ -140,7 +130,6 @@ func (r *AgentRecord) setAgentDeadline() {
 }
 
 func (r AgentRecord) timeoutFailure(limit AgentLimit) *WorkflowFailure {
-	limit = normalizeAgentLimit(limit)
 	f := &WorkflowFailure{Class: FailureInfrastructure, Code: string(limit), Owner: AgentOwner}
 	switch limit {
 	case AgentQueueLimit:
@@ -206,6 +195,7 @@ func (c *Client) startAgentTiming(ctx context.Context, tx Tx, r *AgentRecord, pr
 	if err != nil {
 		return err
 	}
+	// The store clock at opening makes the final retry decision.
 	if failure := prior.retryTimingFailure(at); failure != nil {
 		return failure
 	}
