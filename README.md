@@ -1250,7 +1250,9 @@ called, what it is told, and what it decides.
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
 for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.
-Use `loom workflow inspect --agent NAME` to read a specific agent attempt.
+Use `loom workflow inspect --agent NAME` to read the latest attempt for an
+agent. The output includes its deadline and, after a timed expiry, its timeout
+reason.
 See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation)
 to configure timeouts and report progress.
 

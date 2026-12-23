@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -558,37 +557,11 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	if told.Approvals, err = c.approvalsOf(work, l.aggregate, l.namespace, l.id); err != nil {
 		return fail(err)
 	}
-	// an agent that did not answer in time is expired before the look
-	// that is told its wait has
+	// Expire timed-out agents before the callback reads their attempts.
 	if len(def.Agents) > 0 {
-		if err := c.expireAgents(work, l.aggregate, l.namespace, l.id, start, told.Expired); err != nil {
+		if err := c.prepareLookAgents(work, told); err != nil {
 			return fail(err)
 		}
-		if told.Agents, err = c.agentsOf(work, l.aggregate, l.namespace, l.id); err != nil {
-			return fail(err)
-		}
-		// A worker observation can replace the deadline in the claim's
-		// snapshot before the look starts. Report the committed wait.
-		expired := told.Expired[:0]
-		for _, w := range told.Expired {
-			name, ok := strings.CutPrefix(w.Name, agentPrefix)
-			if !ok {
-				expired = append(expired, w)
-				continue
-			}
-			a, ok := told.Agent(name)
-			switch {
-			case !ok || a.Timing == nil:
-				expired = append(expired, w)
-			case a.Status == AgentExpired:
-				w.Deadline = a.Deadline
-				expired = append(expired, w)
-			case a.Status == AgentRequested:
-				w.Deadline = a.Deadline
-				told.Waiting = append(told.Waiting, w)
-			}
-		}
-		told.Expired = expired
 	}
 	lctx := turn.Context(withReader(work, c))
 	var atomicAfter *lookedAs

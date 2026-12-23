@@ -61,7 +61,8 @@ func normalizeAgentLimit(limit AgentLimit) AgentLimit {
 }
 
 // AgentTiming records the active limit, or the limit that fired on an
-// expired attempt. Timestamps are recorded using the store clock.
+// expired attempt. Opening the request and recording observations use the
+// store clock. Retries keep the original absolute overall deadline.
 type AgentTiming struct {
 	OverallDeadline time.Time `json:"overall_deadline"`
 	// AnswerDeadline is the per-attempt deadline from the agent declaration.
@@ -188,37 +189,35 @@ func (r AgentRecord) retryTimingFailure(at time.Time) *WorkflowFailure {
 	return nil
 }
 
-func (c *Client) startAgentTiming(ctx context.Context, tx Tx, a *agentAsked, prior AgentRecord, start, answerBy time.Time) (time.Time, []byte, error) {
-	timing := &AgentTiming{AnswerDeadline: answerBy.Truncate(time.Microsecond)}
-	if !prior.continuesAgentTiming() {
-		timing.OverallDeadline = start.Add(a.ask.Timeouts.Overall).Truncate(time.Microsecond)
-	} else {
+func (c *Client) startAgentTiming(ctx context.Context, tx Tx, r *AgentRecord, prior AgentRecord, def AgentDef) error {
+	if prior.continuesAgentTiming() {
 		locked, err := scanAgent(tx.QueryRow(ctx, `SELECT `+agentColumns+` FROM loom_agents
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6 FOR UPDATE`,
-			c.reg.Service, prior.Aggregate, prior.Namespace, prior.ID, a.def.Name, prior.Attempt))
+			c.reg.Service, prior.Aggregate, prior.Namespace, prior.ID, def.Name, prior.Attempt))
 		if err != nil {
-			return time.Time{}, nil, err
+			return err
 		}
 		if locked == nil || locked.Timing == nil {
-			return time.Time{}, nil, errLoopClaimLost
+			return errLoopClaimLost
 		}
 		prior = *locked
-		timing.OverallDeadline, a.ask.Timeouts = prior.Timing.OverallDeadline, prior.Ask.Timeouts
 	}
 	at, err := c.agentClock(ctx, tx)
 	if err != nil {
-		return time.Time{}, nil, err
+		return err
 	}
 	if failure := prior.retryTimingFailure(at); failure != nil {
-		return time.Time{}, nil, failure
+		return failure
 	}
-	r := AgentRecord{Ask: a.ask, AskedAt: start, Timing: timing}
-	if !at.Before(timing.OverallDeadline) {
-		return time.Time{}, nil, r.timeoutFailure(AgentOverallLimit)
+	r.AskedAt = at
+	r.Timing = &AgentTiming{AnswerDeadline: at.Add(def.Deadline).Truncate(time.Microsecond)}
+	if prior.continuesAgentTiming() {
+		r.Timing.OverallDeadline, r.Ask.Timeouts = prior.Timing.OverallDeadline, prior.Ask.Timeouts
+	} else {
+		r.Timing.OverallDeadline = at.Add(r.Ask.Timeouts.Overall).Truncate(time.Microsecond)
 	}
 	r.setAgentDeadline()
-	raw, err := json.Marshal(timing)
-	return r.Deadline, raw, err
+	return nil
 }
 
 func (c *Client) agentClock(ctx context.Context, q querier) (time.Time, error) {

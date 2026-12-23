@@ -293,7 +293,8 @@ type Looking struct {
 	// Successful settlement handles this batch. A failed turn sees it again.
 	Inbox []WorkflowMessage
 	// Expired contains waits that were still open in the claim snapshot
-	// and whose deadlines have passed. Event and Expired can both be set
+	// and whose deadlines have passed. Timed agent waits use the deadline
+	// observed during preparation. Event and Expired can both be set
 	// when a look runs after the deadline. The look decides how to handle
 	// the pending input and expiry.
 	Expired []Wait

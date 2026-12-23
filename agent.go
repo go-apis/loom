@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,7 +117,9 @@ type AgentRecord struct {
 	JobID    string    `json:"job_id,omitempty"`
 	Status   string    `json:"status"`
 	Deadline time.Time `json:"deadline"`
-	AskedAt  time.Time `json:"asked_at"`
+	// AskedAt is sampled from the store at opening for timed attempts.
+	// Untimed attempts record the turn start.
+	AskedAt time.Time `json:"asked_at"`
 	// EndedAt and Outcome are a settled request's: Mesh's outcome for a
 	// finished or failed one; none for an expired one.
 	EndedAt *time.Time    `json:"ended_at,omitempty"`
@@ -421,9 +424,9 @@ func (c *Client) agentsOf(ctx context.Context, aggregate, namespace string, id u
 }
 
 // openAgents records the asks a look made: a new request for each
-// agent whose last one is settled (or that never asked), deadline from
-// start. An ask while the last request is open changes nothing. It
-// adds the waits the new requests start to the turn.
+// agent whose last one is settled (or that never asked). Timed asks use
+// the store clock at opening. Legacy asks use the turn start. An ask
+// while the last request is open changes nothing.
 func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, told Looking, said *lookSaid, start time.Time) error {
 	for _, a := range said.agents {
 		// A finish may land between the callback and this transaction.
@@ -432,16 +435,19 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 		if seen && !prior.Settled() {
 			continue
 		}
-		deadline := start.Add(a.def.Deadline).UTC()
+		r := AgentRecord{Ask: a.ask, AskedAt: start, Deadline: start.Add(a.def.Deadline).UTC()}
 		var timing []byte
 		if a.ask.Timeouts != nil || prior.continuesAgentTiming() {
+			if err := c.startAgentTiming(ctx, tx, &r, prior, a.def); err != nil {
+				return err
+			}
 			var err error
-			deadline, timing, err = c.startAgentTiming(ctx, tx, &a, prior, start, deadline)
+			timing, err = json.Marshal(r.Timing)
 			if err != nil {
 				return err
 			}
 		}
-		ask, err := json.Marshal(a.ask)
+		ask, err := json.Marshal(r.Ask)
 		if err != nil {
 			return err
 		}
@@ -455,18 +461,18 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 			    offer_attempts = 0, offer_uncertain = false, offer_failure = NULL, offer_retry_at = NULL, timing = EXCLUDED.timing
 			WHERE loom_agents.status <> 'requested'
 			RETURNING attempt`,
-			c.reg.Service, aggregate, namespace, id, a.def.Name, a.def.Kind, ask, deadline, start, timing).Scan(&attempt)
+			c.reg.Service, aggregate, namespace, id, a.def.Name, a.def.Kind, ask, r.Deadline, r.AskedAt, timing).Scan(&attempt)
 		if errors.Is(err, ErrNoRows) {
 			continue // still open: the ask is already in hand
 		}
 		if err != nil {
 			return err
 		}
-		said.waits = append(said.waits, Wait{Name: AgentWait(a.def.Name), Owner: AgentOwner, Deadline: deadline})
+		said.waits = append(said.waits, Wait{Name: AgentWait(a.def.Name), Owner: AgentOwner, Deadline: r.Deadline})
 		if timing != nil {
 			// A crash after commit but before the first offer can otherwise
 			// leave a short queue window with no eligible look until expiry.
-			recovery := agentOfferDelay(1)
+			recovery := max(time.Microsecond, r.AskedAt.Add(agentOfferDelay(1)).Sub(start))
 			if said.again == 0 || recovery < said.again {
 				said.again = recovery
 			}
@@ -656,6 +662,61 @@ func agentOfferFailure(err error) (*WorkflowFailure, bool) {
 		return failure, true
 	}
 	return failure, false
+}
+
+// prepareLookAgents reconciles the claimed waits with observations that
+// committed before the callback. Settling expiry still checks the live row
+// so an observation that wins the expiry race keeps its new deadline.
+func (c *Client) prepareLookAgents(ctx context.Context, told *Looking) error {
+	var err error
+	told.Agents, err = c.agentsOf(ctx, told.Aggregate, told.Namespace, told.ID)
+	if err != nil {
+		return err
+	}
+	waiting := told.Waiting[:0]
+	for _, w := range told.Waiting {
+		if name, ok := strings.CutPrefix(w.Name, agentPrefix); ok {
+			if a, ok := told.Agent(name); ok && a.Timing != nil {
+				if a.Status != AgentRequested && a.Status != AgentExpired {
+					continue
+				}
+				w.Deadline = a.Deadline
+				if w.Expired(told.At) {
+					told.Expired = append(told.Expired, w)
+					continue
+				}
+			}
+		}
+		waiting = append(waiting, w)
+	}
+	told.Waiting = waiting
+	if !slices.ContainsFunc(told.Expired, func(w Wait) bool { return strings.HasPrefix(w.Name, agentPrefix) }) {
+		return nil
+	}
+	if err := c.expireAgents(ctx, told.Aggregate, told.Namespace, told.ID, told.At, told.Expired); err != nil {
+		return err
+	}
+	told.Agents, err = c.agentsOf(ctx, told.Aggregate, told.Namespace, told.ID)
+	if err != nil {
+		return err
+	}
+	expired := told.Expired[:0]
+	for _, w := range told.Expired {
+		name, managed := strings.CutPrefix(w.Name, agentPrefix)
+		a, ok := told.Agent(name)
+		switch {
+		case !managed || !ok || a.Timing == nil:
+			expired = append(expired, w)
+		case a.Status == AgentExpired:
+			w.Deadline = a.Deadline
+			expired = append(expired, w)
+		case a.Status == AgentRequested:
+			w.Deadline = a.Deadline
+			told.Waiting = append(told.Waiting, w)
+		}
+	}
+	told.Expired = expired
+	return nil
 }
 
 // expireAgents marks each open request whose wait has expired as

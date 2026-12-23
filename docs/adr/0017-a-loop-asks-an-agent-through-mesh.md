@@ -47,7 +47,7 @@ which are the same shape for a person (a record plus a wait).
   `Ask<Aggregate><Agent>(ctx, loom.AgentAsk)` (or `loom.AskAgent`)
   notes the ask. After a look that did not fail, the runner writes the
   request to `loom_agents` (one row per instance and agent: status
-  `requested`, attempt, the ask, the deadline from the look), starts the
+  `requested`, attempt, the ask, the effective deadline), starts the
   wait `agent:<name>` owned by `mesh`, and offers the job. The record is
   the recorded fact, as `loom_approvals` is for approvals; no domain
   event is invented on the service's aggregate.
@@ -75,9 +75,12 @@ which are the same shape for a person (a record plus a wait).
   that is told the wait expired. `graphql.MeshHooks` routes hooks among
   several services by `refs.loom.service`, so services stay private.
 - **Timed requests add independent operation limits.** With
-  `AgentAsk.Timeouts`, the first signed `job.taken` records start.
+  `AgentAsk.Timeouts`, the store clock at opening anchors the ask, queue and
+  SDL deadlines, and the first attempt's overall budget. Retries inherit the
+  absolute overall deadline. The first signed `job.taken` records start.
   The product can also report start, heartbeat and meaningful progress
   through `Client.ObserveAgent`. The earliest limit owns the managed wait.
+  The look reconciles updated agent deadlines after the claim.
   The SDL deadline reports `declared_deadline`. Elapsed durations on expiry
   stop at the deadline. A late `job.ended` with a nonempty end can confirm
   termination while retaining the recorded timeout, including unfamiliar end

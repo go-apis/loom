@@ -76,6 +76,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- Timed agent requests use the store clock when recorded. Claimed turns
+  honor updated agent deadlines, including a runtime limit that has already
+  expired. Upgrades keep stored deadlines and use the existing timing migration.
 - A successful timed agent finish lets the same agent start a new operation
   with a fresh budget. Failed attempts keep their operation deadline. Timed
   inspection reports `declared_deadline` for the SDL cap and measures expired

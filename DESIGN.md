@@ -473,7 +473,7 @@ generated switches, folds from generated assignments.
   `Ask<Aggregate><Agent>(ctx, loom.AgentAsk)` and a name constant. A
   look asks with it (or `loom.AskAgent(ctx, name, ask)`): after a look
   that did not fail, the runner records the request in `loom_agents`
-  (status `requested`, attempt n, the ask, the deadline from the look),
+  (status `requested`, attempt n, the ask, the effective deadline),
   starts a wait `AgentWait(name)` owned by `mesh` until the deadline,
   and offers one Mesh job (`Config.Mesh`, `POST /v1/jobs`) under an
   idempotency key naming the service, instance, agent and attempt, with
@@ -503,14 +503,17 @@ generated switches, folds from generated assignments.
   decisions with no database (`agent.go`, `mesh/`, ADR 0017).
 - **Agent operation timing is opt-in.** `AgentAsk.Timeouts` keeps the
   earliest limit on the managed wait and records its cause in
-  `loom_agents.timing`. A signed `job.taken` or trusted start observation
-  ends queue timing. Sequenced heartbeat and product progress observations
-  maintain independent clocks. Retries keep the operation's original absolute
-  overall deadline. A provider finish with a valid non-null JSON result closes
-  the budget, and the next ask can start new work with its own limits. The SDL
-  deadline is reported as `declared_deadline` on timed requests. Elapsed
-  durations for expired attempts stop at the deadline. Expiry fences results
-  and leaves retry blocked until provider termination or definite non-acceptance.
+  `loom_agents.timing`. The request-opening transaction samples the store
+  clock for the ask and its per-attempt deadlines. A signed `job.taken`
+  or trusted start observation ends queue timing. Sequenced heartbeat and
+  product progress observations maintain independent clocks. Retries keep the
+  operation's original absolute overall deadline. A provider finish with a valid
+  non-null JSON result closes the budget, and the next ask can start new work
+  with its own limits. The SDL deadline is reported as `declared_deadline` on
+  timed requests. Elapsed durations for expired attempts stop at the deadline.
+  The look reconciles agent deadlines updated between the claim and preparation.
+  Expiry fences results and leaves retry blocked until provider termination or
+  definite non-acceptance.
   A matching signed `job.ended` with a nonempty end confirms termination even
   when its end value is unfamiliar. Inspect the latest
   attempt with `Client.Agent` or `loom workflow inspect --agent NAME`.

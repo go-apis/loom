@@ -92,6 +92,166 @@ func w08Rebase(t *testing.T, r *itemRig, a *AgentRecord) {
 	}
 }
 
+// Run between the persisted claim and turn entry. Keep the real lease
+// check and substitute only the turn's time to cross a deadline without sleeps.
+type w08TurnClock struct {
+	Storage
+	at func() time.Time
+}
+
+func (s w08TurnClock) QueryRow(ctx context.Context, q string, args ...any) ScanRow {
+	if strings.Contains(q, "SELECT clock_timestamp() FROM loom_loop_due") {
+		q = strings.Replace(q, "SELECT clock_timestamp() FROM", "SELECT $6::timestamptz FROM", 1)
+		args = append(args, s.at())
+	}
+	return s.Storage.QueryRow(ctx, q, args...)
+}
+
+func w08StoreTime(t *testing.T, c *Client) time.Time {
+	t.Helper()
+	at, err := c.agentClock(t.Context(), c.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+
+func TestWorkflowW08ClaimSnapshotDeadline(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, tc := range []struct {
+			name string
+			kind AgentObservationKind
+			// Whether the old deadline is also due at the turn's clock.
+			oldDue bool
+		}{
+			{"extended_heartbeat", AgentHeartbeat, true},
+			{"shortened_both_due", AgentStarted, true},
+			{"shortened_only_new_due", AgentStarted, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const queue, heartbeat, runtime = 2 * time.Minute, time.Minute, 5 * time.Second
+				limits := AgentTimeouts{Queue: queue, Run: runtime, Overall: 5 * time.Minute}
+				extended := tc.kind == AgentHeartbeat
+				if extended {
+					limits.Run, limits.Heartbeat = 0, heartbeat
+				}
+				r := w08Request(t, store, limits)
+				r.poll()
+				a := r.pending("build")
+				nearDeadline := w08StoreTime(t, r.c).Add(20 * time.Second)
+				if extended {
+					w08Observe(t, r, a, AgentStarted, 0, true)
+					a = r.pending("build")
+					started := nearDeadline.Add(-heartbeat)
+					a.AskedAt, a.Timing.StartedAt = started, &started
+					w08Rebase(t, r, a)
+				} else if tc.oldDue {
+					a.AskedAt = nearDeadline.Add(-queue)
+					w08Rebase(t, r, a)
+				}
+				old := r.pending("build")
+				name := AgentWait(old.Name)
+				var observed Looking
+				r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+					observed = LookingAt(ctx)
+					return nil, nil
+				}
+				var committed *AgentRecord
+				db := r.c.db
+				r.c.db = w08TurnClock{Storage: db, at: func() time.Time {
+					w08Observe(t, r, old, tc.kind, 1, true)
+					committed = r.pending("build")
+					turnAt := old.Deadline
+					if !tc.oldDue {
+						turnAt = committed.Deadline
+					}
+					if extended != committed.Deadline.After(turnAt) || tc.oldDue != !old.Deadline.After(turnAt) ||
+						committed.Deadline.Equal(old.Deadline) {
+						t.Fatalf("unexpected fixture deadlines: old=%s committed=%s turn=%s", old.Deadline, committed.Deadline, turnAt)
+					}
+					return turnAt
+				}}
+				r.wake()
+				r.c.db = db
+				if committed == nil || observed.At.IsZero() {
+					t.Fatal("observation did not commit before the claimed look")
+				}
+				expired, expiry := observed.ExpiredWait(name)
+				if extended {
+					if expiry || len(observed.Waiting) != 1 || observed.Waiting[0].Name != name ||
+						!observed.Waiting[0].Deadline.Equal(committed.Deadline) {
+						t.Fatalf("extended agent wait: waiting=%+v expired=%+v want pending at %s", observed.Waiting, observed.Expired, committed.Deadline)
+					}
+				} else if !expiry || !expired.Deadline.Equal(committed.Deadline) || holdsWait(observed.Waiting, name) {
+					t.Fatalf("shortened agent wait: waiting=%+v expired=%+v want expiry at %s", observed.Waiting, observed.Expired, committed.Deadline)
+				}
+				r.restart()
+				after := r.agent("build")
+				reason, cancelled := r.m.Cancelled(old.JobID)
+				if after.Attempt != old.Attempt || after.JobID != old.JobID || len(r.m.Offers()) != 1 ||
+					!after.Deadline.Equal(committed.Deadline) || !after.Timing.OverallDeadline.Equal(old.Timing.OverallDeadline) {
+					t.Fatalf("claimed turn changed the job or its budget: %+v", after)
+				}
+				if extended {
+					r.pending("build")
+					if cancelled {
+						t.Fatalf("renewed job was cancelled: %s", reason)
+					}
+					return
+				}
+				d, exists := w04Due(t, r.c, ChildRef{old.Aggregate, old.Namespace, old.ID})
+				if !exists || holdsWait(d.Waits, name) || after.Status != AgentExpired || after.EndedAt == nil ||
+					!after.EndedAt.Equal(observed.At) || after.Failure().Code != string(AgentRunLimit) ||
+					!cancelled || !strings.Contains(reason, string(AgentRunLimit)) {
+					t.Fatalf("shortened wait did not expire: status=%s waits=%+v ended=%v cancel=%q", after.Status, d.Waits, after.EndedAt, reason)
+				}
+			})
+		}
+	})
+}
+
+func TestWorkflowW08AskUsesOpeningStoreClock(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		const queue, overall = time.Minute, 5 * time.Minute
+		r := w08Request(t, store, AgentTimeouts{Queue: queue, Overall: overall})
+		open := func() *AgentRecord {
+			before := w08StoreTime(t, r.c)
+			db := r.c.db
+			// Simulate a turn whose initial sample is older than the store
+			// time at the ask. The insert and observations use the real store.
+			r.c.db = w08TurnClock{Storage: db, at: func() time.Time { return before.Add(-2 * time.Minute) }}
+			r.wake()
+			r.c.db = db
+			after := w08StoreTime(t, r.c)
+			a := r.agent("build")
+			if a.AskedAt.Before(before) || a.AskedAt.After(after) {
+				t.Fatalf("asked_at was outside the opening store-clock window: got %s want [%s, %s]", a.AskedAt, before, after)
+			}
+			if !a.Deadline.Equal(a.AskedAt.Add(queue)) || !a.Timing.AnswerDeadline.Equal(a.AskedAt.Add(10*time.Minute)) {
+				t.Fatalf("queue and SDL deadlines did not start at the ask: %+v", a)
+			}
+			return r.pending("build")
+		}
+		first := open()
+		if !first.Timing.OverallDeadline.Equal(first.AskedAt.Add(overall)) {
+			t.Fatalf("new operation did not get the full overall budget: %+v", first.Timing)
+		}
+		w08Observe(t, r, first, AgentStarted, 0, true)
+		started := r.pending("build")
+		if started.ElapsedAt(w08StoreTime(t, r.c)).QueueAge >= queue {
+			t.Fatalf("immediate start consumed the queue budget: %+v", started.Timing)
+		}
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFailed, Cause: "work"}); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		retry := open()
+		if retry.Attempt != first.Attempt+1 || !retry.Timing.OverallDeadline.Equal(first.Timing.OverallDeadline) || len(r.m.Offers()) != 2 {
+			t.Fatalf("retry changed its overall budget after restart: %+v", retry)
+		}
+	})
+}
+
 func TestWorkflowW08QueueTimeoutRequiresProviderEndBeforeRetry(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		r := w08Request(t, store, AgentTimeouts{Queue: time.Minute, Overall: 5 * time.Minute})

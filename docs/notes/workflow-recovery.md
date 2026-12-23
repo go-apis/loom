@@ -119,7 +119,10 @@ return nil, loom.AskAgent(ctx, "build", loom.AgentAsk{
 })
 ```
 
-The queue clock starts at the durable ask, including provider offer delays.
+For timed asks, Loom reads the store clock in the transaction that opens the
+attempt. Queue age, the SDL cap and the first attempt's overall budget start
+at that timestamp. They include provider offer delays. Retries start a new
+queue clock and SDL cap within the original overall budget.
 The first signed Mesh `job.taken` or authorized start observation starts
 the runtime, heartbeat and progress clocks. Later takes and handbacks leave
 these clocks running. A product can report its verified worker observations
@@ -138,7 +141,9 @@ sequence numbers for the whole attempt, including worker restarts. Duplicate
 and older messages leave the deadline in place. A heartbeat only moves its
 own clock. Both streams require a recorded start. If the product observes
 start itself, use `AgentStarted` with the known job ID. Clocks use the store's
-recording time. Enable the signals your integration can deliver.
+recording time. After a backward clock step, Loom keeps a start at or after
+the ask and observations at or after the prior timestamp for their stream.
+Enable the signals your integration can deliver.
 
 `Overall` is required. Zero disables the other optional limits. A timed
 operation keeps its original limits and absolute overall deadline across
@@ -173,14 +178,20 @@ This label change needs no additional migration. Untimed expirations keep
 their existing failure classification. The loop timer delivers expiry on the
 next eligible turn. A parked loop, backoff or a live Loom claim can delay
 the turn. Expired attempts report elapsed durations through the deadline.
-`EndedAt` records when the runner persisted the expiry. Observations and
-finalizations still observe the deadline. Extending the managed wait can
-leave the loop due at its earlier scheduled time, so a heartbeat or progress
-update can be followed by an extra look with the updated deadline still pending.
+`EndedAt` records the store time sampled for the turn that expired the attempt.
+Observations and finalizations use the stored deadline. A turn reconciles its
+claimed agent waits with observations committed during preparation. If a
+heartbeat moves a 12:00:20 deadline to 12:00:35 after claim, a look at 12:00:20
+sees the same request still waiting until 12:00:35. If a worker start replaces
+a 12:01:00 queue deadline with a 12:00:25 runtime deadline before a claimed
+look at 12:00:25, that look sees `attempt_timeout` at 12:00:25. An extended
+deadline can still cause an extra look at the earlier scheduled time.
 Loom requests provider cancellation on expiry as a best-effort action. A
 successful cancel request still requires terminal evidence before retry.
 The read shows the latest attempt. Use a store-backed test for the clocks
 and provider observations. `loomtest.Loop` supports the look's decisions.
+For an open attempt, CLI elapsed values use the inspection machine's current
+time. Deadline enforcement uses the store clock.
 
 ```sh
 loom workflow inspect --service workflow --namespace north --aggregate Item \
