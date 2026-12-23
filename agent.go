@@ -77,8 +77,9 @@ type AgentAsk struct {
 	// Refs is the product's own JSON object; loom adds its own "loom"
 	// key, which names the request on the job's hooks.
 	Refs json.RawMessage `json:"refs,omitempty"`
-	// Timeouts opts this named agent into operation timing. The first
-	// timed ask fixes the limits for retries on this instance.
+	// Timeouts opts an operation into timing. Retries keep the operation's
+	// original limits, even if omitted here. After a successful finish,
+	// the next ask takes its own limits and may omit them for untimed work.
 	Timeouts *AgentTimeouts `json:"timeouts,omitempty"`
 }
 
@@ -277,10 +278,11 @@ type agentAsked struct {
 
 // AskAgent asks the instance being looked at's declared agent of that
 // name. An ask while its last request is still open does nothing; one
-// after it settled starts another attempt if its timing budget allows.
-// It is an error outside a look the
-// runtime is making, for an agent the aggregate does not declare, with
-// no Mesh configured, and with no tenant to run the job for.
+// after settlement starts another attempt if its timing budget allows.
+// A provider finish with a non-null JSON result closes the timing budget.
+// The next ask starts a new operation. Result validation belongs to the
+// caller. It is an error outside a runtime look, for an undeclared agent,
+// without Mesh configured, or without a tenant to run the job for.
 func AskAgent(ctx context.Context, name string, ask AgentAsk) error {
 	s, ok := ctx.Value(lookSaidKey{}).(*lookSaid)
 	if !ok {
@@ -365,8 +367,11 @@ func scanAgent(row ScanRow) (*AgentRecord, error) {
 		if err := json.Unmarshal(timing, &r.Timing); err != nil {
 			return nil, err
 		}
-		if r.Timing != nil && r.Ask.Timeouts == nil {
-			return nil, errors.New("loom: agent timing is missing its limits")
+		if r.Timing != nil {
+			if r.Ask.Timeouts == nil {
+				return nil, errors.New("loom: agent timing is missing its limits")
+			}
+			r.Timing.Limit = normalizeAgentLimit(r.Timing.Limit)
 		}
 	}
 	if len(outcome) > 0 && string(outcome) != "null" {
@@ -429,7 +434,7 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 		}
 		deadline := start.Add(a.def.Deadline).UTC()
 		var timing []byte
-		if a.ask.Timeouts != nil || prior.Timing != nil {
+		if a.ask.Timeouts != nil || prior.continuesAgentTiming() {
 			var err error
 			deadline, timing, err = c.startAgentTiming(ctx, tx, &a, prior, start, deadline)
 			if err != nil {
@@ -686,7 +691,7 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 		if jobID != "" && c.mesh != nil && !timing.RemoteEnded {
 			reason := "loom: the agent's deadline passed"
 			if timing.Limit != "" {
-				reason = "loom: " + string(timing.Limit)
+				reason = "loom: " + string(normalizeAgentLimit(timing.Limit))
 			}
 			if err := c.mesh.CancelJob(ctx, jobID, reason); err != nil {
 				c.log.WarnContext(ctx, "cancelling an expired agent's job failed", "agent", name, "job", jobID, "error", err)
@@ -698,7 +703,8 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 
 // settleAgent records a job's end on the request it was offered for,
 // if that request is still open: finished, or failed for any other
-// end. The wait ends and the instance is looked at at once. It answers
+// nonempty end. The event establishes termination even with an unfamiliar
+// end value. The wait ends and the instance is looked at at once. It answers
 // whether it settled anything; a hook heard twice settles once.
 func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o mesh.Outcome) (bool, error) {
 	// An incomplete job.ended is not a verdict. Keep the deadline and
@@ -732,13 +738,6 @@ func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o 
 	}
 	if err != nil {
 		return false, err
-	}
-	if len(timing) > 0 {
-		switch o.End {
-		case mesh.EndFinished, mesh.EndFailed, mesh.EndCancelled, mesh.EndHeldOut, mesh.EndNoLongerNeeded:
-		default:
-			return false, nil // wait for a recognized terminal observation
-		}
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_agents SET status=$7, outcome=$8, ended_at=clock_timestamp(), job_id=CASE WHEN job_id='' THEN $9 ELSE job_id END,
@@ -818,8 +817,9 @@ func MeshHookService(body []byte) string {
 // A body not signed under Config.MeshHookSecret is 401 and one that is
 // not a feed entry 400 — both final for Mesh. A job.ended entry for an
 // agent's open request settles it (finished, or failed for any other
-// end). For timed requests job.taken records the first start and a
-// late job.ended can confirm termination without changing the timeout.
+// nonempty end). For timed requests job.taken records the first start and
+// a late job.ended with a nonempty end can confirm termination without
+// changing the timeout, even if the end value is unfamiliar.
 // Unrelated entries are acknowledged without changing the request. A job.confirm
 // ask is answered run while the request is open, cancel once it is not.
 // A failure to record is 500, which Mesh retries.

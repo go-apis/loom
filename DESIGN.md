@@ -491,7 +491,7 @@ generated switches, folds from generated assignments.
   verifies `X-Mesh-Signature` under `Config.MeshHookSecret` (401 if
   not; 400 for a body that is not a feed entry); a `job.ended` entry for
   an open request records it `finished` (end `finished`) or `failed`
-  (any other end) with Mesh's outcome, ends the wait and brings the next
+  (any other nonempty end) with Mesh's outcome, ends the wait and brings the next
   look to now. A retried hook settles once. A `job.confirm` ask is answered `run` while the
   request is open and `cancel` once it is not. At the deadline the runner
   marks an open request `expired` and cancels its job before the look
@@ -505,9 +505,14 @@ generated switches, folds from generated assignments.
   earliest limit on the managed wait and records its cause in
   `loom_agents.timing`. A signed `job.taken` or trusted start observation
   ends queue timing. Sequenced heartbeat and product progress observations
-  maintain independent clocks, and retries keep the original absolute
-  overall deadline. Expiry fences results and leaves retry blocked until
-  provider termination or definite non-acceptance. Inspect the latest
+  maintain independent clocks. Retries keep the operation's original absolute
+  overall deadline. A provider finish with a valid non-null JSON result closes
+  the budget, and the next ask can start new work with its own limits. The SDL
+  deadline is reported as `declared_deadline` on timed requests. Elapsed
+  durations for expired attempts stop at the deadline. Expiry fences results
+  and leaves retry blocked until provider termination or definite non-acceptance.
+  A matching signed `job.ended` with a nonempty end confirms termination even
+  when its end value is unfamiliar. Inspect the latest
   attempt with `Client.Agent` or `loom workflow inspect --agent NAME`.
   See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation).
 - **An event type has a floor.** The release that first writes an event

@@ -76,6 +76,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A successful timed agent finish lets the same agent start a new operation
+  with a fresh budget. Failed attempts keep their operation deadline. Timed
+  inspection reports `declared_deadline` for the SDL cap and measures expired
+  attempts through their deadline. Signed terminal hooks with unfamiliar end
+  values now settle timed attempts or confirm late termination. The existing
+  agent timing migration covers these changes.
 - A canceled process lease heartbeat releases the PostgreSQL session lock
   so a restarted client can resume its local event processes.
 - Ending a parking wait clears the recorded failure and durably schedules

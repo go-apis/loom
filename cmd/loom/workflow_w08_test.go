@@ -83,7 +83,7 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 				strings.Contains(before, "reason=") || strings.Contains(before, "private") {
 				t.Fatalf("running view: %s err=%v", before, err)
 			}
-			if err := exec(`UPDATE loom_agents SET status='expired', ended_at=$1 WHERE aggregate_id=$2`, date(deadline), id); err != nil {
+			if err := exec(`UPDATE loom_agents SET status='expired', ended_at=$1 WHERE aggregate_id=$2`, date(deadline.Add(2*time.Minute)), id); err != nil {
 				t.Fatal(err)
 			}
 			after, err := run("north")
@@ -91,7 +91,25 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 				!strings.Contains(after, "queue_age=10s attempt_runtime=30s heartbeat_silence=30s progress_silence=30s") ||
 				!strings.Contains(after, `timeout=progress_timeout reason="no product progress was recorded`) ||
 				strings.Contains(after, "private") {
-				t.Fatalf("expired view: %s err=%v", after, err)
+				t.Errorf("delayed expiry view: %s err=%v", after, err)
+			}
+			// The original W08 code stored the declared deadline under the
+			// finalization label. Inspection should classify that stored clock too.
+			declared := asked.Add(time.Minute)
+			legacyTiming, err := json.Marshal(loom.AgentTiming{
+				OverallDeadline: asked.Add(5 * time.Minute), AnswerDeadline: declared,
+				Limit: "finalization_timeout", StartedAt: &started,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := exec(`UPDATE loom_agents SET deadline=$1, timing=$2 WHERE aggregate_id=$3`, date(declared), string(legacyTiming), id); err != nil {
+				t.Fatal(err)
+			}
+			oldLabel, err := run("north")
+			if err != nil || !strings.Contains(oldLabel, "limit=declared_deadline ") ||
+				!strings.Contains(oldLabel, `timeout=declared_deadline reason="the attempt reached its declared agent deadline`) {
+				t.Errorf("stored declared deadline view: %s err=%v", oldLabel, err)
 			}
 			if out, err := run("south"); out != "" || !errors.Is(err, loom.ErrWorkflowInactive) {
 				t.Fatalf("read from wrong namespace: %s err=%v", out, err)

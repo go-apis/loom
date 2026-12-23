@@ -13,7 +13,8 @@ import (
 // AgentTimeouts adds limits to the declared agent deadline. Overall is
 // required. Zero disables any other limit. Queue starts at the ask, and
 // Run, Heartbeat and Progress start at the first recorded worker start.
-// These limits are fixed by the first timed ask and reused on retries.
+// The first ask of an operation fixes these limits for its retries. The
+// next ask after a successful finish starts a new operation.
 type AgentTimeouts struct {
 	Queue     time.Duration `json:"queue,omitempty"`
 	Run       time.Duration `json:"run,omitempty"`
@@ -41,23 +42,34 @@ func (t *AgentTimeouts) validate() error {
 type AgentLimit string
 
 const (
-	AgentQueueLimit        AgentLimit = "queue_timeout"
-	AgentRunLimit          AgentLimit = "attempt_timeout"
-	AgentHeartbeatLimit    AgentLimit = "heartbeat_timeout"
-	AgentProgressLimit     AgentLimit = "progress_timeout"
-	AgentOverallLimit      AgentLimit = "overall_timeout"
+	AgentQueueLimit     AgentLimit = "queue_timeout"
+	AgentRunLimit       AgentLimit = "attempt_timeout"
+	AgentHeartbeatLimit AgentLimit = "heartbeat_timeout"
+	AgentProgressLimit  AgentLimit = "progress_timeout"
+	AgentOverallLimit   AgentLimit = "overall_timeout"
+	AgentDeclaredLimit  AgentLimit = "declared_deadline"
+	// Deprecated: timed requests now report AgentDeclaredLimit for the
+	// deadline in the agent declaration.
 	AgentFinalizationLimit AgentLimit = "finalization_timeout"
 )
+
+func normalizeAgentLimit(limit AgentLimit) AgentLimit {
+	if limit == AgentFinalizationLimit {
+		return AgentDeclaredLimit
+	}
+	return limit
+}
 
 // AgentTiming records the active limit, or the limit that fired on an
 // expired attempt. Timestamps are recorded using the store clock.
 type AgentTiming struct {
-	OverallDeadline time.Time  `json:"overall_deadline"`
-	AnswerDeadline  time.Time  `json:"answer_deadline"`
-	Limit           AgentLimit `json:"limit"`
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	LastHeartbeat   *time.Time `json:"last_heartbeat,omitempty"`
-	LastProgress    *time.Time `json:"last_progress,omitempty"`
+	OverallDeadline time.Time `json:"overall_deadline"`
+	// AnswerDeadline is the per-attempt deadline from the agent declaration.
+	AnswerDeadline time.Time  `json:"answer_deadline"`
+	Limit          AgentLimit `json:"limit"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	LastHeartbeat  *time.Time `json:"last_heartbeat,omitempty"`
+	LastProgress   *time.Time `json:"last_progress,omitempty"`
 	// RemoteEnded records terminal provider evidence from a late hook.
 	// It permits a retry within the remaining budget, retaining the timeout.
 	RemoteEnded bool `json:"remote_ended,omitempty"`
@@ -75,14 +87,17 @@ type AgentElapsed struct {
 	ProgressSilence  *time.Duration
 }
 
-// ElapsedAt reports queue age up to first start or settlement, and running
-// durations up to settlement. It returns nil for a legacy request.
+// ElapsedAt measures a timed request as of the supplied time, the recorded
+// end for a finished or failed attempt, or the deadline for an expired attempt.
+// Queue age stops at first start. It returns nil for a legacy request.
 func (r AgentRecord) ElapsedAt(at time.Time) *AgentElapsed {
 	t := r.Timing
 	if t == nil {
 		return nil
 	}
-	if r.EndedAt != nil {
+	if r.Status == AgentExpired {
+		at = r.Deadline
+	} else if r.EndedAt != nil {
 		at = *r.EndedAt
 	}
 	elapsed := &AgentElapsed{QueueAge: max(0, at.Sub(r.AskedAt))}
@@ -119,11 +134,12 @@ func (r *AgentRecord) setAgentDeadline() {
 		consider(agentTimeFrom(t.LastProgress, *t.StartedAt), limits.Progress, AgentProgressLimit)
 	}
 	if t.AnswerDeadline.Before(r.Deadline) {
-		r.Deadline, t.Limit = t.AnswerDeadline, AgentFinalizationLimit
+		r.Deadline, t.Limit = t.AnswerDeadline, AgentDeclaredLimit
 	}
 }
 
 func (r AgentRecord) timeoutFailure(limit AgentLimit) *WorkflowFailure {
+	limit = normalizeAgentLimit(limit)
 	f := &WorkflowFailure{Class: FailureInfrastructure, Code: string(limit), Owner: AgentOwner}
 	switch limit {
 	case AgentQueueLimit:
@@ -144,14 +160,22 @@ func (r AgentRecord) timeoutFailure(limit AgentLimit) *WorkflowFailure {
 		f.Remedy = "no product progress was recorded within the silence limit. Inspect the stalled step"
 	case AgentOverallLimit:
 		f.Remedy = "the operation exhausted its overall time budget. Review the operation"
+	case AgentDeclaredLimit:
+		f.Remedy = "the attempt reached its declared agent deadline without a terminal answer. Review the deadline in the agent declaration"
 	default:
 		f.Remedy = "check the provider for completion and recover finalization"
 	}
 	return f
 }
 
+// A finish with valid, non-null JSON closes the operation. The product
+// decides whether to accept the result's content.
+func (r AgentRecord) continuesAgentTiming() bool {
+	return r.Timing != nil && (r.Status != AgentFinished || r.Failure() != nil)
+}
+
 func (r AgentRecord) retryTimingFailure(at time.Time) *WorkflowFailure {
-	if r.Timing == nil {
+	if !r.continuesAgentTiming() {
 		return nil
 	}
 	if !at.Before(r.Timing.OverallDeadline) {
@@ -166,7 +190,7 @@ func (r AgentRecord) retryTimingFailure(at time.Time) *WorkflowFailure {
 
 func (c *Client) startAgentTiming(ctx context.Context, tx Tx, a *agentAsked, prior AgentRecord, start, answerBy time.Time) (time.Time, []byte, error) {
 	timing := &AgentTiming{AnswerDeadline: answerBy.Truncate(time.Microsecond)}
-	if prior.Timing == nil {
+	if !prior.continuesAgentTiming() {
 		timing.OverallDeadline = start.Add(a.ask.Timeouts.Overall).Truncate(time.Microsecond)
 	} else {
 		locked, err := scanAgent(tx.QueryRow(ctx, `SELECT `+agentColumns+` FROM loom_agents

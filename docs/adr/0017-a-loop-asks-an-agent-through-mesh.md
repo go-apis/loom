@@ -66,7 +66,7 @@ which are the same shape for a person (a record plus a wait).
   verifies the signature under `Config.MeshHookSecret` (401), requires a
   feed entry (400), and reads `job.refs.loom`, which loom put on the
   offer, to find the request. `job.ended` with end `finished` records
-  `finished`, any other end `failed`, with Mesh's outcome; the wait ends
+  `finished`, any other nonempty end `failed`, with Mesh's outcome. The wait ends
   and the next look is now. Only an open request of the same attempt is
   settled, so a retried or replayed hook settles once. A late result
   cannot settle an expired request. `job.confirm` asks are answered `run` while
@@ -78,8 +78,10 @@ which are the same shape for a person (a record plus a wait).
   `AgentAsk.Timeouts`, the first signed `job.taken` records start.
   The product can also report start, heartbeat and meaningful progress
   through `Client.ObserveAgent`. The earliest limit owns the managed wait.
-  A late terminal hook can confirm termination while retaining the recorded
-  timeout. See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
+  The SDL deadline reports `declared_deadline`. Elapsed durations on expiry
+  stop at the deadline. A late `job.ended` with a nonempty end can confirm
+  termination while retaining the recorded timeout, including unfamiliar end
+  values. See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
 - **Mesh is an interface.** `loom.Mesh` (`OfferJob`, `CancelJob`) is
   `mesh.HTTPClient` against Mesh, following its API as the mesh-api project
   declares it, and runsheet's client implements it (`external/meshv1`), or
@@ -101,7 +103,9 @@ which are the same shape for a person (a record plus a wait).
 - Asking a settled agent again can start a new attempt and job. Read the
   outcome before asking again. Timed retries share the original overall
   deadline and require terminal evidence or definite non-acceptance after
-  expiry.
+  expiry. After a provider finish with a valid non-null JSON result, the
+  next ask can start new work with its own limits or run untimed. Products
+  still validate the result and decide when to ask.
 - `TestALoopAsksAnAgentThroughMesh`, `TestAnAgentThatNeverAnswersExpires`
   and `TestTheMeshHookRefusesWhatIsNotAFeedEntry` (internal/e2e),
   `TestALookAsksAnAgentAndDecidesOnItsAnswer` and

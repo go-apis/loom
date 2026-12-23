@@ -112,8 +112,11 @@ func TestWorkflowW08QueueTimeoutRequiresProviderEndBeforeRetry(t *testing.T) {
 		due, _, err := r.c.LoopDue(t.Context(), expired.Aggregate, expired.Namespace, expired.ID)
 		if err != nil || !due.Parked || due.Failure == nil || due.Failure.Code != "agent_termination_unconfirmed" ||
 			expired.Status != AgentExpired || expired.Timing.RemoteEnded || expired.Failure().Code != string(AgentQueueLimit) ||
-			expired.ElapsedAt(overall).QueueAge < time.Minute || len(r.m.Offers()) != 1 || len(r.m.keys) != 1 {
+			len(r.m.Offers()) != 1 || len(r.m.keys) != 1 {
 			t.Fatalf("queue timeout or hold: agent=%+v failure=%v loop=%+v err=%v", expired, expired.Failure(), due, err)
+		}
+		if got := expired.ElapsedAt(overall).QueueAge; got != time.Minute {
+			t.Fatalf("queue age at expiry = %s, want %s", got, time.Minute)
 		}
 		if err := r.deliver(expired, expired.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndCancelled}); err != nil {
 			t.Fatal(err)
@@ -142,6 +145,134 @@ func TestWorkflowW08QueueTimeoutRequiresProviderEndBeforeRetry(t *testing.T) {
 			t.Fatalf("retry reset the budget or replaced the wrong job: %+v", retry)
 		}
 		w08Observe(t, r, expired, AgentProgress, 10, false)
+	})
+}
+
+func TestWorkflowW08NewOperationAfterSuccessfulFinish(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		r := w08Request(t, store, AgentTimeouts{Queue: time.Minute, Overall: 5 * time.Minute})
+		r.poll()
+		first := r.pending("build")
+		overall := first.Timing.OverallDeadline
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFailed, Cause: "work"}); err != nil {
+			t.Fatal(err)
+		}
+
+		limits := AgentTimeouts{Queue: 2 * time.Minute, Overall: 6 * time.Minute}
+		r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			return nil, AskAgent(ctx, "build", AgentAsk{Timeouts: &limits})
+		}
+		r.restart()
+		r.poll()
+		retry := r.pending("build")
+		if retry.Attempt != 2 || !retry.Timing.OverallDeadline.Equal(overall) || *retry.Ask.Timeouts != *first.Ask.Timeouts {
+			t.Fatalf("failed attempt did not retain its operation budget: %+v timing=%+v", retry, retry.Timing)
+		}
+		if err := r.deliver(retry, retry.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFinished}); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		r.poll()
+		retry = r.pending("build")
+		if retry.Attempt != 3 || !retry.Timing.OverallDeadline.Equal(overall) || *retry.Ask.Timeouts != *first.Ask.Timeouts {
+			t.Fatalf("missing finalization did not retain its operation budget: %+v timing=%+v", retry, retry.Timing)
+		}
+		finished := &mesh.Outcome{End: mesh.EndFinished, Result: json.RawMessage(`{"candidate":"a"}`)}
+		if err := r.deliver(retry, retry.JobID, mesh.EventJobEnded, finished); err != nil {
+			t.Fatal(err)
+		}
+		// Model time passing between the finish and the next candidate's ask.
+		// The recorded finish still precedes the old budget boundary.
+		settled := r.agent("build")
+		if settled.Status != AgentFinished || settled.Failure() != nil {
+			t.Fatalf("provider finish was not recorded: %+v", settled)
+		}
+		past := nowUTC().Add(-time.Minute).Truncate(time.Microsecond)
+		settled.AskedAt = past.Add(-first.Ask.Timeouts.Overall)
+		settled.Timing.OverallDeadline = past
+		settled.Timing.AnswerDeadline = settled.AskedAt.Add(10 * time.Minute)
+		settled.setAgentDeadline()
+		raw, err := json.Marshal(settled.Timing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w05Exec(t, r.c, `UPDATE loom_agents SET asked_at=$1, ended_at=$2, deadline=$3, timing=$4 WHERE aggregate_id=$5`,
+			settled.AskedAt, settled.AskedAt.Add(10*time.Second), settled.Deadline, raw, settled.ID)
+		r.restart()
+		r.poll()
+		fresh := r.agent("build")
+		if fresh.Status != AgentRequested || fresh.Attempt != 4 || fresh.JobID == "" || fresh.JobID == retry.JobID || fresh.Timing == nil ||
+			!fresh.Timing.OverallDeadline.Equal(fresh.AskedAt.Add(limits.Overall)) || *fresh.Ask.Timeouts != limits || len(r.m.Offers()) != 4 {
+			t.Fatalf("new operation did not receive a fresh budget: status=%s attempt=%d timing=%+v offers=%d", fresh.Status, fresh.Attempt, fresh.Timing, len(r.m.Offers()))
+		}
+		if err := r.deliver(fresh, fresh.JobID, mesh.EventJobEnded, finished); err != nil {
+			t.Fatal(err)
+		}
+		r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			return nil, AskAgent(ctx, "build", AgentAsk{})
+		}
+		r.restart()
+		r.poll()
+		untimed := r.pending("build")
+		if untimed.Attempt != 5 || untimed.Ask.Timeouts != nil || untimed.Timing != nil || len(r.m.Offers()) != 5 {
+			t.Fatalf("timing was inherited by an untimed new operation: %+v", untimed)
+		}
+	})
+}
+
+func TestWorkflowW08UnfamiliarTerminalEnd(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, late := range []bool{false, true} {
+			phase := "before_deadline"
+			if late {
+				phase = "after_expiry"
+			}
+			t.Run(phase, func(t *testing.T) {
+				r := w08Request(t, store, AgentTimeouts{Queue: time.Minute, Overall: 5 * time.Minute})
+				r.poll()
+				a := r.pending("build")
+				if late {
+					a.AskedAt = nowUTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+					w08Rebase(t, r, a)
+					r.poll()
+				}
+				end := &mesh.Outcome{End: "future_terminal_value", Result: json.RawMessage(`{"candidate":"a"}`)}
+				if err := r.deliver(a, "different-job", mesh.EventJobEnded, end); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.deliver(a, a.JobID, mesh.EventJobEnded, &mesh.Outcome{}); err != nil {
+					t.Fatal(err)
+				}
+				before := r.agent("build")
+				if before.Timing.RemoteEnded || before.Outcome != nil || (!late && before.Status != AgentRequested) || (late && before.Status != AgentExpired) {
+					t.Fatalf("wrong-job or incomplete hook changed the attempt: %+v", before)
+				}
+				if err := r.deliver(a, a.JobID, mesh.EventJobEnded, end); err != nil {
+					t.Fatal(err)
+				}
+				r.restart()
+				after := r.agent("build")
+				if late {
+					if after.Status != AgentExpired || !after.Timing.RemoteEnded || after.Outcome != nil || after.Failure().Code != string(AgentQueueLimit) {
+						t.Fatalf("unfamiliar late terminal end was lost or admitted its result: status=%s remote_ended=%t outcome=%+v", after.Status, after.Timing.RemoteEnded, after.Outcome)
+					}
+					if err := r.c.EndWait(t.Context(), a.Aggregate, a.Namespace, a.ID, LoopParkedWait); err != nil {
+						t.Fatal(err)
+					}
+				} else if after.Status != AgentFailed || after.Outcome == nil || after.Outcome.End != end.End || after.Failure().Class != FailureInvalidResult {
+					t.Fatalf("unfamiliar terminal end did not settle as invalid: status=%s outcome=%+v", after.Status, after.Outcome)
+				}
+				r.poll()
+				retry := r.pending("build")
+				if err := r.deliver(a, a.JobID, mesh.EventJobEnded, end); err != nil {
+					t.Fatal(err)
+				}
+				if current := r.pending("build"); retry.Attempt != 2 || retry.JobID == a.JobID || current.JobID != retry.JobID ||
+					!current.Timing.OverallDeadline.Equal(a.Timing.OverallDeadline) || len(r.m.Offers()) != 2 {
+					t.Fatalf("replay changed the retry or its budget: %+v", current)
+				}
+			})
+		}
 	})
 }
 
@@ -191,9 +322,11 @@ func TestWorkflowW08HeartbeatsCannotHideFrozenProgress(t *testing.T) {
 			t.Fatalf("recording product progress did not move only its clock: %+v", advanced.Timing)
 		}
 		live = advanced
-		past := nowUTC().Add(-61 * time.Second)
+		past := nowUTC().Add(-61 * time.Second).Truncate(time.Microsecond)
+		heartbeat := past.Add(50 * time.Second)
 		live.Timing.LastProgress = &past
 		live.Timing.StartedAt = &past
+		live.Timing.LastHeartbeat = &heartbeat
 		live.AskedAt = past
 		w08Rebase(t, r, live)
 		r.restart()
@@ -209,7 +342,7 @@ func TestWorkflowW08HeartbeatsCannotHideFrozenProgress(t *testing.T) {
 		expired := r.agent("build")
 		elapsed := expired.ElapsedAt(nowUTC())
 		if !expiredWait || expired.Status != AgentExpired || expired.Failure().Code != string(AgentProgressLimit) ||
-			*elapsed.ProgressSilence < time.Minute || *elapsed.HeartbeatSilence >= 30*time.Second || len(r.m.Offers()) != 1 ||
+			*elapsed.ProgressSilence != time.Minute || *elapsed.HeartbeatSilence != 10*time.Second || len(r.m.Offers()) != 1 ||
 			!expired.Timing.OverallDeadline.Equal(a.Timing.OverallDeadline) {
 			t.Fatalf("frozen step: agent=%+v timing=%+v elapsed=%+v expiredWait=%t", expired, expired.Timing, elapsed, expiredWait)
 		}
@@ -441,7 +574,7 @@ func TestWorkflowW08AttemptHeartbeatOverallAndDeclaredLimits(t *testing.T) {
 			{AgentRunLimit, AgentTimeouts{Run: time.Minute, Overall: time.Hour}},
 			{AgentHeartbeatLimit, AgentTimeouts{Heartbeat: time.Minute, Overall: time.Hour}},
 			{AgentOverallLimit, AgentTimeouts{Overall: 30 * time.Minute}},
-			{AgentFinalizationLimit, AgentTimeouts{Overall: time.Hour}},
+			{AgentDeclaredLimit, AgentTimeouts{Overall: time.Hour}},
 		} {
 			t.Run(string(tc.limit), func(t *testing.T) {
 				r := w08Request(t, store, tc.config)
@@ -469,7 +602,7 @@ func TestWorkflowW08AttemptHeartbeatOverallAndDeclaredLimits(t *testing.T) {
 					a.AskedAt, a.Timing.StartedAt = past, &past
 				case AgentOverallLimit:
 					a.Timing.OverallDeadline = past
-				case AgentFinalizationLimit:
+				case AgentDeclaredLimit:
 					a.Timing.AnswerDeadline = past
 				}
 				w08Rebase(t, r, a)
@@ -487,9 +620,13 @@ func TestWorkflowW08AttemptHeartbeatOverallAndDeclaredLimits(t *testing.T) {
 				}
 				r.poll()
 				expired := r.agent("build")
+				failure := expired.Failure()
 				if expired.Status != AgentExpired || expired.Outcome != nil || !expired.Timing.RemoteEnded ||
-					expired.Failure().Code != string(tc.limit) || expired.Attempt != a.Attempt {
-					t.Fatalf("want %s: agent=%+v timing=%+v", tc.limit, expired, expired.Timing)
+					failure == nil || failure.Code != string(tc.limit) || expired.Timing.Limit != tc.limit || expired.Attempt != a.Attempt {
+					t.Fatalf("want %s: status=%s limit=%s failure=%v", tc.limit, expired.Status, expired.Timing.Limit, failure)
+				}
+				if tc.limit == AgentDeclaredLimit && !strings.Contains(failure.Remedy, "declared agent deadline") {
+					t.Fatalf("declared deadline remedy = %q", failure.Remedy)
 				}
 				if tc.limit == AgentOverallLimit && len(r.m.Offers()) != 2 {
 					t.Fatal("exhausted budget submitted another job")

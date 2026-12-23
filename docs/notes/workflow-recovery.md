@@ -103,8 +103,8 @@ severity policy, required checks and repair counts belong to the product.
 
 Run `Client.Migrate` before deploying timed readers and runners. It adds
 nullable `loom_agents.timing` metadata on PostgreSQL and SQLite. Use upgraded
-loop runners and Mesh hook handlers before enabling timed asks. Existing
-requests keep their deadlines and legacy behavior.
+loop runners and Mesh hook handlers before enabling timed asks. Records
+keep their stored deadlines. Existing untimed requests keep legacy behavior.
 
 Opt in from the look that opens a named agent using `AgentAsk.Timeouts`.
 The SDL agent deadline still caps each attempt, starting at the ask.
@@ -140,26 +140,44 @@ own clock. Both streams require a recorded start. If the product observes
 start itself, use `AgentStarted` with the known job ID. Clocks use the store's
 recording time. Enable the signals your integration can deliver.
 
-`Overall` is required. Zero disables the other optional limits. The first
-timed ask fixes them and the absolute overall deadline for retries of that
-named agent on that aggregate instance. Use a different agent or aggregate
-instance for independent work with a fresh budget. A timed retry can follow
-a provider outcome, or a timeout once Loom knows the original job ended or
-the offer never went through. A late signed hook with a recognized terminal
-outcome can provide that evidence. It keeps the timeout and discards the
-late result. A missing terminal hook can leave an attempt on hold. An attempted
-retry with unresolved termination returns `agent_termination_unconfirmed`.
-Returning it from a look parks the loop. After provider evidence arrives, an
-authorized operator can resume that hold within the remaining budget.
+`Overall` is required. Zero disables the other optional limits. A timed
+operation keeps its original limits and absolute overall deadline across
+failed attempts, missing finalizations and expiry. Changing or omitting
+`Timeouts` on a retry leaves the budget in place. After a provider finish
+with a valid, non-null JSON result, the next ask of the same agent starts
+a new operation. Supply `Timeouts` for a fresh budget or omit it for an
+untimed operation. Attempt numbers continue increasing. The product still
+validates the result and decides whether and when to ask again. If product
+validation rejects a JSON result, any subsequent ask has the new operation's
+budget. A timed operation that exhausts its budget without a successful
+finish has no budget reset on that agent and instance.
+
+A timed retry after expiry requires evidence that the original job ended or
+the offer never went through. A matching signed `job.ended` with a nonempty
+end value can establish termination even when Loom does not recognize the
+value. Before the deadline an unfamiliar end settles as `failed` with an
+`invalid_result` failure. After the deadline it confirms termination while
+Loom retains the timeout and discards the result. A hook with no outcome or
+an empty end leaves the attempt as it was. A retry with unresolved termination
+returns `agent_termination_unconfirmed`. Returning it from a look parks the loop.
+After provider evidence arrives, an authorized operator can resume that hold
+within the remaining budget.
 
 Read `AgentRecord.Timing` and `ElapsedAt` through `Client.Agent` or
 `LookingAt(ctx).Agent`. `Deadline` is the earliest active limit and
 `Failure()` gives its code and explanation when expiry is recorded. Ties
 prefer overall, then queue or runtime, then heartbeat, progress and the
-declared deadline. The existing loop timer delivers expiry on the next
-eligible turn. A parked loop, backoff or a live Loom claim can delay the
-turn. Observations and finalizations still observe the deadline. Loom
-requests provider cancellation on expiry as a best-effort action. A
+declared deadline. The SDL cap is reported as `declared_deadline` on timed
+attempts, including older timed rows stored as `finalization_timeout`.
+This label change needs no additional migration. Untimed expirations keep
+their existing failure classification. The loop timer delivers expiry on the
+next eligible turn. A parked loop, backoff or a live Loom claim can delay
+the turn. Expired attempts report elapsed durations through the deadline.
+`EndedAt` records when the runner persisted the expiry. Observations and
+finalizations still observe the deadline. Extending the managed wait can
+leave the loop due at its earlier scheduled time, so a heartbeat or progress
+update can be followed by an extra look with the updated deadline still pending.
+Loom requests provider cancellation on expiry as a best-effort action. A
 successful cancel request still requires terminal evidence before retry.
 The read shows the latest attempt. Use a store-backed test for the clocks
 and provider observations. `loomtest.Loop` supports the look's decisions.
@@ -174,8 +192,11 @@ loom workflow inspect --service workflow --namespace north --aggregate Item \
 | 12:00:00 | Attempt 1 is requested | Queue deadline 12:01:00. Overall deadline 12:05:00. |
 | 12:00:10 | Worker takes the job | Starts runtime and both silence clocks. |
 | 12:00:20 and 12:00:30 | Worker renews its lease. The build step stays frozen. | Heartbeat stays current. Progress deadline stays 12:00:40. |
-| 12:00:40 | The runner observes the deadline | `progress_timeout`. One job was offered. If no worker had taken it, the attempt would instead reach `queue_timeout` at 12:01:00. |
-| 12:00:45 | Signed termination arrives. The product retries. | Attempt 2 starts with overall deadline 12:05:00. |
+| 12:00:40 | The progress deadline passes | The result fence closes. If no worker had taken the job, the queue deadline would be 12:01:00. |
+| 12:00:50 | A delayed look records expiry | `progress_timeout`, with 30 seconds of progress silence and `EndedAt` at 12:00:50. Only one job has been offered. |
+| 12:00:55 | Signed termination arrives. The product resumes and retries. | Attempt 2 keeps overall deadline 12:05:00. |
+| 12:01:05 | Attempt 2 finishes with a JSON result | The operation's budget is closed. |
+| 12:06:00 | The same agent is asked to build a new candidate with a five-minute budget | Attempt 3 gets overall deadline 12:11:00. |
 
 ### Reacting to an event
 
