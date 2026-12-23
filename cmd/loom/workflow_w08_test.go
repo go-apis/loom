@@ -66,7 +66,7 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := uuid.New()
-			const ask = `{"timeouts":{"progress":30000000000,"overall":300000000000},"refs":{"private":"never print"}}`
+			const ask = `{"operation":7,"timeouts":{"progress":30000000000,"overall":300000000000},"refs":{"private":"never print"}}`
 			if err := exec(`INSERT INTO loom_agents(service,aggregate_type,namespace,aggregate_id,name,kind,ask,timing,deadline,asked_at)
 				VALUES ('workflow','Item','north',$1,'build','build',$2,$3,$4,$5)`, id, ask, string(timing), date(deadline), date(asked)); err != nil {
 				t.Fatal(err)
@@ -79,6 +79,7 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 			}
 			before, err := run("north")
 			if err != nil || !strings.Contains(before, "status=requested attempt=1 deadline=2026-12-23T12:00:40Z") ||
+				!strings.Contains(before, "\noperation=7\n") ||
 				!strings.Contains(before, "limit=progress_timeout overall_deadline=2026-12-23T12:05:00Z queue_age=10s") ||
 				strings.Contains(before, "reason=") || strings.Contains(before, "private") {
 				t.Fatalf("running view: %s err=%v", before, err)
@@ -122,6 +123,13 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 			}
 			if out, err := run("south"); out != "" || !errors.Is(err, loom.ErrWorkflowInactive) {
 				t.Fatalf("read from wrong namespace: %s err=%v", out, err)
+			}
+			const unnumbered = `{"operation":0,"timeouts":{"overall":300000000000}}`
+			if err := exec(`UPDATE loom_agents SET ask=$1 WHERE aggregate_id=$2`, unnumbered, id); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := run("north"); err != nil || strings.Contains(out, "operation=") {
+				t.Fatalf("unnumbered request should keep its inspection format: %s err=%v", out, err)
 			}
 		})
 	}

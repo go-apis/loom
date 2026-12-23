@@ -40,8 +40,9 @@ import (
 // look the wait expired. The look reads the outcome with LookingAt(ctx).Agent(name).
 //
 // A look is level-triggered and may ask again on every look: an ask
-// while the agent's request is still open does nothing. Once settled,
-// asking again starts a new attempt, subject to any configured timeouts.
+// while the agent's request is still open does nothing. After settlement,
+// the operation number and timing budget determine whether an ask opens
+// another attempt.
 
 // Mesh is how a service reaches Mesh: mesh.HTTPClient against the real
 // API, mesh.Fake in tests.
@@ -78,9 +79,16 @@ type AgentAsk struct {
 	// Refs is the product's own JSON object; loom adds its own "loom"
 	// key, which names the request on the job's hooks.
 	Refs json.RawMessage `json:"refs,omitempty"`
+	// Operation is a product-owned number scoped to this instance and agent.
+	// Increase it to start new work after the prior attempt has ended. A
+	// smaller positive number is stale. The same number retries unsuccessful
+	// work within its original budget and does nothing after a valid finish.
+	// Zero follows the current operation. If no number has been set, zero
+	// retains the behavior of starting new work after a valid finish.
+	Operation uint64 `json:"operation,omitempty"`
 	// Timeouts opts an operation into timing. Retries keep the operation's
-	// original limits, even if omitted here. After a successful finish,
-	// the next ask takes its own limits and may omit them for untimed work.
+	// original limits, even if omitted here. A new operation takes its own
+	// limits and may omit them for untimed work.
 	Timeouts *AgentTimeouts `json:"timeouts,omitempty"`
 }
 
@@ -134,6 +142,9 @@ type AgentRecord struct {
 	// Timing is present for requests opened with operation timeouts.
 	// Deadline then holds the earliest active limit for this attempt.
 	Timing *AgentTiming `json:"timing,omitempty"`
+	// For untimed attempts, late termination evidence is stored in outcome
+	// without publishing it as the outcome of the expired attempt.
+	lateEndRecorded bool
 }
 
 // Settled reports whether the agent has answered, failed or run out of
@@ -281,11 +292,12 @@ type agentAsked struct {
 
 // AskAgent asks the instance being looked at's declared agent of that
 // name. An ask while its last request is still open does nothing; one
-// after settlement starts another attempt if its timing budget allows.
-// A provider finish with a non-null JSON result closes the timing budget.
-// The next ask starts a new operation. Result validation belongs to the
-// caller. It is an error outside a runtime look, for an undeclared agent,
-// without Mesh configured, or without a tenant to run the job for.
+// after settlement can retry within the original timing budget or start a
+// new operation by increasing AgentAsk.Operation. An expired attempt must
+// have terminal evidence or definite non-acceptance before numbered work
+// can follow it. A provider finish with a non-null JSON result closes the
+// operation. Result validation belongs to the caller. An ask requires a
+// runtime look, a declared agent, a Mesh configuration and a tenant.
 func AskAgent(ctx context.Context, name string, ask AgentAsk) error {
 	s, ok := ctx.Value(lookSaidKey{}).(*lookSaid)
 	if !ok {
@@ -318,9 +330,13 @@ func AskAgent(ctx context.Context, name string, ask AgentAsk) error {
 	}
 	if l := LookingAt(ctx); !l.At.IsZero() {
 		if prior, ok := l.Agent(name); ok && prior.Settled() {
-			if failure := prior.retryTimingFailure(l.At); failure != nil {
+			if prior.ignoresOperation(ask.Operation) {
+				return nil
+			}
+			if failure := prior.nextAgentFailure(l.At, ask.Operation); failure != nil {
 				return failure
 			}
+			ask.Operation = max(ask.Operation, prior.Ask.Operation)
 		}
 	}
 	// Reject invalid raw JSON in the turn, before commands are dispatched.
@@ -375,8 +391,12 @@ func scanAgent(row ScanRow) (*AgentRecord, error) {
 		}
 	}
 	if len(outcome) > 0 && string(outcome) != "null" {
-		r.Outcome = &mesh.Outcome{}
-		_ = json.Unmarshal(outcome, r.Outcome)
+		if r.Status == AgentFinished || r.Status == AgentFailed {
+			r.Outcome = &mesh.Outcome{}
+			_ = json.Unmarshal(outcome, r.Outcome)
+		} else {
+			r.lateEndRecorded = true
+		}
 	}
 	if r.OfferRetryAt != nil && !r.OfferRetryAt.Before(r.Deadline) {
 		r.OfferRetryAt = nil
@@ -432,19 +452,51 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 		if seen && !prior.Settled() {
 			continue
 		}
-		r := AgentRecord{Ask: a.ask, AskedAt: start, Deadline: start.Add(a.def.Deadline).UTC()}
-		var timing []byte
-		if a.ask.Timeouts != nil || prior.continuesAgentTiming() {
-			if err := c.startAgentTiming(ctx, tx, &r, prior, a.def); err != nil {
+		if seen && (prior.Timing != nil || prior.Ask.Operation != 0 || a.ask.Operation != 0) {
+			// Recheck termination evidence on the current attempt before it
+			// can be replaced. Take the agent lock before the loop lock.
+			locked, err := scanAgent(tx.QueryRow(ctx, `SELECT `+agentColumns+` FROM loom_agents
+				WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6 FOR UPDATE`,
+				c.reg.Service, aggregate, namespace, id, a.def.Name, prior.Attempt))
+			if err != nil {
 				return err
 			}
+			if locked == nil || !locked.Settled() {
+				continue
+			}
+			prior = *locked
+		}
+		if prior.ignoresOperation(a.ask.Operation) {
+			continue
+		}
+		ask := a.ask
+		if prior.Ask.Operation != 0 && ask.Operation <= prior.Ask.Operation {
+			ask.Operation, ask.Timeouts = prior.Ask.Operation, prior.Ask.Timeouts
+		}
+		timedRetry := prior.continuesAgentTiming(ask.Operation)
+		withTiming := ask.Timeouts != nil || timedRetry
+		at := start
+		if withTiming {
+			var err error
+			at, err = c.agentClock(ctx, tx)
+			if err != nil {
+				return err
+			}
+		}
+		if failure := prior.nextAgentFailure(at, ask.Operation); failure != nil {
+			return failure
+		}
+		r := AgentRecord{Ask: ask, AskedAt: at, Deadline: at.Add(a.def.Deadline).UTC()}
+		var timing []byte
+		if withTiming {
+			r.startAgentTiming(prior, a.def, timedRetry)
 			var err error
 			timing, err = json.Marshal(r.Timing)
 			if err != nil {
 				return err
 			}
 		}
-		ask, err := json.Marshal(r.Ask)
+		rawAsk, err := json.Marshal(r.Ask)
 		if err != nil {
 			return err
 		}
@@ -456,11 +508,11 @@ func (c *Client) openAgents(ctx context.Context, tx Tx, aggregate, namespace str
 			SET kind = EXCLUDED.kind, attempt = loom_agents.attempt + 1, ask = EXCLUDED.ask, deadline = EXCLUDED.deadline,
 			    asked_at = EXCLUDED.asked_at, status = 'requested', job_id = '', ended_at = NULL, outcome = NULL,
 			    offer_attempts = 0, offer_uncertain = false, offer_failure = NULL, offer_retry_at = NULL, timing = EXCLUDED.timing
-			WHERE loom_agents.status <> 'requested'
+			WHERE loom_agents.status <> 'requested' AND loom_agents.attempt = $11
 			RETURNING attempt`,
-			c.reg.Service, aggregate, namespace, id, a.def.Name, a.def.Kind, ask, r.Deadline, r.AskedAt, timing).Scan(&attempt)
+			c.reg.Service, aggregate, namespace, id, a.def.Name, a.def.Kind, rawAsk, r.Deadline, r.AskedAt, timing, prior.Attempt).Scan(&attempt)
 		if errors.Is(err, ErrNoRows) {
-			continue // still open: the ask is already in hand
+			continue // a different attempt is already in hand
 		}
 		if err != nil {
 			return err
@@ -786,16 +838,19 @@ func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o 
 	args := []any{c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, ref.Agent, ref.Attempt}
 	// Serialize with timing observations before checking the live clock.
 	// A late terminal hook can prove termination without admitting a result.
-	var timing []byte
-	err = tx.QueryRow(ctx, `SELECT timing FROM loom_agents
+	var timing, previousOutcome []byte
+	err = tx.QueryRow(ctx, `SELECT timing, outcome FROM loom_agents
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6
-		  AND (job_id='' OR job_id=$7) AND (status='requested' OR (status='expired' AND timing IS NOT NULL))
-		FOR UPDATE`, append(args, jobID)...).Scan(&timing)
+		  AND (job_id='' OR job_id=$7) AND status IN ('requested','expired')
+		FOR UPDATE`, append(args, jobID)...).Scan(&timing, &previousOutcome)
 	if errors.Is(err, ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if len(previousOutcome) > 0 && string(previousOutcome) != "null" {
+		return false, nil
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_agents SET status=$7, outcome=$8, ended_at=clock_timestamp(), job_id=CASE WHEN job_id='' THEN $9 ELSE job_id END,
@@ -808,7 +863,18 @@ func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o 
 	}
 	if tag.RowsAffected() == 0 {
 		if len(timing) == 0 {
-			return false, nil
+			// A legacy attempt can precede numbered work. Keep only proof
+			// of termination, with the existing expiry and wait intact.
+			evidence, err := json.Marshal(mesh.Outcome{End: o.End})
+			if err != nil {
+				return false, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE loom_agents SET outcome=$7
+				WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6`,
+				append(args, evidence)...); err != nil {
+				return false, err
+			}
+			return false, tx.Commit(ctx)
 		}
 		return false, c.recordLateAgentEnd(ctx, tx, ref, args, jobID, timing)
 	}

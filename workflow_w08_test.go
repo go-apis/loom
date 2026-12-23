@@ -455,6 +455,252 @@ func TestWorkflowW08NewOperationAfterSuccessfulFinish(t *testing.T) {
 	})
 }
 
+func TestWorkflowW08ExplicitOperationAfterOverallExpiry(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		r := w08Request(t, store, AgentTimeouts{Overall: time.Minute})
+		setLook := func(ask AgentAsk) {
+			r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+				return nil, AskAgent(ctx, "build", ask)
+			}
+		}
+		checkParked := func(code string) {
+			t.Helper()
+			due, ok := w04Due(t, r.c, ChildRef{"Item", "ns", r.id})
+			if !ok || !due.Parked || due.Failure == nil || due.Failure.Code != code || len(r.m.Offers()) != 1 {
+				t.Fatalf("expected %s and one offer: failure=%+v parked=%t offers=%d", code, due.Failure, due.Parked, len(r.m.Offers()))
+			}
+		}
+		resume := func() {
+			t.Helper()
+			if err := r.c.EndWait(t.Context(), "Item", "ns", r.id, LoopParkedWait); err != nil {
+				t.Fatal(err)
+			}
+			r.poll()
+		}
+		var next AgentAsk
+		// Decode the public shape so this regression runs before the field exists.
+		if err := json.Unmarshal([]byte(`{"operation":2,"key":"build/path","timeouts":{"overall":300000000000}}`), &next); err != nil {
+			t.Fatal(err)
+		}
+		r.poll()
+		first := r.pending("build")
+		setLook(next)
+		r.wake()
+		if active := r.pending("build"); !reflect.DeepEqual(active, first) || len(r.m.Offers()) != 1 {
+			t.Fatalf("a new operation replaced active work: %+v", active)
+		}
+		first.Timing.OverallDeadline = w08StoreTime(t, r.c).Add(-time.Minute)
+		w08Rebase(t, r, first)
+		setLook(AgentAsk{Timeouts: &AgentTimeouts{Overall: time.Hour}})
+		r.poll()
+		checkParked(string(AgentOverallLimit))
+
+		setLook(next)
+		resume()
+		checkParked("agent_termination_unconfirmed")
+		ended := &mesh.Outcome{End: mesh.EndCancelled}
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, ended); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		pollWorkflow(t, r.c, 1, 0) // a late hook cannot clear the parking hold
+		setLook(AgentAsk{})
+		resume()
+		checkParked(string(AgentOverallLimit))
+		setLook(next)
+		db := r.c.db
+		r.c.db = w08BeforeOffer{Storage: db}
+		resume()
+		r.c.db = db
+		committed := r.agent("build")
+		if committed.Status != AgentRequested || committed.Attempt != first.Attempt+1 || committed.Ask.Operation != 2 || committed.Timing == nil ||
+			committed.OfferAttempts != 0 || committed.JobID != "" || len(r.m.Offers()) != 1 {
+			t.Fatalf("opening the new operation did not commit before the first offer: %+v", committed)
+		}
+		r.restart()
+		r.wake()
+		second := r.pending("build")
+		offers := r.m.Offers()
+		if second.Attempt != first.Attempt+1 || second.Ask.Operation != 2 || second.JobID == first.JobID || second.Timing == nil || len(offers) != 2 ||
+			!second.Timing.OverallDeadline.Equal(second.AskedAt.Add(5*time.Minute)) ||
+			!second.Timing.OverallDeadline.Equal(committed.Timing.OverallDeadline) || second.Ask.Key != "build/path" {
+			t.Fatalf("new operation did not open a distinct attempt and budget: %+v offers=%d", second, len(offers))
+		}
+		offer, ok := r.m.Offer(second.JobID)
+		ref, hasRef := refOf(offer.Refs)
+		var refs map[string]map[string]json.RawMessage
+		if err := json.Unmarshal(offer.Refs, &refs); err != nil {
+			t.Fatal(err)
+		}
+		if !ok || offer.Key != next.Key || offer.IdempotencyKey != second.IdempotencyKey(r.c.reg.Service) ||
+			offer.IdempotencyKey == first.IdempotencyKey(r.c.reg.Service) || !hasRef || ref.Attempt != second.Attempt || len(refs["loom"]) != 6 {
+			t.Fatalf("operation metadata changed the Mesh path, attempt ref or provider key: %+v", offer)
+		}
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, ended); err != nil {
+			t.Fatal(err)
+		}
+		if active := r.pending("build"); !reflect.DeepEqual(active, second) || len(r.m.Offers()) != 2 {
+			t.Fatalf("duplicate end changed the newer operation: %+v", active)
+		}
+		if err := r.deliver(second, second.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFailed, Cause: "work"}); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		setLook(AgentAsk{Key: "build/retry", Timeouts: &AgentTimeouts{Overall: time.Hour}})
+		r.poll()
+		retry := r.pending("build")
+		if retry.Attempt != second.Attempt+1 || retry.Ask.Operation != 2 || retry.Ask.Key != "build/retry" ||
+			!retry.Timing.OverallDeadline.Equal(second.Timing.OverallDeadline) || *retry.Ask.Timeouts != *second.Ask.Timeouts || len(r.m.Offers()) != 3 {
+			t.Fatalf("unnumbered retry changed the numbered operation's budget: %+v", retry)
+		}
+	})
+}
+
+func TestWorkflowW08ExplicitOperationReplayAfterSuccess(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		r := newItemRig(t, workflowClient(t, store))
+		var ask AgentAsk
+		if err := json.Unmarshal([]byte(`{"operation":7,"timeouts":{"overall":300000000000}}`), &ask); err != nil {
+			t.Fatal(err)
+		}
+		r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			return nil, AskAgent(ctx, "build", ask)
+		}
+		r.poll()
+		first := r.pending("build")
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFinished, Result: json.RawMessage(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		r.poll()
+		if settled := r.agent("build"); settled.Status != AgentFinished || settled.Attempt != first.Attempt || len(r.m.Offers()) != 1 {
+			t.Fatalf("replayed operation opened another attempt: status=%s attempt=%d offers=%d", settled.Status, settled.Attempt, len(r.m.Offers()))
+		}
+		for _, operation := range []uint64{0, 6} {
+			ask.Operation = operation
+			r.wake()
+			if settled := r.agent("build"); settled.Status != AgentFinished || settled.Ask.Operation != 7 || len(r.m.Offers()) != 1 {
+				t.Fatalf("operation %d reopened finished operation 7: %+v", operation, settled)
+			}
+		}
+		ask = AgentAsk{Operation: 8}
+		r.wake()
+		fresh := r.pending("build")
+		if fresh.Attempt != 2 || fresh.Ask.Operation != 8 || fresh.Timing != nil || len(r.m.Offers()) != 2 {
+			t.Fatalf("new untimed operation inherited the closed budget: %+v", fresh)
+		}
+		if err := r.deliver(fresh, fresh.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndFailed, Cause: "work"}); err != nil {
+			t.Fatal(err)
+		}
+		ask = AgentAsk{Operation: 7}
+		r.restart()
+		r.poll()
+		if settled := r.agent("build"); settled.Status != AgentFailed || settled.Attempt != 2 || len(r.m.Offers()) != 2 {
+			t.Fatalf("a stale operation replaced failed operation 8: %+v", settled)
+		}
+		ask = AgentAsk{Operation: 8, Timeouts: &AgentTimeouts{Overall: time.Hour}}
+		r.wake()
+		retry := r.pending("build")
+		if retry.Attempt != 3 || retry.Ask.Operation != 8 || retry.Timing != nil || len(r.m.Offers()) != 3 {
+			t.Fatalf("a retry changed the untimed operation's limits: %+v", retry)
+		}
+	})
+}
+
+func TestWorkflowW08ExplicitOperationWaitsForUncertainLegacyOffer(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		r := newItemRig(t, workflowClient(t, store))
+		var ask AgentAsk
+		r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			return nil, AskAgent(ctx, "build", ask)
+		}
+		r.m.loseReceipt = true
+		r.poll()
+		first := r.agent("build")
+		if !first.OfferUncertain || first.JobID != "" || first.Timing != nil || len(r.m.Offers()) != 1 {
+			t.Fatalf("fixture did not lose the legacy receipt: %+v", first)
+		}
+		if err := json.Unmarshal([]byte(`{"operation":1}`), &ask); err != nil {
+			t.Fatal(err)
+		}
+		r.overdue(first)
+		r.restart()
+		r.poll()
+		due, active := w04Due(t, r.c, ChildRef{first.Aggregate, first.Namespace, first.ID})
+		if !active || !due.Parked || due.Failure == nil || due.Failure.Code != "agent_termination_unconfirmed" || len(r.m.Offers()) != 1 {
+			t.Fatalf("uncertain offer failed to hold the new operation: failure=%+v parked=%t offers=%d", due.Failure, due.Parked, len(r.m.Offers()))
+		}
+		original, err := r.m.Fake.OfferJob(t.Context(), r.m.Offers()[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		first.JobID = original.JobID
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, &mesh.Outcome{End: mesh.EndCancelled}); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		if expired := r.agent("build"); expired.Status != AgentExpired || expired.Timing != nil || expired.Outcome != nil {
+			t.Fatalf("terminal evidence changed the legacy expiry: %+v", expired)
+		}
+		if err := r.c.EndWait(t.Context(), first.Aggregate, first.Namespace, first.ID, LoopParkedWait); err != nil {
+			t.Fatal(err)
+		}
+		r.m.loseReceipt = false
+		r.poll()
+		second := r.pending("build")
+		if second.Attempt != first.Attempt+1 || second.Ask.Operation != 1 || second.JobID == first.JobID || second.Timing != nil || len(r.m.Offers()) != 2 {
+			t.Fatalf("confirmed termination did not permit new untimed work: %+v", second)
+		}
+	})
+}
+
+func TestWorkflowW08ObserveAgentScope(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		r := w08Request(t, store, AgentTimeouts{Queue: time.Minute, Progress: 30 * time.Second, Overall: 5 * time.Minute})
+		r.poll()
+		a := r.pending("build")
+		w08Observe(t, r, a, AgentStarted, 0, true)
+		r.restart()
+		running := r.pending("build")
+		ref := ChildRef{running.Aggregate, running.Namespace, running.ID}
+		due, active := w04Due(t, r.c, ref)
+		if !active {
+			t.Fatal("fixture has no active loop")
+		}
+		other, err := New(Config{DB: r.c.pool, SQLitePath: r.c.sqlitePath, Registry: &Registry{Service: "other-workflow"}, Generation: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, ok := other.db.(*sqliteStorage); ok {
+			t.Cleanup(func() { s.db.Close() })
+		}
+		for _, tc := range []struct {
+			name, namespace, jobID string
+			client                 *Client
+		}{
+			{"namespace", "other-namespace", running.JobID, r.c},
+			{"service", running.Namespace, running.JobID, other},
+			{"job", running.Namespace, "other-job", r.c},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				obs := AgentObservation{Attempt: running.Attempt, JobID: tc.jobID, Kind: AgentProgress, Sequence: 1}
+				if accepted, err := tc.client.ObserveAgent(t.Context(), ref.Aggregate, tc.namespace, ref.ID, running.Name, obs); err != nil || accepted {
+					t.Fatalf("out-of-scope observation: accepted=%t err=%v", accepted, err)
+				}
+				after, exists := w04Due(t, r.c, ref)
+				if !exists || !after.NextLook.Equal(due.NextLook) || !reflect.DeepEqual(after.LoopState, due.LoopState) ||
+					!reflect.DeepEqual(r.agent("build"), running) {
+					t.Fatal("out-of-scope observation changed the request or loop")
+				}
+			})
+		}
+		w08Observe(t, r, running, AgentProgress, 1, true)
+		if got := r.pending("build").Timing.ProgressSequence; got != 1 {
+			t.Fatalf("valid observation did not update its scope: progress sequence %d", got)
+		}
+	})
+}
+
 func TestWorkflowW08UnfamiliarTerminalEnd(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		for _, late := range []bool{false, true} {

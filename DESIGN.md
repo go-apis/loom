@@ -510,13 +510,17 @@ generated switches, folds from generated assignments.
   Direct `ObserveAgent` calls return `ErrWorkflowInactive` in that case.
   Sequenced heartbeat and product progress observations maintain independent
   clocks. Retries keep the operation's original absolute overall deadline.
-  A provider finish with a valid non-null JSON result closes the budget, and
-  the next ask can start new work with its own limits. The SDL deadline is
-  reported as `declared_deadline` on timed requests. Elapsed durations for
+  A valid non-null provider result closes the operation. Products can start
+  distinct work with a higher `AgentAsk.Operation` after the prior attempt
+  ends. Loom stores this number in the ask, ignores stale numbers and
+  replays of a successful numbered operation, and keeps the attempt counter
+  increasing. Zero follows the current operation, with implicit new work
+  after a successful finish on agents that have never been numbered. Timed
+  requests report the SDL deadline as `declared_deadline`. Elapsed durations for
   expired attempts stop at the deadline.
   The look reconciles agent deadlines updated between the claim and preparation.
-  Expiry fences results and leaves retry blocked until provider termination or
-  definite non-acceptance.
+  Expiry fences results. A timed retry or a numbered ask can follow expiry
+  once provider termination or definite non-acceptance is recorded.
   A matching signed `job.ended` with a nonempty end confirms termination even
   when its end value is unfamiliar. Inspect the latest
   attempt with `Client.Agent` or `loom workflow inspect --agent NAME`.

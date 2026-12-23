@@ -87,6 +87,15 @@ which are the same shape for a person (a record plus a wait).
   stop at the deadline. A late `job.ended` with a nonempty end can confirm
   termination while retaining the recorded timeout, including unfamiliar end
   values. See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
+- **The product identifies distinct operations.** A higher `AgentAsk.Operation`
+  starts a separate operation after the current attempt has settled and any
+  expired job's termination is resolved. This applies when the earlier timing
+  budget is exhausted. On a numbered operation, the same number or zero
+  follows the current operation. A valid finish closes it, and a later ask
+  with the same number, zero or an older number does nothing. Zero on an
+  unnumbered agent keeps the original ask behavior. Loom stores the number
+  in the ask on the existing row. Mesh refs, path keys and attempt-based
+  idempotency keys retain their original format.
 - **Mesh is an interface.** `loom.Mesh` (`OfferJob`, `CancelJob`) is
   `mesh.HTTPClient` against Mesh, following its API as the mesh-api project
   declares it, and runsheet's client implements it (`external/meshv1`), or

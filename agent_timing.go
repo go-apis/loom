@@ -13,8 +13,7 @@ import (
 // AgentTimeouts adds limits to the declared agent deadline. Overall is
 // required. Zero disables any other limit. Queue starts at the ask, and
 // Run, Heartbeat and Progress start at the first recorded worker start.
-// The first ask of an operation fixes these limits for its retries. The
-// next ask after a successful finish starts a new operation.
+// The first timed ask of an operation fixes these limits for its retries.
 type AgentTimeouts struct {
 	Queue     time.Duration `json:"queue,omitempty"`
 	Run       time.Duration `json:"run,omitempty"`
@@ -62,7 +61,8 @@ type AgentTiming struct {
 	LastHeartbeat  *time.Time `json:"last_heartbeat,omitempty"`
 	LastProgress   *time.Time `json:"last_progress,omitempty"`
 	// RemoteEnded records terminal provider evidence from a late hook.
-	// It permits a retry within the remaining budget, retaining the timeout.
+	// It permits a retry within the remaining budget or a new operation,
+	// retaining the timeout until another attempt opens.
 	RemoteEnded bool `json:"remote_ended,omitempty"`
 
 	HeartbeatSequence int64 `json:"heartbeat_sequence,omitempty"`
@@ -158,56 +158,42 @@ func (r AgentRecord) timeoutFailure(limit AgentLimit) *WorkflowFailure {
 	return f
 }
 
-// A finish with valid, non-null JSON closes the operation. The product
-// decides whether to accept the result's content.
-func (r AgentRecord) continuesAgentTiming() bool {
-	return r.Timing != nil && (r.Status != AgentFinished || r.Failure() != nil)
+func (r AgentRecord) finishedAgentOperation() bool {
+	return r.Status == AgentFinished && r.Failure() == nil
 }
 
-func (r AgentRecord) retryTimingFailure(at time.Time) *WorkflowFailure {
-	if !r.continuesAgentTiming() {
-		return nil
+func (r AgentRecord) ignoresOperation(operation uint64) bool {
+	if operation == 0 {
+		operation = r.Ask.Operation
 	}
-	if !at.Before(r.Timing.OverallDeadline) {
+	return operation < r.Ask.Operation || operation != 0 && operation == r.Ask.Operation && r.finishedAgentOperation()
+}
+
+func (r AgentRecord) continuesAgentTiming(operation uint64) bool {
+	return r.Timing != nil && operation <= r.Ask.Operation && !r.finishedAgentOperation()
+}
+
+func (r AgentRecord) nextAgentFailure(at time.Time, operation uint64) *WorkflowFailure {
+	continuing := r.continuesAgentTiming(operation)
+	if continuing && !at.Before(r.Timing.OverallDeadline) {
 		return r.timeoutFailure(AgentOverallLimit)
 	}
-	if r.Status == AgentExpired && !r.Timing.RemoteEnded && (r.JobID != "" || r.OfferUncertain) {
+	if (continuing || operation != 0 || r.Ask.Operation != 0) && r.Status == AgentExpired &&
+		!r.lateEndRecorded && (r.Timing == nil || !r.Timing.RemoteEnded) && (r.JobID != "" || r.OfferUncertain) {
 		return &WorkflowFailure{Class: FailureDependency, Code: "agent_termination_unconfirmed", Owner: AgentOwner,
-			Remedy: "obtain the original job's terminal provider evidence before retrying"}
+			Remedy: "obtain the original job's terminal provider evidence before starting another attempt"}
 	}
 	return nil
 }
 
-func (c *Client) startAgentTiming(ctx context.Context, tx Tx, r *AgentRecord, prior AgentRecord, def AgentDef) error {
-	if prior.continuesAgentTiming() {
-		locked, err := scanAgent(tx.QueryRow(ctx, `SELECT `+agentColumns+` FROM loom_agents
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6 FOR UPDATE`,
-			c.reg.Service, prior.Aggregate, prior.Namespace, prior.ID, def.Name, prior.Attempt))
-		if err != nil {
-			return err
-		}
-		if locked == nil || locked.Timing == nil {
-			return errLoopClaimLost
-		}
-		prior = *locked
-	}
-	at, err := c.agentClock(ctx, tx)
-	if err != nil {
-		return err
-	}
-	// The store clock at opening makes the final retry decision.
-	if failure := prior.retryTimingFailure(at); failure != nil {
-		return failure
-	}
-	r.AskedAt = at
-	r.Timing = &AgentTiming{AnswerDeadline: at.Add(def.Deadline).Truncate(time.Microsecond)}
-	if prior.continuesAgentTiming() {
+func (r *AgentRecord) startAgentTiming(prior AgentRecord, def AgentDef, retry bool) {
+	r.Timing = &AgentTiming{AnswerDeadline: r.AskedAt.Add(def.Deadline).Truncate(time.Microsecond)}
+	if retry {
 		r.Timing.OverallDeadline, r.Ask.Timeouts = prior.Timing.OverallDeadline, prior.Ask.Timeouts
 	} else {
-		r.Timing.OverallDeadline = at.Add(r.Ask.Timeouts.Overall).Truncate(time.Microsecond)
+		r.Timing.OverallDeadline = r.AskedAt.Add(r.Ask.Timeouts.Overall).Truncate(time.Microsecond)
 	}
 	r.setAgentDeadline()
-	return nil
 }
 
 func (c *Client) agentClock(ctx context.Context, q querier) (time.Time, error) {
@@ -242,8 +228,8 @@ type AgentObservation struct {
 
 // ObserveAgent records a product-authenticated observation for a timed
 // attempt. The caller must authorize the service, namespace, target and
-// job. It reports false for stale, duplicate, legacy or expired attempts,
-// and for heartbeat or progress received before start.
+// job. It reports false for a scope or job mismatch, for stale, duplicate,
+// legacy or expired attempts, and for heartbeat or progress before start.
 // A deadline change requires a matching agent wait. If the wait is gone,
 // ObserveAgent returns ErrWorkflowInactive.
 func (c *Client) ObserveAgent(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, observation AgentObservation) (bool, error) {

@@ -104,7 +104,8 @@ severity policy, required checks and repair counts belong to the product.
 Run `Client.Migrate` before deploying timed readers and runners. It adds
 nullable `loom_agents.timing` metadata on PostgreSQL and SQLite. Use upgraded
 loop runners and Mesh hook handlers before enabling timed asks. Records
-keep their stored deadlines. Existing untimed requests keep legacy behavior.
+keep their stored deadlines. Unnumbered, untimed asks keep their existing
+retry behavior.
 
 Opt in from the look that opens a named agent using `AgentAsk.Timeouts`.
 The SDL agent deadline still caps each attempt, starting at the ask.
@@ -134,7 +135,8 @@ accepted, err := client.ObserveAgent(ctx, "Item", namespace, id, "build", loom.A
 })
 ```
 
-Authorize the exact target and job before calling. Use `AgentHeartbeat`
+Authorize the exact service, namespace, target and job before calling. A
+scope mismatch returns `false` and leaves the request and wait intact. Use `AgentHeartbeat`
 for liveness signals such as a lease renewal and `AgentProgress` when the
 product accepts a meaningful advance. Each stream uses increasing positive
 sequence numbers for the whole attempt, including worker restarts. Duplicate
@@ -155,25 +157,58 @@ runtime deadline, a missing wait leaves the start unset and the deadline at
 `Overall` is required. Zero disables the other optional limits. A timed
 operation keeps its original limits and absolute overall deadline across
 failed attempts, missing finalizations and expiry. Changing or omitting
-`Timeouts` on a retry leaves the budget in place. After a provider finish
-with a valid, non-null JSON result, the next ask of the same agent starts
-a new operation. Supply `Timeouts` for a fresh budget or omit it for an
-untimed operation. Attempt numbers continue increasing. The product still
-validates the result and decides whether and when to ask again. If product
-validation rejects a JSON result, any subsequent ask has the new operation's
-budget. A timed operation that exhausts its budget without a successful
-finish has no budget reset on that agent and instance.
+`Timeouts` on a timed retry leaves the budget in place. After a provider
+finish with a valid, non-null JSON result, an unnumbered agent's next ask
+can open a new operation. The product still validates the result and decides
+whether and when to ask again.
 
-A timed retry after expiry requires evidence that the original job ended or
-the offer never went through. A matching signed `job.ended` with a nonempty
+A timed retry or numbered ask after expiry requires evidence that the original
+job ended or the offer never went through. A matching signed `job.ended` with a nonempty
 end value can establish termination even when Loom does not recognize the
 value. Before the deadline an unfamiliar end settles as `failed` with an
 `invalid_result` failure. After the deadline it confirms termination while
 Loom retains the timeout and discards the result. A hook with no outcome or
-an empty end leaves the attempt as it was. A retry with unresolved termination
-returns `agent_termination_unconfirmed`. Returning it from a look parks the loop.
-After provider evidence arrives, an authorized operator can resume that hold
-within the remaining budget.
+an empty end leaves the attempt as it was. A retry within budget or a new
+numbered operation with unresolved termination returns
+`agent_termination_unconfirmed`. Returning it from a look parks the loop.
+After provider evidence arrives, an authorized operator can resume the hold.
+
+#### Starting distinct work on the same agent
+
+Use a durable, increasing positive `AgentAsk.Operation` number from product
+state, scoped to the instance and agent. Allocate a number when the product
+accepts new work, such as a build of a new candidate. Keep it stable across
+look callbacks, duplicate events and retries. For example, a look can use
+the build operation number it loaded from the candidate's state.
+
+```go
+return nil, loom.AskAgent(ctx, "build", loom.AgentAsk{
+    Operation: buildOperation,
+    Timeouts:  &loom.AgentTimeouts{Overall: 5 * time.Minute},
+})
+```
+
+A higher number opens a separate operation with its own limits, even after
+`overall_timeout`. Omit `Timeouts` to make that operation untimed. An ask
+while the last attempt is open leaves it in place, so the product should
+keep the desired number in its state and ask again after settlement. A
+successful cancellation request still requires terminal evidence. Once
+termination is resolved, an authorized operator can end `loom.looks-failing`
+to run the look again if it parked. If the original job may still be running
+and terminal evidence is unavailable, the new operation remains blocked.
+
+A lower positive number is stale. The same number, or zero after opting
+into numbered operations, follows the active number and preserves its
+original limits. After a valid provider finish, asks for that same operation
+do nothing. Use a higher number if the product decides to start distinct work
+after validating that result. On a row with no operation number, zero keeps
+the existing implicit behavior, including `overall_timeout` when the budget
+for a retry is exhausted. Attempt numbers keep increasing in either mode.
+The operation number lives in the stored ask JSON and requires no additional
+migration beyond `loom_agents.timing`. Use upgraded runners and hook handlers
+throughout the deployment before writing numbered asks. Older runtimes
+cannot enforce numbered replay behavior. Mesh continues to use `AgentAsk.Key`
+as its path key and the attempt number for provider idempotency.
 
 Read `AgentRecord.Timing` and `ElapsedAt` through `Client.Agent` or
 `LookingAt(ctx).Agent`. `Deadline` is the earliest active limit and
@@ -192,9 +227,9 @@ sees the same request still waiting until 12:00:35. If a worker start replaces
 a 12:01:00 queue deadline with a 12:00:25 runtime deadline before a claimed
 look at 12:00:25, that look sees `attempt_timeout` at 12:00:25. An extended
 deadline can still cause an extra look at the earlier scheduled time.
-Loom requests provider cancellation on expiry as a best-effort action. A
-successful cancel request still requires terminal evidence before retry.
-The read shows the latest attempt. Use a store-backed test for the clocks
+Loom requests provider cancellation on expiry as a best-effort action.
+Inspection shows the latest attempt and the operation number when supplied.
+Use a store-backed test for the clocks
 and provider observations. `loomtest.Loop` supports the look's decisions.
 The runner samples the store clock at the start of each turn to determine
 expiry. Finalization checks the store clock again when recording the outcome.
@@ -208,14 +243,17 @@ loom workflow inspect --service workflow --namespace north --aggregate Item \
 
 | Synthetic time | Observation | Recorded result |
 | --- | --- | --- |
-| 12:00:00 | Attempt 1 is requested | Queue deadline 12:01:00. Overall deadline 12:05:00. |
+| 12:00:00 | Operation 7, attempt 1 is requested | Queue deadline 12:01:00. Overall deadline 12:05:00. |
 | 12:00:10 | Worker takes the job | Starts runtime and both silence clocks. |
 | 12:00:20 and 12:00:30 | Worker renews its lease. The build step stays frozen. | Heartbeat stays current. Progress deadline stays 12:00:40. |
 | 12:00:40 | The progress deadline passes | The result fence closes. If no worker had taken the job, the queue deadline would be 12:01:00. |
 | 12:00:50 | A delayed look records expiry | `progress_timeout`, with 30 seconds of progress silence and `EndedAt` at 12:00:50. Only one job has been offered. |
-| 12:00:55 | Signed termination arrives. The product resumes and retries. | Attempt 2 keeps overall deadline 12:05:00. |
-| 12:01:05 | Attempt 2 finishes with a JSON result | The operation's budget is closed. |
-| 12:06:00 | The same agent is asked to build a new candidate with a five-minute budget | Attempt 3 gets overall deadline 12:11:00. |
+| 12:00:55 | Signed termination arrives. | The expiry stays recorded and the loop can be resumed. |
+| 12:04:50 | The product resumes and retries operation 7. | Attempt 2 keeps overall deadline 12:05:00. |
+| 12:05:00 | Attempt 2 reaches the overall deadline. The look repeats operation 7. | `overall_timeout`. The loop parks with two jobs offered in total. |
+| 12:05:10 | Product records a new candidate with operation 8. The look resumes before Mesh confirms termination. | `agent_termination_unconfirmed`. No third job is offered. |
+| 12:06:00 | Signed termination arrives and the look resumes for operation 8. | Attempt 3 opens under a new provider key with overall deadline 12:11:00. |
+| 12:06:20 | Attempt 3 finishes. A duplicate event asks for operation 8 again. | Operation 8 stays finished and the offer count stays at three. |
 
 ### Reacting to an event
 

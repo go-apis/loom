@@ -41,7 +41,7 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	if action == "inspect" {
 		flags.StringVar(&aggregate, "aggregate", "", "exact aggregate")
 		flags.StringVar(&rawID, "id", "", "workflow aggregate ID")
-		flags.StringVar(&agent, "agent", "", "read one agent request and its timing")
+		flags.StringVar(&agent, "agent", "", "read one agent request, operation number and timing")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -148,6 +148,9 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 
 func writeWorkflowAgent(out *strings.Builder, record loom.AgentRecord, now time.Time) {
 	fmt.Fprintf(out, "status=%s attempt=%d deadline=%s\n", record.Status, record.Attempt, workflowTime(&record.Deadline))
+	if record.Ask.Operation != 0 {
+		fmt.Fprintf(out, "operation=%d\n", record.Ask.Operation)
+	}
 	timing := record.Timing
 	if timing == nil {
 		return

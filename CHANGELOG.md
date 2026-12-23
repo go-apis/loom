@@ -38,6 +38,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - Opt-in agent timing tracks queue age, runtime, heartbeat silence and
   product progress using the store clock. Retries keep one overall deadline
   until a successful finish with a non-null JSON result closes the budget.
+  Products can start distinct work on the same agent with a higher
+  `AgentAsk.Operation` once prior termination is resolved. Inspection shows
+  the operation number when set. The number uses the existing ask JSON.
   Claimed turns reconcile newer deadlines. When a timed deadline update
   finds the managed wait gone, the signed Mesh `job.taken` hook acknowledges
   it with HTTP 200 and leaves the request untouched. Signed `job.ended` hooks
