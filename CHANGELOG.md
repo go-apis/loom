@@ -47,6 +47,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   and freeze a changed replacement with the product transition. Run
   `Client.Migrate` to create `loom_operation_repairs` on PostgreSQL and SQLite
   before using the repair APIs. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
+- `Client.OperationView` and `loom workflow inspect --operation ID` show
+  grouped progress, verdicts, attempt history, elapsed wall time and evidence
+  references. Run `Client.Migrate` to add `loom_operation_history` and baseline
+  existing runs on PostgreSQL and SQLite.
+  [Grouped inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
   Lease workers are tracked separately from recovery owners. Run

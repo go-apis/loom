@@ -486,6 +486,12 @@ generated switches, folds from generated assignments.
   Later looks can append findings and freeze one changed replacement. The
   product owns the active input, approval scope, and release decision.
   [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
+- **Grouped inspection follows committed run revisions.** A changed revision
+  appends its child changes, attempt evidence and store time to
+  `loom_operation_history` in the run transaction. The frozen plan and that
+  history can rebuild the grouped view after restart or closure. Elapsed time
+  spans observed transitions, including concurrent work and retry waits.
+  [Grouped inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);

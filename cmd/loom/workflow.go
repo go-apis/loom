@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 )
 
 const workflowUsage = `usage: loom workflow status --service NAME --namespace NS (--sqlite FILE | --postgres)
-       loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME] (--sqlite FILE | --postgres)
+       loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME | --operation ID [--format summary|json]] (--sqlite FILE | --postgres)
 `
 
 var errWorkflowRead = errors.New("workflow: cannot read the requested scope. Check database access, schema migration and stored metadata")
@@ -37,11 +38,13 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	namespace := flags.String("namespace", "", "exact namespace")
 	sqlite := flags.String("sqlite", "", "existing SQLite file")
 	postgres := flags.Bool("postgres", false, "use the PostgreSQL environment")
-	var aggregate, rawID, agent string
+	var aggregate, rawID, agent, operation, format string
 	if action == "inspect" {
 		flags.StringVar(&aggregate, "aggregate", "", "exact aggregate")
 		flags.StringVar(&rawID, "id", "", "workflow aggregate ID")
 		flags.StringVar(&agent, "agent", "", "read one agent request, operation number and timing")
+		flags.StringVar(&operation, "operation", "", "read one grouped operation")
+		flags.StringVar(&format, "format", "", "operation view format (summary or json)")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -60,6 +63,10 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		id, err = uuid.Parse(rawID)
 		if strings.TrimSpace(aggregate) == "" || err != nil || id == uuid.Nil {
 			return errors.New("workflow inspect requires --aggregate NAME and --id UUID")
+		}
+		if (operation != "" && (agent != "" || strings.TrimSpace(operation) == "")) ||
+			(format != "" && (operation == "" || (format != "summary" && format != "json"))) {
+			return errors.New("workflow inspect requires one of --agent or --operation when specified, and --format summary|json requires --operation")
 		}
 	}
 
@@ -110,6 +117,23 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 			fmt.Fprintf(&report, "parked aggregate=%q id=%s ", parked.Aggregate, parked.ID)
 			writeWorkflowAction(&report, parked.NextAction)
 		}
+	} else if operation != "" {
+		view, found, err := c.OperationView(ctx, loom.ChildRef{Aggregate: aggregate, Namespace: *namespace, ID: id}, operation)
+		if err != nil {
+			return errWorkflowRead
+		}
+		if !found {
+			return fmt.Errorf("no operation run in the requested scope: %w", loom.ErrWorkflowInactive)
+		}
+		now := time.Now().UTC()
+		if format == "json" {
+			return json.NewEncoder(out).Encode(struct {
+				loom.OperationView
+				ObservedAt time.Time `json:"observed_at"`
+			}{view, now})
+		}
+		fmt.Fprintf(&report, "service=%q namespace=%q aggregate=%q id=%s\n", *service, *namespace, aggregate, id)
+		writeWorkflowOperation(&report, view, now)
 	} else if agent != "" {
 		record, err := c.Agent(ctx, aggregate, *namespace, id, agent)
 		if err != nil {
@@ -144,6 +168,61 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	}
 	_, err = io.WriteString(out, report.String())
 	return err
+}
+
+func writeWorkflowOperation(out *strings.Builder, view loom.OperationView, at time.Time) {
+	fmt.Fprintf(out, "operation=%q verdict=%s joined=%t revision=%d owner=%q elapsed=%s history_complete=%t\n",
+		view.ID, view.Verdict, view.Joined, view.Revision, view.Owner, workflowOperationElapsed(view.OperationWallTime, at), view.HistoryComplete)
+	for _, group := range view.Groups {
+		fmt.Fprintf(out, "\n### %q (%q) verdict=%s settled=%t elapsed=%s\n\n",
+			workflowOperationHeading(group.Heading, group.ID), group.ID, group.Verdict, group.Settled, workflowOperationElapsed(group.OperationWallTime, at))
+		for _, child := range group.Children {
+			check := "- [ ] "
+			if child.Status == loom.OperationSucceeded && !child.Blocking {
+				check = "- [x] "
+			}
+			fmt.Fprintf(out, "%s%q (%q) %s status=%s attempt=%d elapsed=%s", check,
+				workflowOperationHeading(child.Heading, child.ID), child.ID, child.Requirement, child.Status, child.Attempt,
+				workflowOperationElapsed(child.OperationWallTime, at))
+			if child.Blocking {
+				out.WriteString(" blocking")
+			}
+			if child.Reason != "" {
+				fmt.Fprintf(out, " reason=%q", child.Reason)
+			}
+			if len(child.WaitingOn) > 0 {
+				fmt.Fprintf(out, " waiting_on=%q", child.WaitingOn)
+			}
+			if child.Status == loom.OperationRetryWait && child.Failure != nil {
+				fmt.Fprintf(out, " retry_at=%s", workflowTime(&child.Failure.RetryAt))
+			}
+			out.WriteByte('\n')
+			for _, attempt := range child.Attempts {
+				fmt.Fprintf(out, "  - attempt=%d status=%s elapsed=%s", attempt.Number, attempt.Status, workflowOperationElapsed(attempt.OperationWallTime, at))
+				if attempt.Reason != "" {
+					fmt.Fprintf(out, " reason=%q", attempt.Reason)
+				}
+				if len(attempt.Evidence) > 0 {
+					fmt.Fprintf(out, " evidence=%q", attempt.Evidence)
+				}
+				out.WriteByte('\n')
+			}
+		}
+	}
+}
+
+func workflowOperationHeading(heading, id string) string {
+	if heading == "" {
+		return id
+	}
+	return heading
+}
+
+func workflowOperationElapsed(timing loom.OperationWallTime, at time.Time) string {
+	if elapsed, ok := timing.ElapsedAt(at); ok {
+		return elapsed.String()
+	}
+	return "unavailable"
 }
 
 func writeWorkflowAgent(out *strings.Builder, record loom.AgentRecord, now time.Time) {

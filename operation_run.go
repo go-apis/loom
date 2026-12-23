@@ -101,7 +101,8 @@ type OperationChildRun struct {
 
 // OperationRun is the durable execution state of a frozen plan. Joined says
 // the parent turn has committed the join. Children are in frozen plan order.
-// Read the group verdicts through Client.OperationOutcome or OperationTurn.
+// Read verdicts through Client.OperationOutcome or OperationTurn, and
+// grouped progress and attempt history through Client.OperationView.
 type OperationRun struct {
 	Dispatch OperationDispatch   `json:"dispatch"`
 	Close    *OperationClose     `json:"close,omitempty"`
@@ -144,6 +145,7 @@ type operationRunDraft struct {
 	id       string
 	revision int64
 	raw      []byte
+	history  []byte
 	joined   bool
 	startBy  time.Time
 }
@@ -197,6 +199,7 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	} else if opts.Dispatch != (OperationDispatch{}) && opts.Dispatch != run.Dispatch {
 		return OperationTurn{}, errors.New("loom: operation dispatch settings are frozen")
 	}
+	previous := slices.Clone(run.Children)
 	if err := run.setClose(opts.Close, plan.Deadline); err != nil {
 		return OperationTurn{}, err
 	}
@@ -206,16 +209,40 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	if err != nil {
 		return OperationTurn{}, err
 	}
-	raw, startBy, cmds, err := operationCommands(run, actions, build)
+	raw, err := json.Marshal(run)
 	if err != nil {
 		return OperationTurn{}, err
 	}
+	var history []byte
 	// A revision is checked even on a no-op turn. A concurrent finish can
 	// change which actions and commands this look should commit.
 	if bytes.Equal(prior, raw) {
 		raw = nil
+	} else {
+		change := operationHistoryDelta{Close: run.Close, Joined: run.Joined}
+		if revision == 0 {
+			change.Dispatch = &run.Dispatch
+			change.Children = run.Children
+		} else {
+			for i, child := range run.Children {
+				if child != previous[i] {
+					change.Children = append(change.Children, child)
+				}
+			}
+		}
+		history, err = json.Marshal(change)
+		if err != nil {
+			return OperationTurn{}, err
+		}
 	}
-	said.operations = append(said.operations, operationRunDraft{operationID, revision, raw, run.Joined, startBy})
+	// Encode the snapshots before handing actions to product code.
+	startBy, cmds, err := operationCommands(actions, build)
+	if err != nil {
+		return OperationTurn{}, err
+	}
+	said.operations = append(said.operations, operationRunDraft{
+		id: operationID, revision: revision, raw: raw, history: history, joined: run.Joined, startBy: startBy,
+	})
 	said.operationCommands = append(said.operationCommands, cmds...)
 	name := operationWaitPrefix + operationID
 	if run.Joined {
@@ -226,31 +253,26 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	return OperationTurn{Run: run, Joining: joining && run.Joined, Outcome: outcome}, nil
 }
 
-func operationCommands(run OperationRun, actions []OperationAction, build func(OperationAction) (Command, error)) ([]byte, time.Time, []Command, error) {
-	// Encode before handing action snapshots to product code.
-	raw, err := json.Marshal(run)
-	if err != nil {
-		return nil, time.Time{}, nil, err
-	}
+func operationCommands(actions []OperationAction, build func(OperationAction) (Command, error)) (time.Time, []Command, error) {
 	var cmds []Command
 	var startBy time.Time
 	for _, action := range actions {
 		if build == nil {
-			return nil, time.Time{}, nil, errors.New("loom: operation action needs a command builder")
+			return time.Time{}, nil, errors.New("loom: operation action needs a command builder")
 		}
 		cmd, err := build(action)
 		if err != nil {
-			return nil, time.Time{}, nil, err
+			return time.Time{}, nil, err
 		}
 		if cmd == nil {
-			return nil, time.Time{}, nil, errors.New("loom: operation action needs a command")
+			return time.Time{}, nil, errors.New("loom: operation action needs a command")
 		}
 		cmds = append(cmds, cmd)
 		if action.Kind == OperationStartAttempt {
 			startBy = earlierOperationTime(startBy, action.Child.Deadline)
 		}
 	}
-	return raw, startBy, cmds, nil
+	return startBy, cmds, nil
 }
 
 func (r *OperationRun) setClose(close *OperationClose, deadline time.Time) error {

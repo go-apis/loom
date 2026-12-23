@@ -149,6 +149,12 @@ DESIGN.md's "Not yet built").
   obligation, and a changed replacement gets a new frozen plan. Products pin
   approvals and evidence to the active input.
   [Candidate repair](../notes/workflow-recovery.md#repairing-a-rejected-input)
+- **Inspection can replay operation revisions.** The runtime records changes
+  to child progress and the parent join in the same transaction as each
+  changed run revision. The history is scoped to the frozen plan and survives
+  loop retirement. Attempt evidence and elapsed wall time are available in
+  the grouped view. Pre-upgrade baselines preserve the state that is known.
+  [Grouped inspection](../notes/workflow-recovery.md#inspecting-grouped-operations)
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by

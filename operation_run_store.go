@@ -43,11 +43,24 @@ func LoadOperationRun(ctx context.Context, operationID string) (OperationRun, bo
 // establishing that the attempt has ended, including when retrying a
 // provider operation.
 func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish) (bool, error) {
+	return c.FinishOperationChildWithEvidence(ctx, parent, operationID, childID, attempt, finish, nil)
+}
+
+// FinishOperationChildWithEvidence has the same acceptance and authorization
+// rules as FinishOperationChild. It records opaque evidence references with
+// the accepted attempt. References must be non-blank UTF-8 strings without NUL.
+// Loom stores and displays them without resolving or verifying their content.
+func (c *Client) FinishOperationChildWithEvidence(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish, refs []string) (bool, error) {
 	if attempt < 1 || !operationPlanKey(operationID) || !operationPlanKey(childID) {
 		return false, errors.New("loom: operation finish needs operation and child IDs and a positive attempt")
 	}
 	if err := finish.validate(); err != nil {
 		return false, err
+	}
+	for _, ref := range refs {
+		if !operationPlanKey(ref) {
+			return false, errors.New("loom: invalid operation evidence reference")
+		}
 	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -103,7 +116,13 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 	if err != nil {
 		return false, err
 	}
-	if err := c.updateOperationRun(ctx, tx, parent, operationRunDraft{id: operationID, revision: revision, raw: raw}); err != nil {
+	history, err := json.Marshal(operationHistoryDelta{
+		Close: run.Close, Joined: run.Joined, Children: []OperationChildRun{*child}, Evidence: refs,
+	})
+	if err != nil {
+		return false, err
+	}
+	if err := c.updateOperationRun(ctx, tx, parent, operationRunDraft{id: operationID, revision: revision, raw: raw, history: history, joined: run.Joined}); err != nil {
 		return false, err
 	}
 	if err := c.wakeLoop(ctx, tx, parent.Aggregate, parent.Namespace, parent.ID); err != nil {
@@ -192,9 +211,16 @@ func (c *Client) updateOperationRun(ctx context.Context, tx Tx, parent ChildRef,
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5 AND revision=$6`,
 			append(args, draft.revision, draft.joined, draft.raw)...)
 	}
-	if err == nil && tag.RowsAffected() == 0 {
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
 		return errOperationRunChanged
 	}
+	_, err = tx.Exec(ctx, `INSERT INTO loom_operation_history
+		(service, aggregate_type, namespace, aggregate_id, operation_id, revision, recorded_at, delta)
+		VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp(),$7)`,
+		append(args, draft.revision+1, draft.history)...)
 	return err
 }
 
