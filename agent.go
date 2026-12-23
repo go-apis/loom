@@ -141,6 +141,8 @@ type AgentRecord struct {
 	OfferRetryAt *time.Time `json:"offer_retry_at,omitempty"`
 	// Timing is present for requests opened with operation timeouts.
 	// Deadline then holds the earliest active limit for this attempt.
+	// A request written by an older runner can leave timing from a prior
+	// attempt. Such a request has nil Timing and keeps its stored Deadline.
 	Timing *AgentTiming `json:"timing,omitempty"`
 	// For untimed attempts, late termination evidence is stored in outcome
 	// without publishing it as the outcome of the expired attempt.
@@ -382,12 +384,11 @@ func scanAgent(row ScanRow) (*AgentRecord, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal(ask, &r.Ask)
-	if len(timing) > 0 {
+	// Older runners replace the ask and deadline without clearing timing.
+	// Only a current ask with timeouts makes the timing metadata applicable.
+	if r.Ask.Timeouts != nil && len(timing) > 0 {
 		if err := json.Unmarshal(timing, &r.Timing); err != nil {
 			return nil, err
-		}
-		if r.Timing != nil && r.Ask.Timeouts == nil {
-			return nil, errors.New("loom: agent timing is missing its limits")
 		}
 	}
 	if len(outcome) > 0 && string(outcome) != "null" {

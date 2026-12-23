@@ -86,7 +86,9 @@ which are the same shape for a person (a record plus a wait).
   The SDL deadline reports `declared_deadline`. Elapsed durations on expiry
   stop at the deadline. A late `job.ended` with a nonempty end can confirm
   termination while retaining the recorded timeout, including unfamiliar end
-  values. See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
+  values. After a rollback, an older runner's ask can leave prior timing in
+  the row. An ask without timeouts is read as untimed with its stored deadline.
+  See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
 - **The product identifies distinct operations.** A higher `AgentAsk.Operation`
   starts a separate operation after the current attempt has settled and any
   expired job's termination is resolved. This applies when the earlier timing

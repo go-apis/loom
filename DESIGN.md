@@ -524,6 +524,9 @@ generated switches, folds from generated assignments.
   A matching signed `job.ended` with a nonempty end confirms termination even
   when its end value is unfamiliar. Inspect the latest
   attempt with `Client.Agent` or `loom workflow inspect --agent NAME`.
+  An older runner can replace the attempt while leaving its prior timing
+  metadata in the row. If the current ask lacks timeouts, readers treat the
+  attempt as untimed and use its stored deadline.
   See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation).
 - **An event type has a floor.** The release that first writes an event
   type is recorded with that event, in `loom_event_floors`, on the

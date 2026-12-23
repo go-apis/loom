@@ -1255,6 +1255,8 @@ agent. The output includes its deadline, the operation number when set, and
 the reason for a timed expiry.
 See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation)
 to configure timeouts, report progress, or start a new operation on the same agent.
+For a deployment that has enabled these features, see the
+[rollback procedure](docs/notes/workflow-recovery.md#rolling-back-after-enabling-timed-or-numbered-asks).
 
 ## Testing: given/when/then
 

@@ -255,6 +255,26 @@ loom workflow inspect --service workflow --namespace north --aggregate Item \
 | 12:06:00 | Signed termination arrives and the look resumes for operation 8. | Attempt 3 opens under a new provider key with overall deadline 12:11:00. |
 | 12:06:20 | Attempt 3 finishes. A duplicate event asks for operation 8 again. | Operation 8 stays finished and the offer count stays at three. |
 
+#### Rolling back after enabling timed or numbered asks
+
+Pause new work on the affected workflows before deploying a pre-W08 build.
+Settle outstanding attempts and confirm that any expired or uncertain jobs
+ended or were never accepted before the older runners take over. Keep the
+additive `loom_agents.timing` migration in place. Older builds use the stored
+attempt deadline and legacy retry behavior. Timing observations, the overall
+budget across retries and numbered replay protection require upgraded runners
+and Mesh hook handlers.
+
+When you upgrade again, the current attempt's stored ask determines whether
+timing applies. For example, suppose a timed attempt had a queue deadline of
+12:01:00 and then finished. An older build opened attempt 2 at 12:02:00 with a
+declared deadline of 12:12:00, leaving attempt 1's timing in the row. After the
+upgrade, `inspect --agent` shows attempt 2 with deadline 12:12:00 and omits
+timing. The look and Mesh hooks handle it as an untimed attempt. The older
+write can also omit the previous operation number, so reconcile numbered work
+with product state before resuming it. Enable timed or numbered asks again
+once all runners and hook handlers are upgraded.
+
 ### Reacting to an event
 
 Read `loom.LookingAt(ctx).Event` in the callback and check current aggregate

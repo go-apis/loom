@@ -1005,6 +1005,72 @@ func TestWorkflowW08AdditiveMigrationKeepsLegacyRequests(t *testing.T) {
 	})
 }
 
+func TestWorkflowW08RollbackLeavesStaleTiming(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		ctx := t.Context()
+		r := w08Request(t, store, AgentTimeouts{Queue: time.Minute, Overall: 5 * time.Minute})
+		r.poll()
+		first := r.pending("build")
+		outcome := &mesh.Outcome{End: mesh.EndFinished, Result: json.RawMessage(`{"ok":true}`)}
+		if err := r.deliver(first, first.JobID, mesh.EventJobEnded, outcome); err != nil {
+			t.Fatal(err)
+		}
+		if finished := r.agent("build"); finished.Status != AgentFinished || finished.Timing == nil {
+			t.Fatalf("expected a settled timed attempt before rollback: %+v", finished)
+		}
+
+		// The pre-timing upsert replaces the ask and deadline and resets
+		// the attempt state, leaving the timing column from attempt 1.
+		opened := w08StoreTime(t, r.c)
+		deadline := opened.Add(r.c.reg.Aggregates[0].Agents[0].Deadline)
+		w05Exec(t, r.c, `UPDATE loom_agents
+			SET attempt=attempt+1, ask=$1, deadline=$2, asked_at=$3, status='requested', job_id='', ended_at=NULL, outcome=NULL,
+			    offer_attempts=0, offer_uncertain=false, offer_failure=NULL, offer_retry_at=NULL
+			WHERE service=$4 AND aggregate_type=$5 AND namespace=$6 AND aggregate_id=$7 AND name=$8`,
+			`{"tenant":"test"}`, deadline, opened, r.c.reg.Service, first.Aggregate, first.Namespace, first.ID, first.Name)
+		if err := r.c.changeWaits(ctx, first.Aggregate, first.Namespace, first.ID, false, func(s LoopState) (LoopState, bool) {
+			return s.Waited(Wait{Name: AgentWait(first.Name), Owner: AgentOwner, Deadline: deadline}), false
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		r.restart()
+		legacy, err := r.c.Agent(ctx, first.Aggregate, first.Namespace, first.ID, first.Name)
+		if err != nil || legacy == nil {
+			t.Fatalf("read attempt written during rollback: %+v err=%v", legacy, err)
+		}
+		if legacy.Attempt != first.Attempt+1 || legacy.Status != AgentRequested || legacy.Ask.Timeouts != nil ||
+			legacy.Timing != nil || legacy.ElapsedAt(opened) != nil || !legacy.Deadline.Equal(deadline) {
+			t.Fatalf("rollback attempt should be untimed with its stored deadline %s: %+v", deadline, legacy)
+		}
+		var seen AgentRecord
+		r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			seen, _ = LookingAt(ctx).Agent(first.Name)
+			return nil, nil
+		}
+		r.wake()
+		pending := r.pending("build")
+		if seen.Attempt != legacy.Attempt || seen.Timing != nil || !seen.Deadline.Equal(deadline) ||
+			pending.Attempt != legacy.Attempt || pending.JobID == first.JobID || len(r.m.Offers()) != 2 {
+			t.Fatalf("resumed look did not continue the rollback attempt: look=%+v pending=%+v", seen, pending)
+		}
+		if err := r.deliver(pending, pending.JobID, mesh.EventJobTaken, nil); err != nil {
+			t.Fatal(err)
+		}
+		if after := r.pending("build"); after.Timing != nil || !after.Deadline.Equal(deadline) {
+			t.Fatalf("take changed the untimed attempt: %+v", after)
+		}
+		if err := r.deliver(pending, pending.JobID, mesh.EventJobEnded, outcome); err != nil {
+			t.Fatal(err)
+		}
+		r.wake()
+		if seen.Status != AgentFinished || seen.Failure() != nil || seen.Timing != nil ||
+			seen.Attempt != legacy.Attempt || seen.JobID != pending.JobID || !seen.Deadline.Equal(deadline) || len(r.m.Offers()) != 2 {
+			t.Fatalf("rollback attempt did not finish as untimed: %+v", seen)
+		}
+	})
+}
+
 func BenchmarkWorkflowW08Heartbeat(b *testing.B) {
 	for _, store := range w07Stores(b) {
 		b.Run(store, func(b *testing.B) {

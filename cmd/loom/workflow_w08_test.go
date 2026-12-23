@@ -131,6 +131,18 @@ func TestWorkflowW08CLIAgentTimeline(t *testing.T) {
 			if out, err := run("north"); err != nil || strings.Contains(out, "operation=") {
 				t.Fatalf("unnumbered request should keep its inspection format: %s err=%v", out, err)
 			}
+			t.Run("rollback", func(t *testing.T) {
+				legacyDeadline := asked.Add(10 * time.Minute)
+				if err := exec(`UPDATE loom_agents SET attempt=2, ask=$1, deadline=$2, status='requested', ended_at=NULL WHERE aggregate_id=$3`,
+					`{"tenant":"test"}`, date(legacyDeadline), id); err != nil {
+					t.Fatal(err)
+				}
+				out, err := run("north")
+				if err != nil || !strings.Contains(out, "status=requested attempt=2 deadline=2026-12-23T12:10:00Z") ||
+					strings.Contains(out, "operation=") || strings.Contains(out, "limit=") || strings.Contains(out, "queue_age=") {
+					t.Fatalf("rollback attempt inspection: %s err=%v", out, err)
+				}
+			})
 		})
 	}
 }
