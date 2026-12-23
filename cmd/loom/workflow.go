@@ -17,7 +17,7 @@ import (
 )
 
 const workflowUsage = `usage: loom workflow status --service NAME --namespace NS (--sqlite FILE | --postgres)
-       loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID (--sqlite FILE | --postgres)
+       loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME] (--sqlite FILE | --postgres)
 `
 
 var errWorkflowRead = errors.New("workflow: cannot read the requested scope. Check database access, schema migration and stored metadata")
@@ -37,10 +37,11 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	namespace := flags.String("namespace", "", "exact namespace")
 	sqlite := flags.String("sqlite", "", "existing SQLite file")
 	postgres := flags.Bool("postgres", false, "use the PostgreSQL environment")
-	var aggregate, rawID string
+	var aggregate, rawID, agent string
 	if action == "inspect" {
 		flags.StringVar(&aggregate, "aggregate", "", "exact aggregate")
 		flags.StringVar(&rawID, "id", "", "workflow aggregate ID")
+		flags.StringVar(&agent, "agent", "", "read one agent request and its timing")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -109,6 +110,16 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 			fmt.Fprintf(&report, "parked aggregate=%q id=%s ", parked.Aggregate, parked.ID)
 			writeWorkflowAction(&report, parked.NextAction)
 		}
+	} else if agent != "" {
+		record, err := c.Agent(ctx, aggregate, *namespace, id, agent)
+		if err != nil {
+			return errWorkflowRead
+		}
+		if record == nil {
+			return fmt.Errorf("no agent request in the requested scope: %w", loom.ErrWorkflowInactive)
+		}
+		fmt.Fprintf(&report, "service=%q namespace=%q aggregate=%q id=%s agent=%q\n", *service, *namespace, aggregate, id, agent)
+		writeWorkflowAgent(&report, *record, time.Now())
 	} else {
 		due, ok, err := c.LoopDue(ctx, aggregate, *namespace, id)
 		if err != nil {
@@ -133,6 +144,32 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	}
 	_, err = io.WriteString(out, report.String())
 	return err
+}
+
+func writeWorkflowAgent(out *strings.Builder, record loom.AgentRecord, now time.Time) {
+	fmt.Fprintf(out, "status=%s attempt=%d deadline=%s\n", record.Status, record.Attempt, workflowTime(&record.Deadline))
+	timing := record.Timing
+	if timing == nil {
+		return
+	}
+	elapsed := record.ElapsedAt(now)
+	fmt.Fprintf(out, "limit=%s overall_deadline=%s queue_age=%s attempt_runtime=%s heartbeat_silence=%s progress_silence=%s\n",
+		timing.Limit, workflowTime(&timing.OverallDeadline), elapsed.QueueAge, workflowDuration(elapsed.AttemptRuntime),
+		workflowDuration(elapsed.HeartbeatSilence), workflowDuration(elapsed.ProgressSilence))
+	fmt.Fprintf(out, "started_at=%s last_heartbeat=%s last_progress=%s\n",
+		workflowTime(timing.StartedAt), workflowTime(timing.LastHeartbeat), workflowTime(timing.LastProgress))
+	if record.Status == loom.AgentExpired {
+		failure := record.Failure()
+		fmt.Fprintf(out, "timeout=%s reason=%q remote_end_recorded=%t offer_uncertain=%t\n",
+			failure.Code, failure.Remedy, timing.RemoteEnded, record.OfferUncertain)
+	}
+}
+
+func workflowDuration(value *time.Duration) string {
+	if value == nil {
+		return "unavailable"
+	}
+	return value.String()
 }
 
 func writeWorkflowAction(out *strings.Builder, action loom.LoopAction) {

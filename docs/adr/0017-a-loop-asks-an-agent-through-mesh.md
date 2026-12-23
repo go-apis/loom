@@ -68,12 +68,18 @@ which are the same shape for a person (a record plus a wait).
   offer, to find the request. `job.ended` with end `finished` records
   `finished`, any other end `failed`, with Mesh's outcome; the wait ends
   and the next look is now. Only an open request of the same attempt is
-  settled, so a retried or replayed hook settles once and a late one
-  after expiry is not read. `job.confirm` asks are answered `run` while
+  settled, so a retried or replayed hook settles once. A late result
+  cannot settle an expired request. `job.confirm` asks are answered `run` while
   the request is open and `cancel` after. At the deadline the runner
   marks an open request `expired` and cancels its job before the look
   that is told the wait expired. `graphql.MeshHooks` routes hooks among
   several services by `refs.loom.service`, so services stay private.
+- **Timed requests add independent operation limits.** With
+  `AgentAsk.Timeouts`, the first signed `job.taken` records start.
+  The product can also report start, heartbeat and meaningful progress
+  through `Client.ObserveAgent`. The earliest limit owns the managed wait.
+  A late terminal hook can confirm termination while retaining the recorded
+  timeout. See [operation timing](../notes/workflow-recovery.md#bounding-an-agent-operation).
 - **Mesh is an interface.** `loom.Mesh` (`OfferJob`, `CancelJob`) is
   `mesh.HTTPClient` against Mesh, following its API as the mesh-api project
   declares it, and runsheet's client implements it (`external/meshv1`), or
@@ -92,9 +98,10 @@ which are the same shape for a person (a record plus a wait).
   reader is the next step if that proves too slow.
 - One open request per agent per instance: a look that wants two
   answers of one kind at once declares two agents.
-- Asking a settled agent again asks afresh (a new attempt and job), as
-  an approval asked again is; a look that asks unconditionally after an
-  answer would loop, and must read the outcome first.
+- Asking a settled agent again can start a new attempt and job. Read the
+  outcome before asking again. Timed retries share the original overall
+  deadline and require terminal evidence or definite non-acceptance after
+  expiry.
 - `TestALoopAsksAnAgentThroughMesh`, `TestAnAgentThatNeverAnswersExpires`
   and `TestTheMeshHookRefusesWhatIsNotAFeedEntry` (internal/e2e),
   `TestALookAsksAnAgentAndDecidesOnItsAnswer` and

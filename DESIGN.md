@@ -492,8 +492,7 @@ generated switches, folds from generated assignments.
   not; 400 for a body that is not a feed entry); a `job.ended` entry for
   an open request records it `finished` (end `finished`) or `failed`
   (any other end) with Mesh's outcome, ends the wait and brings the next
-  look to now; anything else is 200 and changes nothing, so a retried
-  hook settles once. A `job.confirm` ask is answered `run` while the
+  look to now. A retried hook settles once. A `job.confirm` ask is answered `run` while the
   request is open and `cancel` once it is not. At the deadline the runner
   marks an open request `expired` and cancels its job before the look
   that is told the wait expired. The look reads how it came out with
@@ -502,6 +501,15 @@ generated switches, folds from generated assignments.
   `mesh.Fake` takes offers the same way and posts signed hooks, and
   `loomtest.LoopScenario.Mesh`/`AgentAnswered` test a look's agent
   decisions with no database (`agent.go`, `mesh/`, ADR 0017).
+- **Agent operation timing is opt-in.** `AgentAsk.Timeouts` keeps the
+  earliest limit on the managed wait and records its cause in
+  `loom_agents.timing`. A signed `job.taken` or trusted start observation
+  ends queue timing. Sequenced heartbeat and product progress observations
+  maintain independent clocks, and retries keep the original absolute
+  overall deadline. Expiry fences results and leaves retry blocked until
+  provider termination or definite non-acceptance. Inspect the latest
+  attempt with `Client.Agent` or `loom workflow inspect --agent NAME`.
+  See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation).
 - **An event type has a floor.** The release that first writes an event
   type is recorded with that event, in `loom_event_floors`, on the
   appending transaction: first write wins. `Start` refuses, with a

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -566,6 +567,28 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		if told.Agents, err = c.agentsOf(work, l.aggregate, l.namespace, l.id); err != nil {
 			return fail(err)
 		}
+		// A worker observation can replace the deadline in the claim's
+		// snapshot before the look starts. Report the committed wait.
+		expired := told.Expired[:0]
+		for _, w := range told.Expired {
+			name, ok := strings.CutPrefix(w.Name, agentPrefix)
+			if !ok {
+				expired = append(expired, w)
+				continue
+			}
+			a, ok := told.Agent(name)
+			switch {
+			case !ok || a.Timing == nil:
+				expired = append(expired, w)
+			case a.Status == AgentExpired:
+				w.Deadline = a.Deadline
+				expired = append(expired, w)
+			case a.Status == AgentRequested:
+				w.Deadline = a.Deadline
+				told.Waiting = append(told.Waiting, w)
+			}
+		}
+		told.Expired = expired
 	}
 	lctx := turn.Context(withReader(work, c))
 	var atomicAfter *lookedAs
@@ -714,11 +737,9 @@ func (c *Client) prepareLookRequests(ctx context.Context, tx Tx, l dueLook, star
 	// back: a request can never be visible without its matching deadline.
 	if said != nil {
 		if len(said.agents) > 0 {
-			begin, err := c.openAgents(ctx, tx, l.aggregate, l.namespace, l.id, told, said.agents, start)
-			if err != nil {
+			if err := c.openAgents(ctx, tx, l.aggregate, l.namespace, l.id, told, said, start); err != nil {
 				return err
 			}
-			said.waits = append(said.waits, begin...)
 		}
 		// Last request of each name wins, as in settleWaits. If an answer
 		// raced this turn, do not resurrect its already cleared wait.

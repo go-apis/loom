@@ -99,6 +99,84 @@ obtain the job under attempt 1's original key. The candidate waits for
 valid signed finalization before starting its next check. Authorization,
 severity policy, required checks and repair counts belong to the product.
 
+### Bounding an agent operation
+
+Run `Client.Migrate` before deploying timed readers and runners. It adds
+nullable `loom_agents.timing` metadata on PostgreSQL and SQLite. Use upgraded
+loop runners and Mesh hook handlers before enabling timed asks. Existing
+requests keep their deadlines and legacy behavior.
+
+Opt in from the look that opens a named agent using `AgentAsk.Timeouts`.
+The SDL agent deadline still caps each attempt, starting at the ask.
+
+```go
+return nil, loom.AskAgent(ctx, "build", loom.AgentAsk{
+    Timeouts: &loom.AgentTimeouts{
+        Queue: time.Minute, Run: 2 * time.Minute,
+        Heartbeat: 20 * time.Second, Progress: 30 * time.Second,
+        Overall: 5 * time.Minute,
+    },
+})
+```
+
+The queue clock starts at the durable ask, including provider offer delays.
+The first signed Mesh `job.taken` or authorized start observation starts
+the runtime, heartbeat and progress clocks. Later takes and handbacks leave
+these clocks running. A product can report its verified worker observations
+through the bound client.
+
+```go
+accepted, err := client.ObserveAgent(ctx, "Item", namespace, id, "build", loom.AgentObservation{
+    Attempt: attempt, JobID: jobID, Kind: loom.AgentProgress, Sequence: checkpoint,
+})
+```
+
+Authorize the exact target and job before calling. Use `AgentHeartbeat`
+for liveness signals such as a lease renewal and `AgentProgress` when the
+product accepts a meaningful advance. Each stream uses increasing positive
+sequence numbers for the whole attempt, including worker restarts. Duplicate
+and older messages leave the deadline in place. A heartbeat only moves its
+own clock. Both streams require a recorded start. If the product observes
+start itself, use `AgentStarted` with the known job ID. Clocks use the store's
+recording time. Enable the signals your integration can deliver.
+
+`Overall` is required. Zero disables the other optional limits. The first
+timed ask fixes them and the absolute overall deadline for retries of that
+named agent on that aggregate instance. Use a different agent or aggregate
+instance for independent work with a fresh budget. A timed retry can follow
+a provider outcome, or a timeout once Loom knows the original job ended or
+the offer never went through. A late signed hook with a recognized terminal
+outcome can provide that evidence. It keeps the timeout and discards the
+late result. A missing terminal hook can leave an attempt on hold. An attempted
+retry with unresolved termination returns `agent_termination_unconfirmed`.
+Returning it from a look parks the loop. After provider evidence arrives, an
+authorized operator can resume that hold within the remaining budget.
+
+Read `AgentRecord.Timing` and `ElapsedAt` through `Client.Agent` or
+`LookingAt(ctx).Agent`. `Deadline` is the earliest active limit and
+`Failure()` gives its code and explanation when expiry is recorded. Ties
+prefer overall, then queue or runtime, then heartbeat, progress and the
+declared deadline. The existing loop timer delivers expiry on the next
+eligible turn. A parked loop, backoff or a live Loom claim can delay the
+turn. Observations and finalizations still observe the deadline. Loom
+requests provider cancellation on expiry as a best-effort action. A
+successful cancel request still requires terminal evidence before retry.
+The read shows the latest attempt. Use a store-backed test for the clocks
+and provider observations. `loomtest.Loop` supports the look's decisions.
+
+```sh
+loom workflow inspect --service workflow --namespace north --aggregate Item \
+  --id 40000000-0000-4000-8000-000000000008 --agent build --sqlite workflow.db
+```
+
+| Synthetic time | Observation | Recorded result |
+| --- | --- | --- |
+| 12:00:00 | Attempt 1 is requested | Queue deadline 12:01:00. Overall deadline 12:05:00. |
+| 12:00:10 | Worker takes the job | Starts runtime and both silence clocks. |
+| 12:00:20 and 12:00:30 | Worker renews its lease. The build step stays frozen. | Heartbeat stays current. Progress deadline stays 12:00:40. |
+| 12:00:40 | The runner observes the deadline | `progress_timeout`. One job was offered. If no worker had taken it, the attempt would instead reach `queue_timeout` at 12:01:00. |
+| 12:00:45 | Signed termination arrives. The product retries. | Attempt 2 starts with overall deadline 12:05:00. |
+
 ### Reacting to an event
 
 Read `loom.LookingAt(ctx).Event` in the callback and check current aggregate

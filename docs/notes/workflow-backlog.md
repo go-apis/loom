@@ -82,7 +82,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   results. Carry code, retry time and remedy. Test hung jobs, malformed or absent
   finalization, rejection, cancellation races and exhausted budgets. The product
   decides which failures count as repair attempts.
-- [ ] **W07 — Make stalled work inspectable** (W01–W03). Finish loop status and
+- [x] **W07 — Make stalled work inspectable** (W01–W03). Finish loop status and
   scoped inspection: ready, leased, expired, failing, parked, oldest due, next
   action, owner and deadline. Distinguish worker from accountable owner. Test
   missing metadata, authorised resume, restart, tenant isolation and CLI output.
@@ -254,3 +254,6 @@ W05: [#282 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:W06 -->
 W06: [#284 — implementation, tests and review](https://github.com/go-apis/loom/pull/284).
+
+<!-- shipped:W07 -->
+W07: [#285 — implementation, tests and review](https://github.com/go-apis/loom/pull/285).

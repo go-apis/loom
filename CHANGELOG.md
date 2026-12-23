@@ -35,6 +35,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   Lease workers are tracked separately from recovery owners. Run
   `Client.Migrate` for the additive worker columns and namespace schedule
   index on PostgreSQL and SQLite. [Inspection guide](docs/notes/workflow-recovery.md#diagnosing-a-stall)
+- Opt-in agent timing tracks queue age, runtime, heartbeat silence and
+  product progress, with one overall deadline across retries. Inspect the
+  timed attempt and timeout reason with `loom workflow inspect --agent NAME`.
+  Run `Client.Migrate` to add nullable timing metadata on both stores.
+  [Operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation)
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded
   push/pull delivery drain and accepted publishes, and closes resources.
