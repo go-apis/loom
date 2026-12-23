@@ -328,11 +328,21 @@ func (c *Client) observeAgent(ctx context.Context, ref agentRef, observation Age
 	return true, nil
 }
 
+// decodeTiming only uses timing that belongs to the current ask. Older
+// runners can replace an attempt without clearing the prior timing.
+func (a AgentAsk) decodeTiming(raw []byte) (*AgentTiming, error) {
+	if a.Timeouts == nil || len(raw) == 0 {
+		return nil, nil
+	}
+	var timing *AgentTiming
+	err := json.Unmarshal(raw, &timing)
+	return timing, err
+}
+
 // recordLateAgentEnd runs under the request lock held by settleAgent.
-func (c *Client) recordLateAgentEnd(ctx context.Context, tx Tx, ref agentRef, args []any, jobID string, raw []byte) error {
-	var timing AgentTiming
-	if err := json.Unmarshal(raw, &timing); err != nil || timing.RemoteEnded {
-		return err
+func (c *Client) recordLateAgentEnd(ctx context.Context, tx Tx, ref agentRef, args []any, jobID string, timing *AgentTiming) error {
+	if timing.RemoteEnded {
+		return nil
 	}
 	timing.RemoteEnded = true
 	raw, err := json.Marshal(timing)

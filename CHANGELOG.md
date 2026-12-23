@@ -49,8 +49,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   reason, reports the SDL cap as `declared_deadline`, and measures expired
   attempts through their deadline. Run `Client.Migrate` to add nullable
   `loom_agents.timing` metadata on PostgreSQL and SQLite.
-  After a rollback, attempts written by older runners keep their stored
-  deadlines and are read as untimed even if the row retains prior timing.
+  After a rollback, untimed attempts written by older runners keep their
+  stored deadlines, legacy cancellation reason and late termination handling
+  even when the row retains timing from a prior attempt.
   [Operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation)
 
 - `pubsub.Bus.Shutdown(ctx)` stops new deliveries, waits for the bounded

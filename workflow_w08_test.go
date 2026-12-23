@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/go-apis/loom/mesh"
 )
 
@@ -675,16 +677,19 @@ func TestWorkflowW08ObserveAgentScope(t *testing.T) {
 			t.Cleanup(func() { s.db.Close() })
 		}
 		for _, tc := range []struct {
-			name, namespace, jobID string
-			client                 *Client
+			name, jobID string
+			target      ChildRef
+			client      *Client
 		}{
-			{"namespace", "other-namespace", running.JobID, r.c},
-			{"service", running.Namespace, running.JobID, other},
-			{"job", running.Namespace, "other-job", r.c},
+			{"namespace", running.JobID, ChildRef{ref.Aggregate, "other-namespace", ref.ID}, r.c},
+			{"service", running.JobID, ref, other},
+			{"aggregate", running.JobID, ChildRef{"Other", ref.Namespace, ref.ID}, r.c},
+			{"id", running.JobID, ChildRef{ref.Aggregate, ref.Namespace, uuid.New()}, r.c},
+			{"job", "other-job", ref, r.c},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				obs := AgentObservation{Attempt: running.Attempt, JobID: tc.jobID, Kind: AgentProgress, Sequence: 1}
-				if accepted, err := tc.client.ObserveAgent(t.Context(), ref.Aggregate, tc.namespace, ref.ID, running.Name, obs); err != nil || accepted {
+				if accepted, err := tc.client.ObserveAgent(t.Context(), tc.target.Aggregate, tc.target.Namespace, tc.target.ID, running.Name, obs); err != nil || accepted {
 					t.Fatalf("out-of-scope observation: accepted=%t err=%v", accepted, err)
 				}
 				after, exists := w04Due(t, r.c, ref)
@@ -1005,6 +1010,36 @@ func TestWorkflowW08AdditiveMigrationKeepsLegacyRequests(t *testing.T) {
 	})
 }
 
+// Model the pre-timing upsert and managed wait in one transaction. The
+// older writer replaces the attempt and leaves the timing column alone.
+func w08OpenRollbackAttempt(t *testing.T, r *itemRig, prior *AgentRecord) (time.Time, time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	opened := w08StoreTime(t, r.c)
+	deadline := opened.Add(r.c.reg.Aggregates[0].Agents[0].Deadline)
+	tx, err := r.c.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE loom_agents
+		SET attempt=attempt+1, ask=$1, deadline=$2, asked_at=$3, status='requested', job_id='', ended_at=NULL, outcome=NULL,
+		    offer_attempts=0, offer_uncertain=false, offer_failure=NULL, offer_retry_at=NULL
+		WHERE service=$4 AND aggregate_type=$5 AND namespace=$6 AND aggregate_id=$7 AND name=$8`,
+		`{"tenant":"test"}`, deadline, opened, r.c.reg.Service, prior.Aggregate, prior.Namespace, prior.ID, prior.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.c.changeWaitsTx(ctx, tx, prior.Aggregate, prior.Namespace, prior.ID, false, func(s LoopState) (LoopState, bool) {
+		return s.Waited(Wait{Name: AgentWait(prior.Name), Owner: AgentOwner, Deadline: deadline}), false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return opened, deadline
+}
+
 func TestWorkflowW08RollbackLeavesStaleTiming(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		ctx := t.Context()
@@ -1019,20 +1054,7 @@ func TestWorkflowW08RollbackLeavesStaleTiming(t *testing.T) {
 			t.Fatalf("expected a settled timed attempt before rollback: %+v", finished)
 		}
 
-		// The pre-timing upsert replaces the ask and deadline and resets
-		// the attempt state, leaving the timing column from attempt 1.
-		opened := w08StoreTime(t, r.c)
-		deadline := opened.Add(r.c.reg.Aggregates[0].Agents[0].Deadline)
-		w05Exec(t, r.c, `UPDATE loom_agents
-			SET attempt=attempt+1, ask=$1, deadline=$2, asked_at=$3, status='requested', job_id='', ended_at=NULL, outcome=NULL,
-			    offer_attempts=0, offer_uncertain=false, offer_failure=NULL, offer_retry_at=NULL
-			WHERE service=$4 AND aggregate_type=$5 AND namespace=$6 AND aggregate_id=$7 AND name=$8`,
-			`{"tenant":"test"}`, deadline, opened, r.c.reg.Service, first.Aggregate, first.Namespace, first.ID, first.Name)
-		if err := r.c.changeWaits(ctx, first.Aggregate, first.Namespace, first.ID, false, func(s LoopState) (LoopState, bool) {
-			return s.Waited(Wait{Name: AgentWait(first.Name), Owner: AgentOwner, Deadline: deadline}), false
-		}); err != nil {
-			t.Fatal(err)
-		}
+		opened, deadline := w08OpenRollbackAttempt(t, r, first)
 
 		r.restart()
 		legacy, err := r.c.Agent(ctx, first.Aggregate, first.Namespace, first.ID, first.Name)
@@ -1067,6 +1089,124 @@ func TestWorkflowW08RollbackLeavesStaleTiming(t *testing.T) {
 		if seen.Status != AgentFinished || seen.Failure() != nil || seen.Timing != nil ||
 			seen.Attempt != legacy.Attempt || seen.JobID != pending.JobID || !seen.Deadline.Equal(deadline) || len(r.m.Offers()) != 2 {
 			t.Fatalf("rollback attempt did not finish as untimed: %+v", seen)
+		}
+	})
+}
+
+func w08RollbackPending(t *testing.T, store string, remoteEnded bool) (*itemRig, *AgentRecord) {
+	t.Helper()
+	r := w08Request(t, store, AgentTimeouts{Queue: time.Minute, Overall: 5 * time.Minute})
+	r.poll()
+	first := r.pending("build")
+	r.c.reg.Aggregates[0].Look = func(context.Context) ([]Command, error) { return nil, nil }
+	outcome := &mesh.Outcome{End: mesh.EndFinished, Result: json.RawMessage(`{"ok":true}`)}
+	if remoteEnded {
+		first.AskedAt = w08StoreTime(t, r.c).Add(-2 * time.Minute)
+		w08Rebase(t, r, first)
+		r.poll()
+		outcome = &mesh.Outcome{End: mesh.EndCancelled}
+	}
+	if err := r.deliver(first, first.JobID, mesh.EventJobEnded, outcome); err != nil {
+		t.Fatal(err)
+	}
+	prior := r.agent("build")
+	if !prior.Settled() || prior.Timing == nil || prior.Timing.Limit != AgentQueueLimit || prior.Timing.RemoteEnded != remoteEnded {
+		t.Fatalf("expected prior queue timing with remote_ended=%t: %+v", remoteEnded, prior)
+	}
+	w08OpenRollbackAttempt(t, r, prior)
+	r.restart()
+	r.wake()
+	pending := r.pending("build")
+	if pending.Attempt != prior.Attempt+1 || pending.JobID == prior.JobID ||
+		pending.Ask.Timeouts != nil || pending.Timing != nil || len(r.m.Offers()) != 2 {
+		t.Fatalf("expected a distinct untimed rollback attempt: %+v", pending)
+	}
+	return r, pending
+}
+
+func TestWorkflowW08RollbackExpiryCancelsLegacyJob(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, tc := range []struct {
+			name        string
+			remoteEnded bool
+		}{
+			{"stale_remote_end", true},
+			{"stale_queue_limit", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, pending := w08RollbackPending(t, store, tc.remoteEnded)
+				r.overdue(pending)
+				r.poll()
+				expired := r.agent("build")
+				if expired.Status != AgentExpired || expired.Timing != nil || expired.Failure().Code != "finalization_timeout" ||
+					expired.JobID != pending.JobID || len(r.m.Offers()) != 2 {
+					t.Fatalf("expected the same untimed job to expire: %+v", expired)
+				}
+				want := "loom: the agent's deadline passed"
+				if reason, cancelled := r.m.Cancelled(pending.JobID); !cancelled || reason != want {
+					t.Fatalf("untimed attempt %d cancellation: cancelled=%t reason=%q, want true and %q", pending.Attempt, cancelled, reason, want)
+				}
+			})
+		}
+	})
+}
+
+func TestWorkflowW08RollbackLateEndAllowsNumberedAsk(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		r, pending := w08RollbackPending(t, store, true)
+		ref := ChildRef{pending.Aggregate, pending.Namespace, pending.ID}
+		r.c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			return nil, AskAgent(ctx, "build", AgentAsk{Operation: 7})
+		}
+		r.overdue(pending)
+		r.poll()
+		expired := r.agent("build")
+		hold, ok := w04Due(t, r.c, ref)
+		if !ok || !hold.Parked || hold.Failure == nil || hold.Failure.Code != "agent_termination_unconfirmed" ||
+			expired.Status != AgentExpired || expired.lateEndRecorded || len(r.m.Offers()) != 2 {
+			t.Fatalf("expected attempt %d to remain blocked until its own termination: agent=%+v loop=%+v", pending.Attempt, expired, hold)
+		}
+
+		outcome := &mesh.Outcome{End: mesh.EndFinished, Result: json.RawMessage(`{"candidate":"late"}`)}
+		if err := r.deliver(pending, "different-job", mesh.EventJobEnded, outcome); err != nil {
+			t.Fatal(err)
+		}
+		if after := r.agent("build"); after.lateEndRecorded {
+			t.Fatal("signed end for a different job recorded termination evidence")
+		}
+		if err := r.deliver(pending, pending.JobID, mesh.EventJobEnded, outcome); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		after := r.agent("build")
+		if after.Status != AgentExpired || after.Outcome != nil || after.Timing != nil ||
+			!after.Deadline.Equal(expired.Deadline) || !reflect.DeepEqual(after.EndedAt, expired.EndedAt) {
+			t.Errorf("late end changed the expired attempt: %+v", after)
+		}
+		if !after.lateEndRecorded {
+			t.Errorf("signed late end for attempt %d did not record legacy termination evidence", pending.Attempt)
+		}
+		if due, ok := w04Due(t, r.c, ref); !ok || !reflect.DeepEqual(due, hold) {
+			t.Errorf("late end changed the parking hold: before=%+v after=%+v", hold, due)
+		}
+
+		if err := r.c.EndWait(t.Context(), ref.Aggregate, ref.Namespace, ref.ID, LoopParkedWait); err != nil {
+			t.Fatal(err)
+		}
+		r.poll()
+		next := r.agent("build")
+		if next.Status != AgentRequested || next.Attempt != expired.Attempt+1 || next.Ask.Operation != 7 || next.Timing != nil ||
+			next.JobID == "" || next.JobID == expired.JobID || next.IdempotencyKey(r.c.reg.Service) == expired.IdempotencyKey(r.c.reg.Service) ||
+			len(r.m.Offers()) != 3 {
+			due, _ := w04Due(t, r.c, ref)
+			t.Fatalf("numbered ask did not open after signed termination: attempt=%d status=%s operation=%d offers=%d failure=%v",
+				next.Attempt, next.Status, next.Ask.Operation, len(r.m.Offers()), due.Failure)
+		}
+		if err := r.deliver(pending, pending.JobID, mesh.EventJobEnded, outcome); err != nil {
+			t.Fatal(err)
+		}
+		if active := r.pending("build"); !reflect.DeepEqual(active, next) || len(r.m.Offers()) != 3 {
+			t.Fatalf("duplicate late end changed the new operation: %+v", active)
 		}
 	})
 }

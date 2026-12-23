@@ -266,14 +266,16 @@ budget across retries and numbered replay protection require upgraded runners
 and Mesh hook handlers.
 
 When you upgrade again, the current attempt's stored ask determines whether
-timing applies. For example, suppose a timed attempt had a queue deadline of
-12:01:00 and then finished. An older build opened attempt 2 at 12:02:00 with a
-declared deadline of 12:12:00, leaving attempt 1's timing in the row. After the
-upgrade, `inspect --agent` shows attempt 2 with deadline 12:12:00 and omits
-timing. The look and Mesh hooks handle it as an untimed attempt. The older
-write can also omit the previous operation number, so reconcile numbered work
-with product state before resuming it. Enable timed or numbered asks again
-once all runners and hook handlers are upgraded.
+timing applies. An older write can omit the previous operation number, so
+reconcile numbered work with product state before resuming it. Enable timed
+or numbered asks again once all runners and hook handlers are upgraded.
+
+| Synthetic time | Event | Result |
+| --- | --- | --- |
+| 12:01:00 | Timed attempt 1 reaches its queue deadline. Mesh confirms termination at 12:01:30. | The row retains attempt 1's queue limit and termination evidence. |
+| 12:02:00 | A pre-W08 runner opens untimed attempt 2 with a declared deadline of 12:12:00. | The older write leaves attempt 1's timing in the row. After re-upgrade, `inspect --agent` shows attempt 2 with deadline 12:12:00 and omits timing. |
+| 12:12:00 | The next look expires attempt 2. | Loom reports `finalization_timeout` for the accepted job and requests cancellation of attempt 2 with the reason `loom: the agent's deadline passed`. A numbered ask parks if this job's termination remains unconfirmed. |
+| 12:12:30 | A matching signed `job.ended` arrives for attempt 2. | Loom records termination evidence and preserves expiry. The hook leaves the look schedule and any parking hold in place. Once an authorized operator resumes a parked look, the product's numbered ask can open attempt 3. |
 
 ### Reacting to an event
 

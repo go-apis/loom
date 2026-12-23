@@ -142,7 +142,8 @@ type AgentRecord struct {
 	// Timing is present for requests opened with operation timeouts.
 	// Deadline then holds the earliest active limit for this attempt.
 	// A request written by an older runner can leave timing from a prior
-	// attempt. Such a request has nil Timing and keeps its stored Deadline.
+	// attempt. If the current ask has no timeouts, the runtime uses its stored
+	// Deadline and handles it as untimed, with nil Timing.
 	Timing *AgentTiming `json:"timing,omitempty"`
 	// For untimed attempts, late termination evidence is stored in outcome
 	// without publishing it as the outcome of the expired attempt.
@@ -384,12 +385,9 @@ func scanAgent(row ScanRow) (*AgentRecord, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal(ask, &r.Ask)
-	// Older runners replace the ask and deadline without clearing timing.
-	// Only a current ask with timeouts makes the timing metadata applicable.
-	if r.Ask.Timeouts != nil && len(timing) > 0 {
-		if err := json.Unmarshal(timing, &r.Timing); err != nil {
-			return nil, err
-		}
+	r.Timing, err = r.Ask.decodeTiming(timing)
+	if err != nil {
+		return nil, err
 	}
 	if len(outcome) > 0 && string(outcome) != "null" {
 		if r.Status == AgentFinished || r.Status == AgentFailed {
@@ -780,28 +778,28 @@ func (c *Client) expireAgents(ctx context.Context, aggregate, namespace string, 
 			continue
 		}
 		var jobID string
-		var raw []byte
+		var rawAsk, rawTiming []byte
 		err := c.db.QueryRow(ctx, `
 			UPDATE loom_agents SET status='expired', ended_at=$6, offer_retry_at=NULL
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5
 			  AND status='requested' AND deadline <= $6
-			RETURNING job_id, timing`,
-			c.reg.Service, aggregate, namespace, id, name, at).Scan(&jobID, &raw)
+			RETURNING job_id, ask, timing`,
+			c.reg.Service, aggregate, namespace, id, name, at).Scan(&jobID, &rawAsk, &rawTiming)
 		if errors.Is(err, ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		var timing AgentTiming
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &timing); err != nil {
-				return err
-			}
+		var ask AgentAsk
+		_ = json.Unmarshal(rawAsk, &ask)
+		timing, err := ask.decodeTiming(rawTiming)
+		if err != nil {
+			return err
 		}
-		if jobID != "" && c.mesh != nil && !timing.RemoteEnded {
+		if jobID != "" && c.mesh != nil && (timing == nil || !timing.RemoteEnded) {
 			reason := "loom: the agent's deadline passed"
-			if timing.Limit != "" {
+			if timing != nil && timing.Limit != "" {
 				reason = "loom: " + string(timing.Limit)
 			}
 			if err := c.mesh.CancelJob(ctx, jobID, reason); err != nil {
@@ -839,11 +837,11 @@ func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o 
 	args := []any{c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, ref.Agent, ref.Attempt}
 	// Serialize with timing observations before checking the live clock.
 	// A late terminal hook can prove termination without admitting a result.
-	var timing, previousOutcome []byte
-	err = tx.QueryRow(ctx, `SELECT timing, outcome FROM loom_agents
+	var rawAsk, rawTiming, previousOutcome []byte
+	err = tx.QueryRow(ctx, `SELECT ask, timing, outcome FROM loom_agents
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5 AND attempt=$6
 		  AND (job_id='' OR job_id=$7) AND status IN ('requested','expired')
-		FOR UPDATE`, append(args, jobID)...).Scan(&timing, &previousOutcome)
+		FOR UPDATE`, append(args, jobID)...).Scan(&rawAsk, &rawTiming, &previousOutcome)
 	if errors.Is(err, ErrNoRows) {
 		return false, nil
 	}
@@ -863,7 +861,13 @@ func (c *Client) settleAgent(ctx context.Context, ref agentRef, jobID string, o 
 		return false, err
 	}
 	if tag.RowsAffected() == 0 {
-		if len(timing) == 0 {
+		var ask AgentAsk
+		_ = json.Unmarshal(rawAsk, &ask)
+		timing, err := ask.decodeTiming(rawTiming)
+		if err != nil {
+			return false, err
+		}
+		if timing == nil {
 			// A legacy attempt can precede numbered work. Keep only proof
 			// of termination, with the existing expiry and wait intact.
 			evidence, err := json.Marshal(mesh.Outcome{End: o.End})
@@ -946,7 +950,8 @@ func MeshHookService(body []byte) string {
 // If a deadline change needs a wait that is already gone, the hook gets
 // 200 and the request stays unchanged. A late job.ended with a nonempty
 // end can confirm termination without changing the timeout, even if the
-// end value is unfamiliar.
+// end value is unfamiliar. For untimed attempts, it records termination
+// evidence for a numbered follow-up without scheduling another look.
 // Unrelated entries are acknowledged without changing the request. A job.confirm
 // ask is answered run while the request is open, cancel once it is not.
 // A failure to record is 500, which Mesh retries.
