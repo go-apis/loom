@@ -65,7 +65,7 @@ func TestWorkflowG05ConcurrentCompletionReplay(t *testing.T) {
 
 		distinct := OperationFinish{Failure: &WorkflowFailure{
 			Class: FailureInfrastructure, Code: "cold_worker", Remedy: "retry build",
-			RetryAt: w08StoreTime(t, c).Add(-time.Second),
+			RetryAt: w08StoreTime(t, c).Add(-time.Minute),
 		}}
 		g05FinishTogether(t, c, ref, []g05Finish{
 			{"check-000", 1, distinct, "artifact:compile-log-1"},
@@ -82,7 +82,7 @@ func TestWorkflowG05ConcurrentCompletionReplay(t *testing.T) {
 		}
 		c = g03Restart(t, c)
 		plan.Groups[0].Heading = "Tomorrow's build heading"
-		pollWorkflow(t, c, 1, 1)
+		g05PollCompletionWake(t, c, ref)
 		view = g05Parity(t, c, ref)
 		retry := view.Groups[0].Children[0]
 		dependent := view.Groups[1].Children[1]
@@ -101,7 +101,7 @@ func TestWorkflowG05ConcurrentCompletionReplay(t *testing.T) {
 			{"check-005", 1, g03Failure, "artifact:benchmark-log"},
 		})
 		c = g03Restart(t, c)
-		pollWorkflow(t, c, 1, 1)
+		g05PollCompletionWake(t, c, ref)
 		g01Due(t, c, ref)
 		pollWorkflow(t, c, 1, 1)
 		if _, active := w04Due(t, c, ref); active {
@@ -143,6 +143,82 @@ func TestWorkflowG05ConcurrentCompletionReplay(t *testing.T) {
 			t.Fatalf("history gap should fail the rebuild: found=%t err=%v", found, err)
 		}
 	})
+}
+
+func TestWorkflowG05CompletionWakeAfterClockStep(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c := g02Client(t, store)
+		ref := g02Seed(t, c)
+		plan := g02Plan(2, w08StoreTime(t, c).Add(time.Hour))
+		opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: 2, MaxAttempts: 1, Owner: "build-ops"}}
+		c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+			return g02Look(ctx, plan, opts, nil)
+		}
+		pollWorkflow(t, c, 1, 1)
+		beforeWake := w08StoreTime(t, c).Add(-time.Minute)
+		g02Report(t, c, ref, "check-000", 1, g02Result, true, nil)
+		g02Report(t, c, ref, "check-001", 1, g02Result, true, nil)
+		c = g03Restart(t, c)
+
+		// The first claim sees a clock before the committed wake. Subsequent
+		// claims use the live store clock and the same untouched due row.
+		clock := &g05ClaimClock{Storage: c.db, first: beforeWake}
+		g02SetStorage(t, c, clock)
+		g05PollCompletionWake(t, c, ref)
+		if !clock.used {
+			t.Fatal("first claim did not use the earlier clock")
+		}
+		if view := g05Parity(t, c, ref); !view.Joined || view.Verdict != OperationPassed || view.Revision != 4 {
+			t.Fatalf("restarted operation did not join after its completion wake: %+v", view)
+		}
+	})
+}
+
+type g05ClaimClock struct {
+	Storage
+	first time.Time
+	used  bool
+}
+
+func (s *g05ClaimClock) Query(ctx context.Context, q string, args ...any) (Rows, error) {
+	if !s.used && strings.Contains(q, "next_look <= now()") {
+		s.used = true
+		q = strings.Replace(q, "next_look <= now()", fmt.Sprintf("next_look <= $%d::timestamptz", len(args)+1), 1)
+		args = append(args, s.first)
+	}
+	return s.Storage.Query(ctx, q, args...)
+}
+
+func g05PollCompletionWake(t testing.TB, c *Client, ref ChildRef) {
+	t.Helper()
+	ctx := t.Context()
+	var next time.Time
+	var outside, lease *time.Time
+	var version int64
+	err := c.db.QueryRow(ctx, `SELECT next_look, outside_at, leased_until, wake_version
+		FROM loom_loop_due WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID).Scan(&next, &outside, &lease, &version)
+	if err != nil {
+		t.Fatalf("read durable completion wake: %v", err)
+	}
+	// A completion stamps outside_at and a wake version. It leaves event_at
+	// alone. Require a recorded immediate wake before allowing any extra poll.
+	if version == 0 || lease != nil || outside == nil || next.After(outside.Add(time.Millisecond)) {
+		t.Fatalf("expected an unleased immediate completion wake: version=%d next=%s outside=%v lease=%v", version, next, outside, lease)
+	}
+
+	until := time.Now().Add(2 * time.Second)
+	n, err := c.lookDue(ctx, 1)
+	for n == 0 && err == nil && time.Now().Before(until) {
+		// The store clock may briefly be behind the persisted wake. Leave the
+		// due row alone and let the real claim observe it on a subsequent poll.
+		time.Sleep(10 * time.Millisecond)
+		n, err = c.lookDue(ctx, 1)
+	}
+	if err != nil || n != 1 {
+		t.Fatalf("poll completion wake: claimed %d, want 1, err=%v (version=%d next=%s outside=%s)",
+			n, err, version, next, outside)
+	}
 }
 
 type g05Finish struct {
@@ -301,7 +377,7 @@ func TestWorkflowG05LegacyMigration(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("finish after upgrade: accepted=%t err=%v", ok, err)
 		}
-		pollWorkflow(t, c, 1, 1)
+		g05PollCompletionWake(t, c, ref)
 		view = g05Parity(t, c, ref)
 		attempt := view.Groups[1].Children[0].Attempts[0]
 		if view.HistoryComplete || view.Revision != 4 || !view.Joined || view.Verdict != OperationPassed ||
@@ -342,7 +418,7 @@ func TestWorkflowG05CloseDispositions(t *testing.T) {
 				before := g05Parity(t, c, ref)
 				c = g03Restart(t, c)
 				opts.Close = &tc.close
-				pollWorkflow(t, c, 1, 1)
+				g05PollCompletionWake(t, c, ref)
 				after := g05Parity(t, c, ref)
 				retry, running := after.Groups[0].Children[0], after.Groups[1].Children[0]
 				if !after.Joined || after.Verdict != OperationBlocked || after.Close == nil ||
@@ -377,7 +453,7 @@ func BenchmarkWorkflowG05GroupedRead(b *testing.B) {
 				for _, child := range g02Read(b, c, ref).Children {
 					g02Report(b, c, ref, child.ID, 1, g02Result, true, nil)
 				}
-				pollWorkflow(b, c, 1, 1)
+				g05PollCompletionWake(b, c, ref)
 				g05Parity(b, c, ref)
 				b.ReportAllocs()
 				for b.Loop() {
