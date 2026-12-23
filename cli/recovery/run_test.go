@@ -129,10 +129,12 @@ func recoveryPGCopy(t *testing.T, source *pgxpool.Pool) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Database removal can wait on a server checkpoint under full-suite
+		// load. Keep its budget independent of the CLI assertions above.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if _, err := admin.Exec(ctx, "DROP DATABASE "+name); err != nil {
-			t.Error(err)
+			t.Errorf("drop recovery test database: %v", err)
 		}
 	})
 	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
