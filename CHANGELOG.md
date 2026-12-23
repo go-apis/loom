@@ -39,6 +39,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   cancellation, bounded wait or transfer to a named owner. Run `Client.Migrate`
   to create `loom_operation_runs` on PostgreSQL and SQLite before deployment.
   [Dispatch and join](docs/notes/workflow-recovery.md#dispatching-and-joining-operation-children)
+- Frozen groups support all-required and all-settled verdicts and explicit
+  skip reports. A required check that settles without success blocks even
+  while siblings are still running. The existing schema supports both modes.
+  [Group outcomes](docs/notes/workflow-recovery.md#reading-group-outcomes)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
   Lease workers are tracked separately from recovery owners. Run

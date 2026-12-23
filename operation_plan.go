@@ -45,11 +45,13 @@ type OperationPlan struct {
 
 // OperationGroup is a heading over checks. Its stable ID is independent of
 // its display heading. A zero deadline inherits the operation's deadline.
+// A zero OutcomeMode uses OperationAllRequired.
 type OperationGroup struct {
-	ID       string           `json:"id"`
-	Heading  string           `json:"heading,omitempty"`
-	Deadline time.Time        `json:"deadline"`
-	Children []OperationChild `json:"children"`
+	ID          string               `json:"id"`
+	Heading     string               `json:"heading,omitempty"`
+	Deadline    time.Time            `json:"deadline"`
+	Children    []OperationChild     `json:"children"`
+	OutcomeMode OperationOutcomeMode `json:"outcome_mode,omitempty"`
 }
 
 // OperationRequirement is an explicit required or advisory designation.
@@ -184,6 +186,9 @@ func encodeOperationPlan(plan OperationPlan) ([]byte, error) {
 		group := &plan.Groups[i]
 		if err := addOperationNode(ids, group.ID, group.Heading); err != nil {
 			return nil, err
+		}
+		if _, err := group.OutcomeMode.waitForAdvisory(); err != nil {
+			return nil, fmt.Errorf("group %q: %w", group.ID, err)
 		}
 		if group.Deadline.IsZero() {
 			group.Deadline = plan.Deadline

@@ -136,6 +136,13 @@ DESIGN.md's "Not yet built").
   commands. The runtime keeps a managed wait for open work and retains
   the run after join.
   [Dispatch and join](../notes/workflow-recovery.md#dispatching-and-joining-operation-children)
+- **A group's verdict follows its frozen requirements.** All-required can
+  pass while advisory children are running. All-settled waits for those
+  children before passing. Both block on a required child that settles
+  without success, including a skip. A block is visible while sibling
+  cancellation is pending. The product still decides how to close the run
+  and what action to take.
+  [Group outcomes](../notes/workflow-recovery.md#reading-group-outcomes)
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by

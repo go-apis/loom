@@ -98,7 +98,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   dependencies, required/advisory flags, input digest, deadlines and policy.
   Reject cycles, duplicate IDs and accidental empty requirements. Renaming a
   heading or changing tomorrow's policy cannot change an active plan.
-- [ ] **G02 — Dispatch and join children** (G01, W04–W06). Limit concurrency,
+- [x] **G02 — Dispatch and join children** (G01, W04–W06). Limit concurrency,
   recover unstarted work, deduplicate finishes by operation and attempt and
   commit one parent transition. Run 100 children out of order across a restart.
   Give unfinished children an explicit policy when the parent closes: cancel,
@@ -263,3 +263,6 @@ W08: [#286 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:G01 -->
 G01: [#287 — implementation, tests and review](https://github.com/go-apis/loom/pull/287).
+
+<!-- shipped:G02 -->
+G02: [#288 — implementation, tests and review](https://github.com/go-apis/loom/pull/288).
