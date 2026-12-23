@@ -39,8 +39,9 @@ func LoadOperationRun(ctx context.Context, operationID string) (OperationRun, bo
 // replay of an already accepted attempt returns false with no error, even
 // after retry or parent closure. Only a running attempt before its effective
 // deadline can accept a new finish. The caller authenticates the source and
-// authorizes the parent and attempt. Report a failure only after establishing
-// that the attempt has ended, including when retrying a provider operation.
+// authorizes the parent and attempt. Report a failure or skip only after
+// establishing that the attempt has ended, including when retrying a
+// provider operation.
 func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish) (bool, error) {
 	if attempt < 1 || !operationPlanKey(operationID) || !operationPlanKey(childID) {
 		return false, errors.New("loom: operation finish needs operation and child IDs and a positive attempt")
@@ -85,12 +86,18 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 		return false, ErrOperationAttemptInactive
 	}
 
-	child.Finish, child.Status = &finish, OperationSucceeded
-	if failure := finish.Failure; failure != nil {
+	child.Finish = &finish
+	switch {
+	case finish.SkipReason != "":
+		child.Status = OperationSkipped
+	case finish.Failure != nil:
 		child.Status = OperationFailed
-		if run.Close == nil && child.Attempt < run.Dispatch.MaxAttempts && !failure.RetryAt.IsZero() && failure.RetryAt.Before(child.Deadline) {
+		retryAt := finish.Failure.RetryAt
+		if run.Close == nil && child.Attempt < run.Dispatch.MaxAttempts && !retryAt.IsZero() && retryAt.Before(child.Deadline) {
 			child.Status = OperationRetryWait
 		}
+	default:
+		child.Status = OperationSucceeded
 	}
 	raw, err := json.Marshal(run)
 	if err != nil {
@@ -109,16 +116,20 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 }
 
 func (f OperationFinish) validate() error {
-	if f.Failure == nil && utf8.Valid(f.Result) && json.Valid(f.Result) && !bytes.Equal(bytes.TrimSpace(f.Result), []byte("null")) {
+	switch {
+	case f.SkipReason != "":
+		if len(f.Result) == 0 && f.Failure == nil && operationPlanKey(f.SkipReason) {
+			return nil
+		}
+	case f.Failure == nil && utf8.Valid(f.Result) && json.Valid(f.Result) && !bytes.Equal(bytes.TrimSpace(f.Result), []byte("null")):
 		return nil
-	}
-	if f.Failure != nil && len(f.Result) == 0 && operationPlanKey(f.Failure.Code) && operationPlanKey(f.Failure.Remedy) {
+	case f.Failure != nil && len(f.Result) == 0 && operationPlanKey(f.Failure.Code) && operationPlanKey(f.Failure.Remedy):
 		switch f.Failure.Class {
 		case FailureWork, FailureInfrastructure, FailureCapacity, FailureDependency, FailurePermission, FailureCancellation, FailureInvalidResult:
 			return nil
 		}
 	}
-	return errors.New("loom: operation finish needs either a non-null JSON result or a failure with class, code and remedy")
+	return errors.New("loom: operation finish needs exactly one non-null JSON result, classified failure with code and remedy, or skip reason")
 }
 
 func (c *Client) readOperationRun(ctx context.Context, q querier, parent ChildRef, id string) (OperationRun, int64, []byte, error) {

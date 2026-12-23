@@ -148,8 +148,8 @@ the resulting event's process reaction. For remote work, use
 child, attempt and action. A parent command returned when `Joining` is
 true commits with the latch and the action commands. A failed turn retries
 these together. A restart after a committed join sees `Run.Joined` and
-`Joining == false`. The product decides how required and advisory results
-affect its next step.
+`Joining == false`. The product decides its next step from the execution
+verdict and its own policy.
 
 After authorizing a completion, call
 `Client.FinishOperationChild(ctx, parentRef, operationID, childID, attempt, finish)`
@@ -159,12 +159,14 @@ The first valid finish for a running attempt commits with a wake. A replay
 returns `(false, nil)` even after a retry or closure. The store clock sets
 the acceptance cutoff at the effective deadline, and unstarted, expired,
 cancelled or transferred attempts reject new finishes. Supply non-null
-JSON on success or a `WorkflowFailure` when the attempt has ended. An
-explicit retry time before the child's deadline allows that child to retry
-within its budget. A zero retry time, exhausted budget or a retry time
+JSON on success, a `WorkflowFailure` on failure, or `SkipReason` for an
+attempt that ended as skipped. An explicit retry time before the child's
+deadline allows that child to retry within its budget. A zero retry time,
+exhausted budget or a retry time
 outside the deadline ends the child. Dependents start after successful
-prerequisites and settle as dependency failures when a prerequisite fails
-permanently. The per-operation limit counts outstanding Loom attempts.
+prerequisites and settle as dependency failures when a prerequisite
+permanently ends without success. The per-operation limit counts
+outstanding Loom attempts.
 Remote acceptance, termination and provider concurrency still belong to
 the work provider. Reconcile ambiguous acceptance before reporting an
 attempt as failed.
@@ -201,6 +203,59 @@ limit of two:
 | Recovered look | Compile running, Unit succeeded | Compatibility starts | Waiting on build-ops |
 | Compile reports a retryable failure. Its retry timer fires. | Compile attempt 2 running, Unit still succeeded | Compatibility succeeded | Waiting on build-ops |
 | Compile succeeds. Its report is redelivered. | Both succeeded | Compatibility succeeded | One join and one committed parent transition |
+
+### Reading group outcomes
+
+Set `OperationGroup.OutcomeMode` when freezing the plan. The mode and each
+child's required or advisory designation apply for the life of that plan.
+
+| Mode | When the group passes |
+| --- | --- |
+| `OperationAllRequired` (default) | Every required child has a successful result. An advisory-only group can pass immediately. |
+| `OperationAllSettled` | Every required child has a successful result and all advisory children have settled for the parent. |
+
+Both modes block as soon as a required child settles without a successful
+result. This includes failure, skip, cancellation, transfer, and deadline
+expiry without a report. A result that has yet to arrive or a failure waiting
+for retry leaves that gate pending. A duplicate or a result from a superseded
+attempt or another operation ID cannot satisfy the current gate. A skip
+report uses `loom.OperationFinish{SkipReason: "fixture unavailable"}`. Loom
+records the reason, ends the child without retry, and keeps dependent work
+from starting. Advisory children can still be prerequisites of required work.
+
+Read `turn.Outcome` after `AdvanceOperation` to use the proposed verdict in
+the look's commands. Outside a look, call
+`Client.OperationOutcome(ctx, parentRef, operationID)` for the committed
+verdict, including after the parent retires. It returns `found == false`
+until the first advance commits. Read `Client.OperationRun` for child
+states or accepted skip reasons. A blocked group makes the operation
+blocked. Otherwise the operation passes once every group passes. Products
+interpret result payloads, make release decisions, and choose whether to
+request an early close.
+
+Group settlement, the verdict, and the parent join are separate. All-required
+can pass with advisory work in flight. Both modes can block while siblings
+are running or cancellation is pending. The verdict itself issues no
+stop commands and the existing `Joining` latch still governs the final
+parent transition. A stop command records a request. The provider confirms
+termination separately. Any, quorum, and automatic fail-fast are unavailable.
+
+Synthetic candidate A with default **Build** and all-settled **Quality**:
+
+| Point | Build | Quality | Operation |
+| --- | --- | --- | --- |
+| Starts | Compile required and Unit advisory running | Compatibility required and Benchmark advisory running | Pending |
+| Compile succeeds, then the runner restarts | Passed while Unit runs | Pending | Pending |
+| Compatibility reports a skip | Passed | Blocked while Benchmark runs | Blocked |
+| The parent closes with a bounded wait that expires | Passed, Unit cancelled | Blocked, Benchmark cancelled | Blocked and joined. Stop commands are committed, with provider confirmation still pending. |
+
+G03 uses the existing plan and run JSON. There is no additional database
+migration. Earlier plans that omit the mode use all-required, and earlier
+accepted results retain their meaning. Use keyed Go literals for
+`OperationGroup`, `OperationFinish`, and `OperationTurn` when updating a
+caller because those structs have new fields. Upgrade writers before
+enabling explicit skips. An older writer can discard the skip reason when
+it rewrites a run snapshot.
 
 ### Classifying a failure
 

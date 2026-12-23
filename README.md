@@ -1254,12 +1254,15 @@ with `LoadOperationPlan` or `Client.OperationPlan`.
 Use `AdvanceOperation` to dispatch planned children with bounded concurrency
 and retry, join them once, or close with cancel, bounded wait or transfer.
 [Dispatch and join](docs/notes/workflow-recovery.md#dispatching-and-joining-operation-children)
+Freeze all-required or all-settled group gates with the plan and read the
+verdict through `OperationTurn.Outcome` or `Client.OperationOutcome`.
+[Group outcomes](docs/notes/workflow-recovery.md#reading-group-outcomes)
 
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
 for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.
 For an operation run, inspection shows the managed wait. Read child status and
-the join through the Go API.
+the join and group verdicts through the Go API.
 Use `loom workflow inspect --agent NAME` to read the latest attempt for an
 agent. The output includes its deadline, the operation number when set, and
 the reason for a timed expiry.

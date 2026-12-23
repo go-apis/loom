@@ -67,6 +67,7 @@ const (
 	OperationRetryWait   OperationChildStatus = "retry_wait"
 	OperationSucceeded   OperationChildStatus = "succeeded"
 	OperationFailed      OperationChildStatus = "failed"
+	OperationSkipped     OperationChildStatus = "skipped"
 	OperationCancelled   OperationChildStatus = "cancelled"
 	OperationTransferred OperationChildStatus = "transferred"
 )
@@ -75,12 +76,14 @@ func (s OperationChildStatus) unfinished() bool {
 	return s == OperationQueued || s == OperationRunning || s == OperationRetryWait
 }
 
-// OperationFinish explicitly reports a terminal attempt. Supply either a
-// non-null JSON result or a classified failure. A failure with a RetryAt
-// before the child deadline may be retried within the run's attempt budget.
+// OperationFinish explicitly reports a terminal attempt. Supply exactly one
+// of a non-null JSON result, a classified failure or a non-blank skip reason.
+// A skip ends the child immediately. A failure with a RetryAt before the
+// child deadline may be retried within the run's attempt budget.
 type OperationFinish struct {
-	Result  json.RawMessage  `json:"result,omitempty"`
-	Failure *WorkflowFailure `json:"failure,omitempty"`
+	Result     json.RawMessage  `json:"result,omitempty"`
+	Failure    *WorkflowFailure `json:"failure,omitempty"`
+	SkipReason string           `json:"skip_reason,omitempty"`
 }
 
 // OperationChildRun is the current state of a planned child. Attempt is zero
@@ -97,8 +100,8 @@ type OperationChildRun struct {
 }
 
 // OperationRun is the durable execution state of a frozen plan. Joined says
-// all children have a terminal disposition for this parent. It carries no
-// product verdict. Children are in frozen plan order.
+// the parent turn has committed the join. Children are in frozen plan order.
+// Read the group verdicts through Client.OperationOutcome or OperationTurn.
 type OperationRun struct {
 	Dispatch OperationDispatch   `json:"dispatch"`
 	Close    *OperationClose     `json:"close,omitempty"`
@@ -130,9 +133,11 @@ type OperationAction struct {
 // OperationTurn contains the proposed result of AdvanceOperation. Joining is
 // true only on the turn that changes Run.Joined to true. Return any parent
 // transition commands from that turn's look to commit them with the join.
+// Outcome evaluates the proposed child states before the turn settles.
 type OperationTurn struct {
 	Run     OperationRun
 	Joining bool
+	Outcome OperationOutcome
 }
 
 type operationRunDraft struct {
@@ -148,8 +153,9 @@ type operationRunDraft struct {
 // operation ID per turn. Build returns an ordinary Loom command for each
 // action. It can run again after a rollback, so it only constructs commands.
 // Loom dispatches these before the commands returned by the look, in the
-// same fenced transaction as the operation state and wait. Return errors
-// from AdvanceOperation to fail the turn.
+// same fenced transaction as the operation state and wait. The look can
+// consult the proposed group outcomes when choosing its parent commands.
+// Return errors from AdvanceOperation to fail the turn.
 func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdvance, build func(OperationAction) (Command, error)) (OperationTurn, error) {
 	c, ok := ctx.Value(readerKey{}).(*Client)
 	said, looking := ctx.Value(lookSaidKey{}).(*lookSaid)
@@ -196,6 +202,10 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	}
 	joining := !run.Joined
 	actions, next := run.advance(plan, l.At)
+	outcome, err := evaluateOperationOutcome(plan, run)
+	if err != nil {
+		return OperationTurn{}, err
+	}
 	raw, startBy, cmds, err := operationCommands(run, actions, build)
 	if err != nil {
 		return OperationTurn{}, err
@@ -213,7 +223,7 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	} else {
 		said.waits = append(said.waits, Wait{Name: name, Owner: run.Dispatch.Owner, Deadline: next})
 	}
-	return OperationTurn{Run: run, Joining: joining && run.Joined}, nil
+	return OperationTurn{Run: run, Joining: joining && run.Joined, Outcome: outcome}, nil
 }
 
 func operationCommands(run OperationRun, actions []OperationAction, build func(OperationAction) (Command, error)) ([]byte, time.Time, []Command, error) {

@@ -460,8 +460,8 @@ generated switches, folds from generated assignments.
   with the turn's returned commands and requests with their waits. Resubmitting
   the same snapshot is idempotent. A different snapshot for the same ID fails
   the turn. The plan outlives its due row and is read through `LoadOperationPlan`
-  or `Client.OperationPlan`. Products supply policy and decide what the
-  required and advisory results mean.
+  or `Client.OperationPlan`. Products supply policy and freeze the required
+  gates, advisory checks, and outcome mode for each group.
   [Freezing a plan](docs/notes/workflow-recovery.md#freezing-an-operation-plan)
 - **A look can dispatch and join operation children.** `AdvanceOperation`
   schedules ready children against the frozen dependencies and deadlines,
@@ -473,6 +473,13 @@ generated switches, folds from generated assignments.
   one parent transition. Early closure cancels, waits with a deadline, or
   hands unfinished children off to a named owner.
   [Dispatch and join](docs/notes/workflow-recovery.md#dispatching-and-joining-operation-children)
+- **An operation verdict follows its frozen gates.** All-required passes when
+  the required results succeed. All-settled also waits for advisory children
+  to settle. Both modes block on any terminal required child without success,
+  including a skipped check. The verdict comes from the plan and current run.
+  It can block before the parent joins or the provider confirms cancellation.
+  Products choose how to act on it.
+  [Group outcomes](docs/notes/workflow-recovery.md#reading-group-outcomes)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);
