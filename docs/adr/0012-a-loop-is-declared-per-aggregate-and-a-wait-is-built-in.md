@@ -124,6 +124,10 @@ DESIGN.md's "Not yet built").
   consumes the expiry. An ordinary event can prompt the look to call
   `StopWaiting`. Until that turn settles, the wait remains open, so a
   delayed or retried look can see both the event and the expiry.
+- **A look can freeze a versioned operation plan.** Its snapshot and the
+  turn's returned commands, requests, and waits commit under the same lease.
+  The snapshot survives restart and closure. A new configuration applies to
+  a new operation ID. See [freezing an operation plan](../notes/workflow-recovery.md#freezing-an-operation-plan).
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by

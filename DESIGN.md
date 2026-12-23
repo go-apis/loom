@@ -453,6 +453,15 @@ generated switches, folds from generated assignments.
   fails is told again (`wait.go`, ADR 0012). An ordinary event leaves the
   wait open until application code ends it. If the answering look runs
   late, it can see both pending event input and the expired wait.
+- **An operation plan is frozen on its loop turn.** `FreezeOperationPlan`
+  stages a versioned snapshot in `loom_operation_plans`, keyed by the service,
+  loop instance, and operation ID. Lease-fenced settlement commits the plan
+  with the turn's returned commands and requests with their waits. Resubmitting
+  the same snapshot is idempotent. A different snapshot for the same ID fails
+  the turn. The plan outlives its due row and is read through `LoadOperationPlan`
+  or `Client.OperationPlan`. Products supply policy and decide how to apply
+  pinned deadlines, dependencies, and requirements.
+  [Freezing a plan](docs/notes/workflow-recovery.md#freezing-an-operation-plan)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);

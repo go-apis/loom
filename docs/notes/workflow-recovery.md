@@ -24,9 +24,88 @@ and the [backlog](workflow-backlog.md) for work beyond these guarantees.
   asking for new work and declaring completion together fails the turn.
 - The final transaction checks the lease token and live database time. A lost
   claim cannot commit new requests, delete the loop or overwrite its successor.
-  This does **not** reverse an external effect or an already dispatched command.
-  Make commands idempotent. For a remote offer, reuse the same operation key
-  until acceptance is resolved. Never infer a failed offer from a timeout.
+  A turn that stages an operation plan commits its returned commands in this
+  transaction too. Make independently dispatched commands and external effects
+  idempotent. For a remote offer, reuse the same operation key until acceptance
+  is resolved. Never infer a failed offer from a timeout.
+
+### Freezing an operation plan
+
+Run `Client.Migrate` before using the plan APIs. It creates the additive
+`loom_operation_plans` table on PostgreSQL and SQLite. Existing loops can
+continue as before. Products opt in by staging plans in their looks.
+
+Give each operation a stable ID within its loop instance. A new candidate or
+intentional replan gets a new ID. In the look, load that ID before reading
+current policy or calculating a new deadline. If the plan exists, use the
+stored snapshot. For example, a look can use the following flow with a
+candidate ID, its digest, the product's policy revision and JSON snapshot,
+and an absolute deadline.
+
+```go
+plan, found, err := loom.LoadOperationPlan(ctx, candidateID)
+if err != nil {
+    return nil, err
+}
+if found {
+    return nextCommands(ctx, plan) // application logic reads the frozen plan
+}
+
+plan = loom.OperationPlan{
+    ID: candidateID, Version: loom.OperationPlanVersion, InputDigest: digest,
+    PolicyRevision: policyRevision, Policy: policyJSON, Deadline: deadline,
+    Groups: []loom.OperationGroup{
+        {ID: "build", Heading: "Build", Children: []loom.OperationChild{
+            {ID: "compile", Heading: "Compile", Requirement: loom.OperationRequired},
+            {ID: "unit", Heading: "Unit tests", Requirement: loom.OperationRequired},
+        }},
+        {ID: "quality", Heading: "Quality", Children: []loom.OperationChild{
+            {ID: "compat", Heading: "Compatibility", Requirement: loom.OperationRequired,
+                DependsOn: []string{"compile", "unit"}},
+            {ID: "perf", Heading: "Performance", Requirement: loom.OperationAdvisory},
+        }},
+    },
+}
+if err := loom.FreezeOperationPlan(ctx, plan); err != nil {
+    return nil, err
+}
+return nil, loom.WaitFor(ctx, loom.Wait{
+    Name: "candidate-review", Owner: "reviewers", Deadline: plan.Deadline,
+})
+```
+
+Group and child IDs share one namespace within the plan. Dependencies name
+children, including children in other groups. Empty groups, unknown or repeated
+dependency IDs, cycles, duplicate IDs, and omitted requirement flags fail
+validation. An all-advisory plan needs `AdvisoryOnly: true`. Zero group and
+child deadlines inherit from their parent. Explicit deadlines may be earlier
+and are stored as UTC instants. The product supplies the input digest and the
+non-null JSON policy. Include the policy values needed to resume the operation.
+
+A turn can stage one plan. The snapshot becomes readable only after the turn
+commits. A lost lease, failed command, or rolled-back transaction discards the
+new plan, returned command events, and requests from that turn. If commit
+succeeded before an acknowledgement was lost, a restarted look finds the plan.
+Restaging the same normalized snapshot is idempotent for the plan write. JSON
+whitespace and deadline offsets are normalized. Keep group, child, dependency,
+and policy member order stable if restaging, or load the existing snapshot
+first. Changing the contents under the same ID fails the turn with
+`ErrOperationPlanConflict`. Use the committed plan and application state to
+decide whether to issue further commands.
+
+For example, `tenant-a` starts candidate A with policy `p17` and a **Build**
+heading over Compile and Unit tests. After restart, A still has that heading,
+both required checks, `p17`, and its original deadline. Candidate B can use
+policy `p18`, the heading **Compile and test**, and advisory Unit tests under
+the same child ID. Reading A still shows the original snapshot.
+
+Use `Client.OperationPlan(ctx, aggregate, namespace, aggregateID, operationID)`
+for an authorized read outside a look, including after `LookDone`. Plan
+snapshots are stored separately from events and are absent from event exports.
+`loom workflow inspect` can show the waits recorded by the look. Read the plan
+itself through the Go API. Use Loom waits for wakeups at plan deadlines. The
+product applies dependencies, dispatches children, and decides outcomes.
+`LoadOperationPlan` requires a database-backed look.
 
 ### Classifying a failure
 

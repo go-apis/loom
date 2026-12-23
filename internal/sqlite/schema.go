@@ -188,6 +188,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS loom_workflow_inbox_delivery ON loom_workflow_
 CREATE INDEX IF NOT EXISTS loom_workflow_inbox_pending ON loom_workflow_inbox
 	(service, aggregate_type, namespace, aggregate_id, cursor) WHERE NOT handled;
 
+CREATE TABLE IF NOT EXISTS loom_operation_plans (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	operation_id   text NOT NULL,
+	plan           blob NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
+);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,

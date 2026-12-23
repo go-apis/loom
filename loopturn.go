@@ -65,8 +65,8 @@ func StartLook(s LoopState, fired []string, defs []DeadlineDef, agg AggregateSta
 }
 
 // Context is ctx carrying what the look is told (LookingAt) and taking
-// what it says: LookDone, LookAgain, WaitFor, StopWaiting, AskApproval
-// and RestartChild.
+// what it says: LookDone, LookAgain, WaitFor, StopWaiting, AskApproval,
+// RestartChild and FreezeOperationPlan.
 func (t *LookTurn) Context(ctx context.Context) context.Context {
 	return context.WithValue(WithLooking(ctx, t.Told), lookSaidKey{}, t.said)
 }

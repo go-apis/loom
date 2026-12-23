@@ -359,6 +359,8 @@ type lookSaid struct {
 	agentDefs  []AgentDef
 	meshOn     bool
 	meshTenant string
+	// plan is an immutable snapshot staged for the turn's settlement.
+	plan *operationPlanDraft
 }
 
 type lookSaidKey struct{}

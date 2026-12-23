@@ -30,6 +30,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   owner. Mesh retries offers on a durable schedule under the original key
   until the request deadline. Uncertain acceptance stays visible until
   provider evidence resolves it. [Workflow failure recovery](docs/notes/workflow-recovery.md)
+- `FreezeOperationPlan` pins a loop operation's checks, dependencies,
+  requirements, input digest, deadlines and policy across retries and restart.
+  Run `Client.Migrate` to add `loom_operation_plans` on PostgreSQL and SQLite.
+  [Operation plans](docs/notes/workflow-recovery.md#freezing-an-operation-plan)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
   Lease workers are tracked separately from recovery owners. Run

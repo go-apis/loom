@@ -86,7 +86,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   scoped inspection: ready, leased, expired, failing, parked, oldest due, next
   action, owner and deadline. Distinguish worker from accountable owner. Test
   missing metadata, authorised resume, restart, tenant isolation and CLI output.
-- [ ] **W08 — Operation timeouts and progress** (W06, W07). Track queue age,
+- [x] **W08 — Operation timeouts and progress** (W06, W07). Track queue age,
   attempt runtime, heartbeat silence, time since meaningful progress and an
   overall deadline across retries. Expose which limit fired and why. Simulate
   no eligible worker and a worker renewing a lease on a frozen step. Neither
@@ -257,3 +257,6 @@ W06: [#284 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:W07 -->
 W07: [#285 — implementation, tests and review](https://github.com/go-apis/loom/pull/285).
+
+<!-- shipped:W08 -->
+W08: [#286 — implementation, tests and review](https://github.com/go-apis/loom/pull/286).
