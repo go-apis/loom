@@ -6,12 +6,78 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+func TestWorkflowW07AnsweredWaitAcrossRetryAndRestart(t *testing.T) {
+	for _, store := range w07Stores(t) {
+		t.Run(store, func(t *testing.T) {
+			c := workflowClient(t, store)
+			ctx := t.Context()
+			now := nowUTC().Truncate(time.Second)
+			past, retryAt, deadline := now.Add(-time.Hour), now.Add(time.Minute), now.Add(time.Hour)
+			ref := ChildRef{"Item", "ns", seedWorkflow(t, c, deadline)}
+			potter := Wait{Name: "potter", Owner: "user:potter", Deadline: deadline}
+			carter := Wait{Name: "carter", Owner: "user:carter", Deadline: deadline}
+			for _, wait := range []Wait{potter, carter} {
+				if err := c.Wait(ctx, ref.Aggregate, ref.Namespace, ref.ID, wait); err != nil {
+					t.Fatal(err)
+				}
+			}
+			failure := &WorkflowFailure{Class: FailureDependency, Code: "report_missing", Owner: "report-team", RetryAt: retryAt}
+			var answers int
+			var expired []string
+			c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+				told := LookingAt(ctx)
+				for _, wait := range told.Expired {
+					expired = append(expired, wait.Name)
+				}
+				if told.Event {
+					answers++
+					StopWaiting(ctx, potter.Name)
+					if answers == 1 {
+						return nil, failure
+					}
+				}
+				return nil, nil
+			}
+			w04bAppend(t, c, ref.ID, 1)
+			w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE aggregate_id=$2`, past, ref.ID)
+			pollWorkflow(t, c, 1, 1)
+			c = w04Reopen(t, c)
+			due, _ := w04Due(t, c, ref)
+			if len(due.Waits) != 2 || due.Ready || due.Leased || due.Worker != "" ||
+				due.NextAction.Kind != "retry_look" || due.NextAction.Reason != string(failure.Class) ||
+				due.NextAction.Owner != failure.Owner || due.NextAction.Deadline == nil || !due.NextAction.Deadline.Equal(retryAt) {
+				t.Fatalf("failed answer after restart: %+v", due)
+			}
+			pollWorkflow(t, c, 1, 0)
+			w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1, workflow_retry_at=$1 WHERE aggregate_id=$2`, past, ref.ID)
+			pollWorkflow(t, c, 1, 1)
+			c = w04Reopen(t, c)
+			due, _ = w04Due(t, c, ref)
+			if len(due.Waits) != 1 || due.Waits[0].Name != carter.Name || due.Failure != nil ||
+				due.NextAction.Kind != "await_wait" || due.NextAction.Owner != carter.Owner ||
+				due.NextAction.Deadline == nil || !due.NextAction.Deadline.Equal(deadline) {
+				t.Fatalf("settled answer after restart: %+v", due)
+			}
+			carter.Deadline = past
+			if err := c.Wait(ctx, ref.Aggregate, ref.Namespace, ref.ID, carter); err != nil {
+				t.Fatal(err)
+			}
+			pollWorkflow(t, c, 1, 1)
+			due, _ = w04Due(t, c, ref)
+			if answers != 2 || !slices.Equal(expired, []string{carter.Name}) || len(due.Waits) != 0 {
+				t.Fatalf("after expiry: answer looks=%d, expiries=%v, waits=%+v", answers, expired, due.Waits)
+			}
+		})
+	}
+}
 
 func TestWorkflowW07ClassifiedHoldAndRetryInspection(t *testing.T) {
 	for _, store := range w07Stores(t) {

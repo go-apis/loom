@@ -251,6 +251,10 @@ to return an error.
   A legacy unclassified park can still retry
   on a wake or a deadline. `await_wait` identifies another recorded wait,
   and `scheduled_look` means a future look with no recorded wait.
+  An ordinary answer event leaves its wait visible until a look commits
+  `StopWaiting` or the application ends the wait through `Client.EndWait`.
+  A look that runs after the deadline can see both the event and the
+  expiry. The application decides how to handle them.
 - `retry_handoff` means a handoff turn will retry after lock contention.
   `probe_handoff` means Loom will check the blocked row after the full-turn
   budget is exhausted. The recovery deadline appears under the action.

@@ -120,8 +120,10 @@ DESIGN.md's "Not yet built").
   look, `Client.Wait` outside one; `StopWaiting(ctx, name)` and
   `Client.EndWait` for a wait that has been answered. A wait with no
   name, owner or deadline is refused. It lives in its instance's row, its
-  deadline is a time the instance is looked at, and an expiry is told to
-  the look once.
+  deadline is a time the instance is looked at, and a successful turn
+  consumes the expiry. An ordinary event can prompt the look to call
+  `StopWaiting`. Until that turn settles, the wait remains open, so a
+  delayed or retried look can see both the event and the expiry.
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by
