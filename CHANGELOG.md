@@ -71,6 +71,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A canceled process lease heartbeat releases the PostgreSQL session lock
+  so a restarted client can resume its local event processes.
 - Ending a parking wait clears the recorded failure and durably schedules
   another look. Inspection and resume report malformed wait metadata.
 - PostgreSQL runners can refresh a still-live lease before starting a delayed

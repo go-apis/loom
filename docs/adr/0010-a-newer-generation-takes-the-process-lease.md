@@ -87,6 +87,10 @@ sequence do not compare.
    hand-over is at-least-once as it has always been. This covers a
    CPU-throttled or wedged instance, which cannot answer a notification.
 
+When the election exits, including during a canceled heartbeat, the leader
+unlocks before returning its session to the pool. If the unlock fails,
+Loom closes the session so a replacement can acquire the lock.
+
 **What never moves the lease:** a follower of an equal or older
 generation; a follower with no generation; a holder whose session does
 not carry a loom lease name (an older loom, an instance with no

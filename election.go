@@ -279,18 +279,21 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 	}
 	c.leader.Store(true)
 	defer c.leader.Store(false)
+	defer func() {
+		// Even a canceled heartbeat can leave the session alive. Release
+		// its lock before returning it to the pool on every exit path.
+		release, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(release, `SELECT pg_advisory_unlock(hashtext('loom_processes_' || $1))`, c.reg.Service); err != nil {
+			if session := conn.Conn(); session != nil {
+				_ = session.Close(release)
+			}
+		}
+	}()
 	c.log.InfoContext(ctx, "process lease acquired", c.genAttrs()...)
 	// the runners may be asleep on their tick: the lease is new work
 	c.fan.wakeAll()
 
-	unlock := func() {
-		// hand the lease back deliberately rather than waiting for the
-		// session to end; best-effort, the pool will close the
-		// connection either way
-		release, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = conn.Exec(release, `SELECT pg_advisory_unlock(hashtext('loom_processes_' || $1))`, c.reg.Service)
-		cancel()
-	}
 	t := time.NewTicker(poll)
 	defer t.Stop()
 	for {
@@ -300,30 +303,24 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 			cancel()
 			switch {
 			case ctx.Err() != nil:
-				unlock()
 				return true, false, nil
 			case err == nil:
 				if newer, ok := c.newerAsking(n.Payload); ok {
 					c.yield(ctx, conn.Conn(), newer)
-					unlock()
 					return true, true, nil
 				}
 				continue
 			case !errors.Is(err, context.DeadlineExceeded):
-				// the session ended under it: terminated, or the
-				// connection failed — the lease went with it
 				return true, false, err
 			}
 		} else {
 			select {
 			case <-ctx.Done():
-				unlock()
 				return true, false, nil
 			case <-t.C:
 			}
 		}
-		// the lease lives with the session: a connection that no longer
-		// answers has lost it, whatever this instance believes
+		// Check that the session still answers before continuing to lead.
 		if _, err := conn.Exec(ctx, `SELECT 1`); err != nil {
 			return true, false, err
 		}

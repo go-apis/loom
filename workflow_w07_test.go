@@ -256,6 +256,89 @@ func w07Stores(t testing.TB) []string {
 	return []string{"postgres", "sqlite"}
 }
 
+func TestWorkflowW07ProcessLeaseReleasedOnCanceledHeartbeat(t *testing.T) {
+	for _, store := range w07Stores(t) {
+		t.Run(store, func(t *testing.T) {
+			c := workflowClient(t, store)
+			db := c.db
+			var probe Conn
+			if c.pool != nil {
+				// Reserve a different session. Acquiring on the original session
+				// would succeed even if the old advisory lock were still held.
+				var err error
+				probe, err = db.Acquire(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer probe.Release()
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fault := &w07ElectionFault{Storage: db, cancel: cancel}
+			c.db = fault
+			held, yielded, err := c.lead(ctx, time.Millisecond)
+			c.db = db
+			if !held || yielded || (err != nil && !errors.Is(err, context.Canceled)) || !fault.interrupted {
+				t.Fatalf("heartbeat interruption: held=%t yielded=%t err=%v interrupted=%t", held, yielded, err, fault.interrupted)
+			}
+			if c.Leading() {
+				t.Fatal("canceled client still reports leadership")
+			}
+			if probe != nil {
+				var got bool
+				err := probe.QueryRow(t.Context(), `SELECT pg_try_advisory_lock(hashtext('loom_processes_' || $1))`, c.reg.Service).Scan(&got)
+				if err != nil || !got {
+					t.Fatalf("replacement session cannot acquire the process lease: got=%t err=%v", got, err)
+				}
+				if _, err := probe.Exec(t.Context(), `SELECT pg_advisory_unlock(hashtext('loom_processes_' || $1))`, c.reg.Service); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// SQLite translates the advisory lock to a no-op, so check that
+			// the shared election code ran cleanup with a usable context.
+			if !fault.unlocked {
+				t.Fatal("canceled heartbeat returned the session without unlocking the process lease")
+			}
+		})
+	}
+}
+
+type w07ElectionFault struct {
+	Storage
+	cancel      context.CancelFunc
+	interrupted bool
+	unlocked    bool
+}
+
+func (s *w07ElectionFault) Acquire(ctx context.Context) (Conn, error) {
+	conn, err := s.Storage.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &w07ElectionConn{w07LeaseSession: conn, fault: s}, nil
+}
+
+type w07LeaseSession = Conn
+
+type w07ElectionConn struct {
+	w07LeaseSession
+	fault *w07ElectionFault
+}
+
+func (c *w07ElectionConn) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	if sql == `SELECT 1` {
+		// Cancel before sending the heartbeat, leaving the session alive.
+		c.fault.interrupted = true
+		c.fault.cancel()
+		return nil, ctx.Err()
+	}
+	tag, err := c.w07LeaseSession.Exec(ctx, sql, args...)
+	if strings.Contains(sql, "pg_advisory_unlock") && err == nil {
+		c.fault.unlocked = true
+	}
+	return tag, err
+}
+
 func TestWorkflowW07ResumeClearsFailure(t *testing.T) {
 	for _, store := range w07Stores(t) {
 		t.Run(store, func(t *testing.T) {
