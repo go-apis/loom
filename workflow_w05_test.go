@@ -547,7 +547,9 @@ func TestWorkflowW05FinalRedriveWaitsForLeaseAcrossRestart(t *testing.T) {
 			t.Fatalf("before the final step: letters=%+v err=%v", letters, err)
 		}
 		id := letters[0].ID
-		w05Exec(t, c, `UPDATE loom_dead_letters SET redrive_at=now() - interval '1 second' WHERE id=$1`, id)
+		// Keep forced due times in the past even if the clock moves back across a reopen.
+		past := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+		w05Exec(t, c, `UPDATE loom_dead_letters SET redrive_at=$2 WHERE id=$1`, id, past)
 		w05Interrupt(t, crash, func() error { return c.redriveDue(ctx) })
 		c = w05Open(t, c, true)
 		c.ladder, c.onDeadLetter = ladder, hook
@@ -572,8 +574,8 @@ func TestWorkflowW05FinalRedriveWaitsForLeaseAcrossRestart(t *testing.T) {
 		if err := c.redriveDue(ctx); err != nil || len(calls) != 8 {
 			t.Fatalf("redrive ran before its persisted deadline: calls=%v err=%v", calls, err)
 		}
-		w05Exec(t, c, `UPDATE loom_effects SET submit_until=now() - interval '1 second' WHERE service=$1`, c.reg.Service)
-		w05Exec(t, c, `UPDATE loom_dead_letters SET redrive_at=now() - interval '1 second' WHERE id=$1`, id)
+		w05Exec(t, c, `UPDATE loom_effects SET submit_until=$2 WHERE service=$1`, c.reg.Service, past)
+		w05Exec(t, c, `UPDATE loom_dead_letters SET redrive_at=$2 WHERE id=$1`, id, past)
 		if err := c.redriveDue(ctx); err != nil {
 			t.Fatal(err)
 		}
