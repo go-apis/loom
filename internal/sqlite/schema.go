@@ -223,6 +223,17 @@ CREATE TABLE IF NOT EXISTS loom_operation_repairs (
 CREATE UNIQUE INDEX IF NOT EXISTS loom_operation_repairs_replacement ON loom_operation_repairs
 	(service, aggregate_type, namespace, aggregate_id, replacement_digest);
 
+CREATE TABLE IF NOT EXISTS loom_operation_interventions (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	record         blob NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
+);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,

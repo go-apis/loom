@@ -161,12 +161,13 @@ the acceptance cutoff at the effective deadline, and unstarted, expired,
 cancelled or transferred attempts reject new finishes. Supply non-null
 JSON on success, a `WorkflowFailure` on failure, or `SkipReason` for an
 attempt that ended as skipped. An explicit retry time before the child's
-deadline allows that child to retry within its budget. A zero retry time,
-exhausted budget or a retry time
-outside the deadline ends the child. Dependents start after successful
-prerequisites and settle as dependency failures when a prerequisite
-permanently ends without success. The per-operation limit counts
-outstanding Loom attempts.
+deadline allows automatic retry within the attempt budget. Otherwise a
+reported failure settles the child. An authorized caller can
+[queue a manual retry](#intervening-in-an-operation-child) while the run
+remains open and the child has time and attempts left. Dependents start
+after successful prerequisites and settle as dependency failures if a
+look observes a settled prerequisite without success. The per-operation
+limit counts outstanding Loom attempts.
 Remote acceptance, termination and provider concurrency still belong to
 the work provider. Reconcile ambiguous acceptance before reporting an
 attempt as failed.
@@ -269,10 +270,10 @@ Freeze each candidate under its own operation ID and give identical inputs
 the same canonical `InputDigest`. After the product rejects a committed
 plan, call `RecordOperationRepair` in its look with the original operation ID
 and the findings. When the decision uses child state, use the result of
-`AdvanceOperation` in that look so a racing finish can trigger a fresh
-decision. Use stable finding IDs and immutable evidence references. On the
-first call that returns `opened`, return a durable work command and record its
-owned wait in the same look.
+`AdvanceOperation` in that look so a racing finish or intervention can
+trigger a fresh decision. Use stable finding IDs and immutable evidence
+references. On the first call that returns `opened`, return a durable work
+command and record its owned wait in the same look.
 
 ```go
 repair, opened, err := loom.RecordOperationRepair(ctx, rejectedID, findings)
@@ -341,6 +342,74 @@ produced this synthetic SQLite timeline.
 The fixture exercises local delivery, signature verification with a synthetic
 key, and a failed comment reaction. Validate provider delivery, production
 signing and GitHub access in the consuming product.
+
+### Intervening in an operation child
+
+Read `Client.OperationRunControl` for the child state, current controls, and
+run version. Show the version with the state the operator reviews.
+Authenticate the actor and authorize the action for the service, namespace,
+parent, operation, and child in your product. Pass that reviewed version with
+the actor and reason.
+
+```go
+record, err := client.InterveneOperationChild(ctx, parentRef, "candidate-A", "compile",
+    loom.OperationIntervention{
+        Action:          loom.OperationPauseChild,
+        Actor:           actorID,
+        Reason:          "Review worker configuration",
+        ExpectedVersion: reviewedVersion,
+    })
+```
+
+| Action | Effect |
+| --- | --- |
+| `OperationPauseChild` | Holds queued work and automatic retries. A running attempt keeps its slot, can finish, and can time out. If its failure schedules an automatic retry, that retry stays paused. |
+| `OperationResumeChild` | Clears the hold. Dispatch still needs capacity, successful prerequisites, and any existing retry time to arrive. |
+| `OperationCancelChild` | Settles an unfinished child as cancelled. A running attempt has the `stop_pending` control until the next successful `AdvanceOperation` commits its `OperationStopAttempt` command. Products handle provider termination and confirmation. |
+| `OperationRetryChild` | Queues a failed child with an accepted failure report. The next dispatch allocates a new attempt within the existing budget and deadline. An expired or unconfirmed attempt, a skip, and a cancellation are ineligible. |
+
+A paused child retains its frozen deadline and can settle if a prerequisite
+fails or the parent closes. A paused required child is still unfinished. A
+cancelled required child blocks. Retrying a reported failure makes that child's
+gate pending again while the new attempt is outstanding. A retry affects only
+the addressed child and never revives dependents that already settled.
+
+Interventions are available on committed runs before the child deadline and
+before close or join. A parent that wants time for human review can defer
+`AdvanceOperation` on a failed run, with a bounded product review wait that
+ends by the operation deadline. A successful advance can immediately join
+when every child has settled. The normal loop parking hold has its own
+resume action.
+
+The version covers the whole run. A concurrent completion, timeout turn, or
+action on another child can return `ErrOperationVersionConflict`. Refresh
+the run and have the operator review the new state before submitting again.
+`ErrOperationInterventionInactive` means the requested transition is
+unavailable. Accepted actions append actor, reason, store timestamp, and
+before and after child state in the same transaction as the change and
+parent wake. After a lost response, read
+`Client.OperationInterventions(ctx, parentRef, operationID, 0, 100)` and page
+after the last returned `Version` to inspect history, including after join.
+Rejected calls produce no intervention record. Access to this history and
+redaction of audit fields are product responsibilities.
+
+Synthetic timeline for candidate A, with Build and Quality both required:
+
+| Point | Build | Quality | Operation |
+| --- | --- | --- | --- |
+| v1 | Compile attempt 1 running | Benchmark queued | Pending |
+| v2 | Compile attempt 1 running | Operator pauses Benchmark while queued | Pending |
+| v3 | Compile attempt 1 reports failure | Benchmark held | Blocked |
+| v4 | Operator queues a retry for Compile, then the service restarts | Benchmark held | Pending. Audit retains the first attempt's failure. |
+| v5 | Compile attempt 2 starts after restart | Benchmark held | Pending |
+| v6 | Compile attempt 2 succeeds | Benchmark held | Pending |
+| v7 | Compile passed | Operator cancels Benchmark before dispatch | Blocked |
+| v8 | Compile passed | Benchmark cancelled | Parent joins once |
+
+Run `Client.Migrate` to add the intervention journal on PostgreSQL and
+SQLite. Existing runs need no backfill. Upgrade all operation writers before
+enabling interventions. Older writers can discard pause and pending-stop
+state, so resolve those states before rolling back.
 
 ### Classifying a failure
 
@@ -754,7 +823,9 @@ to return an error.
 
 An operator with database read access can use the CLI on either store.
 Pass `--postgres` to use the PostgreSQL environment in read-only mode, or
-`--sqlite FILE` to open an existing database read-only.
+`--sqlite FILE` to open an existing database read-only. For operation
+children, use the [Go API](#intervening-in-an-operation-child) to read
+controls and audit history or submit an intervention.
 
 ```sh
 loom workflow status --service workflow --namespace north --sqlite workflow.db

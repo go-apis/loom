@@ -18,8 +18,18 @@ const operationWaitPrefix = "loom.operation:"
 // OperationRun reads the committed execution state for the supplied parent
 // and operation ID. It remains readable after join and LookDone. The caller
 // authorizes the namespace and parent. A plan without a run returns false.
+// See OperationRunControl for intervention state and the current version.
 func (c *Client) OperationRun(ctx context.Context, parent ChildRef, operationID string) (OperationRun, bool, error) {
+	run, found, err := c.OperationRunControl(ctx, parent, operationID)
+	return run.OperationRun, found, err
+}
+
+// OperationRunControl reads the committed run, its version and its child
+// controls from the same snapshot, including after join. The caller authorizes
+// access to the parent in its namespace.
+func (c *Client) OperationRunControl(ctx context.Context, parent ChildRef, operationID string) (OperationControlledRun, bool, error) {
 	run, revision, _, err := c.readOperationRun(ctx, c.db, parent, operationID)
+	run.Version = revision
 	return run, revision != 0, err
 }
 
@@ -38,10 +48,10 @@ func LoadOperationRun(ctx context.Context, operationID string) (OperationRun, bo
 // child attempt and durably wakes the parent in the same transaction. A valid
 // replay of an already accepted attempt returns false with no error, even
 // after retry or parent closure. Only a running attempt before its effective
-// deadline can accept a new finish. The caller authenticates the source and
-// authorizes the parent and attempt. Report a failure or skip only after
-// establishing that the attempt has ended, including when retrying a
-// provider operation.
+// deadline can accept a new finish, including when dispatch is paused. The
+// caller authenticates the source and authorizes the parent and attempt.
+// Report a failure or skip only after establishing that the attempt has ended,
+// including when retrying a provider operation.
 func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish) (bool, error) {
 	if attempt < 1 || !operationPlanKey(operationID) || !operationPlanKey(childID) {
 		return false, errors.New("loom: operation finish needs operation and child IDs and a positive attempt")
@@ -55,16 +65,10 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 	}
 	defer tx.Rollback(ctx)
 
-	// Serialize with turn settlement, including LookDone. The lock order
-	// matches W04's inbox writes. SQLite serializes these write transactions.
-	var one int
-	err = tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due
-		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 FOR UPDATE`,
-		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID).Scan(&one)
-	if err != nil && !errors.Is(err, ErrNoRows) {
+	active, err := c.lockOperationParent(ctx, tx, parent)
+	if err != nil {
 		return false, err
 	}
-	active := err == nil
 	run, revision, _, err := c.readOperationRun(ctx, tx, parent, operationID)
 	if err != nil {
 		return false, err
@@ -99,6 +103,9 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 	default:
 		child.Status = OperationSucceeded
 	}
+	if child.Status != OperationRetryWait {
+		delete(run.Controls, child.ID)
+	}
 	raw, err := json.Marshal(run)
 	if err != nil {
 		return false, err
@@ -113,6 +120,19 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 		return false, err
 	}
 	return true, nil
+}
+
+// Serialize external operation updates with turn settlement and LookDone.
+// SQLite's write transactions serialize these updates before the read.
+func (c *Client) lockOperationParent(ctx context.Context, tx Tx, parent ChildRef) (bool, error) {
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 FOR UPDATE`,
+		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID).Scan(&one)
+	if errors.Is(err, ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (f OperationFinish) validate() error {
@@ -132,21 +152,21 @@ func (f OperationFinish) validate() error {
 	return errors.New("loom: operation finish needs exactly one non-null JSON result, classified failure with code and remedy, or skip reason")
 }
 
-func (c *Client) readOperationRun(ctx context.Context, q querier, parent ChildRef, id string) (OperationRun, int64, []byte, error) {
+func (c *Client) readOperationRun(ctx context.Context, q querier, parent ChildRef, id string) (OperationControlledRun, int64, []byte, error) {
 	var raw []byte
 	var revision int64
 	err := q.QueryRow(ctx, `SELECT revision, state FROM loom_operation_runs
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`,
 		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, id).Scan(&revision, &raw)
 	if errors.Is(err, ErrNoRows) {
-		return OperationRun{}, 0, nil, nil
+		return OperationControlledRun{}, 0, nil, nil
 	}
 	if err != nil {
-		return OperationRun{}, 0, nil, err
+		return OperationControlledRun{}, 0, nil, err
 	}
-	var run OperationRun
+	var run OperationControlledRun
 	if err := json.Unmarshal(raw, &run); err != nil {
-		return OperationRun{}, 0, nil, fmt.Errorf("loom: decode operation run: %w", err)
+		return OperationControlledRun{}, 0, nil, fmt.Errorf("loom: decode operation run: %w", err)
 	}
 	return run, revision, raw, nil
 }
@@ -158,8 +178,8 @@ func operationBefore(ctx context.Context, q querier, deadline time.Time) (bool, 
 }
 
 // Called after locking the parent loop row. The revision fences decisions
-// read by the look before a finish was accepted. On mismatch all commands
-// and waits roll back, and the runner releases the still-due claim.
+// read by the look before an external write. On mismatch all commands and
+// waits roll back, and the runner releases the still-due claim.
 func (c *Client) updateOperationRun(ctx context.Context, tx Tx, parent ChildRef, draft operationRunDraft) error {
 	if !draft.startBy.IsZero() {
 		if before, err := operationBefore(ctx, tx, draft.startBy); err != nil {

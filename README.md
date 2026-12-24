@@ -1268,6 +1268,9 @@ For an operation run, inspection shows the managed wait. Read child status and
 the join and group verdicts through the Go API. Inspect a repair's own wait
 or recovery hold in the CLI and read its findings and replacement link with
 `Client.OperationRepair`.
+Authorized Go callers can pause, resume, cancel, or retry a child and read
+its intervention history.
+[Child interventions](docs/notes/workflow-recovery.md#intervening-in-an-operation-child)
 Use `loom workflow inspect --agent NAME` to read the latest attempt for an
 agent. The output includes its deadline, the operation number when set, and
 the reason for a timed expiry.

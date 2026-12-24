@@ -469,9 +469,9 @@ generated switches, folds from generated assignments.
   Fenced settlement commits product commands, the `loom_operation_runs`
   state and its managed wait. Finishes update the run and wake the parent
   under the same due row lock. The run revision prevents a stale look from
-  committing commands across an accepted finish. A committed join records
-  one parent transition. Early closure cancels, waits with a deadline, or
-  hands unfinished children off to a named owner.
+  committing commands across an accepted finish or intervention. A committed
+  join records one parent transition. Early closure cancels, waits with a
+  deadline, or hands unfinished children off to a named owner.
   [Dispatch and join](docs/notes/workflow-recovery.md#dispatching-and-joining-operation-children)
 - **An operation verdict follows its frozen gates.** All-required passes when
   the required results succeed. All-settled also waits for advisory children
@@ -486,6 +486,14 @@ generated switches, folds from generated assignments.
   Later looks can append findings and freeze one changed replacement. The
   product owns the active input, approval scope, and release decision.
   [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
+- **A product can authorize intervention on one operation child.**
+  `Client.InterveneOperationChild` checks the run version under the parent
+  loop lock. It commits a pause, resume, cancellation, or retry with its
+  audit entry in `loom_operation_interventions` and the parent wake.
+  A pause holds dispatch while active attempts and deadlines continue.
+  A running cancellation retains a pending stop for the next fenced look.
+  Retry requires a reported failure and uses the existing attempt budget.
+  [Child interventions](docs/notes/workflow-recovery.md#intervening-in-an-operation-child)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);
