@@ -35,7 +35,7 @@ var errResourceWatch = errors.New("loom: a resource watcher gave no subscription
 // takeResourceProbe waits for one of the controller's probe slots. It is
 // taken before the claim, so that waiting never cuts a probe short.
 func (c *Client) takeResourceProbe(ctx context.Context, wait time.Duration) (release func(), ok bool) {
-	ctx, cancel := context.WithTimeout(ctx, wait)
+	ctx, cancel := c.clock.WithTimeout(ctx, wait)
 	defer cancel()
 	select {
 	case c.resourceProbe <- struct{}{}:
@@ -202,10 +202,18 @@ func (c *Client) observeResources(ctx context.Context, watchers *sync.WaitGroup)
 	for name, driver := range c.resourceDrivers {
 		c.resourceHints.add(name, "")
 		if w, ok := driver.(ResourceWatcher); ok {
-			watchers.Go(func() { c.watchResources(ctx, name, w) })
+			watchers.Add(1)
+			c.clock.Go(ctx, func(ctx context.Context) {
+				defer watchers.Done()
+				c.watchResources(ctx, name, w)
+			})
 		}
 	}
-	watchers.Go(func() { c.sweepResources(ctx) })
+	watchers.Add(1)
+	c.clock.Go(ctx, func(ctx context.Context) {
+		defer watchers.Done()
+		c.sweepResources(ctx)
+	})
 	return stop
 }
 
@@ -215,12 +223,12 @@ func (c *Client) observeResources(ctx context.Context, watchers *sync.WaitGroup)
 // one. The tries back off to one every LoopEvery.
 func (c *Client) watchResources(ctx context.Context, driver string, w ResourceWatcher) {
 	for tries := 1; ; tries++ {
-		began := time.Now()
+		began := c.clock.Now()
 		err := c.followResources(ctx, driver, w)
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(began) > LoopEvery {
+		if c.clock.Since(began) > LoopEvery {
 			tries = 1
 		}
 		wait := LoopBackoff(tries)
@@ -228,12 +236,12 @@ func (c *Client) watchResources(ctx context.Context, driver string, w ResourceWa
 		c.log.WarnContext(ctx, "resource watcher disconnected: its resources are polled until it is back",
 			"driver", driver, "error", resourceErrorCode(err), "retry_in", wait)
 		c.hintResource(driver, "")
-		t := time.NewTimer(wait)
+		t := c.clock.NewTimer(ctx, wait)
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return
-		case <-t.C:
+		case <-t.C():
 		}
 	}
 }
@@ -249,16 +257,17 @@ func (c *Client) followResources(ctx context.Context, driver string, w ResourceW
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// The subscription lives as long as its context, so bound only the call.
-	late := time.AfterFunc(resourceCallTimeout, cancel)
+	late := c.clock.AfterFunc(ctx, resourceCallTimeout, cancel)
 	scope := c.resourceScope(driver)
 	watching, call := c.beginResourceCall(ctx, driver, resourceOpWatch, "")
 	defer call.end(resourceCallPanicked)
 	events, err := w.Watch(watching, scope)
 	call.end(resourceCallOutcome(err))
-	if !late.Stop() || err != nil || events == nil {
+	if !late() || err != nil || events == nil {
 		return errors.Join(errResourceWatch, err)
 	}
 	c.hintResource(driver, "")
+	c.clock.Idle(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -299,7 +308,7 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.Trusted {
 		return err
 	}
-	wait, cancel := context.WithTimeout(ctx, LoopSoon)
+	wait, cancel := c.clock.WithTimeout(ctx, LoopSoon)
 	defer cancel()
 	var probes sync.WaitGroup
 	for _, a := range stale {
@@ -317,7 +326,9 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 			continue
 		}
 		probes.Add(1)
-		c.resourceRefreshes.Go(func() {
+		c.resourceRefreshes.Add(1)
+		c.clock.Go(ctx, func(ctx context.Context) {
+			defer c.resourceRefreshes.Done()
 			defer probes.Done()
 			defer release()
 			c.workDueResource(ctx, a, c.probeResource)

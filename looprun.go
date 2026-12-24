@@ -190,7 +190,7 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 		return nil
 	}
 	done := make(chan struct{})
-	go func() {
+	c.clock.Go(ctx, func(ctx context.Context) {
 		defer close(done)
 		defer c.resourceRefreshes.Wait()
 		select {
@@ -198,7 +198,7 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 			return
 		case <-c.beatReady():
 		}
-		t := time.NewTicker(loopPoll)
+		t := c.clock.NewTicker(ctx, loopPoll)
 		defer t.Stop()
 		for {
 			// an instance a newer generation has superseded leaves the
@@ -219,10 +219,10 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
+			case <-t.C():
 			}
 		}
-	}()
+	})
 	return done
 }
 
@@ -426,7 +426,7 @@ func (l *dueLook) scanClaim(row ScanRow, prefix ...any) error {
 func (c *Client) look(ctx context.Context, l dueLook) error {
 	// Another runner can reclaim the tail of a slow batch before we
 	// reach it. Check ownership in the existing clock read.
-	entered := time.Now()
+	entered := c.clock.Now()
 	start, clockErr := c.lookClaimClock(ctx, l)
 	if errors.Is(clockErr, ErrNoRows) {
 		return nil
@@ -503,7 +503,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	// Bound cooperative work to the remaining lease. Reserve the last
 	// fifth for recording failure on the parent context. Use the store's
 	// time difference to tolerate clock skew.
-	work, cancel := context.WithDeadline(ctx, entered.Add(l.leaseTo.Sub(start)*4/5))
+	work, cancel := c.clock.WithDeadline(ctx, entered.Add(l.leaseTo.Sub(start)*4/5))
 	defer cancel()
 	var (
 		parent *ChildRef // the instance's supervisor, when it declares one

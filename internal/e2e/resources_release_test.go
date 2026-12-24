@@ -18,7 +18,7 @@ import (
 	"github.com/go-apis/loom/loomtest"
 )
 
-// Whole controllers release, restart and finish here, on real time. The
+// Whole controllers release, restart and finish here, on a simulated clock. The
 // states and times that need a hand on the clock are tested under the same
 // names beside the runtime.
 
@@ -136,7 +136,7 @@ func (h *supervised) ends(t *testing.T, c *loom.Client, stops []string, notes ..
 		}
 	}
 	h.until(t, "the node to hear of it", func() bool { return len(h.childNotes()) >= len(notes) })
-	time.Sleep(2 * loom.LoopSoon)
+	h.pass(t, 2*loom.LoopSoon)
 	if got := h.childNotes(); !slices.Equal(got, notes) {
 		t.Fatalf("the node was told %v, want %v", got, notes)
 	}
@@ -158,7 +158,8 @@ func TestRestartStopsThenStartsTheNextAttempt(t *testing.T) {
 		first := h.sees(t, loom.ResourceRunning)
 		stopping, resume := make(chan struct{}), make(chan struct{})
 		h.backend.mu.Lock()
-		h.backend.stop = func(context.Context, loom.ResourceHandle) error {
+		h.backend.stop = func(ctx context.Context, _ loom.ResourceHandle) error {
+			defer h.backend.blocks(ctx, false)()
 			close(stopping)
 			<-resume
 			return nil
@@ -174,7 +175,7 @@ func TestRestartStopsThenStartsTheNextAttempt(t *testing.T) {
 			}
 			return holdPod(ctx)
 		})
-		<-stopping
+		await(t, h, "the stop", stopping)
 		// The first is stopping and the second waits for it.
 		all := h.attempts(t, c)
 		if len(all) != 2 || all[0].Status != "stopping" || !all[1].Queued || all[1].NextAction != loom.ResourceActionWait || h.backend.starts() != 1 {
@@ -307,11 +308,12 @@ func TestResourceReleaseDuringStart(t *testing.T) {
 				h.backend.start = func(ctx context.Context, try int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
 					if try == 1 {
 						blocked <- h.backend.BeforeCreate(key, true)
+						defer h.backend.blocks(ctx, false)()
 					}
 					return h.backend.FakeDriver.Start(ctx, key, spec)
 				}
 				c, _ := h.open(t, true)
-				barrier := <-blocked
+				barrier := await(t, h, "the start", blocked)
 				defer barrier.Release()
 				<-barrier.Reached
 				key := h.backend.key(t)
@@ -394,6 +396,7 @@ func TestResourceEndingRecovery(t *testing.T) {
 				if err := h.backend.FakeDriver.Stop(ctx, r); err != nil {
 					t.Error(err)
 				}
+				defer h.backend.blocks(ctx, false)()
 				close(took)
 				<-resume
 			}
@@ -401,7 +404,7 @@ func TestResourceEndingRecovery(t *testing.T) {
 		}
 		h.backend.mu.Unlock()
 		h.say(done)
-		<-took
+		await(t, h.heldLease, "the stop", took)
 		looks := h.looksMade()
 		kill()
 		for _, a := range h.attempts(t, c) {

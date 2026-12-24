@@ -29,12 +29,12 @@ func (b *resourceBackend) subscriptions() int {
 // probes made so far.
 func (h *heldLease) quiet(t *testing.T) int {
 	t.Helper()
-	last, since := h.backend.probes(), time.Now()
+	last, since := h.backend.probes(), h.now()
 	h.until(t, "the probes to stop", func() bool {
 		if n := h.backend.probes(); n != last {
-			last, since = n, time.Now()
+			last, since = n, h.now()
 		}
-		return time.Since(since) > 2*loom.LoopSoon
+		return h.now().Sub(since) > 2*loom.LoopSoon
 	})
 	return last
 }
@@ -89,10 +89,15 @@ func TestAnExitReachesTheLook(t *testing.T) {
 
 // The loop asks for no look and no observation goes stale, so only the
 // watcher's hint can bring the exit to a look this soon.
+//
+// It stays on real time because it measures delay: how soon an exit reaches a
+// look is a property of the real wake-ups, which a simulated clock would hide.
+// Only its two stores run beside each other, so that no other case delays it.
 func TestAWatchedExitWakesTheLoop(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		t.Parallel()
 		for _, twice := range []bool{false, true} {
-			h := newHeldLease(t, store, time.Minute, false)
+			h := newRealTimeLease(t, store, time.Minute, false)
 			h.watched, h.again = true, 0
 			_, stop := h.open(t, true)
 			pod := h.sees(t, loom.ResourceRunning)
@@ -120,7 +125,7 @@ func TestResourceObservationLoss(t *testing.T) {
 	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		t.Run("repeated timeouts", func(t *testing.T) {
 			h := newHeldLease(t, apart(t, store), time.Minute, false)
-			h.watched = true
+			h.watched, h.again = true, loom.LoopSoon
 			c, _ := h.open(t, true)
 			pod := h.sees(t, loom.ResourceRunning)
 			h.quiet(t)
@@ -172,7 +177,7 @@ func TestResourceObservationLoss(t *testing.T) {
 			h.open(t, true)
 			pod := h.sees(t, loom.ResourceRunning)
 			h.quiet(t)
-			lost := time.Now()
+			lost := h.now()
 			h.backend.DisconnectWatchers()
 			h.quietAfterLoss(t)
 			h.backend.Kill(pod.Outside, 6)
@@ -181,7 +186,7 @@ func TestResourceObservationLoss(t *testing.T) {
 				t.Fatalf("found only after reconnecting, on try %d", n)
 			}
 			h.until(t, "another subscription", func() bool { return h.backend.subscriptions() == 4 })
-			if took, least := time.Since(lost), loom.LoopBackoff(1)+loom.LoopBackoff(2)+loom.LoopBackoff(3); took < least {
+			if took, least := h.now().Sub(lost), loom.LoopBackoff(1)+loom.LoopBackoff(2)+loom.LoopBackoff(3); took < least {
 				t.Fatalf("three tries in %s: they did not back off %s", took, least)
 			}
 			h.heard(t, "started", "exited")
@@ -211,7 +216,7 @@ func TestResourceObservationLoss(t *testing.T) {
 func (h *heldLease) quietAfterLoss(t *testing.T) {
 	t.Helper()
 	h.until(t, "a failed try", func() bool { return h.backend.subscriptions() == 2 })
-	time.Sleep(loom.LoopSoon / 2)
+	h.pass(t, loom.LoopSoon/2)
 }
 
 type nodeState struct{}
@@ -302,7 +307,7 @@ func TestAParkedLoopKeepsItsResources(t *testing.T) {
 					}
 					return false
 				})
-				time.Sleep(loom.LoopSoon)
+				h.pass(t, loom.LoopSoon)
 				if n := looks(); n != parked {
 					t.Fatalf("%d looks at a parked loop", n-parked)
 				}

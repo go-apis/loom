@@ -23,7 +23,7 @@ func (h *heldLease) orphanKey() loom.ResourceKey {
 	}
 }
 
-// Whole controllers sweep here, on real time: at startup and a LoopEvery
+// Whole controllers sweep here, on a simulated clock: at startup and a LoopEvery
 // later. Everything that needs a hand on the clock is tested under the same
 // name beside the runtime.
 func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
@@ -32,6 +32,7 @@ func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				h := newHeldLease(t, apart(t, store), time.Minute, false)
 				h.cleanup, h.grace, h.patience = cleanup, time.Millisecond, 2*loom.LoopEvery
+				h.again = 5 * loom.LoopSoon // hundreds of looks in a LoopEvery show no more
 				c, stop := h.open(t, true)
 				h.sees(t, loom.ResourceRunning)
 				first := h.backend.key(t)
@@ -66,14 +67,14 @@ func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 				before := h.backend.Counts(first).Stops
 				c = h.client(t, true)
 				h.start(t, c)
-				began := time.Now()
+				began := h.now()
 				if cleanup {
 					h.until(t, "the orphans to be stopped", func() bool { return !live(unrecorded.Key) && !live(released.Key) })
-					if took := time.Since(began); took < loom.LoopEvery-loom.LoopSoon {
+					if took := h.now().Sub(began); took < loom.LoopEvery-loom.LoopSoon {
 						t.Fatalf("stopped after %s, on one observation", took)
 					}
 				} else {
-					time.Sleep(loom.LoopEvery + 5*loom.LoopSoon)
+					h.pass(t, loom.LoopEvery+5*loom.LoopSoon)
 				}
 				stops := 0
 				if cleanup {

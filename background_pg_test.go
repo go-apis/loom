@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -97,7 +98,10 @@ func TestListenerReconnectRefreshesMissedNotifications(t *testing.T) {
 	cfg := pool.Config()
 	cfg.MaxConns = 1
 	cfg.MinConns = 0
-	cfg.ConnConfig.RuntimeParams["application_name"] = "loom-reconnect-test"
+	// Its own name: pg_stat_activity shows every session of the server, and
+	// another run's listener must not be the one ended below.
+	name := "loom-reconnect-" + uuid.NewString()
+	cfg.ConnConfig.RuntimeParams["application_name"] = name
 	listener, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +121,7 @@ func TestListenerReconnectRefreshesMissedNotifications(t *testing.T) {
 		t.Fatal("initial LISTEN: ", ctx.Err())
 	}
 	var pid int32
-	if err := pool.QueryRow(ctx, `SELECT pid FROM pg_stat_activity WHERE application_name='loom-reconnect-test'`).Scan(&pid); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT pid FROM pg_stat_activity WHERE application_name=$1`, name).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `SELECT pg_terminate_backend($1)`, pid); err != nil {

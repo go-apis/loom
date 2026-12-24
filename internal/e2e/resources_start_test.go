@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/internal/faultschedule"
 	"github.com/go-apis/loom/loomtest"
 )
 
@@ -27,10 +28,13 @@ import (
 // interfere with a Start. It outlives the controllers that use it.
 type resourceBackend struct {
 	*loomtest.FakeDriver
+	clock *faultschedule.Clock // the controllers' clock, nil for real time
 
-	mu    sync.Mutex
-	calls []string
-	keys  []loom.ResourceKey // of each Start, in order
+	mu     sync.Mutex
+	wedged map[string]bool // outside names
+	calls  []string
+	keys   []loom.ResourceKey // of each Start, in order
+	twice  []string           // outside names that a Start created again
 	// start stands in for the fake's Start when set. try counts from 1.
 	start func(ctx context.Context, try int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error)
 	// watch stands in for the fake's Watch when set. try counts from 1.
@@ -50,6 +54,43 @@ func (b *resourceBackend) log() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return strings.Join(b.calls, " ")
+}
+
+// blocks says that the driver call of ctx waits for the test, so time passes
+// meanwhile. Call the answer when it goes on. With heeds the call's own
+// deadline ends it as well.
+func (b *resourceBackend) blocks(ctx context.Context, heeds bool) (resume func()) {
+	if b.clock == nil {
+		return func() {}
+	}
+	return b.clock.Park(ctx, heeds)
+}
+
+func (b *resourceBackend) Wedge(outside string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.wedged == nil {
+		b.wedged = map[string]bool{}
+	}
+	b.wedged[outside] = true
+	b.FakeDriver.Wedge(outside)
+}
+
+func (b *resourceBackend) Unwedge(outside string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.wedged, outside)
+	b.FakeDriver.Unwedge(outside)
+}
+
+// entering is blocks for a call that a wedge holds up, if one does.
+func (b *resourceBackend) entering(ctx context.Context, outside string) (resume func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.wedged[outside] {
+		return func() {}
+	}
+	return b.blocks(ctx, true)
 }
 
 func (b *resourceBackend) key(t *testing.T) loom.ResourceKey {
@@ -89,10 +130,28 @@ func (b *resourceBackend) Start(ctx context.Context, key loom.ResourceKey, spec 
 	b.keys = append(b.keys, key)
 	try, start := len(b.keys), b.start
 	b.mu.Unlock()
+	defer func() {
+		if b.Counts(key).Creations > 1 {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.twice = append(b.twice, key.Name)
+		}
+	}()
 	if start != nil {
 		return start(ctx, try, key, spec)
 	}
 	return b.FakeDriver.Start(ctx, key, spec)
+}
+
+// once fails the test if a Start created an attempt's instance again, which
+// no test here allows.
+func (b *resourceBackend) once(t *testing.T) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.twice) > 0 {
+		t.Fatalf("double creation of %v; calls: %s", b.twice, strings.Join(b.calls, " "))
+	}
 }
 
 func (b *resourceBackend) Find(ctx context.Context, key loom.ResourceKey) (loom.ResourceHandle, bool, error) {
@@ -102,6 +161,7 @@ func (b *resourceBackend) Find(ctx context.Context, key loom.ResourceKey) (loom.
 
 func (b *resourceBackend) Alive(ctx context.Context, h loom.ResourceHandle) (loom.ResourceStatus, error) {
 	b.called("alive")
+	defer b.entering(ctx, h.Key.Name)()
 	return b.FakeDriver.Alive(ctx, h)
 }
 
@@ -115,6 +175,7 @@ func (b *resourceBackend) Stop(ctx context.Context, h loom.ResourceHandle) error
 			return err
 		}
 	}
+	defer b.entering(ctx, h.Key.Name)()
 	return b.FakeDriver.Stop(ctx, h)
 }
 
@@ -143,6 +204,7 @@ func (*leaseTaken) LoomEvent() string { return "LeaseTaken" }
 
 // heldLease is a service with one lease, whose loop holds a pod.
 type heldLease struct {
+	clock   *faultschedule.Clock // nil for real time
 	store   e2e.ResourceStore
 	service string
 	timeout time.Duration
@@ -161,7 +223,7 @@ type heldLease struct {
 
 	watched  bool          // the client sees that the backend can be watched
 	again    time.Duration // until the next look; 0 waits for LoopEvery or a wake-up
-	patience time.Duration // how long until waits
+	patience time.Duration // how long until waits, on the lease's clock
 
 	mu    sync.Mutex
 	look  func(context.Context) error
@@ -172,7 +234,20 @@ type heldLease struct {
 
 var heldInstallation = uuid.MustParse("6f0f3f0e-6f0a-4b57-9d5e-0a4f9c2f5b11")
 
+// newHeldLease is a lease whose controllers and store run on a simulated
+// clock. It moves only in until and pass, and what waits on them.
 func newHeldLease(t *testing.T, store e2e.ResourceStore, timeout time.Duration, replaySafe bool) *heldLease {
+	h := newRealTimeLease(t, store, timeout, replaySafe)
+	// Ahead of real time, so that no code reading the real clock takes one of
+	// its deadlines for past, and a mix of the two clocks shows.
+	h.clock = faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour))
+	h.backend.clock = h.clock
+	return h
+}
+
+// newRealTimeLease is a lease on real time and the store's own clock. Only
+// TestAWatchedExitWakesTheLoop and TestResourcesOnRealTime use it.
+func newRealTimeLease(t *testing.T, store e2e.ResourceStore, timeout time.Duration, replaySafe bool) *heldLease {
 	service := "lease-" + uuid.NewString()[:8] // cases share a store
 	return &heldLease{
 		store: store, service: service, timeout: timeout,
@@ -252,7 +327,7 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 	if h.logs != nil {
 		logs = h.logs
 	}
-	c, err := loom.New(loom.Config{
+	cfg := loom.Config{
 		Registry: registry,
 		DB:       h.store.DB, SQLitePath: h.store.SQLitePath, Generation: -1,
 		Logger:                 slog.New(slog.NewTextHandler(logs, nil)),
@@ -265,7 +340,14 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 		ResourceOrphanGrace:    h.grace,
 		Retention:              h.retain,
 		ResourceSecretRefs:     h.refs,
-	})
+	}
+	open := func() (*loom.Client, error) { return loom.New(cfg) }
+	if h.clock != nil {
+		open = func() (*loom.Client, error) {
+			return faultschedule.OpenController[loom.Config, loom.Client](cfg, h.clock)
+		}
+	}
+	c, err := open()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +359,7 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 func (h *heldLease) start(t *testing.T, c *loom.Client) context.CancelFunc {
 	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())
-	controller := uuid.NewString()
+	controller := h.service + "/" + uuid.NewString()
 	t.Cleanup(func() {
 		stop()
 		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
@@ -292,9 +374,15 @@ func (h *heldLease) start(t *testing.T, c *loom.Client) context.CancelFunc {
 		}
 	})
 	// Goroutines inherit the labels of the one that starts them.
+	poll := 200 * time.Millisecond
+	if h.clock != nil {
+		// The election's is simulated. The log, timer, batch and outbox pollers
+		// stay on real time. No lease has work for them, so they poll seldom.
+		poll = time.Second
+	}
 	var err error
 	pprof.Do(ctx, pprof.Labels("controller", controller), func(ctx context.Context) {
-		if err = c.Start(ctx, 200*time.Millisecond); err == nil && goroutinesOf(t, controller) == "" {
+		if err = c.Start(ctx, poll); err == nil && goroutinesOf(t, controller) == "" {
 			t.Error("the leak check does not see a running controller")
 		}
 	})
@@ -367,10 +455,79 @@ func (h *heldLease) pod(t *testing.T, c *loom.Client) loom.ResourceInspection {
 	return all[0]
 }
 
+func (h *heldLease) now() time.Time {
+	if h.clock == nil {
+		return time.Now()
+	}
+	return h.clock.Now()
+}
+
+// loopPoll is how often the runtime asks for due looks.
+const loopPoll = 250 * time.Millisecond
+
+// tick lets a little time pass. On the simulated clock, every controller has
+// acted on it when tick returns.
+func (h *heldLease) tick(t *testing.T) {
+	t.Helper()
+	if h.clock == nil {
+		time.Sleep(20 * time.Millisecond)
+		return
+	}
+	if err := h.clock.Step(loopPoll); err != nil {
+		t.Fatalf("%v; calls: %s\n%s", err, h.backend.log(), goroutinesOf(t, h.service))
+	}
+}
+
+// pass moves the simulated clock on by d, for a test that nothing happens by
+// then. It fails unless a controller that runs has polled for due looks and
+// for due resource work, and finished with what it found, all the way.
+func (h *heldLease) pass(t *testing.T, d time.Duration) {
+	t.Helper()
+	failed := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%v; calls: %s\n%s", err, h.backend.log(), goroutinesOf(t, h.service))
+		}
+	}
+	failed(h.clock.Settle()) // a controller that was just killed is gone now
+	before := map[time.Duration]int{}
+	for _, period := range []time.Duration{loopPoll, loom.LoopSoon, loom.LoopEvery} {
+		if h.clock.Ticking(period) {
+			before[period] = h.clock.Handled(period)
+		}
+	}
+	failed(h.clock.Advance(d))
+	h.backend.once(t)
+	for period, was := range before {
+		if acted, want := h.clock.Handled(period)-was, int(d/period); acted < want {
+			t.Fatalf("in %s a controller acted on %d ticks of %s, want %d", d, acted, period, want)
+		}
+	}
+}
+
+// await waits until the test's hooks send on ch or close it.
+func await[T any](t *testing.T, h *heldLease, what string, ch <-chan T) (got T) {
+	t.Helper()
+	h.until(t, what, func() bool {
+		select {
+		case got = <-ch:
+			return true
+		default:
+			return false
+		}
+	})
+	return got
+}
+
 func (h *heldLease) until(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(h.patience); !ok(); time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
+	for deadline := h.now().Add(h.patience); ; h.tick(t) {
+		reached := ok()
+		h.backend.once(t)
+		if reached {
+			return
+		}
+		if h.now().After(deadline) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			t.Fatalf("timed out waiting for %s; told %+v, notes %+v; calls: %s", what, h.told.Resources, h.notes, h.backend.log())
@@ -480,10 +637,11 @@ func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
 		h.backend.start = func(ctx context.Context, _ int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
 			b := h.backend.AfterCreate(key, true)
 			blocked <- b
+			defer h.backend.blocks(ctx, false)()
 			return h.backend.FakeDriver.Start(ctx, key, spec)
 		}
 		_, kill := h.open(t, true)
-		barrier := <-blocked
+		barrier := await(t, h, "the start", blocked)
 		defer barrier.Release()
 		<-barrier.Reached
 		kill()
@@ -497,7 +655,7 @@ func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
 		// takes over, and again if the claim runs out in that very moment.
 		// Past it, the calls are exactly these. TestResourceEndingRecovery
 		// takes over from a claim that is still live.
-		time.Sleep(h.timeout + 5*time.Second + loom.LoopSoon)
+		h.pass(t, h.timeout+5*time.Second+loom.LoopSoon)
 		if p := h.pod(t, c); p.Status != "starting" || h.backend.log() != "start" {
 			t.Fatalf("with no controller %+v; calls: %s", p, h.backend.log())
 		}
@@ -613,6 +771,8 @@ func TestResourceUncertainStart(t *testing.T) {
 			}
 		}
 
+		// The budgets of the cases that are never replayed leave time for a
+		// replay after the first backoff, so that a wrong one would show.
 		for _, replaySafe := range []bool{false, true} {
 			t.Run(fmt.Sprintf("the instance survives, replay safe %v", replaySafe), func(t *testing.T) {
 				store := apart(t, store)
@@ -646,13 +806,14 @@ func TestResourceUncertainStart(t *testing.T) {
 
 		t.Run("the job already exited and is gone", func(t *testing.T) {
 			store := apart(t, store)
-			h := newHeldLease(t, store, 2*time.Second, false)
+			h := newHeldLease(t, store, 4*time.Second, false)
 			lose(h, func(outside string) { h.backend.Lose(outside) })
 			h.open(t, true)
 			if pod := h.sees(t, "unknown"); pod.Error != loom.ResourceStartUnresolved {
 				t.Fatalf("unknown %+v", pod)
 			}
-			h.more(t, 15) // past its deadline
+			h.more(t, 15)
+			h.pass(t, h.timeout) // past its deadline
 			h.heard(t, "unknown")
 			h.backend.want(t, 1, 1)
 
@@ -724,7 +885,7 @@ func TestResourceUncertainStart(t *testing.T) {
 
 		t.Run("released while unresolved", func(t *testing.T) {
 			store := apart(t, store)
-			h := newHeldLease(t, store, 2*time.Second, false)
+			h := newHeldLease(t, store, 4*time.Second, false)
 			refuse(h)
 			c, _ := h.open(t, true)
 			h.sees(t, "unknown")
@@ -733,6 +894,7 @@ func TestResourceUncertainStart(t *testing.T) {
 			// Neither the release nor time settles it, so no hold succeeds it.
 			h.say(holdPod)
 			h.more(t, 15)
+			h.pass(t, h.timeout) // past its deadline
 			if p := h.pod(t, c); p.Status != "unknown" || p.EndedAt != nil || p.NextAction != loom.ResourceActionResolve {
 				t.Fatalf("released %+v", p)
 			}
@@ -768,7 +930,7 @@ func TestARolledBackTurnContactsNoDriver(t *testing.T) {
 		h.say(func(ctx context.Context) error { return errors.Join(holdPod(ctx), errors.New("the look fails")) })
 		c, _ := h.open(t, true)
 		h.more(t, 2)
-		time.Sleep(2 * loom.LoopSoon)
+		h.pass(t, 2*loom.LoopSoon)
 		if all := h.attempts(t, c); len(all) != 0 || h.backend.log() != "" {
 			t.Fatalf("attempts %+v; calls: %s", all, h.backend.log())
 		}

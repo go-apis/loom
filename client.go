@@ -293,6 +293,7 @@ type Client struct {
 	started         atomic.Bool                   // Start is called at most once successfully
 	loopFails       int                           // Config.LoopFailureLimit
 	loopWorker      string                        // identifies this client's workflow claims
+	clock           runnerClock                   // real time, except in this module's own tests (clock.go)
 	leader          leaderFlag                    // this instance holds the service's process lease (election.go)
 	gen             generation                    // Config.Generation, Config.Revision as the election orders them
 	release         int64                         // Config.Release, or LOOM_RELEASE

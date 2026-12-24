@@ -139,14 +139,14 @@ func (s *resourceSweep) reset() {
 // controller's turn at the service's resources, ends.
 func (c *Client) sweepResources(ctx context.Context) {
 	s := c.newResourceSweep()
-	t := time.NewTicker(LoopEvery)
+	t := c.clock.NewTicker(ctx, LoopEvery)
 	defer t.Stop()
 	for {
 		s.sweep(ctx)
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-t.C():
 		}
 	}
 }
@@ -160,7 +160,7 @@ func (s *resourceSweep) leads() bool {
 // sweep takes one inventory, and with ResourceSweepCleanup stops what it
 // proves orphaned. Any error forgets what was observed so far.
 func (s *resourceSweep) sweep(ctx context.Context) (r resourceSweepReport) {
-	began := time.Now()
+	began := s.c.clock.Now()
 	err := s.observe(ctx, &r)
 	if err == nil {
 		err = s.decide(ctx, &r, began)
@@ -420,7 +420,7 @@ func (s *resourceSweep) decide(ctx context.Context, r *resourceSweepReport, bega
 				return err
 			}
 			continue
-		case time.Since(began) > LoopEvery:
+		case c.clock.Since(began) > LoopEvery:
 			return nil // the inventory is old: the next sweep goes on
 		}
 		decision, err := s.clean(ctx, o)
@@ -487,7 +487,7 @@ func (s *resourceSweep) stop(ctx context.Context, o *resourceOrphan, claim resou
 	}
 	timeout := c.orphanStopTimeout(o.id.driver)
 	// Counted from before the claim is extended, so that it ends first.
-	call, cancel := context.WithTimeout(ctx, timeout)
+	call, cancel := c.clock.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := s.confirm(call, o, claim, timeout+resourceClaimMargin); err != nil {
 		return "", err

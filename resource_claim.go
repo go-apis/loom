@@ -377,7 +377,7 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	}
 	// Count the call's time from before the claim, so that it ends before
 	// the lease whatever the two clocks say.
-	work, cancel := context.WithTimeout(ctx, timeout)
+	work, cancel := c.clock.WithTimeout(ctx, timeout)
 	defer cancel()
 	claim, ok, err := c.claimResourceAttempt(work, a, worker, min(timeout, resourceLease)+resourceClaimMargin)
 	if err != nil || !ok {
@@ -446,8 +446,10 @@ func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelF
 	end, _ := work.Deadline()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		t := time.NewTicker((resourceLease + resourceClaimMargin) / 3)
+	wg.Add(1)
+	c.clock.Go(work, func(work context.Context) {
+		defer wg.Done()
+		t := c.clock.NewTicker(work, (resourceLease+resourceClaimMargin)/3)
 		defer t.Stop()
 		for {
 			select {
@@ -455,9 +457,9 @@ func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelF
 				return
 			case <-work.Done():
 				return
-			case <-t.C:
+			case <-t.C():
 			}
-			lease := min(time.Until(end), resourceLease) + resourceClaimMargin
+			lease := min(c.clock.Until(end), resourceLease) + resourceClaimMargin
 			tag, err := c.db.Exec(work, `UPDATE loom_resources SET lease_until=clock_timestamp() + $12 * interval '1 microsecond'
 				WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND desired=$11 AND lease_until > clock_timestamp()`,
 				c.resourceAttemptArgs(claim, claim.claimID, claim.claimEpoch, claim.desired, lease.Microseconds())...)

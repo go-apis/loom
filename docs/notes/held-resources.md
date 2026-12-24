@@ -640,6 +640,29 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Replayable fault schedules | [`resource_faults_test.go`](../../resource_faults_test.go) |
 | Redaction | [`resources_redaction_test.go`](../../internal/e2e/resources_redaction_test.go) |
 
+The tests in `internal/e2e` run whole controllers on a simulated clock
+([`clock.go`](../../internal/faultschedule/clock.go)), and so does their store.
+It moves to the next tick, retry or deadline, and only once every runner has
+finished with the last one. A test that nothing happens uses `pass`, which moves
+the clock past the moment and fails unless each running controller acted on every
+tick up to it. Only code inside this module can set such a clock: a client from
+`loom.New` runs on real time.
+
+| Still on real time | Why |
+| --- | --- |
+| `TestAWatchedExitWakesTheLoop` | It measures how soon an exit reaches a look |
+| `TestResourcesOnRealTime` | It proves that the real timers fire: a retried start, an observed exit and a retried stop on each store |
+
+One pass of these tests with `-race`, on one machine (32 threads, WSL2, shared
+with other work, 2026-12-24):
+
+| | Wall | CPU (user + system) |
+| --- | --- | --- |
+| On real time | 138.8 s | 299.3 s |
+| On the simulated clock, with `TestResourcesOnRealTime` added | 63.1 s | 191.6 s |
+
+Without `-race` a pass on the simulated clock took 28 s, and 12 s of CPU.
+
 [The measurements](../measurements/held-resources.md) have the commands, the
 environment, the raw output and what is missing. They simulate the backend.
 

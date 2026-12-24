@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -111,6 +112,30 @@ func TestWorkflowT01ClaimantOpenerBoundary(t *testing.T) {
 				}
 				return true
 			})
+		}
+	}
+}
+
+// Only tests may open a client on a simulated clock: no source of any package
+// that a service can import names the opener, or the field it sets.
+func TestSimulatedClockStaysInTests(t *testing.T) {
+	allowed := map[string]bool{
+		module + "/internal/faultschedule/claimant.go": true, // declares it
+		module + "/clock.go":                           true, // runnerClock, unexported
+		module + "/workflow_test_client.go":            true, // registers it
+	}
+	for _, path := range list(t, "-f", `{{range .GoFiles}}{{$.ImportPath}}/{{.}}{{"\n"}}{{end}}`, "./...") {
+		if allowed[path] {
+			continue
+		}
+		source, err := os.ReadFile(filepath.Join("../..", strings.TrimPrefix(path, module+"/")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"OpenController", "RegisterControllerOpener", "newSimulatedClient", "runnerClock{"} {
+			if strings.Contains(string(source), name) {
+				t.Errorf("%s uses %s outside the tests", path, name)
+			}
 		}
 	}
 }

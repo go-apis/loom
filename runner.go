@@ -173,7 +173,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// dead letters or lag stands for the lease even with no local process,
 	// and so does one whose leader reconciles its resources
 	if localProcesses || c.watching() || c.electsResourceRunner() {
-		go c.runElection(ctx, poll)
+		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, poll) })
 	}
 	if c.watching() {
 		go c.runWatchdog(ctx, poll)

@@ -60,14 +60,14 @@ func (c *Client) startResourceRunner(ctx context.Context) <-chan struct{} {
 		return nil
 	}
 	done := make(chan struct{})
-	go func() {
+	c.clock.Go(ctx, func(ctx context.Context) {
 		defer close(done)
 		select {
 		case <-ctx.Done():
 		case <-c.beatReady():
 			c.runResources(ctx)
 		}
-	}()
+	})
 	return done
 }
 
@@ -84,6 +84,7 @@ func (c *Client) runResources(ctx context.Context) {
 		busy[i] = map[string]bool{}
 	}
 	defer func() {
+		c.clock.Idle(ctx)
 		for _, lane := range busy {
 			for range lane {
 				<-worked
@@ -98,7 +99,7 @@ func (c *Client) runResources(ctx context.Context) {
 			unwatch()
 		}
 	}()
-	t := time.NewTicker(LoopSoon)
+	t := c.clock.NewTicker(ctx, LoopSoon)
 	defer t.Stop()
 	for {
 		if !c.newest() || c.electsResourceRunner() && !c.leading() {
@@ -118,7 +119,7 @@ func (c *Client) runResources(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
+			case <-t.C():
 				wait = false
 			case <-c.resourceNudge:
 				wait = false
@@ -154,7 +155,9 @@ func (c *Client) dispatchResources(ctx context.Context, busy []map[string]bool, 
 				continue
 			}
 			busy[lane][a.outside] = true
-			go func() { worked <- resourceWorked{lane, a.outside, c.workDueResource(ctx, a, c.advanceResource)} }()
+			c.clock.Go(ctx, func(ctx context.Context) {
+				worked <- resourceWorked{lane, a.outside, c.workDueResource(ctx, a, c.advanceResource)}
+			})
 		}
 	}
 	return nil
@@ -197,7 +200,7 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt, work fu
 
 // advanceResource does the next piece of work on an attempt.
 func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accepted bool, err error) {
-	entered := time.Now() // before the store's clock, so end is never late
+	entered := c.clock.Now() // before the store's clock, so end is never late
 	now, err := c.agentClock(ctx, c.db)
 	if err != nil {
 		return false, err
@@ -281,7 +284,7 @@ func (a resourceAttempt) unresolvedWait(now time.Time) time.Duration {
 
 // launchResource calls Start once, with the time left until end.
 func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time.Time) (accepted bool, err error) {
-	return c.workResource(ctx, a, c.loopWorker, time.Until(end), true, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
+	return c.workResource(ctx, a, c.loopWorker, c.clock.Until(end), true, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
 		key := claim.key(c.reg.Service)
 		h, err := c.startInstance(ctx, d, key, claim.spec)
 		if err == nil {
@@ -304,7 +307,7 @@ func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time
 		case resourceErrorCode(err) == ResourceStartRefused && !a.uncertainStart:
 			// This proves nothing about an earlier try that is not settled.
 			// Due no later than the end of the budget, to report the failure.
-			return resourceAnswer{status: resourceRequested, err: ResourceStartRefused, retry: max(min(backoff, time.Until(end)), time.Millisecond)}
+			return resourceAnswer{status: resourceRequested, err: ResourceStartRefused, retry: max(min(backoff, c.clock.Until(end)), time.Millisecond)}
 		}
 		return resourceAnswer{status: resourceStarting, err: resourceErrorCode(err), uncertain: true, retry: backoff}
 	})
@@ -321,7 +324,7 @@ func (c *Client) startInstance(ctx context.Context, d ResourceDriver, key Resour
 
 // findResource is Find, bounded, with the match verified.
 func (c *Client) findResource(ctx context.Context, d ResourceDriver, key ResourceKey) (h ResourceHandle, found bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, resourceCallTimeout)
+	ctx, cancel := c.clock.WithTimeout(ctx, resourceCallTimeout)
 	defer cancel()
 	ctx, call := c.beginResourceCall(ctx, key.Scope.Driver, resourceOpFind, key.Name)
 	defer call.end(resourceCallPanicked)
@@ -349,7 +352,7 @@ func (c *Client) probeResource(ctx context.Context, a resourceAttempt) (accepted
 // settles its start, even when the probe fails. A failed probe says nothing
 // else: the last confirmed observation stays on record.
 func (c *Client) observeResource(ctx context.Context, d ResourceDriver, claim resourceAttempt, h ResourceHandle) resourceAnswer {
-	call, cancel := context.WithTimeout(ctx, resourceCallTimeout)
+	call, cancel := c.clock.WithTimeout(ctx, resourceCallTimeout)
 	defer cancel()
 	status, err := c.resourceAlive(call, d, h)
 	last := ResourceRecord{Last: &status}.public().Last

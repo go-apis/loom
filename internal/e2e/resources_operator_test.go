@@ -15,7 +15,7 @@ import (
 	"github.com/go-apis/loom/loomtest"
 )
 
-// Whole controllers here, through the public API alone and on real time. The
+// Whole controllers here, through the public API alone and on a simulated clock. The
 // refusals, and the states that need a hand on the clock, are tested under
 // the same names beside the runtime.
 
@@ -105,7 +105,7 @@ func TestResourceParkedRelease(t *testing.T) {
 		looks := h.looksMade()
 		pod, _ := h.attempt(t, c, "pod", 1)
 		revoke <- targetOf(pod)
-		if err := <-revoked; err != nil {
+		if err := await(t, h.heldLease, "the revocation", revoked); err != nil {
 			t.Fatal(err)
 		}
 		h.until(t, "the pod to be released", func() bool { return h.status(t, c, "pod", 1) == "released" })
@@ -145,7 +145,7 @@ func TestResourceParkedRelease(t *testing.T) {
 func TestResourceOperator(t *testing.T) {
 	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		h := newSupervised(t, store.Own(t))
-		h.timeout = 2 * time.Second // the start's deadline
+		h.timeout = 4 * time.Second // the start's deadline, with time for a wrong replay
 		ctx := t.Context()
 		h.backend.start = func(context.Context, int, loom.ResourceKey, json.RawMessage) (loom.ResourceHandle, error) {
 			return loom.ResourceHandle{}, errors.New("sentinel: lost reply")
@@ -162,7 +162,7 @@ func TestResourceOperator(t *testing.T) {
 			defer h.heldLease.mu.Unlock()
 			return h.told.Aggregate != "" && len(h.told.Resources) == 1 && h.told.Resources[0].Status == "unknown"
 		})
-		time.Sleep(2 * loom.LoopSoon)
+		h.pass(t, 2*loom.LoopSoon)
 		held, err := c.HeldResources(ctx, "fake")
 		if err != nil || len(held) != 1 || held[0].Status != "unknown" || held[0].Error != loom.ResourceStartUnresolved {
 			t.Fatalf("held %+v, %v", held, err)
@@ -202,7 +202,7 @@ func TestResourceRetention(t *testing.T) {
 		first := h.both(t)
 		archive := func() {
 			t.Helper()
-			time.Sleep(10 * time.Millisecond)
+			h.pass(t, 10*time.Millisecond)
 			if _, err := c.ArchiveEvents(ctx, "Lease"); err != nil {
 				t.Fatal(err)
 			}

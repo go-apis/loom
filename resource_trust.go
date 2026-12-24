@@ -423,7 +423,7 @@ func (c *Client) distrustResourceAttempts(ctx context.Context, tx Tx) error {
 // resourceInventory lists every declared driver. Its errors name the driver
 // and carry a safe code, not the backend's text.
 func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error) {
-	ctx, cancel := context.WithTimeout(ctx, resourceInventoryTimeout)
+	ctx, cancel := c.clock.WithTimeout(ctx, resourceInventoryTimeout)
 	defer cancel()
 	var all []ResourceHandle
 	for name, driver := range c.resourceDrivers {

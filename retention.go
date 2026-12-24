@@ -76,7 +76,7 @@ func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, erro
 	if a == nil || c.archiveAge(a) == 0 {
 		return 0, fmt.Errorf("loom: no archive policy for %q", aggregate)
 	}
-	cutoff := nowUTC().Add(-c.archiveAge(a))
+	cutoff := c.workflowNow().Add(-c.archiveAge(a))
 	var after int64
 	total := 0
 	for {

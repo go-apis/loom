@@ -220,10 +220,12 @@ func (c *Client) runElection(ctx context.Context, poll time.Duration) {
 				wait = fastPoll(poll)
 			}
 		}
+		t := c.clock.NewTimer(ctx, wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
-		case <-time.After(wait):
+		case <-t.C():
 		}
 	}
 }
@@ -298,7 +300,7 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 	// the runners may be asleep on their tick: the lease is new work
 	c.fan.wakeAll()
 
-	t := time.NewTicker(poll)
+	t := c.clock.NewTicker(ctx, poll)
 	defer t.Stop()
 	for {
 		if c.gen.n > 0 {
@@ -321,7 +323,7 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 			select {
 			case <-ctx.Done():
 				return true, false, nil
-			case <-t.C:
+			case <-t.C():
 			}
 		}
 		// Check that the session still answers before continuing to lead.
