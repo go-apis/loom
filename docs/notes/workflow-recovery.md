@@ -1035,3 +1035,66 @@ tenant role checks through the existing gateway.
 against both stores. [Candidate rework](../../workflow_nft_test.go) exercises a
 synthetic product policy. These use a fake provider, not a live Mesh node or
 production verification service.
+
+## Workflow scale baseline
+
+Run the T03 benchmarks from the module root. Use a disposable PostgreSQL
+test server for the default matrix, or select SQLite for a file-backed run.
+The two-worker case uses independent PostgreSQL clients and pools.
+SQLite measures one claimant in its supported single-process configuration.
+There is no application migration or runtime behavior change.
+
+```sh
+LOOM_TEST_STORE=sqlite go test . -run '^TestWorkflowT03' -count=1 -v
+LOOM_TEST_STORE=sqlite go test . -run '^$' -bench '^BenchmarkWorkflowT03' -benchmem -benchtime=1x -count=1
+go test . -run '^TestWorkflowT03' -count=1 -v
+go test . -run '^$' -bench '^BenchmarkWorkflowT03' -benchmem -benchtime=1x -count=1
+```
+
+Set `LOOM_TEST_PG` for the two default-matrix commands and check their output
+for skips. Keep a fixed sample count for the 10,000-instance fixtures.
+For more wake samples from smaller workloads, select
+`^BenchmarkWorkflowT03(SingleTurn|DuplicateBurst|Grouped)$` and use
+`-benchtime=20x` or more. Compare cases on the same machine, engine and store
+settings.
+
+| Synthetic workload | Before | After |
+| --- | --- | --- |
+| Single turn | One active loop waiting for a wake | One wake, one settlement and an empty backlog |
+| Grouped operations | Build and Quality have 5, 20 or 100 required children between them | Every child succeeds once. One parent join is recorded and grouped status remains readable after the loop closes. |
+| Duplicate delivery | One report and 999 copies share a delivery ID | One durable wake makes one inbox receipt available. In the failure test, the first turn records a failure and leaves the receipt pending. A reopened claimant handles it at the durable retry time. |
+| Restart drain | 10,000 loops are due. The first claimant settles one batch of 50 and closes. | Reopened claimants settle all 9,950 remaining loops exactly once. Status reports zero instances and no oldest due row. |
+| Competing PostgreSQL workers | The focused test seeds 151 due loops. Each worker holds a disjoint 50-loop batch while 51 loops remain ready. | Releasing both workers settles all 151 loops once and leaves an empty backlog. |
+| Status reads | 10,000 due loops or a joined group | Reads return the same backlog or grouped revision without advancing either. |
+
+`SingleTurn` is the storage-backed comparison point. It includes a public
+`WakeLoop` and closes the loop. The existing `BenchmarkWorkflowStore`
+single-look case re-arms and reschedules a reusable row. A transition is a
+settled loop in the single-turn, duplicate and restart cases. For a grouped
+operation the measured transitions are the dispatch revision, one revision
+per accepted finish, and the join revision. Compare `transitions/s` and
+`row_writes/transition` with that definition in mind. `children/s`,
+`deliveries/s` and `reads/s` use the workload's own units. The Go benchmark
+reports bytes and allocations per iteration, which is one full workload
+at the named size or one read.
+
+Wake p50, p95 and p99 measure from the persisted due timestamp to the
+start of its look, using store time. Grouped and duplicate wakes coalesce
+at the first due timestamp, so these samples include the time spent
+submitting the remaining results or copies. Restart samples include the age
+already accumulated before reopening. The backlog fixture seeds rows one
+second overdue and restarts between settled batches. `oldest_due_us`
+reports the maximum oldest due age observed before the measured polls or
+drains, or the age at the end of the backlog status benchmark.
+At one iteration, the single-turn, duplicate and grouped percentiles
+describe one wake each. The restart iteration contains 9,950 wake samples.
+
+Fixture seeding, migrations, restart setup and the grouped loop's cleanup
+look are outside timed regions. The grouped benchmark also runs a warm-up
+to record the fixture's first-use event floors before taking samples.
+The timed wake workloads include inspection reads used to sample the
+durable schedule. A separate untimed pass counts committed row inserts,
+updates and deletes on the affected Loom tables. The count describes
+logical row mutations, independent of SQL batching, index writes and disk I/O.
+The benchmarks poll the embedded runtime directly, so the numbers exclude
+background poll intervals, provider calls and network delivery to the service.
