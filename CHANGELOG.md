@@ -14,6 +14,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- [Workflow scale benchmarks](docs/notes/workflow-recovery.md#workflow-scale-baseline)
+  measure single turns, grouped operations, duplicate delivery, restart drain,
+  and status reads on SQLite and PostgreSQL. No migration is required.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

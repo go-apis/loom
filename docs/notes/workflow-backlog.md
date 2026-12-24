@@ -155,7 +155,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   with controlled time, competing claimants, restart points and dropped, delayed,
   duplicated or reordered messages. Print the seed and trace; replay a failing
   schedule with the same outcome. Run the existing single-stage cases first.
-- [ ] **T02 — Group and provider conformance** (G04, T01). Exercise crash before
+- [x] **T02 — Group and provider conformance** (G04, T01). Exercise crash before
   send, accepted-but-unacknowledged, stuck job, lost finish, conflicting finish,
   old lease, version skew and feed replay. Test multiple groups on both stores.
   Count expected vs executed cases. Assert no orphan, duplicate decision or
@@ -284,3 +284,6 @@ G05: [#291 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:T01 -->
 T01: [#295 — implementation, tests and review](https://github.com/go-apis/loom/pull/295).
+
+<!-- shipped:T02 -->
+T02: [#297 — implementation, tests and review](https://github.com/go-apis/loom/pull/297).
