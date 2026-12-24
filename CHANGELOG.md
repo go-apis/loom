@@ -27,6 +27,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   all. By default intents are only recorded.
   `loomtest.LoopScenario` takes resource records and notes and answers what
   the look asked for (`ResourceIntents`).
+- `providers/proc`, a resource driver for processes on this host, on Linux
+  and macOS. It starts trusted templates in process groups of their own,
+  adopts them after a restart of the controller, and never repeats a start
+  whose outcome is not known ([README](providers/proc/README.md)).
 - `Config.ResourceRunner`, off by default, starts held resources after the
   look commits. It retries a start the driver proves did not happen within
   `start_timeout`, then reports `start_failed`. After a crash, timeout or lost
