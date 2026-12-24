@@ -42,6 +42,20 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `ResolveResource` settles a start that stays unknown, on evidence that it
   ended and nothing is pending. It is refused if the driver finds an instance
   or cannot answer. Refusals are audited too, in `loom_resource_audit`.
+- `cli/resources` is an operator command to link into a service's own binary,
+  as `cli/migrate` is. It lists held resources, releases, resolves and
+  reauthorizes one exactly confirmed target, and compares the drivers'
+  inventories with the store (`reconcile`), which only reports unless `--bind`,
+  `--trust` or `--reset-trust` is given. `loom resources list --url URL` reads
+  a running service. New for it: `Client.ListResources`,
+  `Client.InspectResourceInventory`, `ResourceRefusal` and `GET /resources`.
+- The console's Resources tab shows each held attempt's status, waiting notes,
+  deadlines and next action. It is read only.
+- Resource driver calls are traced (`loom.resource.start`, `find`, `alive`,
+  `stop`, `list`, `watch`), and `loom.resource.*` metrics count retries,
+  transitions, stale claims, sweeps, orphans and held attempts. Labels are the
+  service, driver, operation and outcome only. None holds a spec, a backend
+  identity or a driver's error.
 - An aggregate's archive policy also moves its settled resource attempts to
   `loom_resource_archive`, without spec or backend identity. A live loop keeps
   what it holds, its last attempts and undelivered notes. `DeleteStream` and

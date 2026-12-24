@@ -150,6 +150,7 @@ tr.click.on td { background:var(--accent-soft); }
     <button data-tab="events">Events</button>
     <button data-tab="health">Health</button>
     <button data-tab="issues">Issues</button>
+    <button data-tab="resources">Resources</button>
     <button data-tab="perf">Performance</button>
     <button data-tab="retention">Retention</button>
   </nav>
@@ -250,6 +251,21 @@ tr.click.on td { background:var(--accent-soft); }
         <button id="resetBtn" class="act reset" disabled>reset everything</button>
       </div>
     </div>
+  </section>
+
+  <section id="resources">
+    <h2>Held resources <span class="flow">— every attempt not yet released, those that need a person first</span></h2>
+    <div class="filters">
+      <input id="rsNs" placeholder="namespace" size="16">
+      <input id="rsDriver" placeholder="driver" size="14">
+      <select id="rsStatus"><option value="">any status</option><option>requested</option><option>starting</option><option>running</option>
+        <option>unknown</option><option>exited</option><option>gone</option><option>start_failed</option><option>stopping</option></select>
+      <button class="act" id="rsGo">Filter</button>
+      <span class="flow" id="rsMessage" role="status"></span>
+    </div>
+    <div id="rsRows"></div>
+    <p class="note">Read only. To release, resolve or reauthorize a resource, or to compare the drivers' inventories with the store,
+      use the <span class="mono">resources</span> command of the service's operator binary. Specs, backend identities and driver errors are never shown.</p>
   </section>
 
   <section id="retention">
@@ -942,6 +958,55 @@ async function loadRetention() {
 }
 $("retRefresh").onclick = loadRetention;
 
+// --- held resources ---
+const resourceActions = {
+  start: ["Loom starts it", ""],
+  reconcile: ["Loom checks what became of it", "warn"],
+  resolve: ["an operator must resolve its start", "bad"],
+  observe: ["none: Loom probes it", ""],
+  decide: ["its loop restarts or releases it", "warn"],
+  release: ["Loom stops it", ""],
+  wait: ["waits for an earlier attempt or a barrier", ""],
+};
+const until = (t) => {
+  const s = (new Date(t).getTime() - Date.now()) / 1000;
+  if (s <= 0) return "passed " + ago(t);
+  return "in " + (s < 90 ? Math.round(s) + "s" : s < 5400 ? Math.round(s/60) + "m" : Math.round(s/3600) + "h");
+};
+function resourceRow(r) {
+  const [action, urgent] = resourceActions[r.next_action] || [r.next_action, ""];
+  const color = {running: "ok", unknown: "bad", gone: "bad", start_failed: "bad", exited: "fx", stopping: "fx"}[r.status] || "";
+  const flags = [r.ending_deadline && "loop ending", r.queued && "queued", r.blocked && "barred"].filter(Boolean);
+  const exit = (code) => code == null ? "" : " · exit code " + code;
+  const last = r.last ? r.last.state + exit(r.last.exit_code) + (r.last.reason ? " · " + r.last.reason : "") : "";
+  const times = [
+    r.last_confirmed_at ? "confirmed " + ago(r.last_confirmed_at) + (last ? ": " + last : "") : "never confirmed",
+    r.deadline && "start deadline " + until(r.deadline),
+    r.ending_deadline && "ending deadline " + until(r.ending_deadline),
+  ].filter(Boolean);
+  const notes = (r.notes || []).map(n => `<div>${esc(n.what)}${esc(exit(n.exit_code))}${n.error ? " · " + esc(n.error) : ""} <span class="flow">${ago(n.at)}</span></div>`);
+  return `<tr><td><b>${esc(r.name)}</b> <span class="flow">${esc(r.scope.driver)}</span><div class="mono" title="${esc(r.outside)}">${esc(r.outside.slice(0, 24))}…</div></td>
+    <td>${esc(r.aggregate)} <span class="flow">${esc(r.namespace)}</span><div class="mono">${esc(r.instance_id)}</div></td>
+    <td class="mono">${esc(r.attempt)}</td>
+    <td>${tags([r.status], color)}${tags(flags, "fx")}${r.error ? `<div class="bad mono">${esc(r.error)}</div>` : ""}</td>
+    <td>${times.map(t => `<div>${esc(t)}</div>`).join("")}</td>
+    <td>${notes.join("") || '<span class="flow">none waiting</span>'}</td>
+    <td class="${urgent}">${esc(action)}</td></tr>`;
+}
+async function loadResources() {
+  const q = new URLSearchParams();
+  for (const [id, name] of [["rsNs", "namespace"], ["rsDriver", "driver"], ["rsStatus", "status"]]) if ($(id).value) q.set(name, $(id).value);
+  try {
+    const d = await get("resources?" + q);
+    $("rsMessage").textContent = d.items.length < d.total ? `showing ${d.items.length} of ${d.total}` : `${d.total} held`;
+    $("rsRows").innerHTML = table(["resource", "held by", "attempt", "status", "observed", "notes for its loop", "next action"], d.items.map(resourceRow), "no held resources");
+  } catch (e) {
+    $("rsMessage").textContent = "The resources could not be read";
+    $("rsRows").replaceChildren();
+  }
+}
+$("rsGo").onclick = loadResources;
+
 async function loadHealth() {
   try {
     const d = await get("health");
@@ -971,6 +1036,7 @@ async function refresh() {
     if (tab === "issues") await loadIssues();
     if (tab === "health") await loadHealth();
     if (tab === "perf") await loadPerf();
+    if (tab === "resources") await loadResources();
     if (tab === "retention") await loadRetention();
   } catch (e) {
     console.error(e);
@@ -978,7 +1044,7 @@ async function refresh() {
 }
 refresh();
 loadOverview(); // header service name on first paint regardless of tab
-setInterval(() => { const t = activeTab(); if (t === "overview" || t === "issues" || t === "health" || t === "perf") refresh(); }, 5000);
+setInterval(() => { const t = activeTab(); if (t === "overview" || t === "issues" || t === "health" || t === "perf" || t === "resources") refresh(); }, 5000);
 </script>
 </body>
 </html>

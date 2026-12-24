@@ -39,6 +39,8 @@ type telemetry struct {
 	dispatchDur metric.Float64Histogram
 	stepDur     metric.Float64Histogram
 
+	resources resourceInstruments // resource_telemetry.go
+
 	// perf is the console's in-memory history (perf.go), fed beside the
 	// instruments above; it never writes to the store
 	perf *perfRecorder
@@ -64,6 +66,7 @@ func newTelemetry(service string) *telemetry {
 	t.effects, _ = m.Int64Counter("loom.effects.calls", metric.WithDescription("journaled effect slots, by outcome"))
 	t.dispatchDur, _ = m.Float64Histogram("loom.dispatch.duration", metric.WithUnit("s"), metric.WithDescription("unit-of-work duration"))
 	t.stepDur, _ = m.Float64Histogram("loom.runner.step.duration", metric.WithUnit("s"), metric.WithDescription("runner step duration, by runner"))
+	t.resources = newResourceInstruments(m)
 	return t
 }
 

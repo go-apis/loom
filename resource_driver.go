@@ -34,7 +34,9 @@ type ResourceDriver interface {
 }
 
 type ResourceScope struct {
-	InstallationID, Service, Driver string
+	InstallationID string `json:"installation_id"`
+	Service        string `json:"service"`
+	Driver         string `json:"driver"`
 }
 
 type ResourceKey struct {

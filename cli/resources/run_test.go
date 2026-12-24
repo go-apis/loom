@@ -1,0 +1,412 @@
+package resources_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/resources"
+	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/loomtest"
+)
+
+const backendText = "SENTINEL"
+
+// driver is synthetic. Its starts get no answer while lost is set.
+type driver struct {
+	*loomtest.FakeDriver
+	lost  atomic.Bool
+	lists atomic.Int64
+}
+
+func (d *driver) Start(ctx context.Context, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+	if d.lost.Load() {
+		return loom.ResourceHandle{}, errors.New(backendText + ": lost reply")
+	}
+	return d.FakeDriver.Start(ctx, key, spec)
+}
+
+func (d *driver) List(ctx context.Context, scope loom.ResourceScope) ([]loom.ResourceHandle, error) {
+	d.lists.Add(1)
+	return d.FakeDriver.List(ctx, scope)
+}
+
+type state struct{}
+
+func (*state) Fold(string, any) error { return nil }
+
+type take struct{ loom.CommandBase }
+
+func (*take) LoomCommand() string { return "TakeLease" }
+
+type taken struct{}
+
+func (*taken) LoomEvent() string { return "LeaseTaken" }
+
+type service struct {
+	t            *testing.T
+	store        e2e.ResourceStore
+	client       *loom.Client
+	driver       *driver
+	installation uuid.UUID
+	lease        loom.CommandBase
+	holds        atomic.Bool
+}
+
+func newService(t *testing.T, store e2e.ResourceStore) *service {
+	t.Helper()
+	s := &service{t: t, store: store, installation: uuid.New(), lease: loom.CommandBase{Namespace: "ns", AggregateID: uuid.New()}}
+	s.driver = &driver{FakeDriver: loomtest.NewFakeDriver(loomtest.FakeDriverConfig{
+		Scope: loom.ResourceScope{InstallationID: s.installation.String(), Service: "lease", Driver: "fake"},
+	})}
+	s.holds.Store(true)
+	registry := &loom.Registry{
+		Service: "lease",
+		Events:  []*loom.EventDef{{Name: "LeaseTaken", SchemaVersion: 1, New: func() any { return &taken{} }}},
+		Aggregates: []*loom.AggregateDef{{
+			Name: "Lease", NewState: func() loom.AggregateState { return &state{} },
+			Resources: []loom.ResourceDef{{Name: "pod", Driver: "fake", StartTimeout: 2 * time.Second, StopTimeout: time.Second}},
+			Look: func(ctx context.Context) ([]loom.Command, error) {
+				loom.LookAgain(ctx, 200*time.Millisecond)
+				if !s.holds.Load() {
+					return nil, errors.New("the look fails, so notes go on waiting for it")
+				}
+				if pod, held := loom.LookingAt(ctx).Resource("pod"); held && (pod.Blocked || pod.Status != "released") {
+					return nil, nil
+				}
+				return nil, loom.Hold(ctx, "pod", loomtest.FakeResourceSpec{Template: "job"})
+			},
+			Commands: []*loom.CommandDef{{
+				Name: "TakeLease", New: func() loom.Command { return &take{} }, Emits: []string{"LeaseTaken"},
+				Handle: func(context.Context, loom.AggregateState, loom.Command) ([]any, error) { return []any{&taken{}}, nil },
+			}},
+		}},
+	}
+	var err error
+	if s.client, err = loom.New(loom.Config{
+		Registry: registry, DB: store.DB, SQLitePath: store.SQLitePath, Generation: -1,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ResourceDrivers: map[string]loom.ResourceDriver{"fake": struct{ loom.ResourceDriver }{s.driver}},
+		// The host is part of what an operator confirms.
+		ResourceInstallationID: s.installation, ResourceHostID: "host-1", ResourceRunner: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.client.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// run is the command's output, which never holds the backend's text.
+func (s *service) run(args ...string) (string, error) {
+	s.t.Helper()
+	var out bytes.Buffer
+	err := resources.Run(s.t.Context(), s.client, args, &out)
+	if text := fmt.Sprint(&out, err); strings.Contains(text, backendText) {
+		s.t.Errorf("%q shows backend text: %s", args, text)
+	}
+	return out.String(), err
+}
+
+func (s *service) must(into any, args ...string) string {
+	s.t.Helper()
+	out, err := s.run(args...)
+	if err != nil {
+		s.t.Fatalf("%q: %v", args, err)
+	}
+	if into != nil {
+		if err := json.Unmarshal([]byte(out), into); err != nil {
+			s.t.Fatalf("%q: %v\n%s", args, err, out)
+		}
+	}
+	return out
+}
+
+func (s *service) refused(want string, args ...string) {
+	s.t.Helper()
+	if out, err := s.run(args...); err == nil || !strings.Contains(err.Error(), want) || out != "" {
+		s.t.Errorf("%q: %v, want %q\n%s", args, err, want, out)
+	}
+}
+
+func (s *service) attempt(n int) (r loom.ResourceInspection, ok bool) {
+	s.t.Helper()
+	var list loom.ResourceList
+	s.must(&list, "list", "--aggregate", "Lease", "--namespace", "ns", "--id", s.lease.AggregateID.String(), "--json")
+	for _, r := range list.Items {
+		if r.Attempt == n {
+			return r, true
+		}
+	}
+	return r, false
+}
+
+func (s *service) until(what string, ok func() bool) {
+	s.t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			s.t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// audited is every operator decision on record, as "action outcome".
+func (s *service) audited() (all []string) {
+	s.t.Helper()
+	const query = `SELECT action, outcome FROM loom_resource_audit WHERE action<>'sweep' ORDER BY id`
+	add := func(scan func(...any) error) {
+		var action, outcome string
+		if err := scan(&action, &outcome); err != nil {
+			s.t.Fatal(err)
+		}
+		all = append(all, action+" "+outcome)
+	}
+	if s.store.DB != nil {
+		rows, err := s.store.DB.Query(s.t.Context(), query)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			add(rows.Scan)
+		}
+		return all
+	}
+	db, err := sql.Open("sqlite", "file:"+s.store.SQLitePath+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(s.t.Context(), query)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		add(rows.Scan)
+	}
+	return all
+}
+
+// replace is args with one flag's value changed.
+func replace(args []string, flag, value string) []string {
+	args = slices.Clone(args)
+	args[slices.Index(args, flag)+1] = value
+	return args
+}
+
+// without is args less a flag and its n values.
+func without(args []string, flag string, n int) []string {
+	i := slices.Index(args, flag)
+	return slices.Delete(slices.Clone(args), i, i+1+n)
+}
+
+func TestResourceCLI(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := newService(t, store)
+		ctx := t.Context()
+		id := s.lease.AggregateID.String()
+
+		// Binding needs the installation and the host confirmed.
+		var report loom.ResourceInventory
+		if s.must(&report, "reconcile"); report.Bound || report.Trusted {
+			t.Fatalf("reported %+v on a new store", report)
+		}
+		authority := []string{"--installation", s.installation.String(), "--host", "host-1", "--actor", "operator", "--reason", "test", "--evidence", "record-1"}
+		bind := append([]string{"reconcile", "--bind"}, authority...)
+		s.refused("requires --installation", "reconcile", "--bind", "--actor", "operator", "--reason", "test", "--evidence", "record-1")
+		s.refused("requires --evidence", without(bind, "--evidence", 1)...)
+		s.refused("refused_confirmation", replace(bind, "--installation", uuid.NewString())...)
+		s.refused("refused_confirmation", replace(bind, "--host", "host-2")...)
+		var bound struct {
+			Outcome, Incarnation string
+			Trusted              bool
+		}
+		if s.must(&bound, bind...); bound.Outcome != "applied" || bound.Trusted {
+			t.Fatalf("bound %+v", bound)
+		}
+		trust := append([]string{"reconcile", "--trust", "--binding-incarnation", bound.Incarnation}, authority...)
+		s.refused("refused_stale", replace(trust, "--binding-incarnation", uuid.NewString())...)
+		s.refused("one of", append(trust, "--bind")...)
+		if s.must(&bound, trust...); !bound.Trusted {
+			t.Fatalf("trusted %+v", bound)
+		}
+		authority = append(authority, "--binding-incarnation", bound.Incarnation)
+
+		// Two sweeps make a suspect, so none gets in the way here.
+		if err := s.client.Start(ctx, 200*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.client.Dispatch(ctx, &take{s.lease}); err != nil {
+			t.Fatal(err)
+		}
+		s.until("the pod to run", func() bool { r, _ := s.attempt(1); return r.Status == loom.ResourceRunning })
+		pod, _ := s.attempt(1)
+
+		// Without a mode reconcile reports, whatever it finds.
+		digest := strings.Repeat("ab", 32)
+		orphan, err := s.driver.Plant("loom-pod-" + digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incomplete, err := s.driver.Plant(backendText + "-foreign")
+		if err != nil {
+			t.Fatal(err)
+		}
+		complete := orphan.Key
+		complete.OwnerDigest, complete.SpecDigest = strings.Repeat("cd", 32), digest
+		complete.Name = "loom-pod-" + complete.OwnerDigest
+		if _, err := s.driver.PlantKey(complete); err != nil {
+			t.Fatal(err)
+		}
+		before, binding := s.audited(), func() loom.ResourceBinding {
+			b, _, err := s.client.ResourceBinding(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		was := binding()
+		lists := s.driver.lists.Load()
+		s.must(&report, "reconcile")
+		if !report.Bound || !report.Trusted || report.Incarnation != bound.Incarnation || report.Listed != 4 || report.Matched != 1 ||
+			len(report.Missing) != 0 || len(report.Orphaned) != 1 || report.Orphaned[0].Outside != complete.Name ||
+			len(report.Conflicting) != 2 || report.Conflicting[0].Outside != loom.ResourceUnrecognized {
+			t.Fatalf("reported %+v", report)
+		}
+		for _, key := range []loom.ResourceKey{orphan.Key, incomplete.Key, complete} {
+			if n := s.driver.Counts(key); n.Stops != 0 || n.Finds != 0 || n.Probes != 0 {
+				t.Errorf("a report made calls: %+v", n)
+			}
+		}
+		if s.driver.lists.Load() == lists || !slices.Equal(s.audited(), before) || binding().Incarnation != was.Incarnation || !binding().Trusted {
+			t.Fatalf("a report decided something: %q", s.audited())
+		}
+		s.refused("only reports", "reconcile", "--actor", "operator")
+
+		// The attempt as list shows it is the target, and nothing else is.
+		target := []string{"--aggregate", "Lease", "--namespace", "ns", "--id", id, "--resource", "pod", "--incarnation", pod.Incarnation, "--attempt", "1", "--confirm", pod.Outside}
+		release := append(append([]string{"release"}, target...), "--actor", "operator", "--reason", "test")
+		for _, flag := range []string{"--aggregate", "--namespace", "--id", "--resource", "--incarnation", "--attempt", "--confirm", "--actor", "--reason"} {
+			s.refused("requires "+flag, without(release, flag, 1)...)
+		}
+		s.refused("nothing was changed", replace(release, "--confirm", complete.Name)...)
+		if got := s.audited(); !slices.Equal(got, before) {
+			t.Fatalf("unconfirmed commands were decided: %q", got[len(before):])
+		}
+		s.refused("refused_stale_target", replace(release, "--attempt", "2")...)
+		s.refused("refused_stale_target", replace(release, "--incarnation", uuid.NewString())...)
+		s.refused("refused_stale_target", replace(release, "--id", uuid.NewString())...)
+		if r, _ := s.attempt(1); r.Status != loom.ResourceRunning || r.Blocked {
+			t.Fatalf("a stale release changed %+v", r)
+		}
+		var done struct {
+			Action, Outcome string
+			Generation      uint64 `json:"barrier_generation"`
+		}
+		if s.must(&done, release...); done.Action != "release" || done.Outcome != "applied" || done.Generation != 1 {
+			t.Fatalf("released %+v", done)
+		}
+		s.until("the release", func() bool { r, _ := s.attempt(1); return r.Status == "released" })
+
+		// The barrier is cleared by its current generation and a new grant.
+		s.driver.lost.Store(true)
+		reauthorize := append([]string{"reauthorize", "--aggregate", "Lease", "--namespace", "ns", "--id", id, "--resource", "pod",
+			"--generation", "1", "--confirm", id + "/pod"}, authority...)
+		s.refused("nothing was changed", replace(reauthorize, "--confirm", id+"/egress")...)
+		s.refused("refused_barrier", replace(reauthorize, "--generation", "0")...)
+		s.refused("refused_barrier", replace(reauthorize, "--generation", "2")...)
+		s.refused("refused_stale", replace(reauthorize, "--binding-incarnation", uuid.NewString())...)
+		s.refused("refused_grant", without(reauthorize, "--evidence", 1)...)
+		if out := s.must(nil, "list", "--aggregate", "Lease", "--namespace", "ns", "--id", id, "--resource", "pod"); !strings.Contains(out, "barrier barred=true generation=1 last_attempt=1") {
+			t.Fatalf("listed\n%s", out)
+		}
+		if s.must(&done, reauthorize...); done.Generation != 2 {
+			t.Fatalf("reauthorized %+v", done)
+		}
+		s.refused("refused_barrier", reauthorize...)
+
+		// The next start gets no answer. Its epoch moves with every lookup.
+		// Its deadline can pass before the first lookup says unknown.
+		s.until("the start to need an operator", func() bool {
+			r, _ := s.attempt(2)
+			return r.Status == "unknown" && r.NextAction == loom.ResourceActionResolve
+		})
+		s.holds.Store(false)
+		var list loom.ResourceList
+		if s.must(&list, "list", "--status", "unknown", "--driver", "fake", "--namespace", "ns", "--json"); list.Total != 1 || list.Items[0].Attempt != 2 {
+			t.Fatalf("listed %+v", list)
+		}
+		if s.must(&list, "list", "--namespace", "other", "--json"); list.Total != 0 || list.Items == nil {
+			t.Fatalf("listed %+v", list)
+		}
+		s.refused("refused_request", "list", "--status", "released")
+		lost, _ := s.attempt(2)
+		resolve := func(epoch uint64) []string {
+			args := append(append([]string{"resolve"}, replace(replace(target, "--attempt", "2"), "--confirm", lost.Outside)...), authority...)
+			args = append(replace(args, "--evidence", "case-1"), "--epoch", fmt.Sprint(epoch), "--terminated", "--no-pending-launch")
+			return replace(args, "--incarnation", lost.Incarnation)
+		}
+		s.refused("requires --epoch", without(resolve(lost.ClaimEpoch), "--epoch", 1)...)
+		s.refused("nothing was changed", replace(resolve(lost.ClaimEpoch), "--confirm", pod.Outside)...)
+		s.refused("refused_stale_target", resolve(lost.ClaimEpoch-1)...)
+		s.refused("refused_stale_target", resolve(lost.ClaimEpoch+100)...)
+		s.refused("refused_proof", without(resolve(lost.ClaimEpoch), "--evidence", 1)...)
+		s.refused("refused_proof", without(resolve(lost.ClaimEpoch), "--terminated", 0)...)
+		s.refused("refused_proof", without(resolve(lost.ClaimEpoch), "--no-pending-launch", 0)...)
+		s.until("the resolution", func() bool {
+			lost, _ = s.attempt(2)
+			_, err := s.run(resolve(lost.ClaimEpoch)...)
+			return err == nil
+		})
+		if r, _ := s.attempt(2); r.Status != loom.ResourceGone || r.NextAction != loom.ResourceActionDecide {
+			t.Fatalf("resolved %+v", r)
+		}
+		s.refused("refused_settled", resolve(lost.ClaimEpoch+1)...)
+
+		// Every one of these decisions is on record, the refused ones too.
+		var got []string
+		for _, line := range s.audited()[len(before):] {
+			if line != "resolve refused_stale_target" && line != "resolve refused_pending" { // the epoch can move at any time
+				got = append(got, line)
+			}
+		}
+		want := []string{
+			"release refused_stale_target", "release refused_stale_target", "release refused_stale_target", "release applied",
+			"reauthorize refused_barrier", "reauthorize refused_barrier", "reauthorize refused_stale", "reauthorize refused_grant", "reauthorize applied", "reauthorize refused_barrier",
+			"resolve refused_proof", "resolve refused_proof", "resolve refused_proof", "resolve applied", "resolve refused_settled",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("audited\ngot  %q\nwant %q", got, want)
+		}
+
+		// Without the client only list works, from the running service.
+		srv := httptest.NewServer(s.client.HTTPHandler())
+		defer srv.Close()
+		var out bytes.Buffer
+		if err := resources.Run(ctx, nil, []string{"list", "--url", srv.URL + "/resources"}, &out); err != nil ||
+			!strings.Contains(out.String(), `"pod" attempt=2 status="gone" next="decide" driver="fake"`) || !strings.Contains(out.String(), "note \"gone\"") {
+			t.Fatalf("listed over HTTP: %v\n%s", err, &out)
+		}
+		for _, args := range [][]string{release, reauthorize, resolve(1), bind, {"reconcile"}, {"list"}} {
+			if err := resources.Run(ctx, nil, args, io.Discard); err == nil || !strings.Contains(err.Error(), "application's client") {
+				t.Errorf("%s without a client: %v", args[0], err)
+			}
+		}
+	})
+}

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/metric"
 )
 
 // The sweep finds instances a backend runs that no attempt accounts for
@@ -170,6 +172,7 @@ func (s *resourceSweep) sweep(ctx context.Context) (r resourceSweepReport) {
 	if r.outcome == sweepInterrupted || ctx.Err() != nil {
 		return r
 	}
+	s.c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.sweeps }, "", "", cmp.Or(r.outcome, sweepComplete))
 	log := s.c.log.With("cleanup", s.c.resourceSweepCleanup, "listed", r.listed, "missing", r.missing, "orphans", r.orphans, "eligible", r.matured, "removed", r.removed)
 	switch {
 	case r.outcome == sweepOverLimit: // on every sweep: it waits for a person
@@ -279,33 +282,37 @@ func (s *resourceSweep) owners(ctx context.Context, revision int64) (owners map[
 	if b.revision != revision {
 		return nil, at, errResourceStale
 	}
-	rows, err := tx.Query(ctx, `SELECT driver, outside, owner_digest, spec_digest, status, handle, uncertain_start, aggregate_type, namespace, aggregate_id, name, attempt
-		FROM loom_resources WHERE installation=$1 AND service=$2`, c.resourceInstallationID, c.reg.Service)
-	if err != nil {
+	if owners, err = c.resourceOwnerRows(ctx, tx); err != nil {
 		return nil, at, err
 	}
+	at, err = c.agentClock(ctx, tx)
+	return owners, at, err
+}
+
+// resourceOwnerRows reads the service's attempts by driver and outside name.
+func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]string]*resourceOwnerRow, error) {
+	rows, err := q.Query(ctx, `SELECT driver, outside, owner_digest, spec_digest, status, handle, uncertain_start, aggregate_type, namespace, aggregate_id, name, attempt
+		FROM loom_resources WHERE installation=$1 AND service=$2`, c.resourceInstallationID, c.reg.Service)
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
-	owners = map[[2]string]*resourceOwnerRow{}
+	owners := map[[2]string]*resourceOwnerRow{}
 	for rows.Next() {
 		var o resourceOwnerRow
 		var driver string
 		var ref []byte
 		if err := rows.Scan(&driver, &o.key.Name, &o.key.OwnerDigest, &o.key.SpecDigest, &o.status, &ref, &o.uncertain,
 			&o.instance.aggregate, &o.instance.namespace, &o.instance.id, &o.name, &o.attempt); err != nil {
-			return nil, at, err
+			return nil, err
 		}
 		if o.status != resourceReleased && c.resourceDrivers[driver] == nil {
-			return nil, at, fmt.Errorf("%w: driver %q holds attempts and is not registered", errResourceInventory, driver)
+			return nil, fmt.Errorf("%w: driver %q holds attempts and is not registered", errResourceInventory, driver)
 		}
 		o.key.Scope, o.ref = c.resourceScope(driver), ref
 		owners[[2]string{driver, o.key.Name}] = &o
 	}
-	if err := rows.Err(); err != nil {
-		return nil, at, err
-	}
-	rows.Close()
-	at, err = c.agentClock(ctx, tx)
-	return owners, at, err
+	return owners, rows.Err()
 }
 
 // suspectOrphans answers the instances no attempt accounts for. One whose
@@ -359,6 +366,15 @@ func completeResourceKey(key ResourceKey) bool {
 		strings.Trim(resource, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == ""
 }
 
+// expected reports that the attempt should have an instance.
+func (o *resourceOwnerRow) expected() bool {
+	switch o.status {
+	case resourceStarting, ResourceRunning, resourceUnknown, resourceStopping:
+		return len(o.ref) > 0 || o.uncertain
+	}
+	return false
+}
+
 // lookForMissingResources has the runner probe the attempts that should have
 // an instance and are not listed. Only what the probe says is recorded.
 func (c *Client) lookForMissingResources(inventory []ResourceHandle, owners map[[2]string]*resourceOwnerRow, r *resourceSweepReport) {
@@ -367,11 +383,10 @@ func (c *Client) lookForMissingResources(inventory []ResourceHandle, owners map[
 		listed[[2]string{h.Key.Scope.Driver, h.Key.Name}] = true
 	}
 	for name, o := range owners {
-		if listed[name] || len(o.ref) == 0 && !o.uncertain {
+		if listed[name] {
 			continue
 		}
-		switch o.status {
-		case resourceStarting, ResourceRunning, resourceUnknown, resourceStopping:
+		if o.expected() {
 			r.missing++
 			c.hintResource(name[0], name[1])
 		}
@@ -546,7 +561,7 @@ func (c *Client) findOrphan(ctx context.Context, d ResourceDriver, key ResourceK
 			err = errors.New("loom: resource lookup panicked")
 		}
 	}()
-	return findResource(ctx, d, key)
+	return c.findResource(ctx, d, key)
 }
 
 // orphanStopTimeout is the longest stop_timeout of the driver's resources:
@@ -580,6 +595,7 @@ func (s *resourceSweep) tell(ctx context.Context, o *resourceOrphan, decision st
 }
 
 func (s *resourceSweep) log(ctx context.Context, o *resourceOrphan, decision string) {
+	s.c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.orphans }, o.id.driver, "", decision)
 	s.c.log.WarnContext(ctx, "resource orphan suspected", "decision", decision, "cleanup", s.c.resourceSweepCleanup,
 		"driver", o.id.driver, "outside", o.id.outside, "since", o.since, "sweeps", o.sweeps, "released", o.owner != nil)
 }

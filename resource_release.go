@@ -52,7 +52,7 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 	defer release()
 	return c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
 		key := claim.key(c.reg.Service)
-		h, found, err := findResource(ctx, d, key)
+		h, found, err := c.findResource(ctx, d, key)
 		if err == nil && !found {
 			if late, ok := c.resourceLate.of(claim); ok && late == nil {
 				return resourceAnswer{status: resourceReleased}
@@ -94,8 +94,12 @@ func (c *Client) stopInstance(ctx context.Context, d ResourceDriver, h ResourceH
 			err = errors.New("loom: resource stop panicked")
 		}
 	}()
+	ctx, call := c.beginResourceCall(ctx, h.Key.Scope.Driver, resourceOpStop, h.Key.Name)
+	defer call.end(resourceCallPanicked)
 	h.Ref = slices.Clone(h.Ref)
-	return d.Stop(ctx, h)
+	err = d.Stop(ctx, h)
+	call.end(resourceCallOutcome(err))
+	return err
 }
 
 // paceStop sets when a stop that failed is tried again, and answers whether
@@ -309,10 +313,17 @@ func (c *Client) holdEndingLook(ctx context.Context, l dueLook) (held bool, err 
 		return false, err
 	}
 	if late {
-		if err := c.noteLateEnding(ctx, tx, in); err != nil {
+		driver, err := c.noteLateEnding(ctx, tx, in)
+		if err != nil {
 			return false, err
 		}
-		return false, tx.Commit(ctx)
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		if driver != "" {
+			c.countResourceTransition(ctx, driver, ResourceStopFailed)
+		}
+		return false, nil
 	}
 	if _, err := tx.Exec(ctx, `UPDATE loom_loop_due SET next_look=$6, leased_until=NULL, lease_worker=NULL, lease_worker_until=NULL, handoff_contention=NULL
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND leased_until=$5`,
@@ -323,20 +334,20 @@ func (c *Client) holdEndingLook(ctx context.Context, l dueLook) (held bool, err 
 }
 
 // noteLateEnding says which attempt an ending past its deadline waits for:
-// the next to release, which holds up the others.
-func (c *Client) noteLateEnding(ctx context.Context, tx Tx, in loopInstance) error {
+// the next to release, which holds up the others. It answers its driver.
+func (c *Client) noteLateEnding(ctx context.Context, tx Tx, in loopInstance) (driver string, err error) {
 	left, err := c.queryResourceAttempts(ctx, tx, resourceInstanceIs+` AND status<>'released' ORDER BY seq DESC LIMIT 1`, c.resourceInstanceArgs(in)...)
 	if err != nil || len(left) == 0 {
-		return err
+		return "", err
 	}
 	a := left[0]
 	if len(a.ref) > 0 { // so that its next failure is not reported again
 		if _, err := tx.Exec(ctx, `UPDATE loom_resources SET error=$9 WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, ResourceStopFailed)...); err != nil {
-			return err
+			return "", err
 		}
 	}
 	_, err = c.addResourceNote(ctx, tx, a, ResourceNote{What: ResourceStopFailed, Error: cmp.Or(a.err, ResourceStopFailed)})
-	return err
+	return a.driver, err
 }
 
 // finishResourceEnding completes an ending with nothing left to release. In

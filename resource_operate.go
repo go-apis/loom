@@ -200,6 +200,7 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var driver, what string
 	decide := func() error {
 		record := r.audit("resolve", auth)
 		record.incarnation, record.attempt, record.claimEpoch = r.Incarnation, r.Attempt, int64(r.ClaimEpoch)
@@ -232,7 +233,9 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 			case !looked || a.observationRev != seen.observationRev:
 				return errResourceTarget // it is not what the driver was asked about
 			}
-			return c.resolveAttempt(ctx, tx, a)
+			driver = a.driver
+			what, err = c.resolveAttempt(ctx, tx, a)
+			return err
 		})
 		return err
 	}
@@ -244,6 +247,9 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+	if err == nil {
+		c.countResourceTransition(ctx, driver, what)
 	}
 	if errors.Is(err, errResourceLive) && found {
 		c.hintResource(seen.driver, seen.outside) // to be adopted now
@@ -301,25 +307,26 @@ func (c *Client) checkUnresolved(a resourceAttempt, now time.Time) error {
 
 // resolveAttempt records the end of an attempt the caller has locked, under
 // a claim of its own, so that it takes the same path as a driver's answer.
-func (c *Client) resolveAttempt(ctx context.Context, tx Tx, a resourceAttempt) error {
+// It answers what the loop was told.
+func (c *Client) resolveAttempt(ctx context.Context, tx Tx, a resourceAttempt) (what string, err error) {
 	if _, err := tx.Exec(ctx, `UPDATE loom_resources SET claim_id=$9, claim_epoch=claim_epoch+1, claimed_by='operator',
 			lease_until=clock_timestamp() + $10 * interval '1 microsecond' WHERE `+resourceAttemptIs,
 		c.resourceAttemptArgs(a, uuid.New(), resourceLease.Microseconds())...); err != nil {
-		return err
+		return "", err
 	}
 	claim, err := c.resourceAttempt(ctx, tx, a)
 	if err != nil {
-		return err
+		return "", err
 	}
 	answer := resourceAnswer{status: ResourceGone}
 	if claim.desired == resourceRelease {
 		answer.status = resourceReleased
 	}
-	accepted, err := c.recordResourceAnswer(ctx, tx, claim, answer)
+	accepted, what, err := c.recordResourceAnswer(ctx, tx, claim, answer)
 	if err == nil && !accepted {
 		err = errResourceTarget
 	}
-	return err
+	return what, err
 }
 
 func (o ResourceOwner) instance() loopInstance {
@@ -374,11 +381,11 @@ func (c *Client) checkResourceOperation(auth ResourceAuthority, o ResourceOwner)
 		return err
 	}
 	if o.Aggregate == "" || o.Resource == "" || o.InstanceID == uuid.Nil {
-		return errors.New("loom: a resource operation requires an aggregate, an instance and a resource name")
+		return resourceRequestError("loom: a resource operation requires an aggregate, an instance and a resource name")
 	}
 	for _, text := range []string{o.Aggregate, o.Namespace, o.Resource} {
 		if len(text) > maxResourceReason || checkResourceString(text) != nil {
-			return errors.New("loom: a resource operation's target is too long or contains a marker or NUL")
+			return resourceRequestError("loom: a resource operation's target is too long or contains a marker or NUL")
 		}
 	}
 	return nil

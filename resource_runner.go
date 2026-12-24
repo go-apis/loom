@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -251,7 +252,7 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 	}
 	wait := a.unresolvedWait(now)
 	accepted, err = c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
-		h, found, err := findResource(ctx, d, claim.key(c.reg.Service))
+		h, found, err := c.findResource(ctx, d, claim.key(c.reg.Service))
 		switch {
 		case err != nil && abandoned(ctx):
 			return unsettled(claim)
@@ -282,7 +283,7 @@ func (a resourceAttempt) unresolvedWait(now time.Time) time.Duration {
 func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time.Time) (accepted bool, err error) {
 	return c.workResource(ctx, a, c.loopWorker, time.Until(end), true, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
 		key := claim.key(c.reg.Service)
-		h, err := d.Start(ctx, key, slices.Clone(claim.spec))
+		h, err := c.startInstance(ctx, d, key, claim.spec)
 		if err == nil {
 			err = verifyResourceHandle(key, h)
 		}
@@ -309,11 +310,28 @@ func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time
 	})
 }
 
+// startInstance is Start, traced.
+func (c *Client) startInstance(ctx context.Context, d ResourceDriver, key ResourceKey, spec json.RawMessage) (ResourceHandle, error) {
+	ctx, call := c.beginResourceCall(ctx, key.Scope.Driver, resourceOpStart, key.Name)
+	defer call.end(resourceCallPanicked)
+	h, err := d.Start(ctx, key, slices.Clone(spec))
+	call.end(resourceCallOutcome(err))
+	return h, err
+}
+
 // findResource is Find, bounded, with the match verified.
-func findResource(ctx context.Context, d ResourceDriver, key ResourceKey) (h ResourceHandle, found bool, err error) {
+func (c *Client) findResource(ctx context.Context, d ResourceDriver, key ResourceKey) (h ResourceHandle, found bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, resourceCallTimeout)
 	defer cancel()
-	if h, found, err = d.Find(ctx, key); err == nil && found {
+	ctx, call := c.beginResourceCall(ctx, key.Scope.Driver, resourceOpFind, key.Name)
+	defer call.end(resourceCallPanicked)
+	h, found, err = d.Find(ctx, key)
+	if outcome := resourceCallOutcome(err); err == nil && !found {
+		call.end(resourceCallNotFound)
+	} else {
+		call.end(outcome)
+	}
+	if err == nil && found {
 		err = verifyResourceHandle(key, h)
 	}
 	return h, found, err
@@ -357,7 +375,11 @@ func (c *Client) resourceAlive(ctx context.Context, d ResourceDriver, h Resource
 			err = errors.New("loom: resource probe panicked")
 		}
 	}()
-	return d.Alive(ctx, h)
+	ctx, call := c.beginResourceCall(ctx, h.Key.Scope.Driver, resourceOpAlive, h.Key.Name)
+	defer call.end(resourceCallPanicked)
+	status, err = d.Alive(ctx, h)
+	call.end(resourceCallOutcome(err))
+	return status, err
 }
 
 // abandoned reports that work was canceled, by a shutdown, rather than out

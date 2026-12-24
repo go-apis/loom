@@ -92,6 +92,9 @@ Do not carry a database transaction across a process reaction's dispatch.
 | A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
 | Operator release, reauthorization and resolution | [operations](../../resource_operate.go) | `ReleaseResource` |
 | Resource archive, and refusals to delete held work | [resource retention](../../resource_retention.go) | `archiveResources` |
+| Redacted resource list and inventory report | [report](../../resource_report.go) | `ListResources` |
+| Driver call traces and resource measurements | [measurements](../../resource_telemetry.go) | `beginResourceCall` |
+| Operator resources command | [command](../../cli/resources/run.go) | `Run` |
 | Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
 
@@ -139,6 +142,11 @@ start through `recordResourceAnswer`, and never releases what has an instance
 on record. Delete attempts only by `moveResourcesToArchive`, and never delete
 from `loom_resource_owners`: its numbers and barriers keep a name from being
 used twice and a revoked resource revoked.
+Call a driver only through `startInstance`, `findResource`, `resourceAlive`,
+`stopInstance`, `listResources` and `followResources`: they trace and time the
+call. Label a resource metric with the driver, operation and outcome alone,
+each from a fixed list, and never put an error or a panic's value in a span,
+log or label. Show a listed instance's name through `publicResourceName`.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.

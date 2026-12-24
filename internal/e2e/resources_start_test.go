@@ -155,6 +155,9 @@ type heldLease struct {
 	cleanup bool                 // Config.ResourceSweepCleanup
 	grace   time.Duration        // Config.ResourceOrphanGrace
 	retain  time.Duration        // Config.Retention
+	refs    []string             // Config.ResourceSecretRefs
+	driver  loom.ResourceDriver  // stands in front of the backend when set
+	logs    io.Writer            // gets the client's log when set
 
 	watched  bool          // the client sees that the backend can be watched
 	again    time.Duration // until the next look; 0 waits for LoopEvery or a wake-up
@@ -264,10 +267,17 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 	if !h.watched {
 		driver = struct{ loom.ResourceDriver }{h.backend}
 	}
+	if h.driver != nil {
+		driver = h.driver
+	}
+	logs := io.Discard
+	if h.logs != nil {
+		logs = h.logs
+	}
 	c, err := loom.New(loom.Config{
 		Registry: registry,
 		DB:       h.store.DB, SQLitePath: h.store.SQLitePath, Generation: -1,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:                 slog.New(slog.NewTextHandler(logs, nil)),
 		ResourceDrivers:        map[string]loom.ResourceDriver{"fake": driver},
 		ResourceInstallationID: heldInstallation,
 		ResourceRunner:         runner,
@@ -276,6 +286,7 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 		ResourceSweepCleanup:   h.cleanup,
 		ResourceOrphanGrace:    h.grace,
 		Retention:              h.retain,
+		ResourceSecretRefs:     h.refs,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -251,7 +251,10 @@ func (c *Client) followResources(ctx context.Context, driver string, w ResourceW
 	// The subscription lives as long as its context, so bound only the call.
 	late := time.AfterFunc(resourceCallTimeout, cancel)
 	scope := c.resourceScope(driver)
-	events, err := w.Watch(ctx, scope)
+	watching, call := c.beginResourceCall(ctx, driver, resourceOpWatch, "")
+	defer call.end(resourceCallPanicked)
+	events, err := w.Watch(watching, scope)
+	call.end(resourceCallOutcome(err))
 	if !late.Stop() || err != nil || events == nil {
 		return errors.Join(errResourceWatch, err)
 	}

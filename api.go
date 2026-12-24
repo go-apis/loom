@@ -34,6 +34,7 @@ import (
 //	POST /retention/{action}             archive by policy or restore a stream
 //	GET /diagnostics                     versioned redacted readiness report
 //	GET /perf                            recent throughput, fold time and lag
+//	GET /resources                       held resources, redacted (driver, status, namespace, limit) (read only)
 //	POST /projections/{name}/rebuild    refold one read model; ?online=true streams NDJSON progress
 //	POST /runners/{name}/skip           park a stalled projection's failing event to dead letters and advance past it
 //	POST /processes/{name}/replay       hand a process events it has been past (body: types[], namespace, aggregate_id, latest_per_aggregate, dry_run)
@@ -98,6 +99,7 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /perf", c.apiPerf)
 	mux.HandleFunc("GET /retention", c.apiRetention)
 	mux.HandleFunc("POST /retention/{action}", c.apiRetentionAction)
+	mux.HandleFunc("GET /resources", c.apiResources)
 	mux.HandleFunc("GET /timers", c.apiTimers)
 	mux.HandleFunc("GET /batches", c.apiBatches)
 	mux.HandleFunc("POST /batches", c.apiEnqueueBatch)

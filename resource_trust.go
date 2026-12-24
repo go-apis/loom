@@ -84,7 +84,8 @@ type ResourceReconciliation struct {
 	// They stay unresolved: absence from a list is not proof of an end.
 	Missing []string
 	// Unaccounted instances keep the store quarantined. Nothing is adopted
-	// while there are any.
+	// while there are any. One whose name Loom did not write is given as
+	// ResourceUnrecognized: such a name can be any text of the backend's.
 	Unaccounted []string
 }
 
@@ -172,7 +173,7 @@ func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (Res
 	}
 	if c.localResources() && c.pool != nil && strings.TrimSpace(c.resourceHostID) == "" {
 		// The host cannot be added to the binding later.
-		return ResourceBinding{}, errors.New("loom: local resource drivers on PostgreSQL require Config.ResourceHostID")
+		return ResourceBinding{}, resourceRequestError("loom: local resource drivers on PostgreSQL require Config.ResourceHostID")
 	}
 	return c.administerResources(ctx, "bind", auth, func(tx Tx, b *ResourceBinding) error {
 		if err := c.confirmResourceAuthority(auth); err != nil {
@@ -263,17 +264,17 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 // checkResourceAuthority refuses what cannot be put on record.
 func (c *Client) checkResourceAuthority(auth ResourceAuthority, evidence bool) error {
 	if len(c.resourceDrivers) == 0 {
-		return errors.New("loom: this service declares no resources")
+		return errNoResources
 	}
 	if strings.TrimSpace(auth.Actor) == "" || strings.TrimSpace(auth.Reason) == "" || evidence && strings.TrimSpace(auth.Evidence) == "" {
-		return errors.New("loom: a resource binding operation requires an actor, a reason and an evidence reference")
+		return resourceRequestError("loom: a resource binding operation requires an actor, a reason and an evidence reference")
 	}
 	for _, text := range []string{auth.Actor, auth.Reason, auth.Evidence} {
 		if len(text) > maxResourceReason {
-			return errors.New("loom: a resource actor, reason or evidence reference exceeds 1 KiB")
+			return resourceRequestError("loom: a resource actor, reason or evidence reference exceeds 1 KiB")
 		}
 		if err := checkResourceString(text); err != nil {
-			return errors.New("loom: a resource actor, reason or evidence reference contains a marker or NUL")
+			return resourceRequestError("loom: a resource actor, reason or evidence reference contains a marker or NUL")
 		}
 	}
 	return nil
@@ -354,6 +355,26 @@ func (c *Client) decideResources(ctx context.Context, record *resourceAudit, dec
 	return *b, nil
 }
 
+// resourceRequestError refuses a request that cannot even be put on record.
+// Its text is fixed.
+type resourceRequestError string
+
+func (e resourceRequestError) Error() string { return string(e) }
+
+const errNoResources = resourceRequestError("loom: this service declares no resources")
+
+// ResourceRefusal is the code under which a decision about resources was
+// refused, as the audit has it, or "refused_request" for one that was not put
+// on record. The text of such an error is safe to show. It is empty for any
+// other error: that one can hold a store's text, and leaves open whether the
+// decision was applied.
+func ResourceRefusal(err error) string {
+	if _, ok := errors.AsType[resourceRequestError](err); ok {
+		return "refused_request"
+	}
+	return resourceRefusal(err)
+}
+
 // resourceRefusal is the audit code of a decision against the operator, or
 // empty for a failure to decide.
 func resourceRefusal(err error) string {
@@ -432,7 +453,11 @@ func (c *Client) listResources(ctx context.Context, d ResourceDriver, scope Reso
 			handles, err = nil, errors.New("loom: resource inventory panicked")
 		}
 	}()
-	return d.List(ctx, scope)
+	ctx, call := c.beginResourceCall(ctx, scope.Driver, resourceOpList, "")
+	defer call.end(resourceCallPanicked)
+	handles, err = d.List(ctx, scope)
+	call.end(resourceCallOutcome(err))
+	return handles, err
 }
 
 func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []ResourceHandle, evidence []ResourceOwnership) (ResourceReconciliation, error) {
@@ -460,7 +485,7 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 			found[h.Key] = true
 			report.Adopted = append(report.Adopted, h.Key.Name)
 		} else {
-			report.Unaccounted = append(report.Unaccounted, h.Key.Name)
+			report.Unaccounted = append(report.Unaccounted, publicResourceName(h.Key))
 		}
 	}
 	if len(report.Unaccounted) > 0 {

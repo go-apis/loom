@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // Claims on resource attempts and the answers of the work done under them
@@ -261,13 +262,14 @@ func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) 
 // While the loop is ending, notes wait for it without waking it. The last
 // release ends the loop, and a stop that failed ends the ending, in the same
 // transaction.
-func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttempt, answer resourceAnswer) (accepted bool, err error) {
+func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttempt, answer resourceAnswer) (bool, error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	if accepted, err = c.recordResourceAnswer(ctx, tx, claim, answer); err != nil {
+	accepted, what, err := c.recordResourceAnswer(ctx, tx, claim, answer)
+	if err != nil {
 		return false, err
 	}
 	if !accepted {
@@ -279,50 +281,52 @@ func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttemp
 	}); err != nil {
 		return false, err
 	}
+	c.countResourceTransition(ctx, claim.driver, what)
 	return true, nil
 }
 
 // recordResourceAnswer is completeResourceClaim in the caller's transaction,
 // to be committed whether or not the answer is accepted.
-func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resourceAttempt, answer resourceAnswer) (accepted bool, err error) {
+// what is the note the loop was given, if any.
+func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resourceAttempt, answer resourceAnswer) (accepted bool, what string, err error) {
 	var ending resourceEnding
 	reported := false // the loop has been told that this stop failed
 	if claim.desired == resourceRelease {
 		_, generation, err := c.lockResourceInstance(ctx, tx, claim.instance)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if ending, err = c.resourceEnding(ctx, tx, claim.instance, generation); err != nil {
-			return false, err
+			return false, "", err
 		}
 		now, err := c.resourceAttempt(ctx, tx, claim) // noteLateEnding may have marked it
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		reported = now.err == ResourceStopFailed
 	}
 	now, err := c.agentClock(ctx, tx)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	next, note, err := answer.apply(claim, c.reg.Service, now)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	failed := next.status == resourceStopping && answer.retry > 0 && c.paceStop(&next, ending, now)
 	if next.status == resourceStopping && (failed || reported) {
 		next.err = ResourceStopFailed
 	}
 	if ok, err := c.saveResourceAttempt(ctx, tx, next, true); err != nil {
-		return false, err
+		return false, "", err
 	} else if !ok {
-		return false, c.hastenResource(ctx, tx, claim)
+		return false, "", c.hastenResource(ctx, tx, claim)
 	}
 	if failed {
 		tell := !reported
 		if ending.open() { // once in each ending, whatever was said before it
 			if tell, err = c.escalateResourceEnding(ctx, tx, claim.instance, ending.generation, true); err != nil {
-				return false, err
+				return false, "", err
 			}
 			ending.escalatedAt = &now
 		}
@@ -332,21 +336,22 @@ func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resource
 	}
 	if note != nil {
 		if _, err := c.addResourceNote(ctx, tx, claim, *note); err != nil {
-			return false, err
+			return false, "", err
 		}
+		what = note.What
 	}
 	if ending.open() {
 		if next.status == resourceReleased {
 			if _, _, err := c.finishResourceEnding(ctx, tx, claim.instance, ending); err != nil {
-				return false, err
+				return false, "", err
 			}
 		}
 	} else if note != nil {
 		if err := c.noteLoopAnswer(ctx, tx, claim.instance.aggregate, claim.instance.namespace, claim.instance.id); err != nil {
-			return false, err
+			return false, "", err
 		}
 	}
-	return true, nil
+	return true, what, nil
 }
 
 // hastenResource makes an attempt due now because of an answer that could
@@ -399,6 +404,9 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	} else if launch && work.Err() != nil && !before.uncertainStart {
 		answer = resourceAnswer{status: resourceRequested} // the call was never made
 	} else {
+		if launch && claim.startTries > 1 || claim.operation(launch) == resourceOpStop && claim.stopTries > 1 {
+			c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.retries }, a.driver, claim.operation(launch), "")
+		}
 		answer = call(work, driver, claim)
 	}
 	// Record what the call established even if the worker is shutting down.
@@ -420,6 +428,9 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 			return false, err
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+	if err == nil && !accepted {
+		c.countResource(record, func(r *resourceInstruments) metric.Int64Counter { return r.stale }, a.driver, claim.operation(launch), "")
 	}
 	if settled && accepted {
 		c.resourceLate.drop(claim.outside)

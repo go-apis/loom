@@ -23,15 +23,22 @@ const (
 // the spec nor the backend's identity of the instance.
 type ResourceInspection struct {
 	ResourceRecord
-	Scope                                         ResourceScope
-	Incarnation, Aggregate, Namespace, InstanceID string
-	Notes                                         []ResourceNote
-	ClaimEpoch, BarrierGeneration                 uint64
-	NextAction                                    string // empty once released
-	LastConfirmedAt                               *time.Time
+	Scope             ResourceScope  `json:"scope"`
+	Incarnation       string         `json:"incarnation"`
+	Aggregate         string         `json:"aggregate"`
+	Namespace         string         `json:"namespace"`
+	InstanceID        string         `json:"instance_id"`
+	Notes             []ResourceNote `json:"notes,omitempty"` // not delivered to a successful look yet
+	ClaimEpoch        uint64         `json:"claim_epoch"`
+	BarrierGeneration uint64         `json:"barrier_generation"`
+	NextAction        string         `json:"next_action,omitempty"` // empty once released
+	LastConfirmedAt   *time.Time     `json:"last_confirmed_at,omitempty"`
 	// Deadline is when a start's time runs out. An unresolved start passes
 	// it without failing: from then on it needs an operator.
-	Deadline *time.Time
+	Deadline *time.Time `json:"deadline,omitempty"`
+	// EndingDeadline is set while the loop is ending, on what it still has to
+	// release: when it is told that this takes too long.
+	EndingDeadline *time.Time `json:"ending_deadline,omitempty"`
 }
 
 // Resources reads every retained attempt of one instance, by name and
@@ -106,6 +113,10 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 	if err != nil {
 		return nil, err
 	}
+	endings, err := c.openResourceEndings(ctx, attempts)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]ResourceInspection, 0, len(attempts))
 	type resource struct {
 		in   loopInstance
@@ -126,10 +137,37 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 			r.Notes = append(r.Notes, n.public())
 		}
 		r.NextAction = a.nextAction(r.Queued || mark.barred || mark.generation != a.barrier, r.Deadline, now)
+		if at, ok := endings[in]; ok && a.status != resourceReleased {
+			r.EndingDeadline = &at
+		}
 		held[this] = held[this] || a.status != resourceReleased
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// openResourceEndings reads the deadline of each ending under way, if any of
+// the attempts can belong to one.
+func (c *Client) openResourceEndings(ctx context.Context, attempts []resourceAttempt) (map[loopInstance]time.Time, error) {
+	if !slices.ContainsFunc(attempts, func(a resourceAttempt) bool { return a.desired == resourceRelease && a.status != resourceReleased }) {
+		return nil, nil
+	}
+	rows, err := c.db.Query(ctx, `SELECT aggregate_type, namespace, aggregate_id, deadline FROM loom_resource_endings
+		WHERE installation=$1 AND service=$2 AND escalated_at IS NULL AND completed_at IS NULL`, c.resourceInstallationID, c.reg.Service)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	endings := map[loopInstance]time.Time{}
+	for rows.Next() {
+		var in loopInstance
+		var deadline time.Time
+		if err := rows.Scan(&in.aggregate, &in.namespace, &in.id, &deadline); err != nil {
+			return nil, err
+		}
+		endings[in] = deadline
+	}
+	return endings, rows.Err()
 }
 
 func (a resourceAttempt) nextAction(withheld bool, deadline *time.Time, now time.Time) string {

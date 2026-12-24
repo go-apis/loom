@@ -554,6 +554,7 @@ func New(cfg Config) (*Client, error) {
 		c.logLockWait = defaultLogLockWait
 	}
 	c.registerGauges()
+	c.registerResourceGauge()
 	if cfg.ArchiveStore != nil {
 		c.archiveCache.init(cfg.ArchiveCacheBytes, cfg.ArchiveCacheTTL)
 	}
