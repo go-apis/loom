@@ -323,6 +323,45 @@ func TestWorkflowG05CompletionWakeAfterClockStep(t *testing.T) {
 	})
 }
 
+func TestWorkflowG05ForcedLookAfterClockStep(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c := g02Client(t, store)
+		ref := g02Seed(t, c)
+		looks := 0
+		c.reg.Aggregates[0].Look = func(context.Context) ([]Command, error) {
+			looks++
+			return nil, nil
+		}
+		g01Due(t, c, ref)
+		clock := &g05ClaimClock{Storage: c.db, first: w08StoreTime(t, c).Add(-10 * time.Second)}
+		g02SetStorage(t, c, clock)
+		n, err := c.lookDue(t.Context(), 1)
+		if n != 1 || err != nil || looks != 1 || !clock.used {
+			t.Fatalf("forced look after clock step: claimed=%d looks=%d used clock=%t err=%v", n, looks, clock.used, err)
+		}
+	})
+}
+
+func TestWorkflowG05CompletionWakeClockCatchesUpDuringClaim(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c, ref, beforeWake := g05CompletionWakeAfterRestart(t, store)
+		// The clock is behind before and during the first claim. It has
+		// already caught up when the missed claim is diagnosed.
+		clock := &g05ClaimClock{Storage: c.db, first: beforeWake, simulateEarlyWakeCheck: true}
+		g02SetStorage(t, c, clock)
+		g05PollCompletionWake(t, c, ref)
+		if !clock.used || !clock.checkedEarlyWake {
+			t.Fatal("initial wake check and first claim did not observe the earlier clock")
+		}
+		if view := g05Parity(t, c, ref); !view.Joined || view.Verdict != OperationPassed || view.Revision != 4 {
+			t.Fatalf("restarted operation did not join after its completion wake: %+v", view)
+		}
+		if _, joins := g02Actions(t, c, ref); joins != 1 {
+			t.Fatalf("completion wake committed %d joins, want 1", joins)
+		}
+	})
+}
+
 func TestWorkflowG05CompletionWakeMissWithoutClockEvidence(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		c, ref, beforeWake := g05CompletionWakeAfterRestart(t, store)
@@ -449,10 +488,12 @@ func g05CompletionWakeAfterRestart(t *testing.T, store string) (*Client, ChildRe
 
 type g05ClaimClock struct {
 	Storage
-	first              time.Time
-	used               bool
-	simulateFutureWake bool
-	diagnosed          bool
+	first                  time.Time
+	used                   bool
+	simulateFutureWake     bool
+	diagnosed              bool
+	simulateEarlyWakeCheck bool
+	checkedEarlyWake       bool
 }
 
 func (s *g05ClaimClock) Query(ctx context.Context, q string, args ...any) (Rows, error) {
@@ -465,12 +506,16 @@ func (s *g05ClaimClock) Query(ctx context.Context, q string, args ...any) (Rows,
 }
 
 func (s *g05ClaimClock) QueryRow(ctx context.Context, q string, args ...any) ScanRow {
-	if s.simulateFutureWake && strings.Contains(q, "outside_at > clock_timestamp()") {
+	switch {
+	case s.simulateEarlyWakeCheck && strings.Contains(q, "wake_version, next_look > clock_timestamp()"):
+		s.checkedEarlyWake = true
+	case s.simulateFutureWake && strings.Contains(q, "next_look > clock_timestamp() OR"):
 		s.diagnosed = true
-		q = strings.ReplaceAll(q, "clock_timestamp()", fmt.Sprintf("$%d::timestamptz", len(args)+1))
-		args = append(args, s.first)
+	default:
+		return s.Storage.QueryRow(ctx, q, args...)
 	}
-	return s.Storage.QueryRow(ctx, q, args...)
+	q = strings.ReplaceAll(q, "clock_timestamp()", fmt.Sprintf("$%d::timestamptz", len(args)+1))
+	return s.Storage.QueryRow(ctx, q, append(args, s.first)...)
 }
 
 func g05PollCompletionWake(t testing.TB, c *Client, ref ChildRef) {
@@ -486,9 +531,10 @@ func g05ClaimCompletionWake(t testing.TB, c *Client, ref ChildRef) error {
 	var next time.Time
 	var outside, lease *time.Time
 	var version int64
-	err := c.db.QueryRow(ctx, `SELECT next_look, outside_at, leased_until, wake_version
+	var futureBeforeClaim bool
+	err := c.db.QueryRow(ctx, `SELECT next_look, outside_at, leased_until, wake_version, next_look > clock_timestamp()
 		FROM loom_loop_due WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID).Scan(&next, &outside, &lease, &version)
+		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID).Scan(&next, &outside, &lease, &version, &futureBeforeClaim)
 	if err != nil {
 		return fmt.Errorf("read durable completion wake: %w", err)
 	}
@@ -500,21 +546,24 @@ func g05ClaimCompletionWake(t testing.TB, c *Client, ref ChildRef) error {
 
 	n, err := c.lookDue(ctx, 1)
 	if n == 0 && err == nil {
-		var future bool
+		// The clock may have caught up by the diagnostic. Retry only if
+		// either sample puts the same unleased wake ahead of the clock.
+		var delayed bool
 		var storeAt any
 		if err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_loop_due
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
-			AND wake_version=$5 AND leased_until IS NULL AND next_look <= outside_at + $6 * interval '1 microsecond'
-			AND outside_at > clock_timestamp() AND next_look > clock_timestamp()), clock_timestamp()`,
-			c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, version, time.Millisecond.Microseconds()).Scan(&future, &storeAt); err != nil {
+			AND wake_version=$5 AND leased_until IS NULL AND next_look=$6 AND outside_at=$7
+			AND (next_look > clock_timestamp() OR $8) AND `+loopRetryReady+`), clock_timestamp()`,
+			c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, version, next, *outside, futureBeforeClaim).Scan(&delayed, &storeAt); err != nil {
 			return fmt.Errorf("check completion wake against store clock: %w", err)
 		}
 		if micros, ok := storeAt.(int64); ok {
 			storeAt = time.UnixMicro(micros).UTC()
 		}
-		t.Logf("completion claim missed: version=%d next=%s outside=%s store clock=%v", version, next, outside, storeAt)
-		if future {
-			t.Logf("completion wake is ahead of the store clock (version=%d next=%s outside=%s); polling until due", version, next, outside)
+		t.Logf("completion claim missed: version=%d next=%s outside=%s future before claim=%t store clock=%v",
+			version, next, outside, futureBeforeClaim, storeAt)
+		if delayed {
+			t.Log("completion wake was ahead of the store clock; polling until due")
 			until := time.Now().Add(2 * time.Second)
 			for n == 0 && err == nil && time.Now().Before(until) {
 				time.Sleep(10 * time.Millisecond)
@@ -1045,9 +1094,7 @@ func BenchmarkWorkflowG05GroupedWrite(b *testing.B) {
 				}
 				// Retire the loop after its own join event so its follow-up
 				// look cannot claim the next operation's polling slot.
-				w05Exec(b, c, `UPDATE loom_loop_due SET next_look=$1
-					WHERE service=$2 AND aggregate_type=$3 AND namespace=$4 AND aggregate_id=$5`,
-					nowUTC().Add(-time.Second), c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID)
+				g01Due(b, c, ref)
 				pollWorkflow(b, c, 1, 1)
 				if _, active, err := c.LoopDue(b.Context(), ref.Aggregate, ref.Namespace, ref.ID); err != nil || active {
 					b.Fatalf("joined loop did not retire: active=%t err=%v", active, err)
