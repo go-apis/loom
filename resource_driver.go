@@ -63,6 +63,9 @@ const (
 	// found. It may still take effect, or have run and gone, so Loom starts
 	// nothing in its place.
 	ResourceStartUnresolved = "start_unresolved"
+	// ResourceStopFailed: an instance is not confirmed to be gone although it
+	// has been stopped for three stop_timeouts. Loom goes on stopping it.
+	ResourceStopFailed = "stop_failed"
 )
 
 // Driver-supplied reasons must use one of these codes.
@@ -153,7 +156,7 @@ func (r ResourceRecord) public() ResourceRecord {
 func (n ResourceNote) public() ResourceNote {
 	n.Error = safeResourceError(n.Error)
 	switch n.What {
-	case "started", "start_failed", "unknown", "recovered", ResourceExited, ResourceGone, "released", "stop_failed":
+	case "started", "start_failed", "unknown", "recovered", ResourceExited, ResourceGone, "released", ResourceStopFailed:
 	default:
 		n.What = "unknown"
 	}
@@ -163,7 +166,7 @@ func (n ResourceNote) public() ResourceNote {
 // The fixed code set keeps public diagnostics well below 1 KiB.
 func safeResourceError(code string) string {
 	switch code {
-	case "", ResourceStartRefused, ResourceStartUnresolved, ResourceDriverError:
+	case "", ResourceStartRefused, ResourceStartUnresolved, ResourceStopFailed, ResourceDriverError:
 		return code
 	default:
 		return ResourceDriverError

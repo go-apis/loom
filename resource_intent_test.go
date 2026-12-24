@@ -721,11 +721,18 @@ func TestResourceIntent(t *testing.T) {
 			if len(all) != 2 || all[0].status != ResourceRunning || all[0].desired != resourceRelease || all[1].status != resourceReleased || !live(in) {
 				t.Fatalf("ending: live=%v %+v", live(in), all)
 			}
+			// It is ending: no look is made until the last release, and that
+			// needs none. The look's own event is no reason for another.
+			notLooked := func(context.Context) ([]Command, error) {
+				t.Error("looked at while ending")
+				return nil, nil
+			}
+			if h.run(t, in, notLooked); !live(in) {
+				t.Fatal("ended with a resource held")
+			}
 			h.observe(t, a, resourceReleased)
-			h.turn(t, in, func(ctx context.Context) error { return errors.Join(releasePod(ctx), ended(ctx)) })
-			// An event of the look's own keeps any loop for one more look.
-			if live(in) != h.command {
-				t.Fatalf("live=%v after the last release", live(in))
+			if h.run(t, in, notLooked); live(in) {
+				t.Fatal("live after the last release")
 			}
 		})
 	})
@@ -749,7 +756,11 @@ func TestResourceIntentSupervised(t *testing.T) {
 			t.Fatal("the parent was told of an end with a resource still held")
 		}
 		h.observe(t, a, resourceReleased)
-		if h.turn(t, in, ended); told() != 1 {
+		h.run(t, in, func(context.Context) ([]Command, error) {
+			t.Error("looked at while ending")
+			return nil, nil
+		})
+		if told() != 1 {
 			t.Fatal("the parent was not told")
 		}
 	})

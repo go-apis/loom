@@ -491,6 +491,15 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		_, err := c.looked(ctx, l, start, Looking{}, nil, l.fired, false, nil, nil, 0)
 		return err
 	}
+	if len(def.Resources) > 0 {
+		held, err := c.holdEndingLook(ctx, l)
+		if busy := asHandoffBusy(err); busy != nil {
+			return c.deferHandoff(ctx, l, busy)
+		}
+		if err != nil || held {
+			return err
+		}
+	}
 	// Bound cooperative work to the remaining lease. Reserve the last
 	// fifth for recording failure on the parent context. Use the store's
 	// time difference to tolerate clock skew.
@@ -696,7 +705,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		c.offerAgents(ctx, l.aggregate, l.namespace, l.id)
 	}
 	// the look's intents are committed: a failed look has none
-	if lookErr == nil && len(turn.said.resources.intents) > 0 {
+	if lookErr == nil && (len(turn.said.resources.intents) > 0 || turn.said.done || turn.said.ending != nil) {
 		c.nudgeResources()
 	}
 	return lookErr
@@ -933,6 +942,10 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	if state.RetryAt != nil && next.Before(*state.RetryAt) {
 		next = *state.RetryAt
 	}
+	ending := lookErr == nil && said != nil && said.ending != nil
+	if ending {
+		next = said.ending.deadline // whatever comes before it is not looked at
+	}
 	failure, err := workflowFailureJSON(state.Failure)
 	if err != nil {
 		return after, err
@@ -972,7 +985,8 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	eventInput := loopInput{version: eventVersion, pending: l.eventInput.pending}
 	outsideInput := loopInput{version: outsideVersion, pending: l.outsideInput.pending}
 	pendingEvent := eventInput.settledVersion(newEvent, succeeded)
-	pendingOutside := outsideInput.settledVersion(newOutside, succeeded)
+	// A wait that another writer changed is news to a loop that is ending.
+	pendingOutside := outsideInput.settledVersion(newOutside || ending && !sameWaits(prior.Waits, l.state.Waits), succeeded)
 	// A zero timestamp records that the row had no event. NULL means no
 	// upgraded settlement has established an observation for this row yet.
 	tag, err := tx.Exec(ctx, `

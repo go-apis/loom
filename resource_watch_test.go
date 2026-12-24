@@ -30,7 +30,7 @@ func (d watchedBackend) Watch(ctx context.Context, scope ResourceScope) (<-chan 
 func newRunningFence(t *testing.T, store e2e.ResourceStore) *fence {
 	t.Helper()
 	f := newFence(t, store)
-	execResource(t, f.other, `UPDATE loom_resources SET desired='release' WHERE outside<>$1`, f.a.outside)
+	execResource(t, f.other, `UPDATE loom_resources SET desired='release', status='released' WHERE outside<>$1`, f.a.outside)
 	if !f.work(t, f.Client, f.a, true, fenceStart) {
 		t.Fatal("refused")
 	}

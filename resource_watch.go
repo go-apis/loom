@@ -152,10 +152,11 @@ func (c *Client) hastenHintedResources(ctx context.Context) error {
 
 // hastenResources makes one attempt of a driver due, or all with an empty
 // name, and answers the names it could not yet. A name that is not held, or
-// has nothing to observe, is dropped.
+// has nothing to observe, is dropped. One to release is made due while its
+// start is not settled: the hint may be of its late arrival.
 func (c *Client) hastenResources(ctx context.Context, driver, outside string) (later []string, err error) {
 	const (
-		held = `installation=$1 AND service=$2 AND driver=$3 AND ($4='' OR outside=$4) AND desired='hold'`
+		held = `installation=$1 AND service=$2 AND driver=$3 AND ($4='' OR outside=$4) AND (desired='hold' OR uncertain_start)`
 		idle = held + ` AND status IN ('starting', 'running', 'unknown') AND retry_at > clock_timestamp()
 			AND (lease_until IS NULL OR lease_until <= clock_timestamp())`
 	)

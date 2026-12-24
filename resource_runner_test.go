@@ -151,7 +151,7 @@ func TestResourceLaunchClaims(t *testing.T) {
 					}
 					for _, a := range due {
 						if a.outside == f.a.outside {
-							in = append(in, []string{"launch", "reconcile"}[i])
+							in = append(in, []string{"launch", "reconcile", "release"}[i])
 						}
 					}
 				}
@@ -166,7 +166,7 @@ func TestResourceLaunchClaims(t *testing.T) {
 				t.Fatalf("abandoned: %q", got)
 			}
 			f.release(t)
-			if got := lanes(); got != "" {
+			if got := lanes(); got != "release" {
 				t.Fatalf("released: %q", got)
 			}
 		})

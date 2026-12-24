@@ -16,10 +16,8 @@ import (
 // than that. An uncertain start is never repeated blindly. The runner looks
 // for the instance first, and launches the same key again only if the driver
 // is safe to replay and time is left. It also observes what runs
-// (resource_watch.go). A failed probe never starts anything.
-//
-// It leaves an attempt to release alone: nothing here stops or releases one,
-// and its successor stays queued.
+// (resource_watch.go), and stops what is to be released
+// (resource_release.go). A failed probe never starts anything.
 
 const (
 	// resourceStartTimeout is the start_timeout of a definition without one.
@@ -30,12 +28,13 @@ const (
 	resourceWorkers = 8
 )
 
-// resourceLanes are the kinds of due work: to launch, and to find out how
-// things stand. Each has workers of its own, so starts that hang do not hold
-// up adoption or observation.
+// resourceLanes are the kinds of due work: to launch, to find out how things
+// stand, and to release. Each has workers of its own, so starts or stops that
+// hang do not hold up adoption or observation.
 var resourceLanes = [...]string{
 	`desired='hold' AND status='requested' AND NOT uncertain_start`,
 	`desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'))`,
+	`desired='release'`,
 }
 
 func (c *Client) nudgeResources() {
@@ -177,7 +176,12 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt, work fu
 	if !accepted {
 		return false
 	}
-	if now, err := c.resourceAttempt(ctx, c.db, a); err == nil && now.status == resourceUnknown && a.status != resourceUnknown {
+	now, err := c.resourceAttempt(ctx, c.db, a)
+	if err == nil && now.err == ResourceStopFailed && a.err != ResourceStopFailed {
+		log.WarnContext(ctx, "resource stop failed: its loop is told, and the stop is tried again",
+			"tries", now.stopTries, "since", now.firstStopAt)
+	}
+	if err == nil && now.status == resourceUnknown && a.status != resourceUnknown {
 		if now.uncertainStart {
 			log.WarnContext(ctx, "resource is unknown: it is looked for until the deadline, and after it an operator must resolve it",
 				"error", safeResourceError(now.err), "deadline", c.resourceDeadline(now))
@@ -189,12 +193,15 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt, work fu
 	return true
 }
 
-// advanceResource does the next piece of work on a held attempt.
+// advanceResource does the next piece of work on an attempt.
 func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accepted bool, err error) {
 	entered := time.Now() // before the store's clock, so end is never late
 	now, err := c.agentClock(ctx, c.db)
 	if err != nil {
 		return false, err
+	}
+	if a.desired == resourceRelease {
+		return c.releaseResource(ctx, a, now)
 	}
 	// Every try of a start shares the time the first one was given.
 	budget := c.resourceStartTimeout(a)
@@ -241,12 +248,7 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 		accepted, err = c.probeResource(ctx, a)
 		return accepted, nil, err
 	}
-	// Look again after as long as it has been unresolved, up to LoopEvery.
-	since := a.openedAt
-	if a.firstStartAt != nil {
-		since = *a.firstStartAt
-	}
-	wait := min(max(now.Sub(since), LoopBackoffFirst), LoopEvery)
+	wait := a.unresolvedWait(now)
 	accepted, err = c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
 		h, found, err := findResource(ctx, d, claim.key(c.reg.Service))
 		switch {
@@ -263,6 +265,16 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 		return c.observeResource(ctx, d, claim, h)
 	})
 	return accepted, missing, err
+}
+
+// unresolvedWait is when to look again for an instance not found: after as
+// long as its start has been unresolved, up to LoopEvery.
+func (a resourceAttempt) unresolvedWait(now time.Time) time.Duration {
+	since := a.openedAt
+	if a.firstStartAt != nil {
+		since = *a.firstStartAt
+	}
+	return min(max(now.Sub(since), LoopBackoffFirst), LoopEvery)
 }
 
 // launchResource calls Start once, with the time left until end.
@@ -287,7 +299,8 @@ func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time
 			return c.observeResource(ctx, d, claim, h)
 		case err == nil:
 			return resourceAnswer{status: ResourceRunning, handle: &h, last: &ResourceStatus{State: ResourceRunning}, retry: LoopEvery}
-		case resourceErrorCode(err) == ResourceStartRefused:
+		case resourceErrorCode(err) == ResourceStartRefused && !a.uncertainStart:
+			// This proves nothing about an earlier try that is not settled.
 			// Due no later than the end of the budget, to report the failure.
 			return resourceAnswer{status: resourceRequested, err: ResourceStartRefused, retry: max(min(backoff, time.Until(end)), time.Millisecond)}
 		}
@@ -357,15 +370,24 @@ func unsettled(claim resourceAttempt) resourceAnswer {
 }
 
 func (c *Client) resourceStartTimeout(a resourceAttempt) time.Duration {
+	if d := c.resourceDef(a).StartTimeout; d > 0 {
+		return d
+	}
+	return resourceStartTimeout
+}
+
+// resourceDef is the attempt's definition, or an empty one if the schema no
+// longer declares it.
+func (c *Client) resourceDef(a resourceAttempt) ResourceDef {
 	for _, aggregate := range c.reg.Aggregates {
 		if aggregate.Name != a.instance.aggregate {
 			continue
 		}
 		for _, def := range aggregate.Resources {
-			if def.Name == a.name && def.StartTimeout > 0 {
-				return def.StartTimeout
+			if def.Name == a.name {
+				return def
 			}
 		}
 	}
-	return resourceStartTimeout
+	return ResourceDef{}
 }

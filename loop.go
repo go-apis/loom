@@ -368,6 +368,9 @@ type lookSaid struct {
 	meshTenant string
 	// resources the look held, restarted or released (resource_intent.go)
 	resources lookResources
+	// ending is set when the look is done and its resources are not yet
+	// released (resource_release.go)
+	ending *resourceEnding
 	// plan is an immutable snapshot staged for the turn's settlement.
 	plan              *operationPlanDraft
 	operations        []operationRunDraft
@@ -383,9 +386,12 @@ type lookSaidKey struct{}
 // outstanding. A later event starts the looks again. Outside a look run
 // by the runtime it does nothing.
 //
-// LookDone also releases every resource the instance holds. The loop ends
-// once they are all released, and is looked at until then. It cannot be
-// combined with Hold or Restart.
+// LookDone also releases every resource the instance holds, the last opened
+// first. The loop is then not looked at until they are all released, and
+// ends with the last one. If a stop fails, or the releases take longer than
+// their stop_timeouts allow, it is looked at again with a stop_failed note:
+// another LookDone waits once more. LookDone cannot be combined with Hold or
+// Restart.
 func LookDone(ctx context.Context) {
 	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
 		s.done = true

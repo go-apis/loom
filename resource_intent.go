@@ -272,26 +272,9 @@ func (c *Client) settleLookResources(ctx context.Context, tx Tx, in loopInstance
 		}
 	}
 	if said.done && len(r.defs) > 0 {
-		// LookDone releases everything. The loop ends once nothing is left
-		// unreleased; until then it stays live, and is looked at again.
-		held, err := c.queryResourceAttempts(ctx, tx, resourceInstanceIs+` AND status<>'released' ORDER BY name, attempt`, c.resourceInstanceArgs(in)...)
-		if err != nil {
+		if err := c.beginLookEnding(ctx, tx, in, said); err != nil {
 			return err
 		}
-		for i, a := range held {
-			if i > 0 && held[i-1].name == a.name {
-				continue
-			}
-			if _, err := c.settleResourceIntent(ctx, tx, in, resourceIntent{ResourceIntent: ResourceIntent{Name: a.name, Action: resourceRelease}}); err != nil {
-				return err
-			}
-		}
-		var left bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_resources WHERE `+resourceInstanceIs+` AND status<>'released')`,
-			c.resourceInstanceArgs(in)...).Scan(&left); err != nil {
-			return err
-		}
-		said.done = !left
 	}
 	for _, given := range r.given {
 		if err := c.ackResourceNotes(ctx, tx, given.attempt, given.ids); err != nil {

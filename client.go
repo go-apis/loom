@@ -230,9 +230,11 @@ type Config struct {
 	// resource specs. Drivers resolve these aliases at launch.
 	ResourceSecretRefs []string
 	// ResourceRunner lets this client call the drivers: it starts what looks
-	// hold, reconciles starts whose outcome is unknown and observes what
-	// runs. Off by default, because the runtime is incomplete: it does not
-	// yet stop or release a resource, so a loop with a claimed one cannot end.
+	// hold, reconciles starts whose outcome is unknown, observes what runs and
+	// stops what is released. Off by default, because the runtime is
+	// incomplete: nothing finds orphans, and an operator cannot yet resolve a
+	// start that stays unknown, which keeps its loop from ending. Without a
+	// client that sets it, a loop that holds a started resource cannot end.
 	ResourceRunner bool
 	// ResourceFreshness is how old the last observation of a running resource
 	// may be when its loop is looked at. An older one is refreshed first.
@@ -344,6 +346,7 @@ type Client struct {
 	resourceMisses         resourceMisses
 	resourceHints          resourceHints
 	resourceRefreshes      sync.WaitGroup // probes made for looks
+	resourceLate           lateStarts
 }
 
 func New(cfg Config) (*Client, error) {

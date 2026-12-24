@@ -1,6 +1,7 @@
 package e2e_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,8 @@ type resourceBackend struct {
 	// watch stands in for the fake's Watch when set. try counts from 1.
 	watch   func(ctx context.Context, try int, scope loom.ResourceScope) (<-chan loom.ResourceHandle, error)
 	watches int
+	// stop runs before the fake's Stop when set. Its error is the Stop's.
+	stop func(ctx context.Context, h loom.ResourceHandle) error
 }
 
 func (b *resourceBackend) called(call string) {
@@ -102,6 +105,19 @@ func (b *resourceBackend) Alive(ctx context.Context, h loom.ResourceHandle) (loo
 	return b.FakeDriver.Alive(ctx, h)
 }
 
+func (b *resourceBackend) Stop(ctx context.Context, h loom.ResourceHandle) error {
+	b.called("stop")
+	b.mu.Lock()
+	stop := b.stop
+	b.mu.Unlock()
+	if stop != nil {
+		if err := stop(ctx, h); err != nil {
+			return err
+		}
+	}
+	return b.FakeDriver.Stop(ctx, h)
+}
+
 func (b *resourceBackend) Watch(ctx context.Context, scope loom.ResourceScope) (<-chan loom.ResourceHandle, error) {
 	b.mu.Lock()
 	b.watches++
@@ -134,6 +150,8 @@ type heldLease struct {
 	base    loom.CommandBase
 	fresh   time.Duration        // Config.ResourceFreshness
 	extend  func(*loom.Registry) // changes the registry before it is used
+	stop    time.Duration        // stop_timeout, a second if zero
+	fails   int                  // Config.LoopFailureLimit
 
 	watched  bool          // the client sees that the backend can be watched
 	again    time.Duration // until the next look; 0 waits for LoopEvery or a wake-up
@@ -207,7 +225,7 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 	t.Helper()
 	aggregate := &loom.AggregateDef{
 		Name: "Lease", NewState: func() loom.AggregateState { return &leaseState{} },
-		Resources: []loom.ResourceDef{{Name: "pod", Driver: "fake", StartTimeout: h.timeout, StopTimeout: time.Second}},
+		Resources: []loom.ResourceDef{{Name: "pod", Driver: "fake", StartTimeout: h.timeout, StopTimeout: cmp.Or(h.stop, time.Second)}},
 		Look: func(ctx context.Context) ([]loom.Command, error) {
 			h.mu.Lock()
 			look := h.look
@@ -251,6 +269,7 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 		ResourceInstallationID: heldInstallation,
 		ResourceRunner:         runner,
 		ResourceFreshness:      h.fresh,
+		LoopFailureLimit:       h.fails,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -45,13 +45,25 @@ const resourceLaunchIs = `NOT EXISTS (SELECT 1 FROM loom_resources earlier
 		AND mark.aggregate_id=loom_resources.aggregate_id AND mark.name=loom_resources.name
 		AND NOT mark.barred AND mark.barrier_generation=loom_resources.barrier_generation)`
 
+// resourceReleaseIs holds for an attempt whose turn it is to be released: no
+// later opened one of its instance is still to be released, nor is any other
+// being worked on. claimResourceAttempt evaluates it under the instance's
+// lock, so two of them are never claimed at once.
+const resourceReleaseIs = `NOT EXISTS (SELECT 1 FROM loom_resources other
+		WHERE other.installation=loom_resources.installation AND other.service=loom_resources.service
+		AND other.aggregate_type=loom_resources.aggregate_type AND other.namespace=loom_resources.namespace
+		AND other.aggregate_id=loom_resources.aggregate_id AND other.outside<>loom_resources.outside
+		AND other.desired='release' AND other.status<>'released'
+		AND (other.seq>loom_resources.seq OR other.lease_until > clock_timestamp()))`
+
 // resourceDueIs holds for an attempt with work to claim now. A held attempt
 // that ended waits for its loop. A request whose start is certain not to
 // have happened can only be launched, so it must be launchable.
 const resourceDueIs = `(lease_until IS NULL OR lease_until <= clock_timestamp())
 	AND (retry_at IS NULL OR retry_at <= clock_timestamp())
 	AND status<>'released' AND (desired='release' OR status NOT IN ('exited', 'gone', 'start_failed'))
-	AND (status<>'requested' OR desired='release' OR uncertain_start OR (` + resourceLaunchIs + `))`
+	AND (status<>'requested' OR desired='release' OR uncertain_start OR (` + resourceLaunchIs + `))
+	AND (desired<>'release' OR (` + resourceReleaseIs + `))`
 
 // dueResourceAttempts reads up to limit attempts to claim, longest due first,
 // of the drivers this client has and matching every condition in only.
@@ -74,7 +86,8 @@ func (c *Client) dueResourceAttempts(ctx context.Context, limit int, only ...str
 // claimResourceAttempt takes the right to launch, observe or stop an attempt
 // as the caller last read it. It is a transaction of its own, over before
 // any driver call. ok is false when the row moved on, is not due or has a
-// live claim.
+// live claim. Claiming an attempt to release that has an instance on record
+// is claiming a stop, which it counts and dates.
 func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, worker string, lease time.Duration) (claimed resourceAttempt, ok bool, err error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -84,10 +97,18 @@ func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, wo
 	if _, err := c.trustedResourceBinding(ctx, tx); err != nil {
 		return a, false, err
 	}
+	if a.desired == resourceRelease {
+		if _, _, err := c.lockResourceInstance(ctx, tx, a.instance); err != nil {
+			return a, false, err
+		}
+	}
 	token := uuid.New()
+	const stop = `CASE WHEN desired='release' AND handle IS NOT NULL THEN `
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_resources SET claim_id=$9, claim_epoch=claim_epoch+1, claimed_by=$10,
-			lease_until=clock_timestamp() + $11 * interval '1 microsecond'
+			lease_until=clock_timestamp() + $11 * interval '1 microsecond',
+			status=`+stop+`'stopping' ELSE status END, stop_tries=`+stop+`stop_tries+1 ELSE stop_tries END,
+			first_stop_at=`+stop+`coalesce(first_stop_at, clock_timestamp()) ELSE first_stop_at END
 		WHERE `+resourceAttemptIs+` AND claim_epoch=$12 AND observation_rev=$13 AND status=$14 AND desired=$15 AND `+resourceDueIs,
 		c.resourceAttemptArgs(a, token, worker, lease.Microseconds(), a.claimEpoch, a.observationRev, a.status, a.desired)...)
 	if err != nil || tag.RowsAffected() == 0 {
@@ -170,6 +191,10 @@ type resourceAnswer struct {
 // transition owes the loop. An answer that changes no status owes none.
 func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) (resourceAttempt, *ResourceNote, error) {
 	from := a.status
+	if r == unsettled(a) {
+		a.retryAt = nil
+		return a, nil, nil
+	}
 	if r.handle != nil {
 		key := a.key(service)
 		var err error
@@ -232,12 +257,32 @@ func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) 
 // was taken over or answered already, or the loop wants something else now.
 // Such an answer changes no recorded state. It may still be news, so the
 // attempt becomes due and the next claimant finds out for itself.
+//
+// While the loop is ending, notes wait for it without waking it. The last
+// release ends the loop, and a stop that failed ends the ending, in the same
+// transaction.
 func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttempt, answer resourceAnswer) (accepted bool, err error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	var ending resourceEnding
+	reported := false // the loop has been told that this stop failed
+	if claim.desired == resourceRelease {
+		_, generation, err := c.lockResourceInstance(ctx, tx, claim.instance)
+		if err != nil {
+			return false, err
+		}
+		if ending, err = c.resourceEnding(ctx, tx, claim.instance, generation); err != nil {
+			return false, err
+		}
+		now, err := c.resourceAttempt(ctx, tx, claim) // noteLateEnding may have marked it
+		if err != nil {
+			return false, err
+		}
+		reported = now.err == ResourceStopFailed
+	}
 	now, err := c.agentClock(ctx, tx)
 	if err != nil {
 		return false, err
@@ -245,6 +290,10 @@ func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttemp
 	next, note, err := answer.apply(claim, c.reg.Service, now)
 	if err != nil {
 		return false, err
+	}
+	failed := next.status == resourceStopping && answer.retry > 0 && c.paceStop(&next, ending, now)
+	if next.status == resourceStopping && (failed || reported) {
+		next.err = ResourceStopFailed
 	}
 	if ok, err := c.saveResourceAttempt(ctx, tx, next, true); err != nil {
 		return false, err
@@ -254,10 +303,30 @@ func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttemp
 		}
 		return false, tx.Commit(ctx)
 	}
+	if failed {
+		tell := !reported
+		if ending.open() { // once in each ending, whatever was said before it
+			if tell, err = c.escalateResourceEnding(ctx, tx, claim.instance, ending.generation, true); err != nil {
+				return false, err
+			}
+			ending.escalatedAt = &now
+		}
+		if tell {
+			note = &ResourceNote{What: ResourceStopFailed, Error: answer.err}
+		}
+	}
 	if note != nil {
 		if _, err := c.addResourceNote(ctx, tx, claim, *note); err != nil {
 			return false, err
 		}
+	}
+	if ending.open() {
+		if next.status == resourceReleased {
+			if _, _, err := c.finishResourceEnding(ctx, tx, claim.instance, ending); err != nil {
+				return false, err
+			}
+		}
+	} else if note != nil {
 		if err := c.noteLoopAnswer(ctx, tx, claim.instance.aggregate, claim.instance.namespace, claim.instance.id); err != nil {
 			return false, err
 		}
@@ -326,7 +395,26 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	// Record what the call established even if the worker is shutting down.
 	record, done := context.WithTimeout(context.WithoutCancel(ctx), resourceClaimMargin)
 	defer done()
-	accepted, err = c.completeResourceClaim(record, claim, answer)
+	settled := launch && launched && !answer.uncertain
+	if settled {
+		c.resourceLate.add(claim, answer.handle)
+	}
+	for {
+		accepted, err = c.completeResourceClaim(record, claim, answer)
+		if asHandoffBusy(err) == nil {
+			break
+		}
+		// The loop's end could not be handed to its parent, which is busy.
+		// Without another try the instance would be stopped again.
+		select {
+		case <-record.Done():
+			return false, err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if settled && accepted {
+		c.resourceLate.drop(claim.outside)
+	}
 	return accepted && launched, err
 }
 

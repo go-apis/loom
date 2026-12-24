@@ -24,8 +24,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
   `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
   Intents and note acknowledgements commit with the look's commands or not at
-  all. `LookDone` releases what is held, and the loop ends after the last
-  release. By default intents are only recorded.
+  all. By default intents are only recorded.
   `loomtest.LoopScenario` takes resource records and notes and answers what
   the look asked for (`ResourceIntents`).
 - `Config.ResourceRunner`, off by default, starts held resources after the
@@ -34,8 +33,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   reply it looks for the instance first, and repeats the start only if the
   driver is `ReplaySafe`. Otherwise the attempt stays `unknown` with the error
   `start_unresolved`. `Client.Resources` gives operators each attempt's next
-  action and deadline. Leave the runner off in production: it does not stop or
-  release resources yet.
+  action and deadline. Leave the runner off in production: it does not find
+  orphans yet, and an operator cannot yet resolve a start that stays unknown.
+- With `Config.ResourceRunner`, released resources are stopped one at a time
+  per loop, the last opened first, and a restarted one starts again only after
+  the earlier attempt is confirmed gone. A start still under way blocks both:
+  its instance is stopped when it arrives. `LookDone` releases everything and
+  ends the loop with the last release. Until then the loop is not looked at.
+  After three `stop_timeout`s of failed stops the loop gets a `stop_failed`
+  note and a look, and the stop is retried every `LoopEvery`. The same happens
+  when an ending as a whole takes longer than its resources' stops may.
 - With `Config.ResourceRunner`, running resources are probed every `LoopEvery`,
   also while their loop is parked, and before a look when the last observation
   is older than `Config.ResourceFreshness` (default `LoopSoon`). A driver that
