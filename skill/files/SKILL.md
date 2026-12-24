@@ -98,9 +98,10 @@ for CLI examples, drift handling and limits of catalog inspection.
   folded from events. Use `return loom.Emit(&loomgen.ItemAdded{...})` or
   `return loom.NoChange()` when the command has already converged.
 - Policies, processes and looks return `(loom.Commands, error)`. Use
-  `return loom.Issue(cmd)` for follow-ups. Both helpers accept multiple
-  arguments in order and only build return values. The old slice signatures
-  remain valid; do not rewrite existing handlers just to switch spelling.
+  `return loom.Issue(cmd)` for follow-ups, or `return nil, nil` for none.
+- `Emit` and `Issue` preserve argument order and only build return values.
+  The old slice signatures remain valid; do not rewrite existing handlers
+  just to switch spelling.
 - **A fold copies event fields onto state fields of the same name.** An
   event that changes a list must carry the whole list as it stands after
   the change, not just the new element: `ItemAdded{Item, Items, Count}`,

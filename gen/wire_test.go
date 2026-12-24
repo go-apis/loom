@@ -336,19 +336,20 @@ func TestHandlerResultSignatures(t *testing.T) {
 	if _, err := gen.Generate(s, cfg); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ stub, generated, result string }{
-		{"cart.go", "cart_gen.go", "loom.Events"},
-		{"wallet.go", "wallet_gen.go", "loom.Events"},
-		{"tidy.go", "tidy_policy_gen.go", "loom.Commands"},
-		{"notify.go", "notify_process_gen.go", "loom.Commands"},
+	for _, tc := range []struct{ stub, generated, signature string }{
+		{"cart.go", "cart_gen.go", "AddItem(ctx context.Context, state *Cart, cmd *AddItem) (loom.Events, error)"},
+		{"wallet.go", "wallet_gen.go", "Credit(ctx context.Context, state *Wallet, cmd *Credit) (loom.Events, error)"},
+		{"tidy.go", "tidy_policy_gen.go", "OnItemAdded(ctx context.Context, evt *loom.Event, data *ItemAdded) (loom.Commands, error)"},
+		{"notify.go", "notify_process_gen.go", "OnItemAdded(ctx context.Context, evt *loom.Event, data *ItemAdded) (loom.Commands, error)"},
 	} {
 		for _, path := range []string{tc.stub, filepath.Join("loomgen", tc.generated)} {
 			raw, err := os.ReadFile(filepath.Join(dir, path))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(raw), ") ("+tc.result+", error)") {
-				t.Errorf("%s: missing %s result", path, tc.result)
+			// Stub parameter types are qualified; interfaces live in loomgen.
+			if !strings.Contains(strings.ReplaceAll(string(raw), "*loomgen.", "*"), tc.signature) {
+				t.Errorf("%s: missing %s", path, tc.signature)
 			}
 		}
 	}

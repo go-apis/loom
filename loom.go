@@ -32,6 +32,7 @@ type DomainEvent interface {
 type Events = []DomainEvent
 
 // Emit returns events and a nil error. It does not append or publish them.
+// For no events use NoChange() or Emit(), not Emit(nil).
 func Emit(events ...DomainEvent) (Events, error) { return events, nil }
 
 // NoChange returns no events and a nil error when an aggregate command
@@ -43,6 +44,7 @@ func NoChange() (Events, error) { return nil, nil }
 type Commands = []Command
 
 // Issue returns commands and a nil error. It does not dispatch them.
+// For no commands use Issue() or return nil, nil, not Issue(nil).
 func Issue(commands ...Command) (Commands, error) { return commands, nil }
 
 type CommandBase struct {

@@ -174,6 +174,9 @@ func (l *Look) LookItem(ctx context.Context) (loom.Commands, error) {
 		return loom.Issue(&loomgen.Triage{Verdict: v.Label /* ... */})
 	}
 	return nil, nil // failed or expired: decide what happens instead
+}
+```
+
 ### Time in a bubble: `loomtest` and `testing/synctest`
 
 **Since** the release after v0.127.0 · **adopt rule** none yet
