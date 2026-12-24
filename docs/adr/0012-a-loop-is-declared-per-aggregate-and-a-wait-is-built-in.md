@@ -149,6 +149,11 @@ DESIGN.md's "Not yet built").
   obligation, and a changed replacement gets a new frozen plan. Products pin
   approvals and evidence to the active input.
   [Candidate repair](../notes/workflow-recovery.md#repairing-a-rejected-input)
+- **Authorized callers can intervene in an open operation.** A versioned
+  pause, resume, cancel, or retry targets one child. The runtime commits
+  its audit record and wake with the state change. The parent turn
+  settles any pending stop command under the usual lease fence.
+  [Child interventions](../notes/workflow-recovery.md#intervening-in-an-operation-child)
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the
   deadline. Answered in time by someone holding the role, or settled by

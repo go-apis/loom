@@ -109,7 +109,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   A skipped required check is not success. Add any, quorum and fail-fast only
   with explicit late-result and cancellation tests; never waive a required gate.
   A blocking verdict must stand even while sibling cancellation is pending.
-- [ ] **G04 — Repair once per rejected candidate** (G03). Implement the first
+- [x] **G04 — Repair once per rejected candidate** (G03). Implement the first
   scenario as a product policy fixture, not a severity enum in Loom. Persist a
   unique repair obligation per item and revision. Append late findings to it;
   prevent duplicate builds, unchanged fixes and stale approvals.
@@ -269,3 +269,6 @@ G02: [#288 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:G03 -->
 G03: [#289 — implementation, tests and review](https://github.com/go-apis/loom/pull/289).
+
+<!-- shipped:G04 -->
+G04: [#290 — implementation, tests and review](https://github.com/go-apis/loom/pull/290).

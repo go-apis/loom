@@ -79,7 +79,7 @@ func (s OperationChildStatus) unfinished() bool {
 // OperationFinish explicitly reports a terminal attempt. Supply exactly one
 // of a non-null JSON result, a classified failure or a non-blank skip reason.
 // A skip ends the child immediately. A failure with a RetryAt before the
-// child deadline may be retried within the run's attempt budget.
+// child deadline may be retried automatically within the run's attempt budget.
 type OperationFinish struct {
 	Result     json.RawMessage  `json:"result,omitempty"`
 	Failure    *WorkflowFailure `json:"failure,omitempty"`
@@ -89,7 +89,8 @@ type OperationFinish struct {
 // OperationChildRun is the current state of a planned child. Attempt is zero
 // until first dispatched. Finish is the accepted report for the current
 // attempt, when present. Reason describes a runtime disposition such as
-// deadline, dependency, or parent closure.
+// deadline, dependency, or parent closure. For holds and pending stops, see
+// Client.OperationRunControl.
 type OperationChildRun struct {
 	ID       string               `json:"id"`
 	Status   OperationChildStatus `json:"status"`
@@ -120,8 +121,10 @@ const (
 
 // OperationAction identifies the child and attempt for a start, stop or
 // transfer. Child shows the new attempt for a start and the prior state for
-// a stop or transfer. Owner is the receiving owner for a transfer. Reason
-// records why a stop or transfer was requested.
+// a stop or transfer. An operator stop identifies the cancelled attempt as
+// running. Read OperationInterventions for the snapshots around cancellation.
+// Owner is the receiving owner for a transfer. Reason records why a stop or
+// transfer was requested.
 type OperationAction struct {
 	Kind        OperationActionKind
 	OperationID string
@@ -202,7 +205,7 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	}
 	joining := !run.Joined
 	actions, next := run.advance(plan, l.At)
-	outcome, err := evaluateOperationOutcome(plan, run)
+	outcome, err := evaluateOperationOutcome(plan, run.OperationRun)
 	if err != nil {
 		return OperationTurn{}, err
 	}
@@ -210,8 +213,8 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	if err != nil {
 		return OperationTurn{}, err
 	}
-	// A revision is checked even on a no-op turn. A concurrent finish can
-	// change which actions and commands this look should commit.
+	// A revision is checked even on a no-op turn. A concurrent finish or
+	// intervention can change which actions and commands this look should commit.
 	if bytes.Equal(prior, raw) {
 		raw = nil
 	}
@@ -223,10 +226,10 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	} else {
 		said.waits = append(said.waits, Wait{Name: name, Owner: run.Dispatch.Owner, Deadline: next})
 	}
-	return OperationTurn{Run: run, Joining: joining && run.Joined, Outcome: outcome}, nil
+	return OperationTurn{Run: run.OperationRun, Joining: joining && run.Joined, Outcome: outcome}, nil
 }
 
-func operationCommands(run OperationRun, actions []OperationAction, build func(OperationAction) (Command, error)) ([]byte, time.Time, []Command, error) {
+func operationCommands(run OperationControlledRun, actions []OperationAction, build func(OperationAction) (Command, error)) ([]byte, time.Time, []Command, error) {
 	// Encode before handing action snapshots to product code.
 	raw, err := json.Marshal(run)
 	if err != nil {
@@ -284,13 +287,19 @@ func (r *OperationRun) setClose(close *OperationClose, deadline time.Time) error
 	return nil
 }
 
-func (r *OperationRun) advance(plan OperationPlan, at time.Time) ([]OperationAction, time.Time) {
+func (r *OperationControlledRun) advance(plan OperationPlan, at time.Time) ([]OperationAction, time.Time) {
 	if r.Joined {
 		return nil, time.Time{}
 	}
 	var actions []OperationAction
 	for i := range r.Children {
 		child := &r.Children[i]
+		if r.Controls[child.ID] == OperationChildStopPending {
+			before := *child
+			before.Status, before.Reason = OperationRunning, ""
+			actions = append(actions, OperationAction{Kind: OperationStopAttempt, OperationID: plan.ID, Child: before, Reason: child.Reason})
+			delete(r.Controls, child.ID)
+		}
 		if !child.Status.unfinished() {
 			continue
 		}
@@ -313,7 +322,7 @@ func (r *OperationRun) advance(plan OperationPlan, at time.Time) ([]OperationAct
 	}
 	if running < r.Dispatch.MaxConcurrent {
 		for _, child := range r.Children {
-			if child.Status == OperationRetryWait {
+			if child.Status == OperationRetryWait && r.Controls[child.ID] != OperationChildPaused {
 				next = earlierOperationTime(next, child.Finish.Failure.RetryAt)
 			}
 		}
@@ -329,11 +338,12 @@ func (r *OperationRun) childDeadline(child OperationChildRun) time.Time {
 	return child.Deadline
 }
 
-func (r *OperationRun) disposition(operationID string, child *OperationChildRun, at time.Time) *OperationAction {
+func (r *OperationControlledRun) disposition(operationID string, child *OperationChildRun, at time.Time) *OperationAction {
 	before := *child
 	switch {
 	case r.Close != nil && r.Close.Mode == OperationCloseTransfer:
 		child.Status, child.Reason = OperationTransferred, "parent_transfer"
+		delete(r.Controls, child.ID)
 		return &OperationAction{Kind: OperationHandOffChild, OperationID: operationID, Child: before, Owner: r.Close.Owner, Reason: child.Reason}
 	case r.Close != nil && r.Close.Mode == OperationCloseCancel:
 		child.Status, child.Reason = OperationCancelled, "parent_cancel"
@@ -346,13 +356,14 @@ func (r *OperationRun) disposition(operationID string, child *OperationChildRun,
 	default:
 		return nil
 	}
+	delete(r.Controls, child.ID)
 	if before.Status == OperationRunning {
 		return &OperationAction{Kind: OperationStopAttempt, OperationID: operationID, Child: before, Reason: child.Reason}
 	}
 	return nil
 }
 
-func (r *OperationRun) dispatchReady(plan OperationPlan, at time.Time) []OperationAction {
+func (r *OperationControlledRun) dispatchReady(plan OperationPlan, at time.Time) []OperationAction {
 	children := make(map[string]*OperationChildRun, len(r.Children))
 	deps := make(map[string][]string, len(r.Children))
 	free := r.Dispatch.MaxConcurrent
@@ -379,6 +390,7 @@ func (r *OperationRun) dispatchReady(plan OperationPlan, at time.Time) []Operati
 			for _, id := range deps[child.ID] {
 				if check(children[id]) {
 					child.Status, child.Reason = OperationFailed, "dependency_failed"
+					delete(r.Controls, child.ID)
 					break
 				}
 			}
@@ -389,7 +401,7 @@ func (r *OperationRun) dispatchReady(plan OperationPlan, at time.Time) []Operati
 	var actions []OperationAction
 	for i := range r.Children {
 		child := &r.Children[i]
-		if check(child) || free <= 0 {
+		if check(child) || r.Controls[child.ID] == OperationChildPaused || free <= 0 {
 			continue
 		}
 		switch child.Status {

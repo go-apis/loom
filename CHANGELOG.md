@@ -47,6 +47,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   and freeze a changed replacement with the product transition. Run
   `Client.Migrate` to create `loom_operation_repairs` on PostgreSQL and SQLite
   before using the repair APIs. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
+- Authorized Go callers can pause, resume, cancel, or retry operation children
+  with an expected run version, actor, and reason. The audit trail and parent
+  wake commit with the action. Run `Client.Migrate` to add the journal on
+  PostgreSQL and SQLite.
+  [Child interventions](docs/notes/workflow-recovery.md#intervening-in-an-operation-child)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.
   Lease workers are tracked separately from recovery owners. Run
