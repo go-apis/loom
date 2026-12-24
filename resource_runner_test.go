@@ -10,7 +10,10 @@ import (
 	"github.com/go-apis/loom/internal/e2e"
 )
 
-func (d *fenceBackend) Alive(context.Context, ResourceHandle) (ResourceStatus, error) {
+func (d *fenceBackend) Alive(ctx context.Context, h ResourceHandle) (ResourceStatus, error) {
+	if d.onAlive != nil {
+		return d.onAlive(ctx, h)
+	}
 	return ResourceStatus{State: ResourceRunning}, nil
 }
 

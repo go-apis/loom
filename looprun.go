@@ -192,6 +192,7 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer c.resourceRefreshes.Wait()
 		select {
 		case <-ctx.Done():
 			return
@@ -567,6 +568,10 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		}
 	}
 	if len(def.Resources) > 0 {
+		// On the runner's context: the look's deadline is no failed probe.
+		if err := c.refreshLookResources(ctx, loopInstance{l.aggregate, l.namespace, l.id}); err != nil {
+			return fail(err)
+		}
 		if err := c.prepareLookResources(work, told, &turn.said.resources, def.Resources); err != nil {
 			return fail(err)
 		}

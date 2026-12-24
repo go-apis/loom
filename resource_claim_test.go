@@ -25,6 +25,7 @@ type fenceBackend struct {
 	starts, creations, stops int
 	onStart, onStop          func(ResourceKey)
 	startErr                 error
+	onAlive                  func(context.Context, ResourceHandle) (ResourceStatus, error) // answers probes when set
 }
 
 func (d *fenceBackend) ReplaySafe() bool { return d.replay }

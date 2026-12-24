@@ -85,6 +85,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
 | Resource claims, launches and fenced answers | [claims](../../resource_claim.go) | `workResource` |
 | Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
+| Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |
 | Operator view of attempts | [inspection](../../resource_inspect.go) | `Resources` |
 | A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
 | Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
@@ -104,7 +105,12 @@ it holds no transaction during the call, records a possible start before it,
 and refuses the answer of a claim that expired or was superseded.
 The resource runner is off unless `Config.ResourceRunner` is set. It looks for
 an instance before it repeats an uncertain start, and repeats one only for a
-driver that is safe to replay. It does not yet stop or watch anything.
+driver that is safe to replay. It does not yet stop anything.
+Only a probe (`Alive`) under a claim establishes that an instance runs, exited
+or is gone. A watcher's hint, or the loss of a watcher, only makes attempts
+due. A failed probe records `unknown` and keeps the last confirmed state, and
+one canceled by a shutdown records nothing. Take a slot with
+`takeResourceProbe` before a call that probes.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.

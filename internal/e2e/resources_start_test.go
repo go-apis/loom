@@ -32,6 +32,9 @@ type resourceBackend struct {
 	keys  []loom.ResourceKey // of each Start, in order
 	// start stands in for the fake's Start when set. try counts from 1.
 	start func(ctx context.Context, try int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error)
+	// watch stands in for the fake's Watch when set. try counts from 1.
+	watch   func(ctx context.Context, try int, scope loom.ResourceScope) (<-chan loom.ResourceHandle, error)
+	watches int
 }
 
 func (b *resourceBackend) called(call string) {
@@ -99,6 +102,17 @@ func (b *resourceBackend) Alive(ctx context.Context, h loom.ResourceHandle) (loo
 	return b.FakeDriver.Alive(ctx, h)
 }
 
+func (b *resourceBackend) Watch(ctx context.Context, scope loom.ResourceScope) (<-chan loom.ResourceHandle, error) {
+	b.mu.Lock()
+	b.watches++
+	try, watch := b.watches, b.watch
+	b.mu.Unlock()
+	if watch != nil {
+		return watch(ctx, try, scope)
+	}
+	return b.FakeDriver.Watch(ctx, scope)
+}
+
 type leaseState struct{}
 
 func (*leaseState) Fold(string, any) error { return nil }
@@ -118,6 +132,12 @@ type heldLease struct {
 	timeout time.Duration
 	backend *resourceBackend
 	base    loom.CommandBase
+	fresh   time.Duration        // Config.ResourceFreshness
+	extend  func(*loom.Registry) // changes the registry before it is used
+
+	watched  bool          // the client sees that the backend can be watched
+	again    time.Duration // until the next look; 0 waits for LoopEvery or a wake-up
+	patience time.Duration // how long until waits
 
 	mu    sync.Mutex
 	look  func(context.Context) error
@@ -137,6 +157,8 @@ func newHeldLease(t *testing.T, store e2e.ResourceStore, timeout time.Duration, 
 			Scope:      loom.ResourceScope{InstallationID: heldInstallation.String(), Service: service, Driver: "fake"},
 		})},
 		base: loom.CommandBase{Namespace: "ns", AggregateID: uuid.New()},
+		// Long enough that looks cause no probes, unless a test wants them.
+		fresh: time.Hour, again: 200 * time.Millisecond, patience: 40 * time.Second,
 		look: holdPod,
 	}
 }
@@ -197,7 +219,9 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 			h.told = loom.LookingAt(ctx)
 			if err == nil {
 				h.notes = append(h.notes, h.told.ResourceNotes...)
-				loom.LookAgain(ctx, 200*time.Millisecond)
+				if h.again > 0 {
+					loom.LookAgain(ctx, h.again)
+				}
 			}
 			return nil, err
 		},
@@ -208,16 +232,25 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 			},
 		}},
 	}
+	registry := &loom.Registry{
+		Service: h.service, Aggregates: []*loom.AggregateDef{aggregate},
+		Events: []*loom.EventDef{{Name: "LeaseTaken", SchemaVersion: 1, New: func() any { return &leaseTaken{} }}},
+	}
+	if h.extend != nil {
+		h.extend(registry)
+	}
+	var driver loom.ResourceDriver = h.backend
+	if !h.watched {
+		driver = struct{ loom.ResourceDriver }{h.backend}
+	}
 	c, err := loom.New(loom.Config{
-		Registry: &loom.Registry{
-			Service: h.service, Aggregates: []*loom.AggregateDef{aggregate},
-			Events: []*loom.EventDef{{Name: "LeaseTaken", SchemaVersion: 1, New: func() any { return &leaseTaken{} }}},
-		},
-		DB: h.store.DB, SQLitePath: h.store.SQLitePath, Generation: -1,
+		Registry: registry,
+		DB:       h.store.DB, SQLitePath: h.store.SQLitePath, Generation: -1,
 		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ResourceDrivers:        map[string]loom.ResourceDriver{"fake": h.backend},
+		ResourceDrivers:        map[string]loom.ResourceDriver{"fake": driver},
 		ResourceInstallationID: heldInstallation,
 		ResourceRunner:         runner,
+		ResourceFreshness:      h.fresh,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +317,7 @@ func (h *heldLease) pod(t *testing.T, c *loom.Client) loom.ResourceInspection {
 
 func (h *heldLease) until(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(40 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(h.patience); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -414,9 +447,9 @@ func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
 			t.Fatalf("calls: %s", got)
 		}
 		before := h.pod(t, c)
-		barrier.Release() // the dead controller's answer changes nothing
+		barrier.Release() // the dead controller's answer changes nothing, and at most has the instance probed
 		h.heard(t, "started")
-		if after := h.pod(t, c); after.Status != loom.ResourceRunning || after.ClaimEpoch != before.ClaimEpoch {
+		if after := h.pod(t, c); after.Status != loom.ResourceRunning || after.ClaimEpoch > before.ClaimEpoch+1 || !after.StartedAt.Equal(*before.StartedAt) {
 			t.Fatalf("a late answer changed %+v to %+v", before, after)
 		}
 		h.backend.want(t, 1, 1)

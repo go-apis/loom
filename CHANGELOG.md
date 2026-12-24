@@ -34,8 +34,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   reply it looks for the instance first, and repeats the start only if the
   driver is `ReplaySafe`. Otherwise the attempt stays `unknown` with the error
   `start_unresolved`. `Client.Resources` gives operators each attempt's next
-  action and deadline. Leave the runner off in production: it does not watch,
-  stop or release resources yet.
+  action and deadline. Leave the runner off in production: it does not stop or
+  release resources yet.
+- With `Config.ResourceRunner`, running resources are probed every `LoopEvery`,
+  also while their loop is parked, and before a look when the last observation
+  is older than `Config.ResourceFreshness` (default `LoopSoon`). A driver that
+  implements `ResourceWatcher` has a resource probed as soon as it hints at a
+  change. The loop gets a note and a look when its resource exits, is gone,
+  becomes `unknown` because a probe failed, or recovers. A failed probe keeps
+  the last confirmed state and never starts anything.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

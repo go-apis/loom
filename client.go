@@ -230,10 +230,14 @@ type Config struct {
 	// resource specs. Drivers resolve these aliases at launch.
 	ResourceSecretRefs []string
 	// ResourceRunner lets this client call the drivers: it starts what looks
-	// hold and reconciles starts whose outcome is unknown. Off by default,
-	// because the runtime is incomplete: it does not yet watch, stop or
-	// release a resource, so a loop with a claimed one cannot end.
+	// hold, reconciles starts whose outcome is unknown and observes what
+	// runs. Off by default, because the runtime is incomplete: it does not
+	// yet stop or release a resource, so a loop with a claimed one cannot end.
 	ResourceRunner bool
+	// ResourceFreshness is how old the last observation of a running resource
+	// may be when its loop is looked at. An older one is refreshed first.
+	// Default LoopSoon.
+	ResourceFreshness time.Duration
 }
 
 type Client struct {
@@ -334,7 +338,12 @@ type Client struct {
 	resourceHostID         string
 	resourceSecretRefs     map[string]struct{}
 	resourceRunner         bool
-	resourceNudge          chan struct{} // a look's intents committed: wake the resource runner
+	resourceNudge          chan struct{} // there may be due work: wake the resource runner
+	resourceFreshness      time.Duration
+	resourceProbe          chan struct{} // holds one value per probe under way
+	resourceMisses         resourceMisses
+	resourceHints          resourceHints
+	resourceRefreshes      sync.WaitGroup // probes made for looks
 }
 
 func New(cfg Config) (*Client, error) {
@@ -489,6 +498,11 @@ func New(cfg Config) (*Client, error) {
 		resourceSecretRefs:     resourceSecretRefs,
 		resourceRunner:         cfg.ResourceRunner && len(resourceDrivers) != 0,
 		resourceNudge:          make(chan struct{}, 1),
+		resourceFreshness:      cfg.ResourceFreshness,
+		resourceProbe:          make(chan struct{}, resourceProbes),
+	}
+	if c.resourceFreshness <= 0 {
+		c.resourceFreshness = LoopSoon
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold

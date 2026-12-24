@@ -2,8 +2,10 @@ package loom
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -13,7 +15,8 @@ import (
 // LoopSoon, so a wake-up lost to a crash or another instance costs no more
 // than that. An uncertain start is never repeated blindly. The runner looks
 // for the instance first, and launches the same key again only if the driver
-// is safe to replay and time is left.
+// is safe to replay and time is left. It also observes what runs
+// (resource_watch.go). A failed probe never starts anything.
 //
 // It leaves an attempt to release alone: nothing here stops or releases one,
 // and its successor stays queued.
@@ -27,11 +30,12 @@ const (
 	resourceWorkers = 8
 )
 
-// resourceLanes are the kinds of due work. Each has workers of its own, so
-// starts that hang do not hold up adoption.
+// resourceLanes are the kinds of due work: to launch, and to find out how
+// things stand. Each has workers of its own, so starts that hang do not hold
+// up adoption or observation.
 var resourceLanes = [...]string{
 	`desired='hold' AND status='requested' AND NOT uncertain_start`,
-	`desired='hold' AND (uncertain_start OR status IN ('starting', 'unknown'))`,
+	`desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'))`,
 }
 
 func (c *Client) nudgeResources() {
@@ -85,10 +89,26 @@ func (c *Client) runResources(ctx context.Context) {
 			}
 		}
 	}()
+	var watchers sync.WaitGroup
+	defer watchers.Wait()
+	var unwatch func() // set while this controller observes
+	defer func() {
+		if unwatch != nil {
+			unwatch()
+		}
+	}()
 	t := time.NewTicker(LoopSoon)
 	defer t.Stop()
 	for {
-		if c.newest() && (!c.electsResourceRunner() || c.leading()) {
+		if !c.newest() || c.electsResourceRunner() && !c.leading() {
+			if unwatch != nil {
+				unwatch()
+				unwatch = nil
+			}
+		} else {
+			if unwatch == nil {
+				unwatch = c.observeResources(ctx, &watchers)
+			}
 			if err := c.dispatchResources(ctx, busy[:], worked); err != nil && ctx.Err() == nil {
 				c.log.ErrorContext(ctx, "resource runner failed", "error", err)
 			}
@@ -116,6 +136,9 @@ func (c *Client) dispatchResources(ctx context.Context, busy []map[string]bool, 
 	if err != nil || b == nil || !b.Trusted {
 		return err
 	}
+	if err := c.hastenHintedResources(ctx); err != nil {
+		return err
+	}
 	for lane, only := range resourceLanes {
 		if len(busy[lane]) >= resourceWorkers {
 			continue
@@ -130,13 +153,14 @@ func (c *Client) dispatchResources(ctx context.Context, busy []map[string]bool, 
 				continue
 			}
 			busy[lane][a.outside] = true
-			go func() { worked <- resourceWorked{lane, a.outside, c.workDueResource(ctx, a)} }()
+			go func() { worked <- resourceWorked{lane, a.outside, c.workDueResource(ctx, a, c.advanceResource)} }()
 		}
 	}
 	return nil
 }
 
-func (c *Client) workDueResource(ctx context.Context, a resourceAttempt) (accepted bool) {
+// workDueResource does one piece of work on an attempt, and logs how it went.
+func (c *Client) workDueResource(ctx context.Context, a resourceAttempt, work func(context.Context, resourceAttempt) (bool, error)) (accepted bool) {
 	log := c.log.With("aggregate", a.instance.aggregate, "namespace", a.instance.namespace, "id", a.instance.id,
 		"resource", a.name, "attempt", a.attempt, "outside", a.outside, "driver", a.driver)
 	defer func() {
@@ -146,7 +170,7 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt) (accept
 			log.ErrorContext(ctx, "resource driver panicked", "type", fmt.Sprintf("%T", r))
 		}
 	}()
-	accepted, err := c.advanceResource(ctx, a)
+	accepted, err := work(ctx, a)
 	if err != nil && ctx.Err() == nil {
 		log.ErrorContext(ctx, "resource work failed: it is tried again", "error", err)
 	}
@@ -154,8 +178,13 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt) (accept
 		return false
 	}
 	if now, err := c.resourceAttempt(ctx, c.db, a); err == nil && now.status == resourceUnknown && a.status != resourceUnknown {
-		log.WarnContext(ctx, "resource is unknown: it is looked for until the deadline, and after it an operator must resolve it",
-			"error", safeResourceError(now.err), "deadline", c.resourceDeadline(now))
+		if now.uncertainStart {
+			log.WarnContext(ctx, "resource is unknown: it is looked for until the deadline, and after it an operator must resolve it",
+				"error", safeResourceError(now.err), "deadline", c.resourceDeadline(now))
+		} else {
+			log.WarnContext(ctx, "resource is unknown: its last confirmed state stands, and it is probed again",
+				"error", safeResourceError(now.err), "confirmed", now.observedAt)
+		}
 	}
 	return true
 }
@@ -188,31 +217,7 @@ func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accept
 		})
 	}
 
-	// Look again after as long as it has been unresolved, up to LoopEvery.
-	since := a.openedAt
-	if a.firstStartAt != nil {
-		since = *a.firstStartAt
-	}
-	wait := min(max(now.Sub(since), LoopBackoffFirst), LoopEvery)
-	var missing *resourceAttempt // the claim that found nothing, and may launch
-	accepted, err = c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
-		h := ResourceHandle{Key: claim.key(c.reg.Service), Ref: claim.ref}
-		if len(claim.ref) == 0 {
-			var found bool
-			var err error
-			if h, found, err = findResource(ctx, d, h.Key); err != nil {
-				return resourceAnswer{status: resourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: wait}
-			}
-			if !found && d.ReplaySafe() && !spent {
-				missing = &claim
-				return resourceAnswer{status: resourceStarting, err: claim.err, uncertain: true}
-			}
-			if !found {
-				return resourceAnswer{status: resourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: wait}
-			}
-		}
-		return observeResource(ctx, d, h, wait)
-	})
+	accepted, missing, err := c.reconcileResource(ctx, a, now, !spent)
 	if err != nil || !accepted || missing == nil {
 		return accepted, err
 	}
@@ -221,6 +226,43 @@ func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accept
 	next.status = resourceStarting
 	next.observationRev++
 	return c.launchResource(ctx, next, end)
+}
+
+// reconcileResource finds out how an attempt stands that may have an
+// instance, using one of the controller's probe slots. missing is the claim
+// that found nothing where a replay is safe, if replay allows one.
+func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now time.Time, replay bool) (accepted bool, missing *resourceAttempt, err error) {
+	release, ok := c.takeResourceProbe(ctx, resourceCallTimeout)
+	if !ok {
+		return false, nil, nil // it stays due
+	}
+	defer release()
+	if len(a.ref) > 0 {
+		accepted, err = c.probeResource(ctx, a)
+		return accepted, nil, err
+	}
+	// Look again after as long as it has been unresolved, up to LoopEvery.
+	since := a.openedAt
+	if a.firstStartAt != nil {
+		since = *a.firstStartAt
+	}
+	wait := min(max(now.Sub(since), LoopBackoffFirst), LoopEvery)
+	accepted, err = c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
+		h, found, err := findResource(ctx, d, claim.key(c.reg.Service))
+		switch {
+		case err != nil && abandoned(ctx):
+			return unsettled(claim)
+		case err != nil:
+			return resourceAnswer{status: resourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: wait}
+		case !found && replay && d.ReplaySafe():
+			missing = &claim
+			return resourceAnswer{status: resourceStarting, err: claim.err, uncertain: true}
+		case !found:
+			return resourceAnswer{status: resourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: wait}
+		}
+		return c.observeResource(ctx, d, claim, h)
+	})
+	return accepted, missing, err
 }
 
 // launchResource calls Start once, with the time left until end.
@@ -235,7 +277,14 @@ func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time
 		switch {
 		case err == nil && claim.startTries > 1:
 			// A replay may answer with an instance that has already ended.
-			return observeResource(ctx, d, h, backoff)
+			release, ok := c.takeResourceProbe(ctx, resourceCallTimeout)
+			if !ok {
+				again := unsettled(claim) // to be found, and probed then
+				again.retry = backoff
+				return again
+			}
+			defer release()
+			return c.observeResource(ctx, d, claim, h)
 		case err == nil:
 			return resourceAnswer{status: ResourceRunning, handle: &h, last: &ResourceStatus{State: ResourceRunning}, retry: LoopEvery}
 		case resourceErrorCode(err) == ResourceStartRefused:
@@ -256,21 +305,55 @@ func findResource(ctx context.Context, d ResourceDriver, key ResourceKey) (h Res
 	return h, found, err
 }
 
+// probeResource observes the instance on record. The caller holds a probe
+// slot.
+func (c *Client) probeResource(ctx context.Context, a resourceAttempt) (accepted bool, err error) {
+	return c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
+		return c.observeResource(ctx, d, claim, ResourceHandle{Key: claim.key(c.reg.Service), Ref: claim.ref})
+	})
+}
+
 // observeResource says how a verified instance stands. That it exists
-// settles its start, even when the probe fails.
-func observeResource(ctx context.Context, d ResourceDriver, h ResourceHandle, wait time.Duration) resourceAnswer {
-	ctx, cancel := context.WithTimeout(ctx, resourceCallTimeout)
+// settles its start, even when the probe fails. A failed probe says nothing
+// else: the last confirmed observation stays on record.
+func (c *Client) observeResource(ctx context.Context, d ResourceDriver, claim resourceAttempt, h ResourceHandle) resourceAnswer {
+	call, cancel := context.WithTimeout(ctx, resourceCallTimeout)
 	defer cancel()
-	status, err := d.Alive(ctx, h)
+	status, err := c.resourceAlive(call, d, h)
 	last := ResourceRecord{Last: &status}.public().Last
-	if err != nil || last == nil {
-		return resourceAnswer{status: resourceUnknown, handle: &h, err: ResourceDriverError, retry: wait}
+	if err != nil && abandoned(ctx) {
+		return unsettled(claim)
 	}
+	if err != nil || last == nil {
+		return resourceAnswer{status: resourceUnknown, handle: &h, err: ResourceDriverError, retry: c.resourceMisses.again(claim.outside)}
+	}
+	c.resourceMisses.clear(claim.outside)
 	answer := resourceAnswer{status: last.State, handle: &h, last: last}
 	if last.State == ResourceRunning {
 		answer.retry = LoopEvery
 	}
 	return answer
+}
+
+// resourceAlive is Alive, where a panic is one more failed probe.
+func (c *Client) resourceAlive(ctx context.Context, d ResourceDriver, h ResourceHandle) (status ResourceStatus, err error) {
+	defer func() {
+		if r := recover(); r != nil { // the value may hold backend text
+			c.log.ErrorContext(ctx, "resource driver panicked", "outside", h.Key.Name, "driver", h.Key.Scope.Driver, "type", fmt.Sprintf("%T", r))
+			err = errors.New("loom: resource probe panicked")
+		}
+	}()
+	return d.Alive(ctx, h)
+}
+
+// abandoned reports that work was canceled, by a shutdown, rather than out
+// of time. A call that failed for that reason says nothing of its resource.
+func abandoned(ctx context.Context) bool { return errors.Is(ctx.Err(), context.Canceled) }
+
+// unsettled gives a claim up with nothing learned: the attempt stays as it
+// is, and is due again.
+func unsettled(claim resourceAttempt) resourceAnswer {
+	return resourceAnswer{status: claim.status, err: claim.err, uncertain: claim.uncertainStart}
 }
 
 func (c *Client) resourceStartTimeout(a resourceAttempt) time.Duration {
