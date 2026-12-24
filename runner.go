@@ -62,6 +62,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 			}
 		}()
 	}
+	if err := c.checkStoredResourceBinding(ctx); err != nil {
+		return err
+	}
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}

@@ -426,4 +426,140 @@ ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS notified_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+
+-- A loop's held resources (specs/loom-held-resources.md, section 6.1).
+-- One binding row per service names the installation that owns the
+-- inventory, and whether an operator has verified it
+CREATE TABLE IF NOT EXISTS loom_resource_bindings (
+	service      text NOT NULL,
+	installation uuid NOT NULL,
+	host_id      text NOT NULL DEFAULT '',
+	incarnation  uuid NOT NULL,
+	trusted      boolean NOT NULL DEFAULT false,
+	revision     bigint NOT NULL DEFAULT 1,
+	bound_at     timestamptz NOT NULL DEFAULT now(),
+	trusted_at   timestamptz,
+	PRIMARY KEY (service)
+);
+
+CREATE TABLE IF NOT EXISTS loom_resources (
+	installation    uuid NOT NULL,
+	incarnation     uuid NOT NULL,
+	service         text NOT NULL,
+	aggregate_type  text NOT NULL,
+	namespace       text NOT NULL,
+	aggregate_id    uuid NOT NULL,
+	name            text NOT NULL,
+	attempt         int NOT NULL,
+	seq             bigint NOT NULL,
+	driver          text NOT NULL,
+	outside         text NOT NULL,
+	owner_digest    text NOT NULL,
+	spec_digest     text NOT NULL,
+	spec            jsonb NOT NULL,
+	desired         text NOT NULL,
+	status          text NOT NULL,
+	handle          jsonb,
+	last            jsonb,
+	error           text NOT NULL DEFAULT '',
+	start_tries     int NOT NULL DEFAULT 0,
+	stop_tries      int NOT NULL DEFAULT 0,
+	retry_at        timestamptz,
+	first_start_at  timestamptz,
+	first_stop_at   timestamptz,
+	observed_at     timestamptz,
+	observation_rev bigint NOT NULL DEFAULT 0,
+	uncertain_start boolean NOT NULL DEFAULT false,
+	claim_id        uuid,
+	claim_epoch     bigint NOT NULL DEFAULT 0,
+	claimed_by      text,
+	lease_until     timestamptz,
+	opened_at       timestamptz NOT NULL DEFAULT now(),
+	started_at      timestamptz,
+	ended_at        timestamptz,
+	notes           jsonb NOT NULL DEFAULT '[]',
+	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);
+CREATE INDEX IF NOT EXISTS loom_resources_work ON loom_resources (service, status, retry_at);
+
+-- counters of one loop instance: they outlive its attempts and its loop row
+CREATE TABLE IF NOT EXISTS loom_resource_instances (
+	installation      uuid NOT NULL,
+	service           text NOT NULL,
+	aggregate_type    text NOT NULL,
+	namespace         text NOT NULL,
+	aggregate_id      uuid NOT NULL,
+	last_seq          bigint NOT NULL DEFAULT 0,
+	ending_generation bigint NOT NULL DEFAULT 0,
+	PRIMARY KEY (installation, service, aggregate_type, namespace, aggregate_id)
+);
+
+-- the attempt high-water mark and hold barrier of one named resource
+CREATE TABLE IF NOT EXISTS loom_resource_owners (
+	installation       uuid NOT NULL,
+	service            text NOT NULL,
+	aggregate_type     text NOT NULL,
+	namespace          text NOT NULL,
+	aggregate_id       uuid NOT NULL,
+	name               text NOT NULL,
+	last_attempt       int NOT NULL DEFAULT 0,
+	barred             boolean NOT NULL DEFAULT false,
+	barrier_generation bigint NOT NULL DEFAULT 0,
+	PRIMARY KEY (installation, service, aggregate_type, namespace, aggregate_id, name)
+);
+
+-- one escalation window for each time a loop entered its ending
+CREATE TABLE IF NOT EXISTS loom_resource_endings (
+	installation   uuid NOT NULL,
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	generation     bigint NOT NULL,
+	started_at     timestamptz NOT NULL,
+	deadline       timestamptz NOT NULL,
+	escalated_at   timestamptz,
+	completed_at   timestamptz,
+	PRIMARY KEY (installation, service, aggregate_type, namespace, aggregate_id, generation)
+);
+
+-- exclusive use of one backend instance, which may have no attempt row
+CREATE TABLE IF NOT EXISTS loom_resource_cleanups (
+	installation uuid NOT NULL,
+	service      text NOT NULL,
+	driver       text NOT NULL,
+	outside      text NOT NULL,
+	backend_id   text NOT NULL,
+	purpose      text NOT NULL,
+	claim_id     uuid,
+	claim_epoch  bigint NOT NULL,
+	claimed_by   text NOT NULL,
+	lease_until  timestamptz,
+	outcome      text NOT NULL DEFAULT '',
+	updated_at   timestamptz NOT NULL,
+	PRIMARY KEY (installation, service, driver, outside, backend_id)
+);
+
+-- append-only: administrative decisions, refused ones included
+CREATE TABLE IF NOT EXISTS loom_resource_audit (
+	id                 bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service            text NOT NULL,
+	installation       uuid NOT NULL,
+	incarnation        uuid,
+	action             text NOT NULL,
+	outcome            text NOT NULL,
+	actor              text NOT NULL,
+	reason             text NOT NULL,
+	evidence           text NOT NULL DEFAULT '',
+	aggregate_type     text NOT NULL DEFAULT '',
+	namespace          text NOT NULL DEFAULT '',
+	aggregate_id       uuid,
+	name               text NOT NULL DEFAULT '',
+	attempt            int NOT NULL DEFAULT 0,
+	claim_epoch        bigint NOT NULL DEFAULT 0,
+	barrier_generation bigint NOT NULL DEFAULT 0,
+	at                 timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loom_resource_audit_by_service ON loom_resource_audit (service, id);
 `

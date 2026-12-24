@@ -82,6 +82,8 @@ Do not carry a database transaction across a process reaction's dispatch.
 | PostgreSQL schema | [DDL](../../internal/postgres/schema.go) | `DDL` |
 | SQLite schema | [DDL](../../internal/sqlite/schema.go) | `DDL` |
 | SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |
+| Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
+| Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
 
 Keep dialect packages independent of `loom` and of one another. They supply
@@ -90,6 +92,12 @@ schema text and statement translation, not execution. The adapters in
 runtime-owned interfaces. Moving those behind the same boundary would
 introduce a reverse dependency. Migration planning and execution consume
 the same DDL constants; transaction lifetime and append ordering stay in Loom.
+
+Resource storage calls no driver. Pass `trustedResourceBinding` in the same
+transaction before opening or claiming anything that starts or stops work.
+Test it on both stores with `ResourceStores` in
+[the shared fixture](../../internal/e2e/resources_fixture.go), which fails
+without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.
 
 Check both dialects when changing DDL or transaction semantics. PostgreSQL
 uses a pool; SQLite is a single-process store, not a distributed election

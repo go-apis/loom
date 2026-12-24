@@ -10,6 +10,7 @@ import (
 func TestDialectSQLite(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
 		{"SELECT LEAST($2::int,$1) FOR UPDATE SKIP LOCKED", "SELECT MIN(?2,?1)"},
+		{"SELECT trusted FROM b WHERE service=$1 FOR SHARE", "SELECT trusted FROM b WHERE service=?1"},
 		{"SELECT make_interval(secs => $1::float8)", "SELECT (CAST((?1) AS INTEGER) * 1000000)"},
 		{"SELECT interval '1 microsecond', interval '1 second', interval '1 minute'", "SELECT 1, 1000000, 60000000"},
 		{"SELECT pg_try_advisory_xact_lock(hashtext($1)), pg_advisory_unlock(hashtext($1))", "SELECT 1, 1"},

@@ -14,6 +14,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Storage for held resources ([spec](specs/loom-held-resources.md)):
+  `Client.Migrate` adds `loom_resources` and six `loom_resource_*` tables on
+  PostgreSQL and SQLite. A service that declares resources must call
+  `BindResources` and then `TrustResources` before it can hold any, and
+  `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
+  one bound to another installation or host. Holds do not run yet. Services
+  without resources need no change.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

@@ -9,16 +9,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-apis/loom/internal/e2e"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type localResourceTestDriver struct {
-	ResourceDriver // A call other than Local fails the test.
+	ResourceDriver // A call other than Local or List fails the test.
 	remote         bool
 }
 
 func (d localResourceTestDriver) Local() bool { return !d.remote }
+
+func (localResourceTestDriver) List(context.Context, ResourceScope) ([]ResourceHandle, error) {
+	return nil, nil
+}
 
 func TestALocalDriverRefusesAnElection(t *testing.T) {
 	for _, name := range []string{"LOOM_GENERATION", "K_SERVICE", "K_REVISION"} {
@@ -56,7 +61,9 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 	migrated := func(t *testing.T, cfg Config) *Client {
 		t.Helper()
 		c := open(t, cfg)
-		if err := c.Migrate(t.Context()); err != nil {
+		if len(cfg.ResourceDrivers) != 0 {
+			provisionResources(t, c)
+		} else if err := c.Migrate(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		return c
@@ -247,6 +254,44 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 				t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
 			}
 		}
+	})
+
+	t.Run("persisted host mismatch", func(t *testing.T) {
+		e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+			cfg := config(t)
+			cfg.DB, cfg.SQLitePath = store.DB, store.SQLitePath
+			provisioned := migrated(t, cfg)
+
+			// Another host has its own state directory, so its lock is free.
+			moved := cfg
+			moved.ResourceHostID, moved.ResourceStateDir = "host-2", filepath.Join(t.TempDir(), "state")
+			for range 2 { // the refusal gives the lock back
+				if err := open(t, moved).Start(t.Context(), time.Hour); !errors.Is(err, errResourceHostMismatch) {
+					t.Fatalf("takeover on another host: %v", err)
+				}
+			}
+			other := cfg
+			other.ResourceInstallationID = uuid.New()
+			if err := open(t, other).Start(t.Context(), time.Hour); !errors.Is(err, errResourceInstallationMismatch) {
+				t.Fatalf("other installation: %v", err)
+			}
+			// Dropping the local driver does not lift the stored host.
+			moved.ResourceDrivers = map[string]ResourceDriver{"local": localResourceTestDriver{remote: true}}
+			if err := open(t, moved).Start(t.Context(), time.Hour); !errors.Is(err, errResourceHostMismatch) {
+				t.Fatalf("remote driver on another host: %v", err)
+			}
+			if err := provisioned.Start(t.Context(), time.Hour); err != nil {
+				t.Fatalf("the bound host: %v", err)
+			}
+		})
+		t.Run("no host to bind", func(t *testing.T) {
+			cfg := config(t)
+			cfg.ResourceHostID = ""
+			c := open(t, postgres(cfg)) // refused before any query
+			if _, err := c.BindResources(t.Context(), resourceTestAuthority(c, uuid.Nil)); err == nil || !strings.Contains(err.Error(), "ResourceHostID") {
+				t.Fatal(err)
+			}
+		})
 	})
 
 	t.Run("no resources", func(t *testing.T) {

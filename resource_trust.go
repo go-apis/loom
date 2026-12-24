@@ -1,0 +1,522 @@
+package loom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// A store cannot tell from its own contents that it is empty by mistake, was
+// restored from a backup or belongs to another installation. So it says
+// nothing about trust: an operator binds it, resets it after a restore, and
+// has it trusted once the backend's inventory is accounted for. Until then
+// Loom opens, launches, stops and removes no resource on it.
+
+var (
+	errResourceQuarantined  = errors.New("loom: the resource store is quarantined until TrustResources accounts for its inventory")
+	errResourceConfirmation = errors.New("loom: the confirmed installation or host differs from this client's configuration")
+	errResourceStale        = errors.New("loom: the resource binding changed since it was read")
+	errResourceInventory    = errors.New("loom: the resource inventory is incomplete")
+	errResourceUnaccounted  = errors.New("loom: the resource inventory holds work this store does not account for")
+	errResourceEvidence     = errors.New("loom: resource evidence is invalid or matches no instance in the inventory")
+)
+
+const (
+	resourceInventoryTimeout = 30 * time.Second
+	// a trust decision takes and settles its claims in one transaction
+	resourceAdoptLease = time.Minute
+	maxResourceReason  = 1 << 10
+)
+
+// ResourceBinding is the installation a service's resource store belongs to.
+type ResourceBinding struct {
+	InstallationID uuid.UUID
+	// HostID is empty unless Config.ResourceHostID was set when it was bound.
+	HostID string
+	// Incarnation is part of the identity of every attempt opened under it.
+	// Each trust reset mints another; existing attempts keep their own.
+	Incarnation uuid.UUID
+	// Trusted is false while the store is quarantined.
+	Trusted   bool
+	BoundAt   time.Time
+	TrustedAt *time.Time
+
+	revision int64
+}
+
+// ResourceAuthority is an operator's explicit confirmation of what a binding
+// operation acts on. Take the installation and host from a record kept apart
+// from the store and the service's own configuration.
+type ResourceAuthority struct {
+	InstallationID uuid.UUID
+	HostID         string
+	// Incarnation is the one ResourceBinding reported. BindResources, which
+	// mints the first, ignores it.
+	Incarnation uuid.UUID
+	Actor       string
+	Reason      string
+	// Evidence refers to the independent record. Optional for a reset.
+	Evidence string
+}
+
+// ResourceOwnership is independent evidence of an attempt that a restored
+// store has no row for. It is believed only if the full ownership and spec
+// digests derived from it are those of an instance in the inventory.
+type ResourceOwnership struct {
+	Driver, Aggregate, Namespace string
+	InstanceID                   uuid.UUID
+	Resource                     string
+	Attempt                      int
+	Incarnation                  uuid.UUID // the attempt's own, not the current one
+	Spec                         json.RawMessage
+}
+
+// ResourceReconciliation lists outside names by what TrustResources found.
+type ResourceReconciliation struct {
+	// Adopted instances matched an unreleased attempt or valid evidence.
+	Adopted []string
+	// Missing attempts are unreleased, with no instance in the inventory.
+	// They stay unresolved: absence from a list is not proof of an end.
+	Missing []string
+	// Unaccounted instances keep the store quarantined. Nothing is adopted
+	// while there are any.
+	Unaccounted []string
+}
+
+const resourceBindingColumns = `installation, host_id, incarnation, trusted, bound_at, trusted_at, revision`
+
+// readResourceBinding answers nil for a store nobody has bound.
+func (c *Client) readResourceBinding(ctx context.Context, q querier, lock string) (*ResourceBinding, error) {
+	var b ResourceBinding
+	err := q.QueryRow(ctx, `SELECT `+resourceBindingColumns+` FROM loom_resource_bindings WHERE service=$1`+lock, c.reg.Service).
+		Scan(&b.InstallationID, &b.HostID, &b.Incarnation, &b.Trusted, &b.BoundAt, &b.TrustedAt, &b.revision)
+	if errors.Is(err, ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("loom: reading the resource binding: %w", err)
+	}
+	return &b, nil
+}
+
+func (c *Client) matchResourceBinding(b *ResourceBinding) error {
+	if b == nil {
+		return c.checkResourceBinding(uuid.Nil, "")
+	}
+	return c.checkResourceBinding(b.InstallationID, b.HostID)
+}
+
+// checkStoredResourceBinding is Client.Start's check. A quarantined store
+// starts, so its loops and an operator can see it, but holds nothing.
+func (c *Client) checkStoredResourceBinding(ctx context.Context) error {
+	if len(c.resourceDrivers) == 0 {
+		return nil // nor does the store need the resource tables
+	}
+	b, err := c.readResourceBinding(ctx, c.db, "")
+	if err != nil {
+		return err
+	}
+	if err := c.matchResourceBinding(b); err != nil {
+		return err
+	}
+	if !b.Trusted {
+		c.log.WarnContext(ctx, "resource store is quarantined: no resource starts or stops until an operator trusts its inventory", "service", c.reg.Service)
+	}
+	return nil
+}
+
+// trustedResourceBinding is the gate before any launch or deletion. Call it
+// in the transaction that opens or claims the work: it holds the binding
+// against a concurrent reset until that commits.
+func (c *Client) trustedResourceBinding(ctx context.Context, tx Tx) (*ResourceBinding, error) {
+	b, err := c.readResourceBinding(ctx, tx, " FOR SHARE")
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, errResourceUnbound
+	}
+	if err := c.matchResourceBinding(b); err != nil {
+		return nil, err
+	}
+	if !b.Trusted {
+		return nil, errResourceQuarantined
+	}
+	return b, nil
+}
+
+// ResourceBinding reads the stored binding. ok is false if there is none.
+func (c *Client) ResourceBinding(ctx context.Context) (binding ResourceBinding, ok bool, err error) {
+	b, err := c.readResourceBinding(ctx, c.db, "")
+	if err != nil || b == nil {
+		return ResourceBinding{}, false, err
+	}
+	return *b, true, nil
+}
+
+// BindResources provisions the store for this client's installation and
+// host, once, after Migrate and before Start. The store starts quarantined:
+// follow with TrustResources. Binding again as before changes nothing, and
+// binding to another installation or host is refused.
+//
+// This and the other binding operations authorize nobody. Expose them only
+// to trusted operators.
+func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
+	if err := c.checkResourceAuthority(auth, true); err != nil {
+		return ResourceBinding{}, err
+	}
+	if c.localResources() && c.pool != nil && strings.TrimSpace(c.resourceHostID) == "" {
+		// The host cannot be added to the binding later.
+		return ResourceBinding{}, errors.New("loom: local resource drivers on PostgreSQL require Config.ResourceHostID")
+	}
+	return c.administerResources(ctx, "bind", auth, func(tx Tx, b *ResourceBinding) error {
+		if err := c.confirmResourceAuthority(auth); err != nil {
+			return err
+		}
+		if b != nil {
+			return c.matchResourceBinding(b)
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO loom_resource_bindings (service, installation, host_id, incarnation, bound_at)
+			VALUES ($1,$2,$3,$4,clock_timestamp()) ON CONFLICT DO NOTHING`, c.reg.Service, auth.InstallationID, auth.HostID, uuid.New())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 { // another operator bound it meanwhile
+			if b, err = c.readResourceBinding(ctx, tx, ""); err != nil {
+				return err
+			}
+			return c.matchResourceBinding(b)
+		}
+		return c.distrustResourceAttempts(ctx, tx)
+	})
+}
+
+// ResetResourceTrust quarantines the store. Run it on every restored store
+// before starting a controller on it. It mints a new incarnation, so attempts
+// opened later cannot repeat an identity the backup has forgotten, and
+// invalidates every outstanding claim. Existing attempts keep their identity.
+func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
+	if err := c.checkResourceAuthority(auth, false); err != nil {
+		return ResourceBinding{}, err
+	}
+	return c.administerResources(ctx, "reset_trust", auth, func(tx Tx, b *ResourceBinding) error {
+		if err := c.confirmResourceBinding(auth, b); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE loom_resource_bindings SET incarnation=$2, trusted=false, trusted_at=NULL, revision=revision+1
+			WHERE service=$1`, c.reg.Service, uuid.New()); err != nil {
+			return err
+		}
+		return c.distrustResourceAttempts(ctx, tx)
+	})
+}
+
+// TrustResources ends the quarantine if the store accounts for everything
+// its drivers list. It reads each driver's complete inventory, adopts the
+// instances that match an attempt under their original identity, and records
+// attempts missing from a restored store when evidence proves them. Any
+// instance left over keeps the store quarantined and is reported.
+func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evidence ...ResourceOwnership) (ResourceReconciliation, error) {
+	var report ResourceReconciliation
+	if err := c.checkResourceAuthority(auth, true); err != nil {
+		return report, err
+	}
+	read, err := c.readResourceBinding(ctx, c.db, "")
+	if err != nil {
+		return report, err
+	}
+	// The drivers answer before the transaction opens. Nothing launches in
+	// between: the store is quarantined, and the revision shows any change.
+	var inventory []ResourceHandle
+	var incomplete error
+	if c.confirmResourceBinding(auth, read) == nil && !read.Trusted {
+		if inventory, incomplete = c.resourceInventory(ctx); ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+	}
+	_, err = c.administerResources(ctx, "trust", auth, func(tx Tx, b *ResourceBinding) error {
+		switch err := c.confirmResourceBinding(auth, b); {
+		case err != nil:
+			return err
+		case read == nil || b.revision != read.revision:
+			return errResourceStale
+		case b.Trusted:
+			return nil
+		case incomplete != nil:
+			return incomplete
+		}
+		var err error
+		if report, err = c.reconcileResources(ctx, tx, inventory, evidence); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE loom_resource_bindings SET trusted=true, trusted_at=clock_timestamp(), revision=revision+1 WHERE service=$1`, c.reg.Service)
+		return err
+	})
+	return report, err
+}
+
+// checkResourceAuthority refuses what cannot be put on record.
+func (c *Client) checkResourceAuthority(auth ResourceAuthority, evidence bool) error {
+	if len(c.resourceDrivers) == 0 {
+		return errors.New("loom: this service declares no resources")
+	}
+	if strings.TrimSpace(auth.Actor) == "" || strings.TrimSpace(auth.Reason) == "" || evidence && strings.TrimSpace(auth.Evidence) == "" {
+		return errors.New("loom: a resource binding operation requires an actor, a reason and an evidence reference")
+	}
+	for _, text := range []string{auth.Actor, auth.Reason, auth.Evidence} {
+		if len(text) > maxResourceReason {
+			return errors.New("loom: a resource actor, reason or evidence reference exceeds 1 KiB")
+		}
+		if err := checkResourceString(text); err != nil {
+			return errors.New("loom: a resource actor, reason or evidence reference contains a marker or NUL")
+		}
+	}
+	return nil
+}
+
+func (c *Client) confirmResourceAuthority(auth ResourceAuthority) error {
+	if auth.InstallationID != c.resourceInstallationID || auth.HostID != c.resourceHostID {
+		return errResourceConfirmation
+	}
+	return nil
+}
+
+func (c *Client) confirmResourceBinding(auth ResourceAuthority, b *ResourceBinding) error {
+	if err := c.confirmResourceAuthority(auth); err != nil {
+		return err
+	}
+	if err := c.matchResourceBinding(b); err != nil {
+		return err
+	}
+	if auth.Incarnation != b.Incarnation {
+		return errResourceStale
+	}
+	return nil
+}
+
+// administerResources runs one decision on the locked binding and audits it
+// in the same transaction. A refusal undoes the decision's writes and keeps
+// its audit record. Any other error leaves no trace of either.
+func (c *Client) administerResources(ctx context.Context, action string, auth ResourceAuthority, decide func(Tx, *ResourceBinding) error) (ResourceBinding, error) {
+	var none ResourceBinding
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return none, err
+	}
+	defer tx.Rollback(ctx)
+	b, err := c.readResourceBinding(ctx, tx, " FOR UPDATE")
+	if err != nil {
+		return none, err
+	}
+	step, err := tx.Begin(ctx)
+	if err != nil {
+		return none, err
+	}
+	refusal := decide(step, b)
+	outcome := "applied"
+	if refusal == nil {
+		err = step.Commit(ctx)
+	} else if outcome = resourceRefusal(refusal); outcome != "" {
+		err = step.Rollback(ctx)
+	} else {
+		return none, refusal
+	}
+	if err != nil {
+		return none, err
+	}
+	if b, err = c.readResourceBinding(ctx, tx, ""); err != nil {
+		return none, err
+	}
+	record := resourceAudit{action: action, outcome: outcome, actor: auth.Actor, reason: auth.Reason, evidence: auth.Evidence}
+	if b != nil {
+		record.incarnation = b.Incarnation
+	}
+	if err := c.auditResource(ctx, tx, record); err != nil {
+		return none, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return none, err
+	}
+	if refusal != nil {
+		return none, refusal
+	}
+	return *b, nil
+}
+
+// resourceRefusal is the audit code of a decision against the operator, or
+// empty for a failure to decide.
+func resourceRefusal(err error) string {
+	for _, refusal := range []struct {
+		err  error
+		code string
+	}{
+		{errResourceUnbound, "refused_unbound"},
+		{errResourceInstallationMismatch, "refused_installation_mismatch"},
+		{errResourceHostMismatch, "refused_host_mismatch"},
+		{errResourceConfirmation, "refused_confirmation"},
+		{errResourceStale, "refused_stale"},
+		{errResourceInventory, "refused_inventory"},
+		{errResourceUnaccounted, "refused_unaccounted"},
+		{errResourceEvidence, "refused_evidence"},
+	} {
+		if errors.Is(err, refusal.err) {
+			return refusal.code
+		}
+	}
+	return ""
+}
+
+// distrustResourceAttempts invalidates claims, so a late answer changes
+// nothing. An attempt with no recorded instance may have been launched after
+// the backup was taken: it has to be looked for before it is started.
+func (c *Client) distrustResourceAttempts(ctx context.Context, tx Tx) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE loom_resources SET claim_id=NULL, claimed_by=NULL, lease_until=NULL, claim_epoch=claim_epoch+1,
+			uncertain_start=(uncertain_start OR (handle IS NULL AND status<>'start_failed'))
+		WHERE installation=$1 AND service=$2 AND status<>'released'`, c.resourceInstallationID, c.reg.Service)
+	return err
+}
+
+// resourceInventory lists every declared driver. Its errors name the driver
+// and carry a safe code, not the backend's text.
+func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error) {
+	ctx, cancel := context.WithTimeout(ctx, resourceInventoryTimeout)
+	defer cancel()
+	var all []ResourceHandle
+	for name, driver := range c.resourceDrivers {
+		scope := c.resourceScope(name)
+		handles, err := driver.List(ctx, scope)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: driver %q: %s", errResourceInventory, name, resourceErrorCode(err))
+		}
+		for _, h := range handles {
+			if h.Key.Scope != scope {
+				return nil, fmt.Errorf("%w: driver %q listed another scope", errResourceInventory, name)
+			}
+		}
+		all = append(all, handles...)
+	}
+	return all, nil
+}
+
+func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []ResourceHandle, evidence []ResourceOwnership) (ResourceReconciliation, error) {
+	var none, report ResourceReconciliation
+	claimed := make(map[ResourceKey]ResourceOwnership, len(evidence))
+	for _, e := range evidence {
+		spec, err := c.prepareResourceSpec(e.Driver, e.Spec)
+		if err != nil {
+			return none, errResourceEvidence
+		}
+		e.Spec = spec
+		key, err := newResourceKey(c.resourceScope(e.Driver), e.Incarnation, e.Aggregate, e.Namespace, e.InstanceID, e.Resource, e.Attempt, spec)
+		if err != nil {
+			return none, errResourceEvidence
+		}
+		claimed[key] = e
+	}
+	found := make(map[ResourceKey]bool, len(inventory))
+	for _, h := range inventory {
+		adopted, err := c.adoptResource(ctx, tx, h, claimed)
+		if err != nil {
+			return none, err
+		}
+		if adopted {
+			found[h.Key] = true
+			report.Adopted = append(report.Adopted, h.Key.Name)
+		} else {
+			report.Unaccounted = append(report.Unaccounted, h.Key.Name)
+		}
+	}
+	if len(report.Unaccounted) > 0 {
+		return ResourceReconciliation{Unaccounted: report.Unaccounted}, errResourceUnaccounted
+	}
+	if len(claimed) > 0 {
+		return none, errResourceEvidence
+	}
+	held, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND status<>'released' ORDER BY opened_at, seq`, c.resourceInstallationID, c.reg.Service)
+	if err != nil {
+		return none, err
+	}
+	for _, a := range held {
+		if c.resourceDrivers[a.driver] == nil {
+			return none, fmt.Errorf("%w: driver %q holds attempts and is not registered", errResourceInventory, a.driver)
+		}
+		if !found[a.key(c.reg.Service)] {
+			report.Missing = append(report.Missing, a.outside)
+		}
+		// Later attempts follow every one known to have existed.
+		if err := c.raiseResourceAttempt(ctx, tx, a.instance, a.name, a.attempt); err != nil {
+			return none, err
+		}
+	}
+	return report, nil
+}
+
+// adoptResource accounts for one listed instance under its original key. It
+// removes the evidence it uses from claimed.
+func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, claimed map[ResourceKey]ResourceOwnership) (bool, error) {
+	rows, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND driver=$3 AND outside=$4 FOR UPDATE`,
+		c.resourceInstallationID, c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
+	if err != nil {
+		return false, err
+	}
+	var a resourceAttempt
+	if len(rows) == 1 {
+		a = rows[0]
+	} else {
+		e, ok := claimed[h.Key]
+		if !ok {
+			return false, nil
+		}
+		in := loopInstance{e.Aggregate, e.Namespace, e.InstanceID}
+		mark, err := c.lockResourceMark(ctx, tx, in, e.Resource)
+		if err != nil || mark.barred { // its authority was revoked
+			return false, err
+		}
+		a = resourceAttempt{
+			installation: c.resourceInstallationID, incarnation: e.Incarnation, instance: in, name: e.Resource, attempt: e.Attempt,
+			driver: e.Driver, outside: h.Key.Name, ownerDigest: h.Key.OwnerDigest, specDigest: h.Key.SpecDigest, spec: e.Spec,
+			desired: resourceHold, status: resourceUnknown,
+		}
+		if a.seq, err = c.nextResourceSeq(ctx, tx, in); err != nil {
+			return false, err
+		}
+		if err := c.insertResourceAttempt(ctx, tx, a); err != nil {
+			return false, err
+		}
+	}
+	delete(claimed, h.Key)
+	// Derive the key again: a row edited or half restored proves nothing.
+	key, err := newResourceKey(c.resourceScope(a.driver), a.incarnation, a.instance.aggregate, a.instance.namespace, a.instance.id, a.name, a.attempt, a.spec)
+	if err != nil || key != a.key(c.reg.Service) || a.status == resourceReleased {
+		return false, nil
+	}
+	if len(a.ref) == 0 {
+		err = verifyResourceHandle(key, h)
+	} else {
+		err = verifyResourceInstance(ResourceHandle{Key: key, Ref: a.ref}, h)
+	}
+	if err != nil {
+		return false, nil
+	}
+	claim, ok, err := c.takeResourceInstance(ctx, tx, h, resourceAdopt, "trust", resourceAdoptLease)
+	if err != nil || !ok {
+		return false, err // !ok: a cleanup still has it
+	}
+	if len(a.ref) == 0 {
+		// Only a probe says it runs; the driver says it exists.
+		if _, err := tx.Exec(ctx, `UPDATE loom_resources SET handle=$9, status=$10, uncertain_start=false, observation_rev=observation_rev+1
+			WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, string(h.Ref), resourceUnknown)...); err != nil {
+			return false, err
+		}
+	}
+	return c.settleResourceInstance(ctx, tx, claim, "adopted")
+}
