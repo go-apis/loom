@@ -65,7 +65,7 @@ func newWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, fun
 }
 
 // workflowNow is used for values computed in Go that share the workflow
-// store's time domain, such as the SQLite lease token and event timestamp.
+// store's time domain, including event timestamps and durable retry deadlines.
 func (c *Client) workflowNow() time.Time {
 	if test, ok := c.db.(*workflowTestStorage); ok {
 		return test.clock.Now().UTC().Truncate(time.Microsecond)

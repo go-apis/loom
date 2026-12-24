@@ -113,7 +113,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   scenario as a product policy fixture, not a severity enum in Loom. Persist a
   unique repair obligation per item and revision. Append late findings to it;
   prevent duplicate builds, unchanged fixes and stale approvals.
-- [ ] **G05 — Grouped read model** (G03, W07). Expose headings, child progress,
+- [x] **G05 — Grouped read model** (G03, W07). Expose headings, child progress,
   outcomes, attempts, elapsed wall time, evidence references and blocking reasons.
   Rebuild from history and compare with live reads after concurrent completions.
   A GitHub-style summary and a nested view must agree. Don't sum parallel durations.
@@ -151,7 +151,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 
 ## P1 — prove recovery and measure cost
 
-- [ ] **T01 — Reproducible fault schedules** (W01–W06). Extend [loomtest](../../loomtest/)
+- [x] **T01 — Reproducible fault schedules** (W01–W06). Extend [loomtest](../../loomtest/)
   with controlled time, competing claimants, restart points and dropped, delayed,
   duplicated or reordered messages. Print the seed and trace; replay a failing
   schedule with the same outcome. Run the existing single-stage cases first.
@@ -278,3 +278,9 @@ G06: [#292 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:G07 -->
 G07: [#293 — implementation, tests and review](https://github.com/go-apis/loom/pull/293).
+
+<!-- shipped:G05 -->
+G05: [#291 — implementation, tests and review](https://github.com/go-apis/loom/pull/291).
+
+<!-- shipped:T01 -->
+T01: [#295 — implementation, tests and review](https://github.com/go-apis/loom/pull/295).

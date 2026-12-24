@@ -24,6 +24,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   PostgreSQL. Each PostgreSQL claimant owns a pool and opens fresh sessions
   on restart. Replay uses the seed and delivery results in the trace.
   No schema migration is required. [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
+- Grouped workflow conformance covers eight provider and restart faults on
+  SQLite and PostgreSQL. Durable process retries follow the schedule clock
+  in conformance fixtures. No migration is required.
+  [Run the cases](docs/features.md#group-and-provider-conformance)
 - [December feature set](docs/notes/implemented-features.md): durable foreign
   projection inbox, online rebuild with progress and cancellation, exact
   receipt compaction, legacy replay parity gate, and console Performance tab.

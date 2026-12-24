@@ -200,6 +200,9 @@ Rules enforced at parse/validate time:
   uses the native batched append and combined snapshot and tail read.
   Restart closes the claimant's store handles and reopens the same database
   with fresh connections. Look handler context deadlines run on wall time.
+  Store-level conformance fixtures also drive process and timer steps.
+  Durable process retry scheduling uses the fixture clock for initial
+  backoff and re-arming.
   [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
 - an `upload` needs an `on uploaded` command; both lifecycle commands must
   belong to the enclosing aggregate/record and carry exactly one required
