@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/faultschedule"
 )
 
 // WorkflowClaimant drives real, durable workflow looks without starting the
@@ -22,7 +23,7 @@ type WorkflowClaimant struct {
 // the same SQLite file or PostgreSQL pool and service to exercise competition.
 // Each claimant may have its own registry handlers. Do not call Client.Start.
 func (s *FaultSchedule) OpenWorkflowClaimant(cfg loom.Config) (*WorkflowClaimant, error) {
-	c, poll, closeStore, err := loom.NewWorkflowTestClient(cfg, s.schedule.Clock())
+	c, poll, closeStore, err := faultschedule.OpenClaimant[loom.Config, loom.Client](cfg, s.schedule.Clock())
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,10 +14,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// NewWorkflowTestClient is the internal bridge for loomtest's manually polled
-// workflow claimants. The required clock type is internal to Loom. The client
-// uses the configured store and must never start background runners.
-func NewWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, func(context.Context, int) (int, error), func() error, error) {
+func init() {
+	faultschedule.RegisterClaimantOpener(newWorkflowTestClient)
+}
+
+// newWorkflowTestClient opens the configured store for a manually polled
+// claimant. The client must never start background runners.
+func newWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, func(context.Context, int) (int, error), func() error, error) {
 	if clock == nil {
 		return nil, nil, nil, fmt.Errorf("loom: workflow test client requires a fault schedule clock")
 	}
@@ -58,28 +62,26 @@ func (c *Client) workflowNow() time.Time {
 // Only fixture clients wrap SQL. Bind time once per statement, including
 // writes in the real transaction, so a later settlement sees clock advances
 // made while the claimant was paused. These are Loom's standard clock
-// expressions in runtime DML. Schema defaults and database functions keep
-// their native clock. Keep the SQL parameterized on both engines.
+// expressions in runtime DML. Keep the SQL parameterized on both engines.
 type workflowTestSQL struct {
 	db     dbConn
 	clock  *faultschedule.Clock
 	sqlite bool
 }
 
-func (q workflowTestSQL) bind(query string, args []any) (string, []any) {
-	if !strings.Contains(query, "now()") && !strings.Contains(query, "clock_timestamp()") {
-		return query, args
+type workflowMigrationKey struct{}
+
+var workflowClockSQL = regexp.MustCompile(`(?i)\b(?:now|clock_timestamp)\s*\(\s*\)`)
+
+func (q workflowTestSQL) bind(ctx context.Context, query string, args []any) (string, []any, error) {
+	if ctx.Value(workflowMigrationKey{}) != nil || !workflowClockSQL.MatchString(query) {
+		return query, args, nil
 	}
-	words := strings.FieldsSeq(query)
-	var verb string
-	for word := range words {
-		verb = word
-		break
-	}
+	verb := strings.ToUpper(strings.Fields(query)[0])
 	switch verb {
 	case "SELECT", "INSERT", "UPDATE", "DELETE", "WITH":
 	default:
-		return query, args
+		return "", nil, fmt.Errorf("loomtest: cannot bind workflow clock in %s statement", verb)
 	}
 	param := "$" + strconv.Itoa(len(args)+1)
 	at := q.clock.Now().UTC().Truncate(time.Microsecond)
@@ -89,25 +91,38 @@ func (q workflowTestSQL) bind(query string, args []any) (string, []any) {
 	} else {
 		param += "::timestamptz"
 	}
-	query = strings.NewReplacer("clock_timestamp()", param, "now()", param).Replace(query)
+	query = workflowClockSQL.ReplaceAllStringFunc(query, func(string) string { return param })
 	bound := make([]any, len(args)+1)
 	copy(bound, args)
 	bound[len(args)] = value
-	return query, bound
+	return query, bound, nil
 }
 
 func (q workflowTestSQL) Query(ctx context.Context, query string, args ...any) (Rows, error) {
-	query, args = q.bind(query, args)
+	query, args, err := q.bind(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
 	return q.db.Query(ctx, query, args...)
 }
 
 func (q workflowTestSQL) QueryRow(ctx context.Context, query string, args ...any) ScanRow {
-	query, args = q.bind(query, args)
+	query, args, err := q.bind(ctx, query, args)
+	if err != nil {
+		return workflowTestErrRow{err}
+	}
 	return q.db.QueryRow(ctx, query, args...)
 }
 
+type workflowTestErrRow struct{ err error }
+
+func (r workflowTestErrRow) Scan(...any) error { return r.err }
+
 func (q workflowTestSQL) Exec(ctx context.Context, query string, args ...any) (CommandTag, error) {
-	query, args = q.bind(query, args)
+	query, args, err := q.bind(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
 	return q.db.Exec(ctx, query, args...)
 }
 

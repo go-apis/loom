@@ -3,6 +3,7 @@ package loom
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,11 +11,53 @@ import (
 	"github.com/go-apis/loom/mesh"
 )
 
+func TestWorkflowT01UnboundClockSQL(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		base := workflowClient(t, store)
+		start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+		s := faultschedule.New(280, start)
+		c, _, closeStore, err := newWorkflowTestClient(Config{DB: base.pool, SQLitePath: base.sqlitePath, Registry: base.reg, Generation: -1}, s.Clock())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := closeStore(); err != nil {
+				t.Error(err)
+			}
+		})
+		ctx := t.Context()
+		const unsupported = `VALUES (now())`
+		check := func(method string, err error) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), "cannot bind workflow clock in VALUES statement") {
+				t.Errorf("%s let clock SQL through: got %v, want unbound-clock error", method, err)
+			}
+		}
+		_, err = c.db.Exec(ctx, unsupported)
+		check("Exec", err)
+		rows, err := c.db.Query(ctx, unsupported)
+		if rows != nil {
+			rows.Close()
+		}
+		check("Query", err)
+		var value any
+		check("QueryRow", c.db.QueryRow(ctx, unsupported).Scan(&value))
+
+		var bound bool
+		if err := c.db.QueryRow(ctx, `select NOW ( ) = $1 AND clock_timestamp() = $1`, start).Scan(&bound); err != nil || !bound {
+			t.Errorf("clock SQL did not match the fixture time: bound=%t, err=%v", bound, err)
+		}
+		if err := c.Migrate(ctx); err != nil {
+			t.Fatalf("fixture migration must preserve schema defaults and functions: %v", err)
+		}
+	})
+}
+
 func TestWorkflowT01RealCallbackStillExpires(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		base := workflowClient(t, store)
 		s := faultschedule.New(280, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
-		c, _, closeStore, err := NewWorkflowTestClient(Config{DB: base.pool, SQLitePath: base.sqlitePath, Registry: base.reg, Generation: -1}, s.Clock())
+		c, _, closeStore, err := newWorkflowTestClient(Config{DB: base.pool, SQLitePath: base.sqlitePath, Registry: base.reg, Generation: -1}, s.Clock())
 		if err != nil {
 			t.Fatal(err)
 		}

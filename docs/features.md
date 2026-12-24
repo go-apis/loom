@@ -215,26 +215,26 @@ inbox cursor.
 s := loomtest.NewFaultSchedule(280, start)
 worker, err := s.OpenWorkflowClaimant(cfg) // Registry and a disposable SQLitePath or DB
 if err != nil {
-    t.Fatal(err)
+	t.Fatal(err)
 }
 t.Cleanup(func() { _ = worker.Close() })
 if err := worker.Client.Migrate(ctx); err != nil {
-    t.Fatal(err)
+	t.Fatal(err)
 }
 // Dispatch the fixture command that opens the loop before running the script.
 s.MessageResult(time.Second, "review report", func(time.Time) (string, error) {
-    cursor, err := worker.Client.DeliverWorkflowMessage(ctx, aggregate, namespace, id, report)
-    return fmt.Sprintf("cursor=%d", cursor), err
+	cursor, err := worker.Client.DeliverWorkflowMessage(ctx, aggregate, namespace, id, report)
+	return fmt.Sprintf("cursor=%d", cursor), err
 }, 2*time.Second, 11*time.Second)
 s.Message(2*time.Second, "completion notification", nil) // dropped
 s.At(13*time.Second, "restart before acting", func(time.Time) error {
-    next, err := worker.Restart()
-    if err != nil {
-        return err
-    }
-    worker = next
-    _, err = worker.Poll(ctx, 1)
-    return err
+	next, err := worker.Restart()
+	if err != nil {
+		return err
+	}
+	worker = next
+	_, err = worker.Poll(ctx, 1)
+	return err
 })
 if err := s.Run(t.Logf); err != nil {
 	t.Fatal(err)
@@ -259,10 +259,12 @@ it replaces the client on the caller-owned pool. Inspect `LoopDue` and the
 committed state to verify failure, retry, and completion.
 
 Use claimants for manually polled workflow turns. They do not drive other
-background runners. Store statements sample the fixture clock at microsecond
-precision. Database defaults, context timeouts, and other application clocks
-still run normally. Set `mesh.Fake.Clock` to `s.Now` to share the schedule's
-time with a fake provider. No schema migration is needed for existing stores.
+background runners. Workflow queries sample the fixture clock at microsecond
+precision. The fixture rejects uses of `now()` and `clock_timestamp()` in
+statement forms it cannot bind. Migration SQL, database defaults, context
+timeouts, and other application clocks use their normal clocks. Set
+`mesh.Fake.Clock` to `s.Now` to share the schedule's time with a fake provider.
+No schema migration is needed for existing stores.
 
 In database-free scenarios, `RunFor` and `RunUntil` compare the fake's
 recorded end time with the request deadline. A job that ends at 29m30s
