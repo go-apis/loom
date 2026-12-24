@@ -76,10 +76,10 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 		}
 		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
 	case IsNotYet(cause):
-		at = time.Now().Add(p.Retry.backoff(1))
+		at = c.workflowNow().Add(p.Retry.backoff(1))
 		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
 	default:
-		at = time.Now().Add(p.Retry.backoff(1))
+		at = c.workflowNow().Add(p.Retry.backoff(1))
 		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
 	}
 	if classified && requested.After(at) {
@@ -194,7 +194,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		c.log.WarnContext(ctx, "durable retry failed; re-arming", "runner", runner, "type", evt.Type,
 			"attempt", rec.Attempts, "max", p.Retry.Max, "error", cause)
 	}
-	at = time.Now().Add(p.Retry.backoff(rec.Attempts + 1))
+	at = c.workflowNow().Add(p.Retry.backoff(rec.Attempts + 1))
 	if classified && requested.After(at) {
 		at = requested
 	}

@@ -285,6 +285,34 @@ An explicit `Look(at)` treats the pending outcome as delivered at `at`.
 With the same 29m30s finish, supplying 30m as the explicit delivery time
 expires the request.
 
+#### Group and provider conformance
+
+Run the bundled synthetic conformance cases from the module root.
+
+```sh
+LOOM_TEST_STORE=sqlite go test . -run '^TestWorkflowT02' -count=1 -v
+```
+
+For both stores, leave `LOOM_TEST_STORE` unset and set `LOOM_TEST_PG` to the
+disposable PostgreSQL server used for tests. The trace reports the seed,
+delivery cursors and completed case counts. Expect all eight cases per
+store. A skipped PostgreSQL test leaves that store unverified.
+
+The fixture drives real grouped operations, process checkpoints, effect
+receipts and durable retry timers. Its synthetic provider models acceptance,
+status and stop receipts. For example, both tenants start with Build
+0/1 and Quality 0/2. After a lost notification, north's scheduled probe
+recovers Compile, leaving Build 1/1 and Quality 1/2. A stuck Monitor then
+expires. After takeover and replay, north has one repair and a confirmed
+stop, and south has one integration.
+
+Use the same pattern with your own commands and provider adapter. Persist
+the start command with the operation turn, use `OnceReconciled` for provider
+acceptance and give lost finishes an owned wait or deadline. Use the frozen
+plan to choose compatible reports after restart. Run provider compatibility
+tests separately to verify the real provider's key, status and stop
+contracts. No schema migration is needed for these conformance changes.
+
 ## Calling the outside world
 
 ### Effects: `loom.Once`
