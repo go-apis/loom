@@ -494,6 +494,16 @@ generated switches, folds from generated assignments.
   A running cancellation retains a pending stop for the next fenced look.
   Retry requires a reported failure and uses the existing attempt budget.
   [Child interventions](docs/notes/workflow-recovery.md#intervening-in-an-operation-child)
+- **Grouped inspection follows committed run revisions.** A changed revision
+  appends its child state and control changes, attempt evidence and store time
+  to `loom_operation_history` in the run transaction. Migration baselines
+  service runs whose snapshots are ahead of history, including after a writer
+  rollback. The first upgraded change can baseline its prior snapshot in the
+  same transaction if the table already exists. Reads replay from the latest
+  baseline or initial dispatch with the frozen plan, including after restart
+  or closure. A baseline makes the grouped history incomplete. Elapsed time
+  spans observed transitions, including concurrent work and retry waits.
+  [Grouped inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at
   the deadline if nobody has answered (`approve`, `reject` or `expire`);

@@ -1264,13 +1264,20 @@ input is ready. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-r
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
 for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.
-For an operation run, inspection shows the managed wait. Read child status and
-the join and group verdicts through the Go API. Inspect a repair's own wait
-or recovery hold in the CLI and read its findings and replacement link with
+The default inspect view shows the managed wait, including a repair's own wait
+or recovery hold. Read a repair's findings and replacement link with
 `Client.OperationRepair`.
 Authorized Go callers can pause, resume, cancel, or retry a child and read
 its intervention history.
 [Child interventions](docs/notes/workflow-recovery.md#intervening-in-an-operation-child)
+
+Use `loom workflow inspect --operation ID` for the grouped check summary and
+`--format json` for the nested view. Both work after join. In Go, read
+`Client.OperationView` or rebuild the view from retained operation history.
+After a writer rollback, run `Client.Migrate` on re-upgrade to restore the
+grouped view with incomplete earlier history.
+[Grouped operation inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
+
 Use `loom workflow inspect --agent NAME` to read the latest attempt for an
 agent. The output includes its deadline, the operation number when set, and
 the reason for a timed expiry.

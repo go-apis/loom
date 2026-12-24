@@ -37,6 +37,9 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
 		return err
 	}
+	if err := c.migrateOperationHistory(ctx); err != nil {
+		return err
+	}
 	if c.pool == nil {
 		for _, col := range []struct{ table, name, ddl string }{
 			{"loom_loop_due", "lease_worker", sqlitedialect.LoopWorkerColumnDDL},

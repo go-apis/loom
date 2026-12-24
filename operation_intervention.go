@@ -82,8 +82,9 @@ type OperationInterventionChild struct {
 }
 
 // InterveneOperationChild changes one child of an open operation before its
-// deadline. The version check, change, audit entry, and parent wake commit
-// together. A changed version must be read and evaluated before retrying.
+// deadline. The version check, change, grouped history, audit entry, and
+// parent wake commit together. A changed version must be read and evaluated
+// before retrying.
 // The caller authenticates the actor and authorizes the action and parent in
 // its namespace. This API makes no provider calls.
 func (c *Client) InterveneOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, action OperationIntervention) (OperationInterventionRecord, error) {
@@ -152,7 +153,17 @@ func (c *Client) InterveneOperationChild(ctx context.Context, parent ChildRef, o
 	if err != nil {
 		return record, err
 	}
-	if err := c.updateOperationRun(ctx, tx, parent, operationRunDraft{id: operationID, revision: revision, raw: raw}); err != nil {
+	change := operationHistoryDelta{Close: run.Close, Joined: run.Joined, Children: []OperationChildRun{after.OperationChildRun}}
+	if before.Control != after.Control {
+		change.setControl(childID, after.Control)
+	}
+	history, err := json.Marshal(change)
+	if err != nil {
+		return record, err
+	}
+	if err := c.updateOperationRun(ctx, tx, parent, operationRunDraft{
+		id: operationID, revision: revision, raw: raw, history: history, joined: run.Joined,
+	}); err != nil {
 		return record, err
 	}
 	accepted := OperationInterventionRecord{OperationIntervention: action, Version: revision + 1, At: at.UTC(), Before: before, After: after}

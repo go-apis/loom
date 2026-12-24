@@ -98,7 +98,7 @@ func evaluateOperationOutcome(plan OperationPlan, run OperationRun) (OperationOu
 				if (required || waitForAdvisory) && result.Verdict == OperationPassed {
 					result.Verdict = OperationPending
 				}
-			case required && (state.Status != OperationSucceeded || state.Finish == nil || len(state.Finish.Result) == 0):
+			case operationChildBlocks(child, state):
 				result.Verdict = OperationBlocked
 			}
 		}
@@ -111,4 +111,9 @@ func evaluateOperationOutcome(plan OperationPlan, run OperationRun) (OperationOu
 		return OperationOutcome{}, fmt.Errorf("loom: operation %q run does not match its frozen children", plan.ID)
 	}
 	return outcome, nil
+}
+
+func operationChildBlocks(child OperationChild, state OperationChildRun) bool {
+	return child.Requirement == OperationRequired && !state.Status.unfinished() &&
+		(state.Status != OperationSucceeded || state.Finish == nil || len(state.Finish.Result) == 0)
 }
