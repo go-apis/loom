@@ -51,6 +51,8 @@ type generation struct {
 	note     string // why there is none, logged when the election starts
 }
 
+func (g generation) handover() bool { return g.n > 0 || g.lookup }
+
 const (
 	genFromConfig    = "Config.Generation"
 	genFromEnv       = "LOOM_GENERATION"

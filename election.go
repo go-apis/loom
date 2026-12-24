@@ -184,16 +184,10 @@ func (e *sqliteGenerationRefused) Error() string {
 // refuseMultiInstanceSQLite is Client.Start's check, before any runner
 // starts: see sqliteGenerationRefused.
 func (c *Client) refuseMultiInstanceSQLite() error {
-	if c.pool != nil {
+	if c.pool != nil || !c.gen.handover() {
 		return nil
 	}
-	if c.gen.n > 0 {
-		return &sqliteGenerationRefused{source: c.gen.source, n: c.gen.n}
-	}
-	if c.gen.lookup {
-		return &sqliteGenerationRefused{}
-	}
-	return nil
+	return &sqliteGenerationRefused{source: c.gen.source, n: c.gen.n}
 }
 
 // runElection keeps trying for the lease; while held, keeps the

@@ -51,6 +51,17 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.refuseMultiInstanceSQLite(); err != nil {
 		return err
 	}
+	resourceLock, err := c.lockLocalResources()
+	if err != nil {
+		return err
+	}
+	if resourceLock != nil {
+		defer func() {
+			if err != nil {
+				_ = resourceLock.Close()
+			}
+		}()
+	}
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}
@@ -108,7 +119,16 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	go c.runInstances(ctx, poll, c.beatReady())
 	c.startTimerRunner(ctx, poll)
 	c.startBatchRunner(ctx, poll)
-	c.startLoopRunner(ctx)
+	loopDone := c.startLoopRunner(ctx)
+	if resourceLock != nil {
+		go func() {
+			<-ctx.Done()
+			if loopDone != nil {
+				<-loopDone
+			}
+			_ = resourceLock.Close()
+		}()
+	}
 	if c.pool != nil {
 		go c.listenLoop(ctx)
 	}

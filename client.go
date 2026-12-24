@@ -217,6 +217,15 @@ type Config struct {
 	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
 	// in one installation. Required when the service declares resources.
 	ResourceInstallationID uuid.UUID
+	// ResourceStateDir is the trusted, persistent host-local directory shared
+	// by every controller for this installation and service on this host.
+	// Required for local drivers. Use an absolute path and keep the directory
+	// and its lock files in place while any controller is using them.
+	ResourceStateDir string
+	// ResourceHostID is reserved for one host, is stable across its restarts,
+	// and must differ on every other host. Required with local drivers on
+	// PostgreSQL. It is compared with the provisioned service binding.
+	ResourceHostID string
 	// ResourceSecretRefs lists the secret aliases that this service permits in
 	// resource specs. Drivers resolve these aliases at launch.
 	ResourceSecretRefs []string
@@ -316,6 +325,8 @@ type Client struct {
 
 	resourceDrivers        map[string]ResourceDriver // only drivers declared in the registry
 	resourceInstallationID uuid.UUID
+	resourceStateDir       string
+	resourceHostID         string
 	resourceSecretRefs     map[string]struct{}
 }
 
@@ -466,6 +477,8 @@ func New(cfg Config) (*Client, error) {
 
 		resourceDrivers:        resourceDrivers,
 		resourceInstallationID: cfg.ResourceInstallationID,
+		resourceStateDir:       cfg.ResourceStateDir,
+		resourceHostID:         cfg.ResourceHostID,
 		resourceSecretRefs:     resourceSecretRefs,
 	}
 	if c.lagThreshold <= 0 {

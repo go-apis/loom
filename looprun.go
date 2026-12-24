@@ -185,11 +185,13 @@ func (in loopInput) settledVersion(changed, succeeded bool) int64 {
 
 // startLoopRunner looks at due instances until ctx ends, once the
 // instance knows where it stands among the generations.
-func (c *Client) startLoopRunner(ctx context.Context) {
+func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 	if !c.loops() {
-		return
+		return nil
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		select {
 		case <-ctx.Done():
 			return
@@ -220,6 +222,7 @@ func (c *Client) startLoopRunner(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }
 
 // dueLook is one claimed row.
