@@ -207,12 +207,12 @@ func (c *Client) updateOperationRun(ctx context.Context, tx Tx, parent ChildRef,
 		}
 		return err
 	default:
-		// Another service can create the shared table before this service
-		// migrates. Save the prior snapshot before changing it, in the same
-		// transaction. A concurrent Migrate can insert the same baseline.
+		// A run written by older code can be ahead of its recorded history.
+		// Save its prior snapshot before changing it, in the same transaction.
+		// A concurrent Migrate can insert the same baseline.
 		if _, err := tx.Exec(ctx, insertOperationHistoryBaseline+`
 			AND r.aggregate_type=$2 AND r.namespace=$3 AND r.aggregate_id=$4 AND r.operation_id=$5
-			AND r.revision=$6`+skipExistingOperationHistory, append(args, draft.revision)...); err != nil {
+			AND r.revision=$6`+skipRecordedOperationRevision, append(args, draft.revision)...); err != nil {
 			return err
 		}
 		tag, err = tx.Exec(ctx, `UPDATE loom_operation_runs SET revision=revision+1, joined=$7, state=$8

@@ -9,7 +9,8 @@ import (
 )
 
 // OperationWallTime gives the observed beginning and end of a Loom lifecycle
-// interval. A zero start means the work has not started or predates history.
+// interval. A zero start means the work has not started or predates the
+// replayable history.
 type OperationWallTime struct {
 	StartedAt time.Time `json:"started_at,omitzero"`
 	EndedAt   time.Time `json:"ended_at,omitzero"`
@@ -28,8 +29,9 @@ func (t OperationWallTime) ElapsedAt(at time.Time) (time.Duration, bool) {
 }
 
 // OperationView combines the frozen headings, committed outcome and recorded
-// child progress at a run revision. HistoryComplete is false for runs with a
-// pre-upgrade baseline. The operation interval ends when the join commits.
+// child progress at a run revision. HistoryComplete is false when replay
+// starts at a baseline taken after unrecorded writes. The operation interval
+// ends when the join commits and the start is unknown for baselined runs.
 type OperationView struct {
 	ID string `json:"id"`
 	OperationWallTime
@@ -84,28 +86,34 @@ type OperationAttemptView struct {
 // OperationView reads the grouped view of a committed run, including after
 // join and LookDone. A frozen plan without a run returns false. The caller
 // authorizes access to the service, namespace and parent. Each read replays
-// the operation's history through the committed run revision.
+// the operation's history through the committed run revision. A legacy write
+// beyond recorded history returns ErrOperationHistoryGap until Migrate or a
+// changed write records a baseline.
 func (c *Client) OperationView(ctx context.Context, parent ChildRef, operationID string) (OperationView, bool, error) {
 	run, revision, _, err := c.readOperationRun(ctx, c.db, parent, operationID)
 	if err != nil || revision == 0 {
 		return OperationView{}, false, err
 	}
-	// Every history row through the run revision committed with the run.
-	// Completions between these reads can only add rows beyond this fence.
+	// Completions can add deltas beyond this fence. Migration can baseline
+	// the selected revision, which represents the same committed run.
 	history, err := c.readOperationHistory(ctx, parent, operationID, revision)
 	if err != nil {
 		return OperationView{}, false, err
 	}
-	if history.revision != revision || !reflect.DeepEqual(history.run, run) {
+	if history.revision < revision {
+		return OperationView{}, false, fmt.Errorf("%w: operation %q recorded through revision %d, run is at %d",
+			ErrOperationHistoryGap, operationID, history.revision, revision)
+	}
+	if !reflect.DeepEqual(history.run, run) {
 		return OperationView{}, false, fmt.Errorf("loom: operation %q history does not match run revision %d", operationID, revision)
 	}
 	return c.buildOperationView(ctx, parent, operationID, run, history)
 }
 
 // RebuildOperationView reconstructs the grouped view from the frozen plan
-// and replays the operation's history through the latest recorded revision.
-// It leaves the current run snapshot untouched and works without one. The
-// caller authorizes access.
+// and replays the operation's history from its latest baseline or dispatch
+// through the latest recorded revision. It leaves the current run snapshot
+// untouched and works without one. The caller authorizes access.
 func (c *Client) RebuildOperationView(ctx context.Context, parent ChildRef, operationID string) (OperationView, bool, error) {
 	history, err := c.readOperationHistory(ctx, parent, operationID, math.MaxInt64)
 	if err != nil || history.revision == 0 {

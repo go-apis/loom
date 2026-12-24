@@ -2,6 +2,8 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -10,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestWorkflowG05HistoryCommitsWithRun(t *testing.T) {
@@ -186,6 +190,91 @@ func TestWorkflowG05CompletionWakeMissWithoutClockEvidence(t *testing.T) {
 	})
 }
 
+func TestWorkflowG05PostgresTransactionClockDelaysCompletionWake(t *testing.T) {
+	if os.Getenv("LOOM_TEST_STORE") != "sqlite" {
+		t.Run("postgres", g05PostgresTransactionClockDelaysCompletionWake)
+	}
+}
+
+func g05PostgresTransactionClockDelaysCompletionWake(t *testing.T) {
+	ctx := t.Context()
+	c := g02Client(t, "postgres")
+	ref := g02Seed(t, c)
+	plan := g02Plan(2, w08StoreTime(t, c).Add(time.Hour))
+	opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: 2, MaxAttempts: 1, Owner: "build-ops"}}
+	c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+		return g02Look(ctx, plan, opts, nil)
+	}
+	pollWorkflow(t, c, 1, 1)
+
+	// Use a real PostgreSQL transaction with an earlier now(). Under
+	// READ COMMITTED it sees both finishes, even though the claim clock
+	// predates their committed wake. Run the actual claim SQL unchanged.
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	g02Report(t, c, ref, "check-000", 1, g02Result, true, nil)
+	g02Report(t, c, ref, "check-001", 1, g02Result, true, nil)
+	c = g03Restart(t, c)
+	assertWake := func(observation string) {
+		t.Helper()
+		var txnAt, storeAt, next time.Time
+		var lease *time.Time
+		var version int64
+		err := tx.QueryRow(ctx, `SELECT now(), clock_timestamp(), next_look, leased_until, wake_version
+			FROM loom_loop_due WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+			c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID).Scan(&txnAt, &storeAt, &next, &lease, &version)
+		if err != nil || !txnAt.Before(next) || next.After(storeAt) || lease != nil || version != 2 {
+			t.Fatalf("expected both wakes after the transaction clock and due by the store clock: txn=%s next=%s store=%s lease=%v version=%d err=%v",
+				txnAt, next, storeAt, lease, version, err)
+		}
+		t.Logf("%s: transaction clock=%s next=%s store clock=%s wake version=%d",
+			observation, txnAt, next, storeAt, version)
+	}
+	assertWake("before the claim")
+	db := c.db
+	g02SetStorage(t, c, g05ClaimTx{Storage: db, queryTx: &pgTx{tx}})
+	n, err := c.lookDue(ctx, 1)
+	g02SetStorage(t, c, db)
+	if n != 0 || err != nil {
+		t.Fatalf("claim with earlier transaction clock: claimed=%d err=%v", n, err)
+	}
+	assertWake("after the claim missed")
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if view := g05Parity(t, c, ref); view.Joined || view.Revision != 3 {
+		t.Fatalf("miss advanced the run: %+v", view)
+	}
+
+	pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if n, err := c.lookDue(pollCtx, 1); n != 1 || err != nil {
+		t.Fatalf("next claim with a fresh transaction: claimed=%d err=%v", n, err)
+	}
+	if view := g05Parity(t, c, ref); !view.Joined || view.Verdict != OperationPassed || view.Revision != 4 {
+		t.Fatalf("next claim did not settle both finishes: %+v", view)
+	}
+	g02Report(t, c, ref, "check-001", 1, g02Result, false, nil)
+	g01Due(t, c, ref)
+	pollWorkflow(t, c, 1, 1)
+	pollWorkflow(t, c, 1, 0)
+	if actions, joins := g02Actions(t, c, ref); len(actions) != 2 || joins != 1 {
+		t.Fatalf("completion wake replayed work: actions=%v joins=%d", actions, joins)
+	}
+}
+
+type g05ClaimTx struct {
+	Storage
+	queryTx Tx
+}
+
+func (s g05ClaimTx) Query(ctx context.Context, q string, args ...any) (Rows, error) {
+	return s.queryTx.Query(ctx, q, args...)
+}
+
 func g05CompletionWakeAfterRestart(t *testing.T, store string) (*Client, ChildRef, time.Time) {
 	t.Helper()
 	c := g02Client(t, store)
@@ -256,13 +345,18 @@ func g05ClaimCompletionWake(t testing.TB, c *Client, ref ChildRef) error {
 	n, err := c.lookDue(ctx, 1)
 	if n == 0 && err == nil {
 		var future bool
+		var storeAt any
 		if err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_loop_due
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 			AND wake_version=$5 AND leased_until IS NULL AND next_look <= outside_at + $6 * interval '1 microsecond'
-			AND outside_at > clock_timestamp() AND next_look > clock_timestamp())`,
-			c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, version, time.Millisecond.Microseconds()).Scan(&future); err != nil {
+			AND outside_at > clock_timestamp() AND next_look > clock_timestamp()), clock_timestamp()`,
+			c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, version, time.Millisecond.Microseconds()).Scan(&future, &storeAt); err != nil {
 			return fmt.Errorf("check completion wake against store clock: %w", err)
 		}
+		if micros, ok := storeAt.(int64); ok {
+			storeAt = time.UnixMicro(micros).UTC()
+		}
+		t.Logf("completion claim missed: version=%d next=%s outside=%s store clock=%v", version, next, outside, storeAt)
 		if future {
 			t.Logf("completion wake is ahead of the store clock (version=%d next=%s outside=%s); polling until due", version, next, outside)
 			until := time.Now().Add(2 * time.Second)
@@ -273,6 +367,11 @@ func g05ClaimCompletionWake(t testing.TB, c *Client, ref ChildRef) error {
 		}
 	}
 	if err != nil || n != 1 {
+		if err == nil && n == 0 {
+			due, found, inspectErr := c.LoopDue(ctx, ref.Aggregate, ref.Namespace, ref.ID)
+			t.Logf("after completion claim miss: found=%t ready=%t next=%s leased_until=%v parked=%t retry_at=%v err=%v",
+				found, due.Ready, due.NextLook, due.LeasedUntil, due.Parked, due.RetryAt, inspectErr)
+		}
 		return fmt.Errorf("poll completion wake: claimed %d, want 1, err=%v (version=%d next=%s outside=%s)",
 			n, err, version, next, outside)
 	}
@@ -444,6 +543,135 @@ func TestWorkflowG05LegacyMigration(t *testing.T) {
 			t.Fatalf("post-upgrade progress: view=%+v attempt=%+v", view, attempt)
 		}
 	})
+}
+
+func TestWorkflowG05WriterRollbackRecovery(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, recovery := range []string{"migrate", "first-write"} {
+			t.Run(recovery, func(t *testing.T) {
+				ctx := t.Context()
+				c := g02Client(t, store)
+				ref := g02Seed(t, c)
+				plan := g02Plan(4, w08StoreTime(t, c).Add(time.Hour))
+				opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: 4, MaxAttempts: 1, Owner: "build-ops"}}
+				c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+					return g02Look(ctx, plan, opts, nil)
+				}
+				pollWorkflow(t, c, 1, 1)
+				if ok, err := c.FinishOperationChildWithEvidence(ctx, ref, plan.ID, "check-000", 1, g02Result, []string{"artifact:before-rollback"}); !ok || err != nil {
+					t.Fatalf("finish before rollback: accepted=%t err=%v", ok, err)
+				}
+				before := g05Parity(t, c, ref)
+				if before.Revision != 2 || !before.HistoryComplete {
+					t.Fatalf("recorded history before rollback: %+v", before)
+				}
+
+				// A pre-G05 writer commits only the run revision and its wake.
+				for _, id := range []string{"check-001", "check-002"} {
+					g05LegacyFinish(t, c, ref, plan.ID, id)
+				}
+				if _, found, err := c.OperationView(ctx, ref, plan.ID); found || !errors.Is(err, ErrOperationHistoryGap) {
+					t.Fatalf("live read across unrecorded revisions: found=%t err=%v", found, err)
+				}
+				if recorded, found, err := c.RebuildOperationView(ctx, ref, plan.ID); !found || err != nil || !reflect.DeepEqual(recorded, before) {
+					t.Fatalf("rebuild before re-upgrade: found=%t err=%v view=%+v", found, err, recorded)
+				}
+
+				c = g03Restart(t, c)
+				if recovery == "migrate" {
+					for range 2 {
+						if err := c.Migrate(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+					view := g05Parity(t, c, ref)
+					if view.Revision != 4 || view.HistoryComplete || view.Groups[1].Children[0].Status != OperationSucceeded {
+						t.Fatalf("recovered snapshot after migration: %+v", view)
+					}
+				}
+
+				refs := []string{"artifact:after-reupgrade"}
+				if recovery == "first-write" {
+					db := c.db
+					fault := &w04FaultStore{Storage: db, match: func(q string, _ []any) bool {
+						return strings.Contains(q, "SET wake_version=wake_version+1")
+					}}
+					g02SetStorage(t, c, fault)
+					ok, err := c.FinishOperationChildWithEvidence(ctx, ref, plan.ID, "check-003", 1, g02Result, refs)
+					g02SetStorage(t, c, db)
+					if ok || err == nil || !fault.injected {
+						t.Fatalf("interrupted re-upgraded finish: accepted=%t injected=%t err=%v", ok, fault.injected, err)
+					}
+					c = g03Restart(t, c)
+					if recorded, found, err := c.RebuildOperationView(ctx, ref, plan.ID); !found || err != nil || !reflect.DeepEqual(recorded, before) {
+						t.Fatalf("interrupted finish persisted a baseline or delta: found=%t err=%v view=%+v", found, err, recorded)
+					}
+				}
+				if ok, err := c.FinishOperationChildWithEvidence(ctx, ref, plan.ID, "check-003", 1, g02Result, refs); !ok || err != nil {
+					t.Fatalf("finish after re-upgrade: accepted=%t err=%v", ok, err)
+				}
+				c = g03Restart(t, c)
+				g05PollCompletionWake(t, c, ref)
+				view := g05Parity(t, c, ref)
+				prior, latest := view.Groups[0].Children[0].Attempts[0], view.Groups[1].Children[1].Attempts[0]
+				if view.Revision != 6 || view.HistoryComplete || !view.Joined || view.Verdict != OperationPassed ||
+					!view.StartedAt.IsZero() || !prior.EndedAt.IsZero() || len(prior.Evidence) != 0 ||
+					!latest.StartedAt.IsZero() || latest.EndedAt.IsZero() || !slices.Equal(latest.Evidence, refs) {
+					t.Fatalf("joined view after re-upgrade: %+v", view)
+				}
+				var revisions, baselines int
+				err := c.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE recorded_at IS NULL)
+					FROM loom_operation_history
+					WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`,
+					c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, plan.ID).Scan(&revisions, &baselines)
+				if err != nil || revisions != 5 || baselines != 1 {
+					t.Fatalf("retained revisions=%d baselines=%d err=%v, want 5 revisions and 1 baseline", revisions, baselines, err)
+				}
+				w05Exec(t, c, `DELETE FROM loom_operation_runs WHERE service=$1 AND aggregate_id=$2`, c.reg.Service, ref.ID)
+				if replay, found, err := c.RebuildOperationView(ctx, ref, plan.ID); !found || err != nil || !reflect.DeepEqual(replay, view) {
+					t.Fatalf("rebuild after re-upgrade without run snapshot: found=%t err=%v view=%+v", found, err, replay)
+				}
+				w05Exec(t, c, `DELETE FROM loom_operation_history WHERE service=$1 AND aggregate_id=$2 AND revision=5`, c.reg.Service, ref.ID)
+				if _, found, err := c.RebuildOperationView(ctx, ref, plan.ID); found || !errors.Is(err, ErrOperationHistoryGap) {
+					t.Fatalf("missing delta after the baseline should fail replay: found=%t err=%v", found, err)
+				}
+			})
+		}
+	})
+}
+
+func g05LegacyFinish(t *testing.T, c *Client, ref ChildRef, operationID, childID string) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	run, revision, _, err := c.readOperationRun(ctx, tx, ref, operationID)
+	if err != nil || revision == 0 {
+		t.Fatalf("legacy writer read: revision=%d err=%v", revision, err)
+	}
+	i := slices.IndexFunc(run.Children, func(child OperationChildRun) bool { return child.ID == childID })
+	if i < 0 || run.Children[i].Status != OperationRunning {
+		t.Fatalf("legacy writer expected running child %q", childID)
+	}
+	run.Children[i].Status, run.Children[i].Finish = OperationSucceeded, &g02Result
+	raw, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE loom_operation_runs SET revision=revision+1, joined=false, state=$6
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`,
+		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, operationID, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.wakeLoop(ctx, tx, ref.Aggregate, ref.Namespace, ref.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWorkflowG05LegacyWriterBeforeMigration(t *testing.T) {

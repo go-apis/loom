@@ -488,12 +488,13 @@ generated switches, folds from generated assignments.
   [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
 - **Grouped inspection follows committed run revisions.** A changed revision
   appends its child changes, attempt evidence and store time to
-  `loom_operation_history` in the run transaction. Migration baselines legacy
-  runs for the service. If the shared table already exists, the first change
-  to a legacy run can baseline its prior snapshot in the same transaction.
-  Reads replay the retained history with the frozen plan after restart or
-  closure, so work grows with the revision count. Elapsed time spans observed
-  transitions, including concurrent work and retry waits.
+  `loom_operation_history` in the run transaction. Migration baselines
+  service runs whose snapshots are ahead of history, including after a writer
+  rollback. The first upgraded change can baseline its prior snapshot in the
+  same transaction if the table already exists. Reads replay from the latest
+  baseline or initial dispatch with the frozen plan, including after restart
+  or closure. A baseline makes the grouped history incomplete. Elapsed time
+  spans observed transitions, including concurrent work and retry waits.
   [Grouped inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
 - **An approval is a wait on a person's yes or no.** It says what is
   asked, the role that may answer, the deadline, and what it becomes at

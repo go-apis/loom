@@ -153,9 +153,11 @@ DESIGN.md's "Not yet built").
   to child progress and the parent join in the same transaction as each
   changed run revision. The history is scoped to the frozen plan and survives
   loop retirement. Attempt evidence and elapsed wall time are available in
-  the grouped view. Migration or the first recorded write can baseline a
-  legacy run, preserving its prior state with unknown timing. Each grouped
-  read replays the retained revisions for the operation.
+  the grouped view. Migration or the first upgraded change can baseline a
+  run whose snapshot is ahead of history, including after a writer rollback.
+  Grouped reads replay from the latest baseline or initial dispatch. A
+  baseline preserves current state with incomplete attempt history and
+  unknown prior timing.
   [Grouped inspection](../notes/workflow-recovery.md#inspecting-grouped-operations)
 - **An approval is a wait with a record** (`approval.go`): what is
   asked, the role that may answer, the deadline, and the action at the

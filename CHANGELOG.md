@@ -50,9 +50,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `Client.OperationView` and `loom workflow inspect --operation ID` show
   grouped progress, verdicts, attempt history, elapsed wall time and evidence
   references. Run `Client.Migrate` to add `loom_operation_history` and baseline
-  existing runs on PostgreSQL and SQLite. If another service already created
-  the shared table, the first changed revision baselines a legacy run before
-  updating it.
+  existing runs on PostgreSQL and SQLite. Re-run it after a writer rollback
+  to recover grouped views with incomplete history. If the table already
+  exists, the first upgraded change can also record the baseline. Finishes
+  preserve the run's joined state in its indexed flag.
   [Grouped inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
 - `loom workflow status`, `loom workflow inspect`, and
   `Client.NamespaceLoopsStatus` show scoped workflow backlog and recovery.

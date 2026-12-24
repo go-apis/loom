@@ -3,12 +3,17 @@ package loom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
 
+// ErrOperationHistoryGap means a run advanced past its recorded history or
+// replay encountered a missing revision after the latest baseline.
+var ErrOperationHistoryGap = errors.New("loom: operation history has a revision gap")
+
 // Each changed run revision records only the children changed by that write.
-// A row without recorded_at is a snapshot from before history recording began.
+// A row without recorded_at is a snapshot at a revision that lacked history.
 type operationHistoryDelta struct {
 	Dispatch *OperationDispatch  `json:"dispatch,omitempty"`
 	Close    *OperationClose     `json:"close,omitempty"`
@@ -22,15 +27,16 @@ const insertOperationHistoryBaseline = `INSERT INTO loom_operation_history
 	SELECT r.service, r.aggregate_type, r.namespace, r.aggregate_id, r.operation_id, r.revision, r.state
 	FROM loom_operation_runs r WHERE r.service=$1`
 
-// Once history has started, a missing revision is a gap rather than a legacy
-// baseline. Leave that history untouched so the readers can report the gap.
-const skipExistingOperationHistory = ` AND NOT EXISTS (
+// An older writer can advance a run even after history recording has started.
+// Baseline its current revision while retaining the earlier history rows.
+const skipRecordedOperationRevision = ` AND NOT EXISTS (
 		SELECT 1 FROM loom_operation_history h WHERE h.service=r.service AND h.aggregate_type=r.aggregate_type
-		AND h.namespace=r.namespace AND h.aggregate_id=r.aggregate_id AND h.operation_id=r.operation_id)
+		AND h.namespace=r.namespace AND h.aggregate_id=r.aggregate_id AND h.operation_id=r.operation_id
+		AND h.revision>=r.revision)
 	ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id, revision) DO NOTHING`
 
 func (c *Client) migrateOperationHistory(ctx context.Context) error {
-	_, err := c.db.Exec(ctx, insertOperationHistoryBaseline+skipExistingOperationHistory, c.reg.Service)
+	_, err := c.db.Exec(ctx, insertOperationHistoryBaseline+skipRecordedOperationRevision, c.reg.Service)
 	return err
 }
 
@@ -50,9 +56,15 @@ type operationChildHistory struct {
 }
 
 func (c *Client) readOperationHistory(ctx context.Context, parent ChildRef, id string, through int64) (operationHistory, error) {
+	const scope = `service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`
+	// A baseline is independently replayable. Pick it within the same
+	// statement and revision fence so a concurrent recovery can't move the
+	// starting point past the selected run revision.
 	rows, err := c.db.Query(ctx, `SELECT revision, recorded_at, delta FROM loom_operation_history
-		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5
-		AND revision<=$6 ORDER BY revision`,
+		WHERE `+scope+` AND revision<=$6 AND revision>=COALESCE((
+			SELECT max(revision) FROM loom_operation_history
+			WHERE `+scope+` AND revision<=$6 AND recorded_at IS NULL
+		), 1) ORDER BY revision`,
 		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, id, through)
 	if err != nil {
 		return operationHistory{}, err
@@ -84,7 +96,7 @@ func (h *operationHistory) apply(revision int64, at *time.Time, raw []byte) erro
 		return nil
 	}
 	if at == nil || revision != h.revision+1 {
-		return fmt.Errorf("missing operation history after revision %d", h.revision)
+		return fmt.Errorf("missing operation history after revision %d: %w", h.revision, ErrOperationHistoryGap)
 	}
 	var delta operationHistoryDelta
 	if err := json.Unmarshal(raw, &delta); err != nil {

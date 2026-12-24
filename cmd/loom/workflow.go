@@ -119,6 +119,9 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		}
 	} else if operation != "" {
 		view, found, err := c.OperationView(ctx, loom.ChildRef{Aggregate: aggregate, Namespace: *namespace, ID: id}, operation)
+		if errors.Is(err, loom.ErrOperationHistoryGap) {
+			return errors.New("workflow: operation history has a revision gap. Run Client.Migrate for this service after stopping older writers. If the gap persists, check the operation history backup")
+		}
 		if err != nil {
 			return errWorkflowRead
 		}

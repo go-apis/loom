@@ -349,16 +349,24 @@ signing and GitHub access in the consuming product.
 Stop old workflow runners and finish handlers for each service, run
 `Client.Migrate`, then start the upgraded writers. Migration creates
 `loom_operation_history` on PostgreSQL and SQLite and records a baseline from
-each existing run that has no history for the migrating service. If the
-shared table already exists, the first write to change a legacy run with no
-history records its prior snapshot and new revision together. A concurrent
-or later migration leaves that history intact. `MigrationPlan` checks the
-database catalog and does not verify run baselines.
+each existing run whose current revision is ahead of its recorded history.
+If the shared table already exists, the first upgraded write to change such
+a run records its prior snapshot and new revision together. A concurrent
+or later migration leaves those rows intact. `MigrationPlan` checks the
+database catalog. Run `Client.Migrate` on re-upgrade even if the catalog
+reports `current`.
 
 Keep the history and frozen plan tables alongside the run table in database
 backups. An older writer can advance the snapshot without recording a history
-revision after recording has begun. `OperationView` reports that mismatch as
-an error. The existing plan, run, finish and outcome APIs keep their signatures.
+revision after recording has begun. Until recovery, `OperationView` returns
+`ErrOperationHistoryGap` and the CLI points to `Client.Migrate`. A rebuild can
+still show the last recorded revision during this interval. On re-upgrade,
+the baseline restores current states and verdicts from the run. Grouped
+inspection starts its timeline at that baseline, with older history rows
+retained in storage. A missing delta after the latest baseline is still a
+history error. The existing plan, run, finish and outcome APIs keep their
+signatures. Finishes keep the indexed `joined` flag in sync with the run
+snapshot.
 
 Call `Client.OperationView(ctx, parentRef, operationID)` after authorizing
 the parent and namespace. It returns the headings in frozen plan order,
@@ -369,9 +377,9 @@ advance commits. It remains readable after `LookDone`. Use
 through the latest recorded history revision using the frozen plan. A rebuild
 leaves the database untouched. Plan snapshots and operation history are
 stored outside the aggregate event log. Each changed revision retains the
-changed child state and its report. Each live read and rebuild replays the
-retained revisions for that operation. Read work grows with revision count,
-including retries and child completions on long-lived operations. The
+changed child state and its report. Each live read and rebuild replays from
+the latest baseline or the first dispatch. Read work grows with revision
+count, including retries and child completions on long-lived operations. The
 [T03 scale baseline](workflow-backlog.md#p1--workflow-evolution-messaging-and-operations)
 includes grouped status reads.
 
@@ -380,6 +388,13 @@ service still has a legacy run at revision 2. If its upgraded finish handler
 commits first, grouped inspection shows the accepted finish at revision 3
 with the legacy start time unavailable. After restart and `Client.Migrate`,
 the same revision, finish and evidence are still visible.
+
+| Synthetic revision | Writer and action | Grouped inspection |
+| --- | --- | --- |
+| 2 | Upgraded writer accepts Compile's finish | Compile succeeded. Attempt timing and its evidence are visible. |
+| 3–4 | Older writer accepts Unit and Compatibility finishes | Live inspection reports a history gap. Rebuild still shows revision 2. |
+| 4 | Upgraded `Client.Migrate` records a baseline | All three finishes are visible. Earlier timing and evidence are unavailable in the grouped view. |
+| 5–6 | Upgraded writer accepts a remaining finish and joins | The new finish's evidence and join are visible after restart. `history_complete=false`. |
 
 An authorized finish handler can record references with the accepted attempt:
 
@@ -416,10 +431,12 @@ display. Operation time spans first advance to parent join. Group time
 spans first child dispatch to the last child's disposition. Child time
 includes waits between attempts. An attempt starts at Loom dispatch and
 ends at the committed finish or local stop or transfer disposition. Provider
-execution and termination are observed separately. Pre-upgrade baselines
-report `history_complete=false`. Earlier attempts, evidence and times absent
-from the old snapshot are unavailable. The CLI shows unavailable elapsed
-time where the start cannot be established.
+execution and termination are observed separately. Baselines report
+`history_complete=false`. Attempts before the baseline are available only
+to the extent represented by the snapshot, which carries each child's
+current state and attempt number. Evidence and timing recorded in later
+revisions are visible. The CLI shows unavailable elapsed time where the
+start cannot be established.
 
 | Synthetic time | Build | Quality | Operation summary |
 | --- | --- | --- | --- |

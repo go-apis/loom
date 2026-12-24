@@ -1271,6 +1271,8 @@ or recovery hold. Read a repair's findings and replacement link with
 Use `loom workflow inspect --operation ID` for the grouped check summary and
 `--format json` for the nested view. Both work after join. In Go, read
 `Client.OperationView` or rebuild the view from retained operation history.
+After a writer rollback, run `Client.Migrate` on re-upgrade to restore the
+grouped view with incomplete earlier history.
 [Grouped operation inspection](docs/notes/workflow-recovery.md#inspecting-grouped-operations)
 
 Use `loom workflow inspect --agent NAME` to read the latest attempt for an
