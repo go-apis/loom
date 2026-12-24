@@ -233,10 +233,9 @@ type Config struct {
 	ResourceSecretRefs []string
 	// ResourceRunner lets this client call the drivers: it starts what looks
 	// hold, reconciles starts whose outcome is unknown, observes what runs and
-	// stops what is released. Off by default, because the runtime is
-	// incomplete: an operator cannot yet resolve a start that stays unknown,
-	// which keeps its loop from ending. Without a client that sets it, a loop
-	// that holds a started resource cannot end.
+	// stops what is released. Off by default. Without a client that sets it, a
+	// loop that holds a started resource cannot end. Nor can one whose start
+	// stays unknown, until an operator calls ResolveResource.
 	//
 	// The runner also compares each driver's inventory with the store every
 	// LoopEvery, and reports instances no attempt accounts for: orphans.

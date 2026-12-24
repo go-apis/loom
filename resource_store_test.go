@@ -151,7 +151,7 @@ func resourceTestHandle(a resourceAttempt, ref string) ResourceHandle {
 
 var resourceTables = []string{
 	"loom_resource_bindings", "loom_resources", "loom_resource_instances", "loom_resource_owners",
-	"loom_resource_endings", "loom_resource_cleanups", "loom_resource_audit",
+	"loom_resource_endings", "loom_resource_cleanups", "loom_resource_audit", "loom_resource_archive",
 }
 
 func TestResourceStore(t *testing.T) {

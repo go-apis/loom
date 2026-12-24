@@ -267,6 +267,24 @@ func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttemp
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	if accepted, err = c.recordResourceAnswer(ctx, tx, claim, answer); err != nil {
+		return false, err
+	}
+	if !accepted {
+		return false, tx.Commit(ctx)
+	}
+	// Under one epoch only its claimant advances the revision.
+	if err := c.commitResource(ctx, tx, claim, func(got resourceAttempt) bool {
+		return got.claimEpoch == claim.claimEpoch && got.observationRev > claim.observationRev
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// recordResourceAnswer is completeResourceClaim in the caller's transaction,
+// to be committed whether or not the answer is accepted.
+func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resourceAttempt, answer resourceAnswer) (accepted bool, err error) {
 	var ending resourceEnding
 	reported := false // the loop has been told that this stop failed
 	if claim.desired == resourceRelease {
@@ -298,10 +316,7 @@ func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttemp
 	if ok, err := c.saveResourceAttempt(ctx, tx, next, true); err != nil {
 		return false, err
 	} else if !ok {
-		if err := c.hastenResource(ctx, tx, claim); err != nil {
-			return false, err
-		}
-		return false, tx.Commit(ctx)
+		return false, c.hastenResource(ctx, tx, claim)
 	}
 	if failed {
 		tell := !reported
@@ -330,12 +345,6 @@ func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttemp
 		if err := c.noteLoopAnswer(ctx, tx, claim.instance.aggregate, claim.instance.namespace, claim.instance.id); err != nil {
 			return false, err
 		}
-	}
-	// Under one epoch only its claimant advances the revision.
-	if err := c.commitResource(ctx, tx, claim, func(got resourceAttempt) bool {
-		return got.claimEpoch == claim.claimEpoch && got.observationRev > claim.observationRev
-	}); err != nil {
-		return false, err
 	}
 	return true, nil
 }

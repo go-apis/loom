@@ -15,7 +15,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 ### Added
 
 - Storage for held resources ([spec](specs/loom-held-resources.md)):
-  `Client.Migrate` adds `loom_resources` and six `loom_resource_*` tables on
+  `Client.Migrate` adds `loom_resources` and seven `loom_resource_*` tables on
   PostgreSQL and SQLite. A service that declares resources must call
   `BindResources` and then `TrustResources` before it can hold any, and
   `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
@@ -33,8 +33,22 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   reply it looks for the instance first, and repeats the start only if the
   driver is `ReplaySafe`. Otherwise the attempt stays `unknown` with the error
   `start_unresolved`. `Client.Resources` gives operators each attempt's next
-  action and deadline. Leave the runner off in production: an operator cannot
-  yet resolve a start that stays unknown.
+  action and deadline.
+- Operator calls for held resources, for trusted callers only.
+  `Client.HeldResources` lists every attempt not yet released.
+  `ReleaseResource` stops one exact attempt, also while its loop is parked,
+  and bars new holds of that resource until `ReauthorizeResource` clears the
+  barrier with its current generation (`ResourceBarrier`) and a new grant.
+  `ResolveResource` settles a start that stays unknown, on evidence that it
+  ended and nothing is pending. It is refused if the driver finds an instance
+  or cannot answer. Refusals are audited too, in `loom_resource_audit`.
+- An aggregate's archive policy also moves its settled resource attempts to
+  `loom_resource_archive`, without spec or backend identity. A live loop keeps
+  what it holds, its last attempts and undelivered notes. `DeleteStream` and
+  `Reset` are refused while a resource is not released, and `DeleteStream`
+  also removes the loop of an aggregate that declares resources. Attempt
+  numbers, barriers and the audit survive both, so a recreated instance never
+  repeats an outside name.
 - With `Config.ResourceRunner`, the drivers' inventories are compared with the
   store at startup and every `LoopEvery`. An instance that no attempt, or only
   a released one, accounts for is logged and audited as an orphan.

@@ -564,4 +564,35 @@ CREATE TABLE IF NOT EXISTS loom_resource_audit (
 	at                 timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS loom_resource_audit_by_service ON loom_resource_audit (service, id);
+
+-- released attempts past the retention window, without spec and handle
+CREATE TABLE IF NOT EXISTS loom_resource_archive (
+	installation    uuid NOT NULL,
+	incarnation     uuid NOT NULL,
+	service         text NOT NULL,
+	aggregate_type  text NOT NULL,
+	namespace       text NOT NULL,
+	aggregate_id    uuid NOT NULL,
+	name            text NOT NULL,
+	attempt         int NOT NULL,
+	seq             bigint NOT NULL,
+	driver          text NOT NULL,
+	outside         text NOT NULL,
+	owner_digest    text NOT NULL,
+	spec_digest     text NOT NULL,
+	status          text NOT NULL,
+	last            jsonb,
+	error           text NOT NULL,
+	start_tries     int NOT NULL,
+	stop_tries      int NOT NULL,
+	claim_epoch     bigint NOT NULL,
+	barrier_generation bigint NOT NULL,
+	notes           jsonb NOT NULL,
+	opened_at       timestamptz NOT NULL,
+	started_at      timestamptz,
+	ended_at        timestamptz,
+	archived_at     timestamptz NOT NULL,
+	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_resource_archive_outside ON loom_resource_archive (installation, service, driver, outside);
 `

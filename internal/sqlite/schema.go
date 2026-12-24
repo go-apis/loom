@@ -511,6 +511,36 @@ CREATE TABLE IF NOT EXISTS loom_resource_audit (
 	at                 timestamp NOT NULL
 );
 CREATE INDEX IF NOT EXISTS loom_resource_audit_by_service ON loom_resource_audit (service, id);
+
+CREATE TABLE IF NOT EXISTS loom_resource_archive (
+	installation    text NOT NULL,
+	incarnation     text NOT NULL,
+	service         text NOT NULL,
+	aggregate_type  text NOT NULL,
+	namespace       text NOT NULL,
+	aggregate_id    text NOT NULL,
+	name            text NOT NULL,
+	attempt         int NOT NULL,
+	seq             bigint NOT NULL,
+	driver          text NOT NULL,
+	outside         text NOT NULL,
+	owner_digest    text NOT NULL,
+	spec_digest     text NOT NULL,
+	status          text NOT NULL,
+	last            text,
+	error           text NOT NULL,
+	start_tries     int NOT NULL,
+	stop_tries      int NOT NULL,
+	claim_epoch     bigint NOT NULL,
+	barrier_generation bigint NOT NULL,
+	notes           text NOT NULL,
+	opened_at       timestamp NOT NULL,
+	started_at      timestamp,
+	ended_at        timestamp,
+	archived_at     timestamp NOT NULL,
+	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_resource_archive_outside ON loom_resource_archive (installation, service, driver, outside);
 `
 
 const ListIndexDDL = `

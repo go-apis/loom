@@ -66,6 +66,8 @@ func (c *Client) sweepRetention(ctx context.Context) error {
 
 // ArchiveEvents applies just this aggregate's configured policy. Earlier
 // batches remain committed on error; retrying skips already archived rows.
+// Under the same policy it archives the aggregate's settled resource attempts
+// (resource_retention.go), which are not in the count.
 func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, error) {
 	if c.retentionDryRun {
 		return 0, fmt.Errorf("loom: retention is in dry-run mode")
@@ -83,6 +85,9 @@ func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, erro
 			return total, err
 		}
 		if n == 0 {
+			if err := c.archiveResources(ctx, aggregate, cutoff); err != nil {
+				return total, err
+			}
 			if c.archiveOffload {
 				_, err = c.OffloadArchives(ctx, aggregate)
 			}

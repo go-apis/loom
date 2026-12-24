@@ -17,7 +17,8 @@ import (
 // last opened first: resourceDueIs has only that one due. Work on it is one
 // of three things, each under a claim of its own:
 //
-//   - nothing can have started: it is released without a driver call;
+//   - nothing can have started, or an operator resolved that nothing is left
+//     of it: it is released without a driver call;
 //   - its start is not settled: the instance is looked for, and put on record
 //     before anything stops it, so that a crash after the stop still knows
 //     what was stopped. Finding nothing proves nothing, and it stays
@@ -39,7 +40,7 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 	if len(a.ref) > 0 {
 		return c.workResource(ctx, a, c.loopWorker, c.resourceStopTimeout(a), false, c.stopResource)
 	}
-	if !a.uncertainStart && (a.status == resourceRequested || a.status == resourceStartFailed) {
+	if !a.uncertainStart && (a.status == resourceRequested || a.status == resourceStartFailed || a.status == ResourceGone) {
 		return c.workResource(ctx, a, c.loopWorker, resourceCallTimeout, false, func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer {
 			return resourceAnswer{status: resourceReleased}
 		})

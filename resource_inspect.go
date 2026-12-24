@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,18 +46,79 @@ func (c *Client) Resources(ctx context.Context, aggregate, namespace string, id 
 	if err != nil {
 		return nil, err
 	}
+	return c.inspectResources(ctx, attempts, map[loopInstance]map[string]resourceMark{in: marks})
+}
+
+// HeldResources reads every attempt of one driver that is not released, of
+// all the service's instances, or of every driver if driver is empty. Like
+// Resources it authorizes nobody.
+func (c *Client) HeldResources(ctx context.Context, driver string) ([]ResourceInspection, error) {
+	marks, err := c.heldResourceMarks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// A successor queues behind its predecessor whatever driver that has, so
+	// read them all.
+	attempts, err := c.queryResourceAttempts(ctx, c.db, `installation=$1 AND service=$2 AND status<>'released'
+		ORDER BY aggregate_type, namespace, aggregate_id, name, attempt, seq`, c.resourceInstallationID, c.reg.Service)
+	if err != nil {
+		return nil, err
+	}
+	all, err := c.inspectResources(ctx, attempts, marks)
+	if err != nil || driver == "" {
+		return all, err
+	}
+	return slices.DeleteFunc(all, func(r ResourceInspection) bool { return r.Scope.Driver != driver }), nil
+}
+
+// heldResourceMarks reads the mark of every resource with an attempt that is
+// not released.
+func (c *Client) heldResourceMarks(ctx context.Context) (map[loopInstance]map[string]resourceMark, error) {
+	rows, err := c.db.Query(ctx, `SELECT aggregate_type, namespace, aggregate_id, name, last_attempt, barred, barrier_generation
+		FROM loom_resource_owners mark WHERE installation=$1 AND service=$2 AND EXISTS (SELECT 1 FROM loom_resources held
+			WHERE held.installation=mark.installation AND held.service=mark.service AND held.aggregate_type=mark.aggregate_type
+			AND held.namespace=mark.namespace AND held.aggregate_id=mark.aggregate_id AND held.name=mark.name AND held.status<>'released')`,
+		c.resourceInstallationID, c.reg.Service)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	marks := map[loopInstance]map[string]resourceMark{}
+	for rows.Next() {
+		var in loopInstance
+		var name string
+		var m resourceMark
+		if err := rows.Scan(&in.aggregate, &in.namespace, &in.id, &name, &m.lastAttempt, &m.barred, &m.generation); err != nil {
+			return nil, err
+		}
+		if marks[in] == nil {
+			marks[in] = map[string]resourceMark{}
+		}
+		marks[in][name] = m
+	}
+	return marks, rows.Err()
+}
+
+// inspectResources describes attempts, each after the earlier ones of its
+// name. marks must have been read before them.
+func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttempt, marks map[loopInstance]map[string]resourceMark) ([]ResourceInspection, error) {
 	now, err := c.agentClock(ctx, c.db)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ResourceInspection, 0, len(attempts))
-	held := map[string]bool{} // names with an unreleased attempt so far
+	type resource struct {
+		in   loopInstance
+		name string
+	}
+	held := map[resource]bool{} // those with an unreleased attempt so far
 	for _, a := range attempts {
-		mark := marks[a.name]
+		in, this := a.instance, resource{a.instance, a.name}
+		mark := marks[in][a.name]
 		r := ResourceInspection{
-			ResourceRecord: a.record(held[a.name] && a.status == resourceRequested, mark.barred),
+			ResourceRecord: a.record(held[this] && a.status == resourceRequested, mark.barred),
 			Scope:          a.key(c.reg.Service).Scope,
-			Incarnation:    a.incarnation.String(), Aggregate: aggregate, Namespace: namespace, InstanceID: id.String(),
+			Incarnation:    a.incarnation.String(), Aggregate: in.aggregate, Namespace: in.namespace, InstanceID: in.id.String(),
 			ClaimEpoch: uint64(a.claimEpoch), BarrierGeneration: uint64(mark.generation),
 			LastConfirmedAt: a.observedAt, Deadline: c.resourceDeadline(a),
 		}
@@ -64,7 +126,7 @@ func (c *Client) Resources(ctx context.Context, aggregate, namespace string, id 
 			r.Notes = append(r.Notes, n.public())
 		}
 		r.NextAction = a.nextAction(r.Queued || mark.barred || mark.generation != a.barrier, r.Deadline, now)
-		held[a.name] = held[a.name] || a.status != resourceReleased
+		held[this] = held[this] || a.status != resourceReleased
 		out = append(out, r)
 	}
 	return out, nil

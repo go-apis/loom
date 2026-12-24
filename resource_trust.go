@@ -303,6 +303,12 @@ func (c *Client) confirmResourceBinding(auth ResourceAuthority, b *ResourceBindi
 // in the same transaction. A refusal undoes the decision's writes and keeps
 // its audit record. Any other error leaves no trace of either.
 func (c *Client) administerResources(ctx context.Context, action string, auth ResourceAuthority, decide func(Tx, *ResourceBinding) error) (ResourceBinding, error) {
+	return c.decideResources(ctx, &resourceAudit{action: action, actor: auth.Actor, reason: auth.Reason, evidence: auth.Evidence}, decide)
+}
+
+// decideResources is administerResources for any audit record. decide may
+// add to it what only the transaction shows.
+func (c *Client) decideResources(ctx context.Context, record *resourceAudit, decide func(Tx, *ResourceBinding) error) (ResourceBinding, error) {
 	var none ResourceBinding
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -332,11 +338,11 @@ func (c *Client) administerResources(ctx context.Context, action string, auth Re
 	if b, err = c.readResourceBinding(ctx, tx, ""); err != nil {
 		return none, err
 	}
-	record := resourceAudit{action: action, outcome: outcome, actor: auth.Actor, reason: auth.Reason, evidence: auth.Evidence}
-	if b != nil {
+	record.outcome = outcome
+	if b != nil && record.incarnation == uuid.Nil {
 		record.incarnation = b.Incarnation
 	}
-	if err := c.auditResource(ctx, tx, record); err != nil {
+	if err := c.auditResource(ctx, tx, *record); err != nil {
 		return none, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -363,6 +369,16 @@ func resourceRefusal(err error) string {
 		{errResourceInventory, "refused_inventory"},
 		{errResourceUnaccounted, "refused_unaccounted"},
 		{errResourceEvidence, "refused_evidence"},
+		{errResourceQuarantined, "refused_quarantined"},
+		{errResourceTarget, "refused_stale_target"},
+		{errResourceBarred, "refused_barrier"},
+		{errResourceHeld, "refused_held"},
+		{errResourceGrant, "refused_grant"},
+		{errResourceProof, "refused_proof"},
+		{errResourceLive, "refused_live"},
+		{errResourceSettled, "refused_settled"},
+		{errResourcePending, "refused_pending"},
+		{errResourceUnverified, "refused_unverified"},
 	} {
 		if errors.Is(err, refusal.err) {
 			return refusal.code
@@ -373,11 +389,12 @@ func resourceRefusal(err error) string {
 
 // distrustResourceAttempts invalidates claims, so a late answer changes
 // nothing. An attempt with no recorded instance may have been launched after
-// the backup was taken: it has to be looked for before it is started.
+// the backup was taken: it has to be looked for before it is started. Not
+// so one that failed to start, or that an operator resolved.
 func (c *Client) distrustResourceAttempts(ctx context.Context, tx Tx) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE loom_resources SET claim_id=NULL, claimed_by=NULL, lease_until=NULL, claim_epoch=claim_epoch+1,
-			uncertain_start=(uncertain_start OR (handle IS NULL AND status<>'start_failed'))
+			uncertain_start=(uncertain_start OR (handle IS NULL AND status NOT IN ('start_failed', 'gone')))
 		WHERE installation=$1 AND service=$2 AND status<>'released'`, c.resourceInstallationID, c.reg.Service)
 	return err
 }
@@ -490,6 +507,9 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 		in := loopInstance{e.Aggregate, e.Namespace, e.InstanceID}
 		mark, err := c.lockResourceMark(ctx, tx, in, e.Resource)
 		if err != nil || mark.barred { // its authority was revoked
+			return false, err
+		}
+		if archived, err := c.resourceArchived(ctx, tx, h.Key); err != nil || archived {
 			return false, err
 		}
 		a = resourceAttempt{

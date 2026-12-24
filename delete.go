@@ -30,6 +30,11 @@ type StreamDeletion struct {
 // rows until rebuilt — the returned Projections list names every
 // projection folding this stream's event types, so the caller (or the
 // console) knows what to Rebuild.
+//
+// It is refused while the stream's loop holds a resource that is not
+// released, or is ending. A loop that declares resources stops with its
+// stream, and its supervisor is not told. The resources' attempt numbers and
+// barriers stay, so a stream of the same id never repeats an outside name.
 func (c *Client) DeleteStream(ctx context.Context, namespace string, id uuid.UUID) (*StreamDeletion, error) {
 	return c.deleteStream(ctx, namespace, id, true)
 }
@@ -68,6 +73,9 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := c.deleteStreamResources(ctx, tx, namespace, id); err != nil {
+		return nil, err
+	}
 	res := &StreamDeletion{}
 	ct, err := tx.Exec(ctx, `
 		DELETE FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_id=$3`,
@@ -114,6 +122,9 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 			return nil, err
 		}
 		res.Rows += ct.RowsAffected()
+	}
+	if err := c.deleteStreamLoops(ctx, tx, namespace, id); err != nil {
+		return nil, err
 	}
 	if forReal {
 		if err := tx.Commit(ctx); err != nil {

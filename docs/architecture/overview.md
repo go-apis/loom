@@ -90,6 +90,8 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Orphan reports and cleanup | [sweep](../../resource_sweep.go) | `sweepResources` |
 | Operator view of attempts | [inspection](../../resource_inspect.go) | `Resources` |
 | A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
+| Operator release, reauthorization and resolution | [operations](../../resource_operate.go) | `ReleaseResource` |
+| Resource archive, and refusals to delete held work | [resource retention](../../resource_retention.go) | `archiveResources` |
 | Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
 
@@ -130,6 +132,13 @@ resets, for every driver. Stop an orphan only through `clean`, whose cleanup
 claim excludes adoption and whose `confirm` repeats the checks. An attempt
 that is not listed is only probed. Decisions go to `loom_resource_audit` with
 the action `sweep`, without backend identities or error text.
+Run an operator's decision through `decideResources`, which audits a refusal
+as well. Give each refusal an error listed in `resourceRefusal`: any other
+error leaves no record. A decision only writes intent or settles an uncertain
+start through `recordResourceAnswer`, and never releases what has an instance
+on record. Delete attempts only by `moveResourcesToArchive`, and never delete
+from `loom_resource_owners`: its numbers and barriers keep a name from being
+used twice and a revoked resource revoked.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.
