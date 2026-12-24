@@ -59,8 +59,8 @@ func openResourceTest(t *testing.T, cfg Config) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.pool == nil {
-		t.Cleanup(func() { _ = c.db.(*sqliteStorage).db.Close() })
+	if s, ok := c.db.(*sqliteStorage); ok {
+		t.Cleanup(func() { _ = s.db.Close() }) // a test may wrap c.db
 	}
 	return c
 }

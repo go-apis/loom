@@ -1,0 +1,300 @@
+package loom
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Claims on resource attempts and the answers of the work done under them
+// (spec §6.2). A driver call can outlive its worker's right to report it, so
+// each step is a short transaction of its own that compares the claim's
+// token, epoch, revision, intent and lease with the stored row:
+//
+//	claim -> record a possible start -> driver call, no transaction -> answer
+//
+// Leases and due times are compared with the store's clock.
+
+// resourceClaimMargin is how much longer a lease lasts than the call it
+// covers, and the bound on recording that call's answer.
+const resourceClaimMargin = 5 * time.Second
+
+var errResourceAnswer = errors.New("loom: a resource answer contradicts its attempt")
+
+// resourceLaunchIs holds for an attempt that may be started: every earlier
+// attempt of its name is released, and the barrier is clear and of the
+// generation the hold was decided on. Attempt numbers repeat only across
+// incarnations.
+const resourceLaunchIs = `NOT EXISTS (SELECT 1 FROM loom_resources earlier
+		WHERE earlier.installation=loom_resources.installation AND earlier.service=loom_resources.service
+		AND earlier.aggregate_type=loom_resources.aggregate_type AND earlier.namespace=loom_resources.namespace
+		AND earlier.aggregate_id=loom_resources.aggregate_id AND earlier.name=loom_resources.name
+		AND earlier.attempt<=loom_resources.attempt AND earlier.outside<>loom_resources.outside AND earlier.status<>'released')
+	AND EXISTS (SELECT 1 FROM loom_resource_owners mark
+		WHERE mark.installation=loom_resources.installation AND mark.service=loom_resources.service
+		AND mark.aggregate_type=loom_resources.aggregate_type AND mark.namespace=loom_resources.namespace
+		AND mark.aggregate_id=loom_resources.aggregate_id AND mark.name=loom_resources.name
+		AND NOT mark.barred AND mark.barrier_generation=loom_resources.barrier_generation)`
+
+// resourceDueIs holds for an attempt with work to claim now. A held attempt
+// that ended waits for its loop. A request whose start is certain not to
+// have happened can only be launched, so it must be launchable.
+const resourceDueIs = `(lease_until IS NULL OR lease_until <= clock_timestamp())
+	AND (retry_at IS NULL OR retry_at <= clock_timestamp())
+	AND status<>'released' AND (desired='release' OR status NOT IN ('exited', 'gone', 'start_failed'))
+	AND (status<>'requested' OR desired='release' OR uncertain_start OR (` + resourceLaunchIs + `))`
+
+// dueResourceAttempts reads up to limit attempts to claim, longest due first.
+// Reading one gives no right to it: only claimResourceAttempt does.
+func (c *Client) dueResourceAttempts(ctx context.Context, limit int) ([]resourceAttempt, error) {
+	return c.queryResourceAttempts(ctx, c.db, `installation=$1 AND service=$2 AND `+resourceDueIs+`
+		ORDER BY coalesce(retry_at, opened_at), seq LIMIT $3`, c.resourceInstallationID, c.reg.Service, limit)
+}
+
+// claimResourceAttempt takes the right to launch, observe or stop an attempt
+// as the caller last read it. It is a transaction of its own, over before
+// any driver call. ok is false when the row moved on, is not due or has a
+// live claim.
+func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, worker string, lease time.Duration) (claimed resourceAttempt, ok bool, err error) {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return a, false, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := c.trustedResourceBinding(ctx, tx); err != nil {
+		return a, false, err
+	}
+	token := uuid.New()
+	tag, err := tx.Exec(ctx, `
+		UPDATE loom_resources SET claim_id=$9, claim_epoch=claim_epoch+1, claimed_by=$10,
+			lease_until=clock_timestamp() + $11 * interval '1 microsecond'
+		WHERE `+resourceAttemptIs+` AND claim_epoch=$12 AND observation_rev=$13 AND status=$14 AND desired=$15 AND `+resourceDueIs,
+		c.resourceAttemptArgs(a, token, worker, lease.Microseconds(), a.claimEpoch, a.observationRev, a.status, a.desired)...)
+	if err != nil || tag.RowsAffected() == 0 {
+		return a, false, err
+	}
+	if claimed, err = c.resourceAttempt(ctx, tx, a); err != nil {
+		return a, false, err
+	}
+	if err := c.commitResource(ctx, tx, a, func(got resourceAttempt) bool { return got.claimID != nil && *got.claimID == token }); err != nil {
+		return a, false, err
+	}
+	return claimed, true, nil
+}
+
+// commitResource commits. If the acknowledgement is lost it reads the row
+// back: landed tells whether it shows this transaction's write. An error
+// means the write is not known to have landed, so the caller must not act
+// on it.
+func (c *Client) commitResource(ctx context.Context, tx Tx, a resourceAttempt, landed func(resourceAttempt) bool) error {
+	err := tx.Commit(ctx)
+	if err == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resourceClaimMargin)
+	defer cancel()
+	if got, readErr := c.resourceAttempt(ctx, c.db, a); readErr == nil && landed(got) {
+		return nil
+	}
+	return err
+}
+
+// beginResourceStart records that a claimed attempt may be starting. Only
+// after ok may the claimant call Start: whoever reads the row from then on
+// must look for an instance first. It checks the barrier again, under the
+// lock that sets it. An attempt that may already have started is started
+// again only by a driver that is safe to replay.
+func (c *Client) beginResourceStart(ctx context.Context, claim resourceAttempt) (started resourceAttempt, ok bool, err error) {
+	if driver := c.resourceDrivers[claim.driver]; driver == nil || claim.uncertainStart && !driver.ReplaySafe() {
+		return claim, false, nil
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return claim, false, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := c.lockResourceMark(ctx, tx, claim.instance, claim.name); err != nil {
+		return claim, false, err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE loom_resources SET status='starting', uncertain_start=true, start_tries=start_tries+1,
+			first_start_at=coalesce(first_start_at, clock_timestamp()), observation_rev=observation_rev+1
+		WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND observation_rev=$11 AND lease_until > clock_timestamp()
+		AND desired='hold' AND handle IS NULL AND (status='requested' OR uncertain_start) AND `+resourceLaunchIs,
+		c.resourceAttemptArgs(claim, claim.claimID, claim.claimEpoch, claim.observationRev)...)
+	if err != nil || tag.RowsAffected() == 0 {
+		return claim, false, err
+	}
+	if started, err = c.resourceAttempt(ctx, tx, claim); err != nil {
+		return claim, false, err
+	}
+	if err := c.commitResource(ctx, tx, claim, func(got resourceAttempt) bool {
+		return got.claimID != nil && *got.claimID == *claim.claimID && got.observationRev == started.observationRev
+	}); err != nil {
+		return claim, false, err
+	}
+	return started, true, nil
+}
+
+// resourceAnswer is what one driver call established about an attempt.
+type resourceAnswer struct {
+	status    string
+	handle    *ResourceHandle // nil keeps the recorded instance
+	last      *ResourceStatus // nil keeps the last confirmed observation
+	err       string          // a safe code
+	uncertain bool            // a start may still take effect
+	retry     time.Duration   // until the attempt is due again; 0 is at once
+}
+
+// apply gives the attempt as the answer leaves it at now, and the note its
+// transition owes the loop. An answer that changes no status owes none.
+func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) (resourceAttempt, *ResourceNote, error) {
+	from := a.status
+	if r.handle != nil {
+		key := a.key(service)
+		var err error
+		if len(a.ref) == 0 {
+			err = verifyResourceHandle(key, *r.handle)
+		} else {
+			err = verifyResourceInstance(ResourceHandle{Key: key, Ref: a.ref}, *r.handle)
+		}
+		if err != nil {
+			return a, nil, err
+		}
+		a.ref = r.handle.Ref
+	}
+	a.status, a.err, a.uncertainStart, a.retryAt = r.status, r.err, r.uncertain, nil
+	if r.retry > 0 {
+		at := now.Add(r.retry)
+		a.retryAt = &at
+	}
+	if r.last != nil {
+		a.last, a.observedAt = r.last, &now
+	}
+	note := &ResourceNote{What: a.status, Error: a.err}
+	valid := true
+	switch a.status {
+	case resourceRequested: // proof that nothing started
+		valid, note = len(a.ref) == 0 && !a.uncertainStart && a.desired == resourceHold, nil
+	case ResourceRunning:
+		valid, a.endedAt = len(a.ref) > 0 && !a.uncertainStart, nil
+		if note.What = "recovered"; a.startedAt == nil {
+			note.What, a.startedAt = "started", &now
+		}
+	case resourceStopping:
+		valid, note = a.desired == resourceRelease, nil
+	case resourceUnknown:
+	case ResourceExited, ResourceGone, resourceStartFailed, resourceReleased:
+		valid = !a.uncertainStart && (a.status != resourceReleased || a.desired == resourceRelease)
+		if a.endedAt == nil {
+			a.endedAt = &now
+		}
+		if a.status == ResourceExited && a.last != nil {
+			note.ExitCode = a.last.ExitCode
+		}
+	default:
+		valid = false
+	}
+	if !valid {
+		return a, nil, fmt.Errorf("%w: %s, wanted %s, to %q", errResourceAnswer, from, a.desired, r.status)
+	}
+	if a.status == from {
+		note = nil
+	}
+	return a, note, nil
+}
+
+// completeResourceClaim records an answer and gives the claim up. The new
+// state, its note and the loop's wake-up commit together, or not at all.
+// accepted is false when the claim no longer covers the attempt: it expired,
+// was taken over or answered already, or the loop wants something else now.
+// Such an answer changes no recorded state. It may still be news, so the
+// attempt becomes due and the next claimant finds out for itself.
+func (c *Client) completeResourceClaim(ctx context.Context, claim resourceAttempt, answer resourceAnswer) (accepted bool, err error) {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	now, err := c.agentClock(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	next, note, err := answer.apply(claim, c.reg.Service, now)
+	if err != nil {
+		return false, err
+	}
+	if ok, err := c.saveResourceAttempt(ctx, tx, next, true); err != nil {
+		return false, err
+	} else if !ok {
+		if err := c.hastenResource(ctx, tx, claim); err != nil {
+			return false, err
+		}
+		return false, tx.Commit(ctx)
+	}
+	if note != nil {
+		if _, err := c.addResourceNote(ctx, tx, claim, *note); err != nil {
+			return false, err
+		}
+		if err := c.noteLoopAnswer(ctx, tx, claim.instance.aggregate, claim.instance.namespace, claim.instance.id); err != nil {
+			return false, err
+		}
+	}
+	// Under one epoch only its claimant advances the revision.
+	if err := c.commitResource(ctx, tx, claim, func(got resourceAttempt) bool {
+		return got.claimEpoch == claim.claimEpoch && got.observationRev > claim.observationRev
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// hastenResource makes an attempt due now because of an answer that could
+// not be recorded. It leaves the backoff of a start alone, since being due
+// would mean another launch, and does nothing for a repeated answer.
+func (c *Client) hastenResource(ctx context.Context, tx Tx, claim resourceAttempt) error {
+	_, err := tx.Exec(ctx, `UPDATE loom_resources SET retry_at=NULL WHERE `+resourceAttemptIs+`
+		AND retry_at > clock_timestamp() AND status<>'released' AND (desired='release' OR status<>'requested')
+		AND NOT (claim_epoch=$9 AND observation_rev>$10)`, c.resourceAttemptArgs(claim, claim.claimEpoch, claim.observationRev)...)
+	return err
+}
+
+// workResource claims an attempt, makes one driver call within timeout and
+// records its answer. No transaction is open during the call, and with
+// launch the possible start is on record before it. call must not write to
+// the store. accepted is false if there was nothing to claim or launch, or
+// if the answer came too late.
+func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker string, timeout time.Duration, launch bool,
+	call func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer) (accepted bool, err error) {
+	driver := c.resourceDrivers[a.driver]
+	if driver == nil {
+		return false, fmt.Errorf("loom: resource driver %q is not registered", a.driver)
+	}
+	// Count the call's time from before the claim, so that it ends before
+	// the lease whatever the two clocks say.
+	work, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	claim, ok, err := c.claimResourceAttempt(work, a, worker, timeout+resourceClaimMargin)
+	if err != nil || !ok {
+		return false, err
+	}
+	before := claim
+	if launch {
+		if claim, ok, err = c.beginResourceStart(work, claim); err != nil || !ok {
+			return false, err
+		}
+	}
+	var answer resourceAnswer
+	if launch && work.Err() != nil && !before.uncertainStart {
+		answer = resourceAnswer{status: resourceRequested} // the call was never made
+	} else {
+		answer = call(work, driver, claim)
+	}
+	// Record what the call established even if the worker is shutting down.
+	record, done := context.WithTimeout(context.WithoutCancel(ctx), resourceClaimMargin)
+	defer done()
+	return c.completeResourceClaim(record, claim, answer)
+}

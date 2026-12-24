@@ -484,7 +484,7 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 		a = resourceAttempt{
 			installation: c.resourceInstallationID, incarnation: e.Incarnation, instance: in, name: e.Resource, attempt: e.Attempt,
 			driver: e.Driver, outside: h.Key.Name, ownerDigest: h.Key.OwnerDigest, specDigest: h.Key.SpecDigest, spec: e.Spec,
-			desired: resourceHold, status: resourceUnknown,
+			desired: resourceHold, status: resourceUnknown, barrier: mark.generation,
 		}
 		if a.seq, err = c.nextResourceSeq(ctx, tx, in); err != nil {
 			return false, err

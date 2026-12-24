@@ -478,6 +478,7 @@ CREATE TABLE IF NOT EXISTS loom_resources (
 	started_at      timestamptz,
 	ended_at        timestamptz,
 	notes           jsonb NOT NULL DEFAULT '[]',
+	barrier_generation bigint NOT NULL DEFAULT 0,
 	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);

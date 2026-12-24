@@ -13,7 +13,7 @@ import (
 // The durable state of held resources (spec §6.1). Every function that takes
 // a Tx belongs to its caller's transaction. None calls a driver. Within one
 // transaction lock the binding first, then the loop instance, the named
-// resource and its attempts.
+// resource and its attempts, and the loop's own row last.
 
 const (
 	resourceHold    = "hold"
@@ -63,12 +63,13 @@ type resourceAttempt struct {
 	openedAt                  time.Time
 	startedAt, endedAt        *time.Time
 	notes                     []ResourceNote
+	barrier                   int64 // the barrier generation its hold was decided on
 }
 
 const resourceAttemptColumns = `installation, incarnation, aggregate_type, namespace, aggregate_id, name, attempt, seq,
 	driver, outside, owner_digest, spec_digest, spec, desired, status, handle, last, error, start_tries, stop_tries,
 	retry_at, first_start_at, first_stop_at, observed_at, observation_rev, uncertain_start,
-	claim_id, claim_epoch, claimed_by, lease_until, opened_at, started_at, ended_at, notes`
+	claim_id, claim_epoch, claimed_by, lease_until, opened_at, started_at, ended_at, notes, barrier_generation`
 
 func scanResourceAttempt(row ScanRow) (resourceAttempt, error) {
 	var a resourceAttempt
@@ -76,7 +77,7 @@ func scanResourceAttempt(row ScanRow) (resourceAttempt, error) {
 	if err := row.Scan(&a.installation, &a.incarnation, &a.instance.aggregate, &a.instance.namespace, &a.instance.id, &a.name, &a.attempt, &a.seq,
 		&a.driver, &a.outside, &a.ownerDigest, &a.specDigest, &spec, &a.desired, &a.status, &ref, &last, &a.err, &a.startTries, &a.stopTries,
 		&a.retryAt, &a.firstStartAt, &a.firstStopAt, &a.observedAt, &a.observationRev, &a.uncertainStart,
-		&a.claimID, &a.claimEpoch, &a.claimedBy, &a.leaseUntil, &a.openedAt, &a.startedAt, &a.endedAt, &notes); err != nil {
+		&a.claimID, &a.claimEpoch, &a.claimedBy, &a.leaseUntil, &a.openedAt, &a.startedAt, &a.endedAt, &notes, &a.barrier); err != nil {
 		return a, err
 	}
 	a.spec, a.ref = spec, ref
@@ -132,9 +133,9 @@ func (a resourceAttempt) key(service string) ResourceKey {
 func (c *Client) insertResourceAttempt(ctx context.Context, tx Tx, a resourceAttempt) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO loom_resources (installation, service, aggregate_type, namespace, aggregate_id, incarnation, name, attempt,
-			seq, driver, outside, owner_digest, spec_digest, spec, desired, status, handle, opened_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,clock_timestamp())`,
-		c.resourceAttemptArgs(a, a.seq, a.driver, a.outside, a.ownerDigest, a.specDigest, string(a.spec), a.desired, a.status, jsonText(a.ref))...)
+			seq, driver, outside, owner_digest, spec_digest, spec, desired, status, handle, barrier_generation, opened_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,clock_timestamp())`,
+		c.resourceAttemptArgs(a, a.seq, a.driver, a.outside, a.ownerDigest, a.specDigest, string(a.spec), a.desired, a.status, jsonText(a.ref), a.barrier)...)
 	return err
 }
 
@@ -238,7 +239,7 @@ func (c *Client) openResourceAttempt(ctx context.Context, tx Tx, in loopInstance
 	a := resourceAttempt{
 		installation: binding.InstallationID, incarnation: binding.Incarnation, instance: in,
 		name: name, attempt: mark.lastAttempt + 1, driver: driver, spec: spec,
-		desired: resourceHold, status: resourceRequested,
+		desired: resourceHold, status: resourceRequested, barrier: barrier,
 	}
 	key, err := newResourceKey(c.resourceScope(driver), a.incarnation, in.aggregate, in.namespace, in.id, name, a.attempt, spec)
 	if err != nil {
@@ -259,38 +260,6 @@ func (c *Client) openResourceAttempt(ctx context.Context, tx Tx, in loopInstance
 
 func (c *Client) resourceAttempt(ctx context.Context, q querier, a resourceAttempt) (resourceAttempt, error) {
 	return scanResourceAttempt(q.QueryRow(ctx, `SELECT `+resourceAttemptColumns+` FROM loom_resources WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a)...))
-}
-
-// claimResourceAttempt takes the right to launch, observe or stop an attempt
-// as the caller last read it. It is a transaction of its own, over before
-// any driver call. ok is false when the row moved on or another claim lives,
-// and for a request queued behind an attempt that is not yet released.
-func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, worker string, lease time.Duration) (claimed resourceAttempt, ok bool, err error) {
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
-		return a, false, err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := c.trustedResourceBinding(ctx, tx); err != nil {
-		return a, false, err
-	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE loom_resources SET claim_id=$9, claim_epoch=claim_epoch+1, claimed_by=$10,
-			lease_until=clock_timestamp() + $11 * interval '1 microsecond'
-		WHERE `+resourceAttemptIs+` AND claim_epoch=$12 AND observation_rev=$13 AND status=$14 AND desired=$15
-		AND (lease_until IS NULL OR lease_until <= clock_timestamp()) AND (retry_at IS NULL OR retry_at <= clock_timestamp())
-		AND (status<>'requested' OR NOT EXISTS (SELECT 1 FROM loom_resources earlier
-			WHERE earlier.installation=$1 AND earlier.service=$2 AND earlier.aggregate_type=$3 AND earlier.namespace=$4
-			AND earlier.aggregate_id=$5 AND earlier.name=$7 AND earlier.attempt <= $8
-			AND earlier.outside<>loom_resources.outside AND earlier.status<>'released'))`,
-		c.resourceAttemptArgs(a, uuid.New(), worker, lease.Microseconds(), a.claimEpoch, a.observationRev, a.status, a.desired)...)
-	if err != nil || tag.RowsAffected() == 0 {
-		return a, false, err
-	}
-	if claimed, err = c.resourceAttempt(ctx, tx, a); err != nil {
-		return a, false, err
-	}
-	return claimed, true, tx.Commit(ctx)
 }
 
 // saveResourceAttempt writes what a claimant learned, advancing the
