@@ -273,8 +273,10 @@ schedule's time with a fake provider. No schema migration is needed for
 existing stores.
 
 In database-free scenarios, `RunFor` and `RunUntil` compare the fake's
-recorded end time with the request deadline. A job that ends at 29m30s
-is visible at a look scheduled for 30m, with `EndedAt` at 29m30s and
+recorded end time with the request deadline. Leave `mesh.Fake.Clock`
+unset in a `testing/synctest` bubble so the fake records the finish on
+the same clock as the look. A job that ends at 29m30s is visible at a
+look scheduled for 30m, with `EndedAt` at 29m30s and
 `Told().At` at 30m. The fake finish does not wake the look, so timers due
 in between still run before that look. A real Mesh hook can wake the loop
 on delivery and only settles a request before its deadline on the store

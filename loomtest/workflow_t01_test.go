@@ -37,13 +37,21 @@ func TestWorkflowT01RunForOnTimeFinishObservedAtDeadline(t *testing.T) {
 		if got.Status != loom.AgentFinished {
 			t.Fatalf("finish at 29m30s observed at 30m: status %s, want finished", got.Status)
 		}
-		if got.EndedAt == nil || !got.EndedAt.Equal(start.Add(29*time.Minute+30*time.Second)) {
-			t.Fatalf("ended at %v, want 29m30s after %v", got.EndedAt, start)
+		_, finishedAt, finished := fake.EndedAt(job)
+		if !finished || !finishedAt.Equal(start.Add(29*time.Minute+30*time.Second)) {
+			t.Fatalf("fake recorded finish at %v, want 29m30s after %v", finishedAt, start)
+		}
+		if got.EndedAt == nil || !got.EndedAt.Equal(finishedAt) {
+			t.Fatalf("look recorded finish at %v, want fake finish time %v", got.EndedAt, finishedAt)
 		}
 		if _, expired := loop.Told().ExpiredWait(loom.AgentWait("triage")); expired {
 			t.Fatal("on-time finish also expired the wait")
 		}
+		if reason, cancelled := fake.Cancelled(job); cancelled {
+			t.Fatalf("on-time finish cancelled the fake job: %s", reason)
+		}
 		loop.Then(&loomgen.CloseTicket{CommandBase: ticket, Verdict: "duplicate"})
+		t.Logf("fake finished at +%s, look at +%s closed the ticket as duplicate", finishedAt.Sub(start), loop.Told().At.Sub(start))
 	})
 }
 
