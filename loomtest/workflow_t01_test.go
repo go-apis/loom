@@ -105,6 +105,37 @@ func TestWorkflowT01FinishExpiryPaths(t *testing.T) {
 	})
 }
 
+func TestWorkflowT01ExplicitLookUsesDeliveryTime(t *testing.T) {
+	ticket, loop := openTicket(t)
+	start := time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := loomtest.NewFaultSchedule(280, start)
+	fake := &mesh.Fake{Clock: s.Now}
+	var job string
+	s.At(0, "ask triage", func(at time.Time) error {
+		loop.Mesh(fake, "acme").Look(at).ThenNothing()
+		job = loop.Agents()["triage"].JobID
+		return nil
+	})
+	s.Message(29*time.Minute+30*time.Second, "fake records finish", func(time.Time) error {
+		return fake.Finish(t.Context(), job, json.RawMessage(`{"verdict":"duplicate"}`))
+	}, 0)
+	s.At(30*time.Minute, "explicit delivery at deadline", func(at time.Time) error {
+		if _, finished, ok := fake.EndedAt(job); !ok || !finished.Equal(start.Add(29*time.Minute+30*time.Second)) {
+			return fmt.Errorf("fake recorded finish at %v, want 29m30s after start", finished)
+		}
+		loop.Look(at)
+		got, _ := loop.Told().Agent("triage")
+		if got.Status != loom.AgentExpired || got.Outcome != nil || got.EndedAt == nil || !got.EndedAt.Equal(at) {
+			return fmt.Errorf("finish recorded at 29m30s delivered at explicit 30m look: status %s, want expired at %v", got.Status, at)
+		}
+		loop.Then(&loomgen.CloseTicket{CommandBase: ticket, Verdict: "unanswered"})
+		return nil
+	})
+	if err := s.Run(t.Logf); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWorkflowT01ScheduleReplaysFailure(t *testing.T) {
 	interrupted := errors.New("interrupted consumer")
 	run := func(seed uint64) ([]string, string) {

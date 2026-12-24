@@ -280,6 +280,8 @@ in between still run before that look. A real Mesh hook can wake the loop
 on delivery and only settles a request before its deadline on the store
 clock. An end at or after the deadline causes expiry in the fake scenario.
 An explicit `Look(at)` treats the pending outcome as delivered at `at`.
+With the same 29m30s finish, supplying 30m as the explicit delivery time
+expires the request.
 
 ## Calling the outside world
 
