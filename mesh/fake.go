@@ -34,6 +34,7 @@ type Fake struct {
 type fakeJob struct {
 	offer     Offer
 	ended     *Outcome
+	endedAt   time.Time
 	cancelled string
 }
 
@@ -111,13 +112,20 @@ func (f *Fake) Cancelled(jobID string) (string, bool) {
 
 // Ended is how the job ended, once the test has ended it.
 func (f *Fake) Ended(jobID string) (Outcome, bool) {
+	outcome, _, ok := f.EndedAt(jobID)
+	return outcome, ok
+}
+
+// EndedAt returns the outcome and when End recorded it on the test's
+// clock, including the clock of a testing/synctest bubble.
+func (f *Fake) EndedAt(jobID string) (Outcome, time.Time, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	j, ok := f.jobs[jobID]
 	if !ok || j.ended == nil {
-		return Outcome{}, false
+		return Outcome{}, time.Time{}, false
 	}
-	return *j.ended, true
+	return *j.ended, j.endedAt, true
 }
 
 // Finish ends the job finished with the product's result.
@@ -145,6 +153,7 @@ func (f *Fake) End(ctx context.Context, jobID string, o Outcome) error {
 		return fmt.Errorf("mesh fake: job %s has ended already", jobID)
 	}
 	j.ended = &o
+	j.endedAt = time.Now()
 	f.seq++
 	change := JobChange{Seq: f.seq, Event: EventJobEnded, Outcome: &o, Job: JobRef{
 		ID: jobID, Key: j.offer.Key, Kind: j.offer.Kind, Subject: j.offer.Subject, Tenant: j.offer.Tenant, Refs: j.offer.Refs,

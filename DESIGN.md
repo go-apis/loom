@@ -193,7 +193,11 @@ Rules enforced at parse/validate time:
   out, being the store's: claims and leases, the newest-generation rule,
   a look's commands as one unit of work, the reactions they start, and
   supervisors' children; a durable `@retry`'s backoff is jittered
-  (`math/rand`), so it is not walked in a bubble either
+  (`math/rand`), so it is not walked in a bubble either.
+  `loomtest.FaultSchedule` drives logical-time checkpoints and seeded
+  message delivery order. Store fixtures supply the actual claim,
+  restart and clock-boundary steps.
+  [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
 - an `upload` needs an `on uploaded` command; both lifecycle commands must
   belong to the enclosing aggregate/record and carry exactly one required
   `file` field (loom fills it); upload names are service-unique — they
@@ -551,7 +555,9 @@ generated switches, folds from generated assignments.
   (mesh-api `server/jobs.go`, `server/cancel.go`, `conformance/`);
   `mesh.Fake` takes offers the same way and posts signed hooks, and
   `loomtest.LoopScenario.Mesh`/`AgentAnswered` test a look's agent
-  decisions with no database (`agent.go`, `mesh/`, ADR 0017).
+  decisions with no database (`agent.go`, `mesh/`, ADR 0017). Clock-driven
+  scenarios check the fake's recorded completion time at the next look.
+  Explicit looks treat the supplied time as the delivery time.
 - **Agent operation timing is opt-in.** `AgentAsk.Timeouts` keeps the
   earliest limit on the managed wait and records its cause in
   `loom_agents.timing`. The request-opening transaction samples the store

@@ -204,6 +204,45 @@ func TestItemReleasedAfterADay(t *testing.T) {
 }
 ```
 
+### Reproducible workflow faults
+
+Build a `loomtest.NewFaultSchedule(seed, start)` around a local fixture.
+Register checkpoints with `At` and transport events with `Message`. Each
+callback receives its scheduled time. In this example, `deliver` writes
+a named result and `reopen` reconnects to the same test store.
+
+```go
+s := loomtest.NewFaultSchedule(280, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
+s.Message(time.Second, "report-1", deliver("report-1"), 2*time.Second, 11*time.Second)
+s.Message(2*time.Second, "report-2", deliver("report-2"), 0)
+s.Message(2*time.Second, "completion notification", nil) // dropped
+s.At(13*time.Second, "reopen before acting", reopen)
+if err := s.Run(t.Logf); err != nil {
+	t.Fatal(err)
+}
+```
+
+Offsets are relative to the start. Each message delay is relative to its
+send. Deliveries due at the same instant use the seed to choose their
+order. Checkpoints run after deliveries at that instant, in registration
+order. The example delivers report 2 at +2s, report 1 at +3s and its
+duplicate at +12s. Replaying after a failure uses the seed from the trace,
+the same start and script, and freshly initialized fixture state.
+
+The script advances logical time without sleeping. Use explicit `Look(at)`
+for database-free turns. For durability tests, fixture callbacks control
+claimants with barriers, set up clock-dependent store state, and reopen
+the store. The database continues to use its own clock. Test actual
+provider deliveries separately.
+
+With fake Mesh, `RunFor` and `RunUntil` compare the fake's recorded end
+time to the deadline. A job ended at 29m30s still settles at the 30m look.
+If the job ends at or after 30m, the request expires. An explicit
+`Look(at)` treats a pending fake outcome as delivered at the supplied
+time, so use a checkpoint at the desired delivery time. Real Mesh callbacks
+can settle requests only before the deadline on the store clock. A late
+callback may still confirm termination. No storage migration is needed.
+
 ## Calling the outside world
 
 ### Effects: `loom.Once`

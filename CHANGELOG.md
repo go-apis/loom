@@ -18,6 +18,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the
   application registry.
+- `loomtest.NewFaultSchedule` scripts logical-time checkpoints and dropped,
+  delayed, duplicated or reordered messages. Replay uses the seed printed
+  in the trace. [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
 - [December feature set](docs/notes/implemented-features.md): durable foreign
   projection inbox, online rebuild with progress and cancellation, exact
   receipt compaction, legacy replay parity gate, and console Performance tab.
@@ -124,6 +127,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- `loomtest` clock-driven loops settle fake Mesh completions recorded before
+  the deadline even when first observed at the deadline. Explicit looks use
+  the supplied delivery time. No migration is required.
 - A canceled process lease heartbeat releases the PostgreSQL session lock
   so a restarted client can resume its local event processes.
 - Ending a parking wait clears the recorded failure and durably schedules

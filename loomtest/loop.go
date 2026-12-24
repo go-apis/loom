@@ -317,11 +317,16 @@ func (s *LoopScenario) NextLook() time.Time {
 // handled and folded into the reader's state; the look is then ended as
 // the runner ends it (loom.LookTurn.End: failed when it erred, panicked
 // or a command it answered with was refused, and parked past the
-// failure limit).
+// failure limit). A pending fake Mesh outcome is treated as delivered at now.
 func (s *LoopScenario) Look(now time.Time) *LoopScenario {
 	s.t.Helper()
+	return s.lookAt(now, false)
+}
+
+func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
+	s.t.Helper()
 	s.now, s.ran = now, true
-	s.settleFromMesh(now)
+	s.settleFromMesh(now, clockDriven)
 	var (
 		defs []loom.DeadlineDef
 		agg  loom.AggregateState
@@ -481,8 +486,9 @@ func (s *LoopScenario) RunFor(d time.Duration) *LoopScenario {
 // the runtime's rule (NextLook) and firing each timer at its time, in
 // time order (a timer before a look due at the same instant): it sleeps
 // to the next of them and makes it at time.Now(). It ends at until,
-// with anything due at until made. Inside a synctest bubble the sleeps
-// take no real time.
+// with anything due at until made. Each look checks any pending fake Mesh
+// outcome against the deadline using its recorded end time. Inside a
+// synctest bubble the sleeps take no real time.
 func (s *LoopScenario) RunUntil(until time.Time) *LoopScenario {
 	s.t.Helper()
 	for {
@@ -502,7 +508,7 @@ func (s *LoopScenario) RunUntil(until time.Time) *LoopScenario {
 		now := time.Now()
 		s.timers.fireDue(now)
 		if !s.done && !(s.state.Parked && s.state.Failure != nil) && !now.Before(s.NextLook()) {
-			s.Look(now)
+			s.lookAt(now, true)
 		}
 	}
 }
@@ -578,11 +584,13 @@ func sleepUntil(at time.Time) {
 // --- agents ---
 
 // Mesh offers the jobs of the agents the look asks to f, for tenant
-// when an ask names none: f.Finish and f.Fail settle them before the
-// next look, as Mesh's hook would, and the instance is looked at at
-// once. With no Mesh the asks are only recorded (Asked, Agents). The
-// scenario must name its instance (Instance, LoopOf) for its look to
-// ask the agents its aggregate declares.
+// when an ask names none. RunFor and RunUntil observe f.Finish and f.Fail
+// at the next look and check the deadline against when the fake recorded
+// the outcome. With explicit Look(at), an outcome is treated as delivered
+// at the supplied instant, so only the scenario's explicit clock applies.
+// An outcome at or after the deadline cannot settle the request. With no
+// Mesh the asks are only recorded (Asked, Agents). Name the instance using
+// Instance or LoopOf to ask its declared agents.
 func (s *LoopScenario) Mesh(f *mesh.Fake, tenant string) *LoopScenario {
 	s.mesh, s.tenant = f, tenant
 	return s
@@ -638,27 +646,27 @@ func (s *LoopScenario) agentList() []loom.AgentRecord {
 	return out
 }
 
-// settleFromMesh settles each open request whose job the fake Mesh has
-// ended, as its hook would: the wait ends and the instance is looked at
-// at once.
-func (s *LoopScenario) settleFromMesh(now time.Time) {
+// settleFromMesh applies eligible outcomes before the turn expires waits.
+func (s *LoopScenario) settleFromMesh(now time.Time, clockDriven bool) {
 	if s.mesh == nil {
 		return
 	}
 	for name, rec := range s.agents {
-		if rec.Settled() || rec.JobID == "" || !now.Before(rec.Deadline) {
+		if rec.Settled() || rec.JobID == "" {
 			continue
 		}
-		o, ok := s.mesh.Ended(rec.JobID)
-		if !ok || o.End == "" {
+		o, endedAt, ok := s.mesh.EndedAt(rec.JobID)
+		if !clockDriven {
+			endedAt = now
+		}
+		if !ok || o.End == "" || endedAt.After(now) || !endedAt.Before(rec.Deadline) {
 			continue
 		}
 		rec.Status = loom.AgentFailed
 		if o.End == mesh.EndFinished {
 			rec.Status = loom.AgentFinished
 		}
-		at := now
-		rec.EndedAt, rec.Outcome = &at, &o
+		rec.EndedAt, rec.Outcome = &endedAt, &o
 		s.agents[name] = rec
 		if !s.done {
 			s.eventAt(now)
