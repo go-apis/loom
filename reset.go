@@ -30,11 +30,36 @@ import (
 // reset: their unwrapped-key caches can hold a deleted stream's key,
 // and a re-created stream with the same id mints a fresh one.
 func (c *Client) Reset(ctx context.Context) ([]string, error) {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// Wait for any in-flight fold so pre-reset rows cannot land after the
+	// delete. Each step takes this lock before writing its read model.
+	for _, p := range c.reg.Projections {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('loom_' || $1 || '_' || $2))`, c.reg.Service, "projection:"+p.Name); err != nil {
+			return nil, err
+		}
+	}
+	if c.pool != nil {
+		var documents bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('loom_entities') IS NOT NULL`).Scan(&documents); err != nil {
+			return nil, err
+		}
+		// Fence document writers and paging setup before taking the catalog
+		// snapshot. EnableProjectionPaging takes the same lock first.
+		if documents {
+			if _, err := tx.Exec(ctx, "LOCK TABLE loom_entities IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return nil, err
+			}
+		}
+	}
 	catalog := `SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'loom\_%'`
 	if c.pool == nil {
 		catalog = `SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'loom_*'`
 	}
-	rows, err := c.db.Query(ctx, catalog)
+	rows, err := tx.Query(ctx, catalog)
 	if err != nil {
 		return nil, err
 	}
@@ -55,24 +80,9 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("no loom tables in the current schema")
 	}
 
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-	// a projection step in flight on this or another instance has read
-	// its batch and is folding it: wait for every projection's lock so
-	// no step lands pre-reset rows after the delete (each step's folds
-	// and checkpoint are its own transaction, gated by this lock)
-	for _, p := range c.reg.Projections {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('loom_' || $1 || '_' || $2))`, c.reg.Service, "projection:"+p.Name); err != nil {
-			return nil, err
-		}
-	}
-	// Fence direct and older writers too: a document must not survive
-	// deletion while its newly committed paging index entry is cleared.
-	if c.pool != nil && slices.Contains(tables, "loom_entities") {
-		if _, err := tx.Exec(ctx, "LOCK TABLE loom_entities IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+	paging := slices.Contains(tables, "loom_page_scopes")
+	if paging && c.pool != nil {
+		if err := lockTypedPageTablesForReset(ctx, tx, tables); err != nil {
 			return nil, err
 		}
 	}
@@ -107,11 +117,6 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		tables = append(tables, ts.def.Name)
-	}
-	// First-time enablement may have completed after the catalog scan.
-	var paging bool
-	if err := tx.QueryRow(ctx, "SELECT to_regclass('loom_page_scopes') IS NOT NULL").Scan(&paging); err != nil {
-		return nil, err
 	}
 	if paging {
 		if _, err := tx.Exec(ctx, "UPDATE loom_page_scopes SET revision=0, epoch="+c.pageEpochSQL()); err != nil {

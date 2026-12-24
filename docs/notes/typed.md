@@ -17,6 +17,11 @@ the command's transaction), projection batch folds, `Entity`,
 - Migrate is additive like PostgreSQL: missing columns are added; a type
   change is reported as drift (drop the table, Migrate, Rebuild). A new
   aggregate mirror is backfilled from the log.
+- Public typed entity projections can opt into
+  [incremental reads](projection-paging.md) after migration. Enable each
+  namespace with the application registry and keep its cursor with the
+  local rows. Aggregate mirrors have no projection checkpoint and are
+  outside incremental paging.
 - Declared indexes run with `CONCURRENTLY` and `NULLS FIRST/LAST` removed.
 - Filter and cursor values are parsed to the column type (`bigint`,
   `double precision`, `boolean`, `uuid`, RFC 3339 `timestamptz`); an

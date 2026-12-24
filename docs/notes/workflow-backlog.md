@@ -117,7 +117,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   outcomes, attempts, elapsed wall time, evidence references and blocking reasons.
   Rebuild from history and compare with live reads after concurrent completions.
   A GitHub-style summary and a nested view must agree. Don't sum parallel durations.
-- [ ] **G06 — Human intervention** (G03, W02). Pause, resume, cancel or retry a
+- [x] **G06 — Human intervention** (G03, W02). Pause, resume, cancel or retry a
   child with actor, reason and expected version. Race an operator action against
   timeout and completion. Keep one outcome and an audit trail; never edit history.
 - [ ] **G07 — Incremental reads for typed projections** (independent). Extend
@@ -272,3 +272,6 @@ G03: [#289 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:G04 -->
 G04: [#290 — implementation, tests and review](https://github.com/go-apis/loom/pull/290).
+
+<!-- shipped:G06 -->
+G06: [#292 — implementation, tests and review](https://github.com/go-apis/loom/pull/292).

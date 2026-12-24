@@ -18,7 +18,7 @@ func runPaging(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("paging", flag.ContinueOnError)
 	fs.SetOutput(out)
 	var r loom.ProjectionPageRequest
-	trust := fs.Bool("trust-registration", false, "trust the stored entity mapping after verifying the current model is public")
+	trust := fs.Bool("trust-registration", false, "trust the stored document mapping after verifying the current model is public; typed scopes require the Go API")
 	service := fs.String("service", "", "registered service")
 	sqlite := fs.String("sqlite", "", "existing SQLite file")
 	postgres := fs.Bool("postgres", false, "use PostgreSQL environment")

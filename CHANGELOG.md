@@ -14,6 +14,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- [Incremental projection reads](docs/notes/projection-paging.md) support
+  eligible public `@table` entities on SQLite and PostgreSQL. Enable each
+  scope after normal migration and read it through the Go API with the
+  application registry.
 - [December feature set](docs/notes/implemented-features.md): durable foreign
   projection inbox, online rebuild with progress and cancellation, exact
   receipt compaction, legacy replay parity gate, and console Performance tab.
