@@ -369,6 +369,8 @@ type AggregateDef struct {
 	// Agents are the agent steps a @loop aggregate declares, each asked
 	// of Mesh by its look (AgentDef, agent.go).
 	Agents []AgentDef
+	// Resources are the external resources declared by a @loop aggregate.
+	Resources []ResourceDef
 	// Parent is the aggregate whose look supervises this one's
 	// instances (@supervised_by), nil for none.
 	Parent *ParentDef
@@ -392,6 +394,14 @@ type AggregateDef struct {
 	// means no explicit policy. A @loop must have completed and its last
 	// event must also be old enough. Archiving never deletes history.
 	ArchiveDays int
+}
+
+// ResourceDef is the registry definition of a loop resource.
+type ResourceDef struct {
+	Name         string
+	Driver       string
+	StartTimeout time.Duration
+	StopTimeout  time.Duration
 }
 
 type CommandDef struct {

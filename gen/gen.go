@@ -119,7 +119,8 @@ func (g *generator) render() (map[string][]byte, error) {
 	for path, content := range wired {
 		files[path] = content
 	}
-	for _, o := range g.owners() {
+	owners := g.owners()
+	for _, o := range owners {
 		files[filepath.Join(genDir, o.file)] = g.ownerFile(o)
 	}
 	for file, group := range g.typesFiles() {
@@ -143,6 +144,9 @@ func (g *generator) render() (map[string][]byte, error) {
 			return nil, fmt.Errorf("enum extension output conflicts with %s", path)
 		}
 		files[path] = body
+	}
+	if err := addResourceConstants(genDir, files, owners); err != nil {
+		return nil, err
 	}
 	out := make(map[string][]byte, len(files))
 	for path, content := range files {
