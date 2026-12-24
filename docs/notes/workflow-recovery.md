@@ -460,18 +460,27 @@ revision count, including retries and child completions on long-lived operations
 [T03 scale baseline](workflow-backlog.md#p1--prove-recovery-and-measure-cost)
 includes grouped status reads.
 
-For example, suppose another service has migrated the database while this
-service still has a legacy run at revision 2. If its upgraded finish handler
-commits first, grouped inspection shows the accepted finish at revision 3
-with the legacy start time unavailable. After restart and `Client.Migrate`,
-the same revision, finish and evidence are still visible.
+On a first upgrade, suppose another service has created the history table
+while this service still has a legacy run at revision 2. The upgraded finish
+handler can commit a baseline at revision 2 and the finish at revision 3 in
+one transaction. Grouped inspection shows the new finish and its evidence,
+with the start time unavailable and `history_complete=false`. A subsequent
+restart and `Client.Migrate` preserve that view.
+
+In a separate rollback example, an upgraded writer starts four checks at
+revision 1. The service later rolls back to a writer that supports operator
+actions and predates grouped history.
 
 | Synthetic revision | Writer and action | Grouped inspection |
 | --- | --- | --- |
 | 2 | Upgraded writer accepts Compile's finish | Compile succeeded. Attempt timing and its evidence are visible. |
-| 3–4 | Older writer accepts Unit and Compatibility finishes | Live inspection reports a history gap. Rebuild still shows revision 2. |
-| 4 | Upgraded `Client.Migrate` records a baseline | All three finishes are visible. Earlier timing and evidence are unavailable in the grouped view. |
-| 5–6 | Upgraded writer accepts a remaining finish and joins | The new finish's evidence and join are visible after restart. `history_complete=false`. |
+| 3 | Operator pauses Benchmark before rollback | Benchmark is running with `paused` control. The action is in the intervention journal. |
+| 4–5 | Older writer accepts Unit and Compatibility finishes | Live inspection reports a history gap. Rebuild still shows revision 3. |
+| 5 | Upgraded `Client.Migrate` records a baseline | All three finishes and Benchmark's pause are visible. Earlier timing and evidence are unavailable in the grouped view. `history_complete=false`. |
+| 6–7 | Upgraded writer accepts Benchmark's finish, then the parent joins | The finish clears the pause. The new evidence and join are visible after restart, with the operator action still in the intervention journal. |
+
+When the history table already exists, the revision 6 finish can also record
+the revision 5 baseline atomically if the service has yet to run migration.
 
 An authorized finish handler can record references with the accepted attempt:
 

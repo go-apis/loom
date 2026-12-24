@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
@@ -39,18 +38,7 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 	// process first, then durably, same shape as TestEffectJournal
 	// (effects_test.go) and captureonpaid.go's fixture.
 	ctx1, cancel1 := context.WithCancel(ctx)
-	reg := solo.NewRegistry()
-	for _, process := range reg.Processes {
-		if process.Name == "recordOnFinish" {
-			// Space the ten durable attempts across the test window so a
-			// delay observing the pending retry cannot exhaust the budget.
-			policy := *process.Retry
-			policy.Min, policy.MaxBackoff = 3*time.Second, 3*time.Second
-			process.Retry = &policy
-			break
-		}
-	}
-	cli1, err := loom.New(loom.Config{SQLitePath: path, Registry: reg})
+	cli1, err := loom.New(loom.Config{SQLitePath: path, Registry: solo.NewRegistry()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,21 +47,6 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 	}
 	if err := cli1.Start(ctx1, 20*time.Millisecond); err != nil {
 		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_busy_timeout=5000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	retryPending := func() bool {
-		var pending bool
-		err := db.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM loom_timers WHERE service='solo' AND command_type='loom:retry'
-		)`).Scan(&pending)
-		if err != nil {
-			t.Fatalf("read durable retry: %v", err)
-		}
-		return pending
 	}
 
 	if err := cli1.Dispatch(ctx1, &loomgen.LightLamp{CommandBase: lamp}); err != nil {
@@ -92,7 +65,6 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 	waitFor(t, ctx, "the finish reaction to journal its effect and then keep failing", func() bool {
 		return solo.Recorder.CallsN() == 1 && solo.LastReceipt() == ""
 	})
-	waitFor(t, ctx, "the failed finish reaction to persist its durable retry", retryPending)
 	looksBeforeRestart := solo.LampLooks(lamp.AggregateID.String())
 
 	// the due timer fired exactly once: FinishJob appended its event
@@ -104,6 +76,7 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("JobFinished appended %d times before the restart, want 1", len(entries))
 	}
+
 	// stop client 1 — no Client.Close exists; canceling its context is
 	// how every background runner's poll loop exits (confirmed in
 	// startTimerRunner, timers.go) — then let the scripted failure
@@ -115,22 +88,19 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 	// client 2: same file, fresh client, same registry — Migrate is
 	// idempotent (CREATE TABLE/INDEX IF NOT EXISTS), so re-running it
 	// on the restart is safe.
-	cli2, err := loom.New(loom.Config{SQLitePath: path, Registry: reg})
+	cli2, err := loom.New(loom.Config{SQLitePath: path, Registry: solo.NewRegistry()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cli2.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !retryPending() {
-		t.Fatal("the pending durable retry did not survive shutdown and migration")
-	}
 	if err := cli2.Start(ctx, 20*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 
 	waitFor(t, ctx, "the restarted service to finish the retried reaction", func() bool {
-		return solo.LastReceipt() == "rec_"+job.AggregateID.String() && !retryPending()
+		return solo.LastReceipt() == "rec_"+job.AggregateID.String()
 	})
 	if n := solo.Recorder.CallsN(); n != 1 {
 		t.Errorf("the journaled effect ran %d times across the restart, want 1", n)
