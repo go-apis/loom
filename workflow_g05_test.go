@@ -146,6 +146,54 @@ func TestWorkflowG05InterventionReplay(t *testing.T) {
 	})
 }
 
+func TestWorkflowG05CancelBeforeTimeoutAfterClaimClockStep(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c, ref, plan := g06Setup(t, store, 2, 1, 2)
+		const child = "check-000"
+		db := c.db
+		deadlineClock := g06DeadlineStore{g02FinishClock{Storage: db, at: plan.Deadline.Add(-time.Microsecond)}, store == "sqlite"}
+		g02SetStorage(t, c, deadlineClock)
+		cancel := g06Intervene(t, c, ref, child, OperationCancelChild)
+		g02SetStorage(t, c, db)
+		c = g03Restart(t, c)
+		before := g05Parity(t, c, ref)
+		cancelled := before.Groups[0].Children[0]
+		if before.Revision != cancel.Version || before.Joined || before.Verdict != OperationBlocked ||
+			cancelled.Status != OperationCancelled || cancelled.Control != OperationChildStopPending ||
+			cancelled.Reason != "operator_cancel" || before.Groups[1].Children[0].Status != OperationQueued {
+			t.Fatalf("grouped cancellation before the deadline: %+v", before)
+		}
+
+		// The claim sees a clock earlier than the test's scheduling write.
+		// The deadline turn and lease checks use their existing clocks.
+		db = c.db
+		clock := &g05ClaimClock{Storage: db, first: nowUTC().Add(-10 * time.Second)}
+		g02SetStorage(t, c, clock)
+		g02TurnAt(t, c, ref, plan.Deadline)
+		g02SetStorage(t, c, db)
+		if !clock.used {
+			t.Fatal("the deadline claim did not observe the earlier clock")
+		}
+		c = g03Restart(t, c)
+		g02Report(t, c, ref, child, 1, g02Result, false, ErrOperationAttemptInactive)
+		after := g05Parity(t, c, ref)
+		stopped, expired := after.Groups[0].Children[0], after.Groups[1].Children[0]
+		if after.Revision != cancel.Version+1 || !after.HistoryComplete || !after.Joined || after.Verdict != OperationBlocked ||
+			stopped.Status != cancelled.Status || stopped.Reason != cancelled.Reason || stopped.Control != "" ||
+			!reflect.DeepEqual(stopped.Attempts, cancelled.Attempts) ||
+			expired.Status != OperationFailed || expired.Reason != "child_deadline" {
+			t.Fatalf("grouped cancellation after the deadline: %+v", after)
+		}
+		if actions, joins := g02Actions(t, c, ref); len(actions) != 2 || joins != 1 ||
+			actions[1].Kind != OperationStopAttempt || actions[1].Reason != "operator_cancel" {
+			t.Fatalf("deadline settlement: actions=%+v joins=%d", actions, joins)
+		}
+		if audit := g06Audit(t, c, ref, 0, 10); !reflect.DeepEqual(audit, []OperationInterventionRecord{cancel}) {
+			t.Fatalf("deadline settlement changed the audit: %+v", audit)
+		}
+	})
+}
+
 func TestWorkflowG05ConcurrentCompletionReplay(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		c := g02Client(t, store)

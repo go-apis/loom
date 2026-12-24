@@ -204,7 +204,11 @@ func g02SetStorage(t *testing.T, c *Client, storage Storage) {
 
 func g02TurnAt(t *testing.T, c *Client, ref ChildRef, at time.Time) {
 	t.Helper()
-	g01Due(t, c, ref)
+	// The claim uses the live clock before w08TurnClock supplies the
+	// synthetic turn time. Use a fixed past instant so a wall-clock step
+	// between scheduling and claiming cannot postpone this forced turn.
+	w05Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE service=$2 AND aggregate_type=$3 AND namespace=$4 AND aggregate_id=$5`,
+		time.Unix(0, 0).UTC(), c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID)
 	db := c.db
 	g02SetStorage(t, c, w08TurnClock{Storage: db, at: func() time.Time { return at }})
 	defer g02SetStorage(t, c, db)
