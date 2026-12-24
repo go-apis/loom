@@ -83,7 +83,8 @@ type OperationAttemptView struct {
 
 // OperationView reads the grouped view of a committed run, including after
 // join and LookDone. A frozen plan without a run returns false. The caller
-// authorizes access to the service, namespace and parent.
+// authorizes access to the service, namespace and parent. Each read replays
+// the operation's history through the committed run revision.
 func (c *Client) OperationView(ctx context.Context, parent ChildRef, operationID string) (OperationView, bool, error) {
 	run, revision, _, err := c.readOperationRun(ctx, c.db, parent, operationID)
 	if err != nil || revision == 0 {
@@ -102,8 +103,9 @@ func (c *Client) OperationView(ctx context.Context, parent ChildRef, operationID
 }
 
 // RebuildOperationView reconstructs the grouped view from the frozen plan
-// and operation history, through the latest recorded revision. It neither
-// reads nor writes the current run snapshot. The caller authorizes access.
+// and replays the operation's history through the latest recorded revision.
+// It leaves the current run snapshot untouched and works without one. The
+// caller authorizes access.
 func (c *Client) RebuildOperationView(ctx context.Context, parent ChildRef, operationID string) (OperationView, bool, error) {
 	history, err := c.readOperationHistory(ctx, parent, operationID, math.MaxInt64)
 	if err != nil || history.revision == 0 {

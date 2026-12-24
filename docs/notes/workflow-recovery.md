@@ -349,22 +349,37 @@ signing and GitHub access in the consuming product.
 Stop old workflow runners and finish handlers for each service, run
 `Client.Migrate`, then start the upgraded writers. Migration creates
 `loom_operation_history` on PostgreSQL and SQLite and records a baseline from
-each existing run. Keep the history and frozen plan tables alongside the run
-table in database backups. An older writer can advance the snapshot without
-recording a history revision, and the grouped reader reports that gap as an
-error.
-The existing plan, run, finish and outcome APIs keep their signatures.
+each existing run that has no history for the migrating service. If the
+shared table already exists, the first write to change a legacy run with no
+history records its prior snapshot and new revision together. A concurrent
+or later migration leaves that history intact. `MigrationPlan` checks the
+database catalog and does not verify run baselines.
+
+Keep the history and frozen plan tables alongside the run table in database
+backups. An older writer can advance the snapshot without recording a history
+revision after recording has begun. `OperationView` reports that mismatch as
+an error. The existing plan, run, finish and outcome APIs keep their signatures.
 
 Call `Client.OperationView(ctx, parentRef, operationID)` after authorizing
 the parent and namespace. It returns the headings in frozen plan order,
 group verdicts, child states, pending prerequisites, blocking reasons and
-the recorded attempts. The view is available once the first advance commits
-and remains readable after `LookDone`. Use
+the recorded attempts. For new runs, the view is available once the first
+advance commits. It remains readable after `LookDone`. Use
 `Client.RebuildOperationView(ctx, parentRef, operationID)` to reconstruct it
 through the latest recorded history revision using the frozen plan. A rebuild
 leaves the database untouched. Plan snapshots and operation history are
 stored outside the aggregate event log. Each changed revision retains the
-changed child state and its report. Grouped reads traverse those revisions.
+changed child state and its report. Each live read and rebuild replays the
+retained revisions for that operation. Read work grows with revision count,
+including retries and child completions on long-lived operations. The
+[T03 scale baseline](workflow-backlog.md#p1--workflow-evolution-messaging-and-operations)
+includes grouped status reads.
+
+For example, suppose another service has migrated the database while this
+service still has a legacy run at revision 2. If its upgraded finish handler
+commits first, grouped inspection shows the accepted finish at revision 3
+with the legacy start time unavailable. After restart and `Client.Migrate`,
+the same revision, finish and evidence are still visible.
 
 An authorized finish handler can record references with the accepted attempt:
 

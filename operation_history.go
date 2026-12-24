@@ -8,7 +8,7 @@ import (
 )
 
 // Each changed run revision records only the children changed by that write.
-// A row without recorded_at is a pre-upgrade run snapshot from migration.
+// A row without recorded_at is a snapshot from before history recording began.
 type operationHistoryDelta struct {
 	Dispatch *OperationDispatch  `json:"dispatch,omitempty"`
 	Close    *OperationClose     `json:"close,omitempty"`
@@ -17,14 +17,20 @@ type operationHistoryDelta struct {
 	Evidence []string            `json:"evidence,omitempty"`
 }
 
+const insertOperationHistoryBaseline = `INSERT INTO loom_operation_history
+	(service, aggregate_type, namespace, aggregate_id, operation_id, revision, delta)
+	SELECT r.service, r.aggregate_type, r.namespace, r.aggregate_id, r.operation_id, r.revision, r.state
+	FROM loom_operation_runs r WHERE r.service=$1`
+
+// Once history has started, a missing revision is a gap rather than a legacy
+// baseline. Leave that history untouched so the readers can report the gap.
+const skipExistingOperationHistory = ` AND NOT EXISTS (
+		SELECT 1 FROM loom_operation_history h WHERE h.service=r.service AND h.aggregate_type=r.aggregate_type
+		AND h.namespace=r.namespace AND h.aggregate_id=r.aggregate_id AND h.operation_id=r.operation_id)
+	ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id, revision) DO NOTHING`
+
 func (c *Client) migrateOperationHistory(ctx context.Context) error {
-	_, err := c.db.Exec(ctx, `INSERT INTO loom_operation_history
-		(service, aggregate_type, namespace, aggregate_id, operation_id, revision, delta)
-		SELECT r.service, r.aggregate_type, r.namespace, r.aggregate_id, r.operation_id, r.revision, r.state
-		FROM loom_operation_runs r WHERE r.service=$1 AND NOT EXISTS (
-			SELECT 1 FROM loom_operation_history h WHERE h.service=r.service AND h.aggregate_type=r.aggregate_type
-			AND h.namespace=r.namespace AND h.aggregate_id=r.aggregate_id AND h.operation_id=r.operation_id)
-		ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id, revision) DO NOTHING`, c.reg.Service)
+	_, err := c.db.Exec(ctx, insertOperationHistoryBaseline+skipExistingOperationHistory, c.reg.Service)
 	return err
 }
 

@@ -147,26 +147,15 @@ func TestWorkflowG05ConcurrentCompletionReplay(t *testing.T) {
 
 func TestWorkflowG05CompletionWakeAfterClockStep(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
-		c := g02Client(t, store)
-		ref := g02Seed(t, c)
-		plan := g02Plan(2, w08StoreTime(t, c).Add(time.Hour))
-		opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: 2, MaxAttempts: 1, Owner: "build-ops"}}
-		c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
-			return g02Look(ctx, plan, opts, nil)
-		}
-		pollWorkflow(t, c, 1, 1)
-		beforeWake := w08StoreTime(t, c).Add(-time.Minute)
-		g02Report(t, c, ref, "check-000", 1, g02Result, true, nil)
-		g02Report(t, c, ref, "check-001", 1, g02Result, true, nil)
-		c = g03Restart(t, c)
+		c, ref, beforeWake := g05CompletionWakeAfterRestart(t, store)
 
-		// The first claim sees a clock before the committed wake. Subsequent
-		// claims use the live store clock and the same untouched due row.
-		clock := &g05ClaimClock{Storage: c.db, first: beforeWake}
+		// The first claim and diagnostic see a clock before the committed
+		// wake. The retry uses the live clock and the untouched due row.
+		clock := &g05ClaimClock{Storage: c.db, first: beforeWake, simulateFutureWake: true}
 		g02SetStorage(t, c, clock)
 		g05PollCompletionWake(t, c, ref)
-		if !clock.used {
-			t.Fatal("first claim did not use the earlier clock")
+		if !clock.used || !clock.diagnosed {
+			t.Fatal("first claim and diagnostic did not observe the earlier clock")
 		}
 		if view := g05Parity(t, c, ref); !view.Joined || view.Verdict != OperationPassed || view.Revision != 4 {
 			t.Fatalf("restarted operation did not join after its completion wake: %+v", view)
@@ -174,10 +163,51 @@ func TestWorkflowG05CompletionWakeAfterClockStep(t *testing.T) {
 	})
 }
 
+func TestWorkflowG05CompletionWakeMissWithoutClockEvidence(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		c, ref, beforeWake := g05CompletionWakeAfterRestart(t, store)
+		// Cause a first-claim miss while the diagnostic still sees the live
+		// clock, with the wake already due.
+		clock := &g05ClaimClock{Storage: c.db, first: beforeWake}
+		g02SetStorage(t, c, clock)
+		if err := g05ClaimCompletionWake(t, c, ref); err == nil || !strings.Contains(err.Error(), "claimed 0, want 1") {
+			t.Fatalf("claim miss without a future wake must fail: err=%v", err)
+		}
+		if !clock.used {
+			t.Fatal("first claim did not use the earlier clock")
+		}
+		if view := g05Parity(t, c, ref); view.Joined || view.Revision != 3 {
+			t.Fatalf("miss retried the claim and joined the operation: %+v", view)
+		}
+		g05PollCompletionWake(t, c, ref)
+		if view := g05Parity(t, c, ref); !view.Joined || view.Revision != 4 {
+			t.Fatalf("next claim did not settle the operation: %+v", view)
+		}
+	})
+}
+
+func g05CompletionWakeAfterRestart(t *testing.T, store string) (*Client, ChildRef, time.Time) {
+	t.Helper()
+	c := g02Client(t, store)
+	ref := g02Seed(t, c)
+	plan := g02Plan(2, w08StoreTime(t, c).Add(time.Hour))
+	opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: 2, MaxAttempts: 1, Owner: "build-ops"}}
+	c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+		return g02Look(ctx, plan, opts, nil)
+	}
+	pollWorkflow(t, c, 1, 1)
+	beforeWake := w08StoreTime(t, c).Add(-time.Minute)
+	g02Report(t, c, ref, "check-000", 1, g02Result, true, nil)
+	g02Report(t, c, ref, "check-001", 1, g02Result, true, nil)
+	return g03Restart(t, c), ref, beforeWake
+}
+
 type g05ClaimClock struct {
 	Storage
-	first time.Time
-	used  bool
+	first              time.Time
+	used               bool
+	simulateFutureWake bool
+	diagnosed          bool
 }
 
 func (s *g05ClaimClock) Query(ctx context.Context, q string, args ...any) (Rows, error) {
@@ -189,7 +219,23 @@ func (s *g05ClaimClock) Query(ctx context.Context, q string, args ...any) (Rows,
 	return s.Storage.Query(ctx, q, args...)
 }
 
+func (s *g05ClaimClock) QueryRow(ctx context.Context, q string, args ...any) ScanRow {
+	if s.simulateFutureWake && strings.Contains(q, "outside_at > clock_timestamp()") {
+		s.diagnosed = true
+		q = strings.ReplaceAll(q, "clock_timestamp()", fmt.Sprintf("$%d::timestamptz", len(args)+1))
+		args = append(args, s.first)
+	}
+	return s.Storage.QueryRow(ctx, q, args...)
+}
+
 func g05PollCompletionWake(t testing.TB, c *Client, ref ChildRef) {
+	t.Helper()
+	if err := g05ClaimCompletionWake(t, c, ref); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func g05ClaimCompletionWake(t testing.TB, c *Client, ref ChildRef) error {
 	t.Helper()
 	ctx := t.Context()
 	var next time.Time
@@ -199,26 +245,38 @@ func g05PollCompletionWake(t testing.TB, c *Client, ref ChildRef) {
 		FROM loom_loop_due WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 		c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID).Scan(&next, &outside, &lease, &version)
 	if err != nil {
-		t.Fatalf("read durable completion wake: %v", err)
+		return fmt.Errorf("read durable completion wake: %w", err)
 	}
 	// A completion stamps outside_at and a wake version. It leaves event_at
 	// alone. Require a recorded immediate wake before allowing any extra poll.
 	if version == 0 || lease != nil || outside == nil || next.After(outside.Add(time.Millisecond)) {
-		t.Fatalf("expected an unleased immediate completion wake: version=%d next=%s outside=%v lease=%v", version, next, outside, lease)
+		return fmt.Errorf("expected an unleased immediate completion wake: version=%d next=%s outside=%v lease=%v", version, next, outside, lease)
 	}
 
-	until := time.Now().Add(2 * time.Second)
 	n, err := c.lookDue(ctx, 1)
-	for n == 0 && err == nil && time.Now().Before(until) {
-		// The store clock may briefly be behind the persisted wake. Leave the
-		// due row alone and let the real claim observe it on a subsequent poll.
-		time.Sleep(10 * time.Millisecond)
-		n, err = c.lookDue(ctx, 1)
+	if n == 0 && err == nil {
+		var future bool
+		if err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_loop_due
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
+			AND wake_version=$5 AND leased_until IS NULL AND next_look <= outside_at + $6 * interval '1 microsecond'
+			AND outside_at > clock_timestamp() AND next_look > clock_timestamp())`,
+			c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID, version, time.Millisecond.Microseconds()).Scan(&future); err != nil {
+			return fmt.Errorf("check completion wake against store clock: %w", err)
+		}
+		if future {
+			t.Logf("completion wake is ahead of the store clock (version=%d next=%s outside=%s); polling until due", version, next, outside)
+			until := time.Now().Add(2 * time.Second)
+			for n == 0 && err == nil && time.Now().Before(until) {
+				time.Sleep(10 * time.Millisecond)
+				n, err = c.lookDue(ctx, 1)
+			}
+		}
 	}
 	if err != nil || n != 1 {
-		t.Fatalf("poll completion wake: claimed %d, want 1, err=%v (version=%d next=%s outside=%s)",
+		return fmt.Errorf("poll completion wake: claimed %d, want 1, err=%v (version=%d next=%s outside=%s)",
 			n, err, version, next, outside)
 	}
+	return nil
 }
 
 type g05Finish struct {
@@ -388,6 +446,101 @@ func TestWorkflowG05LegacyMigration(t *testing.T) {
 	})
 }
 
+func TestWorkflowG05LegacyWriterBeforeMigration(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		for _, writer := range []string{"finish", "advance"} {
+			t.Run(writer, func(t *testing.T) {
+				ctx := t.Context()
+				c := g02Client(t, store)
+				ref := g02Seed(t, c)
+				plan := g02Plan(2, w08StoreTime(t, c).Add(time.Hour))
+				opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: 2, MaxAttempts: 1, Owner: "build-ops"}}
+				c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+					return g02Look(ctx, plan, opts, nil)
+				}
+				pollWorkflow(t, c, 1, 1)
+				g02Report(t, c, ref, "check-000", 1, g02Result, true, nil)
+				legacy := g02Read(t, c, ref)
+
+				// Keep the pre-history run and recreate the shared table by
+				// migrating a different service on the same database.
+				w05Exec(t, c, `DROP TABLE loom_operation_history`)
+				other := w05Open(t, c, false)
+				other.reg = &Registry{Service: "other-workflow"}
+				if err := other.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				assertNoHistory := func() {
+					t.Helper()
+					var count int
+					err := c.db.QueryRow(ctx, `SELECT count(*) FROM loom_operation_history WHERE service=$1`, c.reg.Service).Scan(&count)
+					if err != nil || count != 0 {
+						t.Fatalf("legacy service history: rows=%d err=%v, want no rows", count, err)
+					}
+				}
+				assertNoHistory()
+
+				references := []string{"artifact:compatibility-report"}
+				finish := func() (bool, error) {
+					return c.FinishOperationChildWithEvidence(ctx, ref, plan.ID, "check-001", 1, g02Result, references)
+				}
+				db := c.db
+				fault := &w04FaultStore{Storage: db, match: func(q string, _ []any) bool {
+					if writer == "finish" {
+						return strings.Contains(q, "SET wake_version=wake_version+1")
+					}
+					return strings.Contains(q, "UPDATE loom_loop_due SET looked_at=")
+				}}
+				g02SetStorage(t, c, fault)
+				if writer == "finish" {
+					if accepted, err := finish(); accepted || err == nil {
+						t.Fatalf("interrupted finish: accepted=%t err=%v", accepted, err)
+					}
+				} else {
+					opts.Close = &OperationClose{Mode: OperationCloseCancel}
+					g05PollCompletionWake(t, c, ref)
+				}
+				g02SetStorage(t, c, db)
+				if !fault.injected || !reflect.DeepEqual(legacy, g02Read(t, c, ref)) {
+					t.Fatalf("interrupted %s changed the legacy run: injected=%t", writer, fault.injected)
+				}
+				assertNoHistory()
+
+				c = g03Restart(t, c)
+				if writer == "finish" {
+					if accepted, err := finish(); !accepted || err != nil {
+						t.Fatalf("finish before service migration: accepted=%t err=%v", accepted, err)
+					}
+				} else {
+					g01Due(t, c, ref)
+					pollWorkflow(t, c, 1, 1)
+				}
+				view := g05Parity(t, c, ref)
+				prior, latest := view.Groups[0].Children[0], view.Groups[1].Children[0]
+				if view.HistoryComplete || view.Revision != 3 || !view.StartedAt.IsZero() ||
+					prior.Status != OperationSucceeded || !prior.Attempts[0].EndedAt.IsZero() ||
+					!latest.Attempts[0].StartedAt.IsZero() || latest.Attempts[0].EndedAt.IsZero() {
+					t.Fatalf("incorrect legacy baseline or first recorded change: %+v", view)
+				}
+				if writer == "finish" && (latest.Status != OperationSucceeded || !slices.Equal(latest.Attempts[0].Evidence, references)) {
+					t.Fatalf("finish or evidence missing from history: %+v", latest)
+				}
+				if writer == "advance" && (!view.Joined || latest.Status != OperationCancelled) {
+					t.Fatalf("parent close missing from history: %+v", view)
+				}
+
+				c = g03Restart(t, c)
+				if err := c.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if after := g05Parity(t, c, ref); !reflect.DeepEqual(view, after) {
+					t.Fatalf("delayed migration changed the grouped view: %+v", after)
+				}
+			})
+		}
+	})
+}
+
 func TestWorkflowG05CloseDispositions(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		for _, tc := range []struct {
@@ -434,12 +587,15 @@ func TestWorkflowG05CloseDispositions(t *testing.T) {
 	})
 }
 
-func BenchmarkWorkflowG05GroupedRead(b *testing.B) {
-	stores := []string{"sqlite", "postgres"}
+func g05BenchmarkStores() []string {
 	if os.Getenv("LOOM_TEST_STORE") == "sqlite" {
-		stores = []string{"sqlite"}
+		return []string{"sqlite"}
 	}
-	for _, store := range stores {
+	return []string{"sqlite", "postgres"}
+}
+
+func BenchmarkWorkflowG05GroupedRead(b *testing.B) {
+	for _, store := range g05BenchmarkStores() {
 		for _, size := range []int{5, 20, 100} {
 			b.Run(fmt.Sprintf("%s/%d", store, size), func(b *testing.B) {
 				c := g02Client(b, store)
@@ -464,5 +620,46 @@ func BenchmarkWorkflowG05GroupedRead(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkWorkflowG05GroupedWrite(b *testing.B) {
+	const size = 20
+	for _, store := range g05BenchmarkStores() {
+		b.Run(store, func(b *testing.B) {
+			c := g02Client(b, store)
+			plan := g02Plan(size, nowUTC().Add(time.Hour))
+			opts := OperationAdvance{Dispatch: OperationDispatch{MaxConcurrent: size, MaxAttempts: 1, Owner: "build-ops"}}
+			c.reg.Aggregates[0].Look = func(ctx context.Context) ([]Command, error) {
+				return g02Look(ctx, plan, opts, nil)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ref := g02Seed(b, c)
+				pollWorkflow(b, c, 1, 1)
+				for _, group := range plan.Groups {
+					for _, child := range group.Children {
+						g02Report(b, c, ref, child.ID, 1, g02Result, true, nil)
+					}
+				}
+				g05PollCompletionWake(b, c, ref)
+
+				b.StopTimer()
+				if view := g05Parity(b, c, ref); view.Revision != size+2 || view.Verdict != OperationPassed || !view.Joined {
+					b.Fatalf("incomplete grouped write: revision=%d verdict=%s joined=%t", view.Revision, view.Verdict, view.Joined)
+				}
+				// Retire the loop after its own join event so its follow-up
+				// look cannot claim the next operation's polling slot.
+				w05Exec(b, c, `UPDATE loom_loop_due SET next_look=$1
+					WHERE service=$2 AND aggregate_type=$3 AND namespace=$4 AND aggregate_id=$5`,
+					nowUTC().Add(-time.Second), c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID)
+				pollWorkflow(b, c, 1, 1)
+				if _, active, err := c.LoopDue(b.Context(), ref.Aggregate, ref.Namespace, ref.ID); err != nil || active {
+					b.Fatalf("joined loop did not retire: active=%t err=%v", active, err)
+				}
+				b.StartTimer()
+			}
+			b.ReportMetric(size*float64(b.N)/b.Elapsed().Seconds(), "finishes/s")
+		})
 	}
 }
