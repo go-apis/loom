@@ -90,7 +90,7 @@ func TestResourceBinding(t *testing.T) {
 		start := func(c *Client) error {
 			ctx, stop := context.WithCancel(ctx)
 			defer stop()
-			return c.Start(ctx, time.Hour)
+			return startResourceTest(t, ctx, c, time.Hour)
 		}
 
 		t.Run("unprovisioned", func(t *testing.T) {

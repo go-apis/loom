@@ -161,7 +161,7 @@ type releases struct {
 	child []ChildNote // every note the parent was told
 }
 
-func newReleases(t *testing.T, store e2e.ResourceStore) *releases {
+func newReleases(t *testing.T, store e2e.ResourceStore, change ...func(*Config)) *releases {
 	t.Helper()
 	h := &releases{
 		t: t, in: newResourceTestInstance(), parent: uuid.New(),
@@ -198,6 +198,9 @@ func newReleases(t *testing.T, store e2e.ResourceStore) *releases {
 			return nil, nil
 		}})
 		cfg.Registry.Events = []*EventDef{{Name: "LeaseNoted", SchemaVersion: 1, New: func() any { return &intentEvent{} }}}
+		for _, f := range change {
+			f(&cfg)
+		}
 		c := openResourceTest(t, cfg)
 		if b, ok, err := c.ResourceBinding(t.Context()); err != nil || !ok || !b.Trusted {
 			provisionResources(t, c)
@@ -1240,6 +1243,8 @@ func TestResourceEndingRecovery(t *testing.T) {
 			h.look()
 			h.notes("pod/1 stop_failed")
 		})
+
+		t.Run("fault schedules", func(t *testing.T) { testResourceFaults(t, store) })
 
 		t.Run("a busy parent", func(t *testing.T) {
 			if store.DB == nil {

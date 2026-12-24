@@ -81,7 +81,7 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			err := c.Start(t.Context(), time.Hour)
+			err := startResourceTest(t, t.Context(), c, time.Hour)
 			if err == nil {
 				return
 			}
@@ -105,10 +105,10 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := config(t)
 				set(t, &cfg)
-				if err := open(t, postgres(cfg)).Start(t.Context(), 0); err == nil || !strings.Contains(err.Error(), "handover") {
+				if err := startResourceTest(t, t.Context(), open(t, postgres(cfg)), 0); err == nil || !strings.Contains(err.Error(), "handover") {
 					t.Errorf("postgres: %v", err)
 				}
-				refused, ok := errors.AsType[*sqliteGenerationRefused](open(t, cfg).Start(t.Context(), 0))
+				refused, ok := errors.AsType[*sqliteGenerationRefused](startResourceTest(t, t.Context(), open(t, cfg), 0))
 				if !ok || (refused.source == "") != (name == "pending lookup") {
 					t.Errorf("sqlite: %v", refused)
 				}
@@ -120,7 +120,7 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 		t.Run("finished lookup", func(t *testing.T) {
 			c := open(t, postgres(config(t)))
 			c.gen = generation{n: 7, source: genFromCloudRun}
-			if err := c.Start(t.Context(), 0); err == nil || !strings.Contains(err.Error(), "handover") {
+			if err := startResourceTest(t, t.Context(), c, 0); err == nil || !strings.Contains(err.Error(), "handover") {
 				t.Fatal(err)
 			}
 		})
@@ -131,13 +131,13 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 			for _, dir := range []string{"", "relative/state"} {
 				cfg := config(t)
 				cfg.Generation, cfg.ResourceStateDir = generation, dir
-				if err := open(t, cfg).Start(t.Context(), 0); err == nil || !strings.Contains(err.Error(), "ResourceStateDir") {
+				if err := startResourceTest(t, t.Context(), open(t, cfg), 0); err == nil || !strings.Contains(err.Error(), "ResourceStateDir") {
 					t.Errorf("generation %d, state directory %q: %v", generation, dir, err)
 				}
 			}
 			cfg := config(t)
 			cfg.Generation, cfg.ResourceHostID = generation, " "
-			if err := open(t, postgres(cfg)).Start(t.Context(), 0); err == nil || !strings.Contains(err.Error(), "ResourceHostID") {
+			if err := startResourceTest(t, t.Context(), open(t, postgres(cfg)), 0); err == nil || !strings.Contains(err.Error(), "ResourceHostID") {
 				t.Errorf("postgres without a host, generation %d: %v", generation, err)
 			}
 		}
@@ -147,25 +147,25 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 		cfg := config(t)
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
-		if err := migrated(t, cfg).Start(ctx, time.Hour); err != nil {
+		if err := startResourceTest(t, ctx, migrated(t, cfg), time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		second := migrated(t, peer(t, cfg))
-		if err := second.Start(t.Context(), time.Hour); !errors.Is(err, errResourceControllerBusy) {
+		if err := startResourceTest(t, t.Context(), second, time.Hour); !errors.Is(err, errResourceControllerBusy) {
 			t.Fatalf("competing controller: %v", err)
 		}
-		if err := open(t, postgres(cfg)).Start(t.Context(), 0); !errors.Is(err, errResourceControllerBusy) {
+		if err := startResourceTest(t, t.Context(), open(t, postgres(cfg)), 0); !errors.Is(err, errResourceControllerBusy) {
 			t.Fatalf("competing PostgreSQL controller: %v", err)
 		}
 		// Another installation or service shares the directory freely.
 		other := peer(t, cfg)
 		other.ResourceInstallationID = uuid.New()
-		if err := migrated(t, other).Start(t.Context(), time.Hour); err != nil {
+		if err := startResourceTest(t, t.Context(), migrated(t, other), time.Hour); err != nil {
 			t.Fatalf("other installation: %v", err)
 		}
 		other = peer(t, cfg)
 		other.Registry = &Registry{Service: "lease", Aggregates: cfg.Registry.Aggregates}
-		if err := migrated(t, other).Start(t.Context(), time.Hour); err != nil {
+		if err := startResourceTest(t, t.Context(), migrated(t, other), time.Hour); err != nil {
 			t.Fatalf("other service: %v", err)
 		}
 		stop()
@@ -190,7 +190,7 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 		}
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
-		if err := first.Start(ctx, 20*time.Millisecond); err != nil {
+		if err := startResourceTest(t, ctx, first, 20*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -201,7 +201,7 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 		stop()
 		second := migrated(t, idle)
 		for range 10 {
-			if err := second.Start(t.Context(), time.Hour); !errors.Is(err, errResourceControllerBusy) {
+			if err := startResourceTest(t, t.Context(), second, time.Hour); !errors.Is(err, errResourceControllerBusy) {
 				t.Fatalf("lock released under a running look: %v", err)
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -213,11 +213,11 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 	t.Run("failed startup releases", func(t *testing.T) {
 		cfg := config(t)
 		failed := open(t, cfg) // not migrated
-		if err := failed.Start(t.Context(), time.Hour); err == nil || errors.Is(err, errResourceControllerBusy) {
+		if err := startResourceTest(t, t.Context(), failed, time.Hour); err == nil || errors.Is(err, errResourceControllerBusy) {
 			t.Fatalf("unmigrated start: %v", err)
 		}
 		// Release is synchronous: the first try gets the lock.
-		if err := migrated(t, peer(t, cfg)).Start(t.Context(), time.Hour); err != nil {
+		if err := startResourceTest(t, t.Context(), migrated(t, peer(t, cfg)), time.Hour); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -266,21 +266,21 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 			moved := cfg
 			moved.ResourceHostID, moved.ResourceStateDir = "host-2", filepath.Join(t.TempDir(), "state")
 			for range 2 { // the refusal gives the lock back
-				if err := open(t, moved).Start(t.Context(), time.Hour); !errors.Is(err, errResourceHostMismatch) {
+				if err := startResourceTest(t, t.Context(), open(t, moved), time.Hour); !errors.Is(err, errResourceHostMismatch) {
 					t.Fatalf("takeover on another host: %v", err)
 				}
 			}
 			other := cfg
 			other.ResourceInstallationID = uuid.New()
-			if err := open(t, other).Start(t.Context(), time.Hour); !errors.Is(err, errResourceInstallationMismatch) {
+			if err := startResourceTest(t, t.Context(), open(t, other), time.Hour); !errors.Is(err, errResourceInstallationMismatch) {
 				t.Fatalf("other installation: %v", err)
 			}
 			// Dropping the local driver does not lift the stored host.
 			moved.ResourceDrivers = map[string]ResourceDriver{"local": localResourceTestDriver{remote: true}}
-			if err := open(t, moved).Start(t.Context(), time.Hour); !errors.Is(err, errResourceHostMismatch) {
+			if err := startResourceTest(t, t.Context(), open(t, moved), time.Hour); !errors.Is(err, errResourceHostMismatch) {
 				t.Fatalf("remote driver on another host: %v", err)
 			}
-			if err := provisioned.Start(t.Context(), time.Hour); err != nil {
+			if err := startResourceTest(t, t.Context(), provisioned, time.Hour); err != nil {
 				t.Fatalf("the bound host: %v", err)
 			}
 		})
@@ -303,7 +303,7 @@ func TestALocalDriverRefusesAnElection(t *testing.T) {
 		if err := c.checkResourceBinding(uuid.New(), "host-2"); err != nil {
 			t.Error(err)
 		}
-		if err := c.Start(t.Context(), time.Hour); err != nil {
+		if err := startResourceTest(t, t.Context(), c, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		cfg.SQLitePath, cfg.DB, cfg.Generation = "", pool, 7

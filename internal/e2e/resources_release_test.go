@@ -152,8 +152,8 @@ func (h *supervised) ends(t *testing.T, c *loom.Client, stops []string, notes ..
 }
 
 func TestRestartStopsThenStartsTheNextAttempt(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newHeldLease(t, apart(t, store), time.Minute, false)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newHeldLease(t, store.Own(t), time.Minute, false)
 		c, _ := h.open(t, true)
 		first := h.sees(t, loom.ResourceRunning)
 		stopping, resume := make(chan struct{}), make(chan struct{})
@@ -211,8 +211,8 @@ func TestRestartStopsThenStartsTheNextAttempt(t *testing.T) {
 }
 
 func TestLookDoneReleasesInReverse(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newSupervised(t, apart(t, store))
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newSupervised(t, store.Own(t))
 		h.heldLease.stop = 10 * time.Second
 		c, _ := h.open(t, true)
 		h.both(t)
@@ -230,8 +230,8 @@ func TestLookDoneReleasesInReverse(t *testing.T) {
 }
 
 func TestAStopThatFailsComesBackToTheLoop(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newSupervised(t, apart(t, store))
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newSupervised(t, store.Own(t))
 		h.fails = 3
 		c, _ := h.open(t, true)
 		pod := h.both(t)
@@ -297,8 +297,7 @@ func TestAStopThatFailsComesBackToTheLoop(t *testing.T) {
 }
 
 func TestResourceReleaseDuringStart(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		for _, how := range []string{"release", "LookDone"} {
 			t.Run(how, func(t *testing.T) {
 				h := newHeldLease(t, apart(t, store), 3*time.Second, false)
@@ -373,8 +372,8 @@ func TestResourceReleaseDuringStart(t *testing.T) {
 }
 
 func TestResourceEndingRecovery(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newSupervised(t, apart(t, store))
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newSupervised(t, store.Own(t))
 		// The killed controller's claim outlasts its call by a margin. The
 		// ending has to outlast that.
 		h.heldLease.stop = 10 * time.Second

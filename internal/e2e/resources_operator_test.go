@@ -75,8 +75,8 @@ func (h *supervised) letRestart(yes bool) {
 }
 
 func TestResourceParkedRelease(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newSupervised(t, apart(t, store))
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newSupervised(t, store.Own(t))
 		ctx := t.Context()
 		// The node revokes the pod from its own look, by the operator's path.
 		var client *loom.Client
@@ -143,8 +143,8 @@ func TestResourceParkedRelease(t *testing.T) {
 }
 
 func TestResourceOperator(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newSupervised(t, apart(t, store))
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newSupervised(t, store.Own(t))
 		h.timeout = 2 * time.Second // the start's deadline
 		ctx := t.Context()
 		h.backend.start = func(context.Context, int, loom.ResourceKey, json.RawMessage) (loom.ResourceHandle, error) {
@@ -194,8 +194,8 @@ func TestResourceOperator(t *testing.T) {
 }
 
 func TestResourceRetention(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		h := newSupervised(t, apart(t, store))
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newSupervised(t, store.Own(t))
 		h.retain = time.Millisecond // everything settled is past it
 		ctx := t.Context()
 		c, stop := h.open(t, true)

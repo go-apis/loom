@@ -1,6 +1,7 @@
 package e2e_test
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -8,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/e2e"
@@ -187,34 +187,12 @@ func newHeldLease(t *testing.T, store e2e.ResourceStore, timeout time.Duration, 
 	}
 }
 
-// apart lets a case run beside the others: it mostly waits. Connections of
-// its own keep the cases from starving each other, and SQLite has one writer.
+// apart lets a case run beside the others, on a store of its own: it mostly
+// waits.
 func apart(t *testing.T, store e2e.ResourceStore) e2e.ResourceStore {
 	t.Helper()
 	t.Parallel()
-	if store.DB == nil {
-		return e2e.ResourceStore{SQLitePath: filepath.Join(t.TempDir(), "loom.db")}
-	}
-	cfg := store.DB.Config()
-	cfg.MaxConns = 6
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return e2e.ResourceStore{DB: pool}
-}
-
-// migrateShared migrates a database the cases share before any of them runs:
-// its DDL can deadlock with the controllers of another case.
-func migrateShared(t *testing.T, store e2e.ResourceStore) {
-	t.Helper()
-	if store.DB == nil {
-		return
-	}
-	if err := newHeldLease(t, store, time.Minute, false).client(t, false).Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	return store.Own(t)
 }
 
 func holdPod(ctx context.Context) error {
@@ -294,15 +272,53 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 	return c
 }
 
-// start runs a controller. The returned function stops it.
+// start runs a controller. The returned function stops it. However the test
+// ends, every goroutine the controller started has to end with it.
 func (h *heldLease) start(t *testing.T, c *loom.Client) context.CancelFunc {
 	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())
-	t.Cleanup(stop)
-	if err := c.Start(ctx, 200*time.Millisecond); err != nil {
+	controller := uuid.NewString()
+	t.Cleanup(func() {
+		stop()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			left := goroutinesOf(t, controller)
+			if left == "" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("a stopped controller left goroutines:\n%s", left)
+				return
+			}
+		}
+	})
+	// Goroutines inherit the labels of the one that starts them.
+	var err error
+	pprof.Do(ctx, pprof.Labels("controller", controller), func(ctx context.Context) {
+		if err = c.Start(ctx, 200*time.Millisecond); err == nil && goroutinesOf(t, controller) == "" {
+			t.Error("the leak check does not see a running controller")
+		}
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	return stop
+}
+
+// goroutinesOf is the stacks of the goroutines a controller started, but not
+// of the calling one.
+func goroutinesOf(t *testing.T, controller string) string {
+	t.Helper()
+	var all bytes.Buffer
+	if err := pprof.Lookup("goroutine").WriteTo(&all, 1); err != nil {
+		t.Error(err)
+	}
+	var left []string
+	for _, stack := range strings.Split(all.String(), "\n\n") {
+		if strings.Contains(stack, controller) && !strings.Contains(stack, "e2e_test.goroutinesOf") {
+			left = append(left, stack)
+		}
+	}
+	return strings.Join(left, "\n\n")
 }
 
 // open provisions the store, starts a controller and takes the lease.
@@ -398,8 +414,8 @@ func (h *heldLease) heard(t *testing.T, want ...string) {
 }
 
 func TestAHeldResourceStartsOnce(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		store = apart(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		h := newHeldLease(t, store, time.Minute, false)
 		c, _ := h.open(t, true)
 		if store.DB != nil {
@@ -434,8 +450,8 @@ func TestAHeldResourceStartsOnce(t *testing.T) {
 }
 
 func TestACrashAfterTheTurnStillStarts(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		store = apart(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		h := newHeldLease(t, store, time.Minute, false)
 		// Without the runner, which is off by default, the first controller
 		// commits the turn and never claims what it asked for.
@@ -455,8 +471,8 @@ func TestACrashAfterTheTurnStillStarts(t *testing.T) {
 }
 
 func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		store = apart(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		h := newHeldLease(t, store, 2*time.Second, false)
 		// A Start that ignores its context never returns to the first
 		// controller, which therefore records nothing more, as if killed.
@@ -473,10 +489,19 @@ func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
 		kill()
 
 		c := h.client(t, true)
-		h.start(t, c)
 		if p := h.pod(t, c); p.Status != "starting" || p.Deadline == nil {
 			t.Fatalf("after the crash %+v", p)
 		}
+		// The dead controller's claim outlasts its call by five seconds. A
+		// controller that starts before that has everything probed as it
+		// takes over, and again if the claim runs out in that very moment.
+		// Past it, the calls are exactly these. TestResourceEndingRecovery
+		// takes over from a claim that is still live.
+		time.Sleep(h.timeout + 5*time.Second + loom.LoopSoon)
+		if p := h.pod(t, c); p.Status != "starting" || h.backend.log() != "start" {
+			t.Fatalf("with no controller %+v; calls: %s", p, h.backend.log())
+		}
+		h.start(t, c)
 		h.sees(t, loom.ResourceRunning)
 		h.backend.want(t, 1, 1)
 		if got := h.backend.log(); got != "start find alive" {
@@ -493,8 +518,8 @@ func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
 }
 
 func TestANewControllerAdoptsLiveResources(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		store = apart(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		h := newHeldLease(t, store, time.Minute, false)
 		_, stop := h.open(t, true)
 		first := h.sees(t, loom.ResourceRunning)
@@ -518,8 +543,7 @@ func TestANewControllerAdoptsLiveResources(t *testing.T) {
 }
 
 func TestStartFailuresRetryThenFail(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		t.Run("retried within its budget", func(t *testing.T) {
 			store := apart(t, store)
 			h := newHeldLease(t, store, time.Minute, false)
@@ -565,8 +589,7 @@ func TestStartFailuresRetryThenFail(t *testing.T) {
 
 func TestResourceUncertainStart(t *testing.T) {
 	errLost := errors.New("connection reset by secret-backend.internal")
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		// lose has the first Start create the instance, runs then on it, and
 		// loses the response.
 		lose := func(h *heldLease, then func(outside string)) {
@@ -739,8 +762,8 @@ func TestResourceUncertainStart(t *testing.T) {
 }
 
 func TestARolledBackTurnContactsNoDriver(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		store = apart(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		h := newHeldLease(t, store, time.Minute, false)
 		h.say(func(ctx context.Context) error { return errors.Join(holdPod(ctx), errors.New("the look fails")) })
 		c, _ := h.open(t, true)

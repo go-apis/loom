@@ -48,8 +48,7 @@ func wantExit(t *testing.T, pod loom.ResourceRecord, code int) {
 
 // Without a watcher, a look is told how its resource stands then.
 func TestAnExitReachesTheLook(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		for _, c := range []struct {
 			status string
 			end    func(h *heldLease, outside string)
@@ -118,8 +117,7 @@ func TestAWatchedExitWakesTheLoop(t *testing.T) {
 }
 
 func TestResourceObservationLoss(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		t.Run("repeated timeouts", func(t *testing.T) {
 			h := newHeldLease(t, apart(t, store), time.Minute, false)
 			h.watched = true
@@ -229,8 +227,7 @@ type nodeOpened struct{}
 func (*nodeOpened) LoomEvent() string { return "NodeOpened" }
 
 func TestAParkedLoopKeepsItsResources(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		for _, c := range []struct {
 			name string
 			drop bool

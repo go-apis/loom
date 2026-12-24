@@ -589,7 +589,7 @@ func TestResourceStore(t *testing.T) {
 				t.Helper()
 				ctx, stop := context.WithCancel(ctx)
 				defer stop()
-				if err := openResourceTest(t, plain).Start(ctx, time.Hour); err != nil {
+				if err := startResourceTest(t, ctx, openResourceTest(t, plain), time.Hour); err != nil {
 					t.Fatal(err)
 				}
 			}

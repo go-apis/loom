@@ -27,9 +27,7 @@ func (h *heldLease) orphanKey() loom.ResourceKey {
 // later. Everything that needs a hand on the clock is tested under the same
 // name beside the runtime.
 func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		t.Parallel() // each store waits a LoopEvery
-		migrateShared(t, store)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		for name, cleanup := range map[string]bool{"cleanup": true, "report only": false} {
 			t.Run(name, func(t *testing.T) {
 				h := newHeldLease(t, apart(t, store), time.Minute, false)
