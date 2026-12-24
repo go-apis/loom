@@ -49,8 +49,7 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		return nil
 	}
 
-	_, native := q.(*pgTx)
-	combined := native && agg.SnapshotEvery > 0
+	combined := agg.SnapshotEvery > 0 && nativePGTx(q) != nil
 	if agg.SnapshotEvery > 0 && !combined {
 		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id).Scan(&snapVersion, &snap)
 		switch {

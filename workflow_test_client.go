@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-apis/loom/internal/faultschedule"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func init() {
@@ -24,8 +25,20 @@ func newWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, fun
 	if clock == nil {
 		return nil, nil, nil, fmt.Errorf("loom: workflow test client requires a fault schedule clock")
 	}
+	var pool *pgxpool.Pool
+	if cfg.DB != nil && cfg.SQLitePath == "" {
+		var err error
+		pool, err = pgxpool.NewWithConfig(context.Background(), cfg.DB.Config())
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("loomtest: open workflow claimant pool: %w", err)
+		}
+		cfg.DB = pool
+	}
 	c, err := New(cfg)
 	if err != nil {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, nil, nil, err
 	}
 	store := c.db
@@ -45,7 +58,8 @@ func newWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, fun
 		if s, ok := store.(*sqliteStorage); ok {
 			return s.db.Close()
 		}
-		return nil // PostgreSQL pools belong to the caller.
+		pool.Close()
+		return nil
 	})
 	return c, poll, closeStore, nil
 }

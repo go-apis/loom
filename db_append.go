@@ -117,9 +117,10 @@ func buildAppendBatch(events []*Event, sealed [][]byte) *pgx.Batch {
 // Pipeline independent INSERTs on the same locked transaction. pgx returns
 // one result per statement in submission order, so we need neither a guess
 // about multi-row RETURNING order nor a second query to identify a conflict.
-// Do not bypass a custom Tx (including a wrapper around a Postgres Tx).
+// The batch uses only explicit values, including the event timestamp.
+// Custom transactions still use their own QueryRow.
 func (c *Client) insertEvents(ctx context.Context, tx Tx, events []*Event, sealed [][]byte) error {
-	pg, _ := tx.(*pgTx)
+	pg := nativePGTx(tx)
 	for len(events) > 0 {
 		n := 1
 		if pg != nil && len(events) > 1 {

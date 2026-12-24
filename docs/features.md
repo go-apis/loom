@@ -254,17 +254,23 @@ look handler to signal entry. Leave that handler blocked on a channel
 while the second claimant polls during and after the lease. Release the
 handler and join the poll before closing or restarting it. The schedule
 advances workflow clocks without sleeps or updates to stored deadlines.
-`Restart` closes the SQLite handles and reopens the same file. On PostgreSQL
-it replaces the client on the caller-owned pool. Inspect `LoopDue` and the
-committed state to verify failure, retry, and completion.
+`Restart` closes the claimant's SQLite handles or PostgreSQL pool and opens
+fresh connections to the same store. Each PostgreSQL claimant copies the
+configuration of `cfg.DB` into its own pool. The caller still owns `cfg.DB`.
+Use connection hooks for any session setup the claimant needs. Inspect
+`LoopDue`, `WorkflowInbox`, and committed state to verify that the retry,
+pending messages, and waits survive the restart.
 
 Use claimants for manually polled workflow turns. They do not drive other
 background runners. Workflow queries sample the fixture clock at microsecond
 precision. The fixture rejects uses of `now()` and `clock_timestamp()` in
-statement forms it cannot bind. Migration SQL, database defaults, context
-timeouts, and other application clocks use their normal clocks. Set
-`mesh.Fake.Clock` to `s.Now` to share the schedule's time with a fake provider.
-No schema migration is needed for existing stores.
+statement forms it cannot bind. PostgreSQL dispatch can batch multiple
+events and read a snapshot and its event tail in one query. Lease and retry
+timing follow the schedule. The look handler's context deadline counts down
+in wall-clock time. Migration SQL, database defaults, and other application
+clocks use their normal clocks. Set `mesh.Fake.Clock` to `s.Now` to share the
+schedule's time with a fake provider. No schema migration is needed for
+existing stores.
 
 In database-free scenarios, `RunFor` and `RunUntil` compare the fake's
 recorded end time with the request deadline. A job that ends at 29m30s

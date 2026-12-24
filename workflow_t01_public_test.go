@@ -8,12 +8,15 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/loomtest"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestWorkflowT01RecoverySchedule(t *testing.T) {
@@ -93,6 +96,24 @@ func t01RecoverySchedule(t *testing.T, store string, seed uint64) (string, strin
 	var seen []string
 	var firstLook time.Time
 	var wantRetry time.Time
+	var opened, closed atomic.Int32
+	if cfg.DB != nil {
+		// Track only the peer's connections, including those it opens after
+		// restart. The template pool itself is never queried.
+		peerConfig := cfg.DB.Config()
+		peerConfig.MinConns, peerConfig.MinIdleConns = 0, 0
+		peerConfig.AfterConnect = func(context.Context, *pgx.Conn) error {
+			opened.Add(1)
+			return nil
+		}
+		peerConfig.BeforeClose = func(*pgx.Conn) { closed.Add(1) }
+		pool, err := pgxpool.NewWithConfig(ctx, peerConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		cfg.DB = pool
+	}
 	peer := open(func(ctx context.Context) ([]loom.Command, error) {
 		told := loom.LookingAt(ctx)
 		if !told.Woken || len(told.Inbox) != 2 || len(told.Waiting) != 1 ||
@@ -199,26 +220,34 @@ func t01RecoverySchedule(t *testing.T, store string, seed uint64) (string, strin
 		return old.Close()
 	})
 	s.At(takeover, "restart with retry and inbox on disk", func(time.Time) error {
-		// SQLite closes its file handles. PostgreSQL replaces the claimant
-		// client on the caller-owned pool while retaining the same database.
+		before := opened.Load()
+		if store == "postgres" && before <= closed.Load() {
+			return fmt.Errorf("peer had no open PostgreSQL session before restart")
+		}
 		next, err := peer.Restart()
 		if err != nil {
 			return err
 		}
-		if n, err := peer.Poll(ctx, 1); err == nil {
-			return fmt.Errorf("retired claimant still polled (count %d)", n)
-		}
-		peer = next
 		t.Cleanup(func() {
 			if err := next.Close(); err != nil {
 				t.Error(err)
 			}
 		})
+		if store == "postgres" && closed.Load() != before {
+			return fmt.Errorf("restart closed %d of %d PostgreSQL sessions", closed.Load(), before)
+		}
+		if n, err := peer.Poll(ctx, 1); err == nil {
+			return fmt.Errorf("retired claimant still polled (count %d)", n)
+		}
+		peer = next
 		due, ok, err := readDue()
 		if err != nil || !ok || due.Failures != 1 || due.Failure == nil || due.Failure.Code != "review_unavailable" ||
 			due.RetryAt == nil || !due.RetryAt.Equal(wantRetry) || !due.NextLook.Equal(wantRetry) ||
 			len(due.Waits) != 1 || due.Waits[0].Name != wait.Name || !due.Waits[0].Deadline.Equal(wait.Deadline) {
 			return fmt.Errorf("restart lost retry at %s or the wait: %+v, err=%v", wantRetry, due, err)
+		}
+		if store == "postgres" && opened.Load() <= before {
+			return fmt.Errorf("restart read durable state without opening a fresh PostgreSQL session")
 		}
 		return poll(peer, 0)
 	})

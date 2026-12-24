@@ -20,7 +20,9 @@ type WorkflowClaimant struct {
 
 // OpenWorkflowClaimant opens a client whose workflow clock follows the
 // schedule. Call Client.Migrate once during setup. Open a second claimant on
-// the same SQLite file or PostgreSQL pool and service to exercise competition.
+// the same SQLite file or PostgreSQL database and service to exercise competition.
+// For PostgreSQL, Config.DB supplies the configuration for an independent
+// pool that the claimant owns. Run session setup through the pool's hooks.
 // Each claimant may have its own registry handlers. Do not call Client.Start.
 func (s *FaultSchedule) OpenWorkflowClaimant(cfg loom.Config) (*WorkflowClaimant, error) {
 	c, poll, closeStore, err := faultschedule.OpenClaimant[loom.Config, loom.Client](cfg, s.schedule.Clock())
@@ -38,12 +40,12 @@ func (w *WorkflowClaimant) Poll(ctx context.Context, limit int) (int, error) {
 	return w.poll(ctx, limit)
 }
 
-// Close retires the claimant and closes its SQLite handles. The caller owns
-// the PostgreSQL pool. Join any active Poll before calling Close.
+// Close retires the claimant and closes its SQLite handles or PostgreSQL pool.
+// Join any active Poll before calling Close.
 func (w *WorkflowClaimant) Close() error { return w.close() }
 
-// Restart closes the claimant and opens a fresh client on the same store,
-// with the same configuration and schedule. Join any active Poll first.
+// Restart closes the claimant and opens a fresh client and connections on the
+// same store, with the same configuration and schedule. Join any active Poll first.
 func (w *WorkflowClaimant) Restart() (*WorkflowClaimant, error) {
 	if err := w.Close(); err != nil {
 		return nil, err

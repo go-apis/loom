@@ -21,7 +21,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `loomtest.NewFaultSchedule` scripts logical-time checkpoints and dropped,
   delayed, duplicated or reordered messages. Its workflow claimants can
   compete, cross lease and retry boundaries, and restart on SQLite or
-  PostgreSQL. Replay uses the seed and delivery results in the trace.
+  PostgreSQL. Each PostgreSQL claimant owns a pool and opens fresh sessions
+  on restart. Replay uses the seed and delivery results in the trace.
   No schema migration is required. [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
 - [December feature set](docs/notes/implemented-features.md): durable foreign
   projection inbox, online rebuild with progress and cancellation, exact

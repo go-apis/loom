@@ -109,6 +109,9 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
   the runtime back into a package it uses.
 - GraphQL, MCP and optional cloud adapters depend on runtime contracts,
   not the other way round. Keep vendor SDKs out of the core dependency tree.
+- `loomtest` opens clock-controlled workflow claimants through
+  `internal/faultschedule`. The root runtime registers the fixture opener.
+  Only `loomtest` uses that opener.
 
 ## Validation
 
