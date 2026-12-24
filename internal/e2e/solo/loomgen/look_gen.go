@@ -12,5 +12,5 @@ import (
 // calls the aggregate's method on an interval and waits between calls —
 // the wait is built in — until it has commands to dispatch.
 type Look interface {
-	LookLamp(ctx context.Context) ([]loom.Command, error)
+	LookLamp(ctx context.Context) (loom.Commands, error)
 }

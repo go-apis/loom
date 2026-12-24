@@ -51,7 +51,7 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "// %s implements %s.%sHandlers. Yours to edit — loom generate never\n// rewrites this file.\n", a.Name, g.genPkg, a.Name)
 		fmt.Fprintf(&b, "type %s struct{}\n\n", a.Name)
 		for _, c := range a.Commands {
-			fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, state *%s.%s, cmd *%s.%s) ([]loom.DomainEvent, error) {\n\tpanic(\"not implemented\")\n}\n\n",
+			fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, state *%s.%s, cmd *%s.%s) (loom.Events, error) {\n\tpanic(\"not implemented\")\n}\n\n",
 				a.Name, c.Name, g.genPkg, a.Name, g.genPkg, c.Name)
 		}
 		out[path] = b.String()
@@ -65,7 +65,7 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "// %s implements %s.%sHandlers (a record: mutate state, optionally\n// announce events). Yours to edit.\n", r.Name, g.genPkg, r.Name)
 		fmt.Fprintf(&b, "type %s struct{}\n\n", r.Name)
 		for _, c := range r.Commands {
-			fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, state *%s.%s, cmd *%s.%s) ([]loom.DomainEvent, error) {\n\tpanic(\"not implemented\")\n}\n\n",
+			fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, state *%s.%s, cmd *%s.%s) (loom.Events, error) {\n\tpanic(\"not implemented\")\n}\n\n",
 				r.Name, c.Name, g.genPkg, r.Name, g.genPkg, c.Name)
 		}
 		out[path] = b.String()
@@ -79,7 +79,7 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "// %s implements %s.%sReactions. Yours to edit.\n", exported(r.Name), g.genPkg, exported(r.Name))
 		fmt.Fprintf(&b, "type %s struct{}\n\n", exported(r.Name))
 		for _, sub := range r.Subscriptions {
-			fmt.Fprintf(&b, "func (h *%s) On%s(ctx context.Context, evt *loom.Event, data *%s.%s) ([]loom.Command, error) {\n\tpanic(\"not implemented\")\n}\n\n",
+			fmt.Fprintf(&b, "func (h *%s) On%s(ctx context.Context, evt *loom.Event, data *%s.%s) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n",
 				exported(r.Name), sub.Event, g.genPkg, sub.Event)
 		}
 		out[path] = b.String()
@@ -137,7 +137,7 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n)\n\n")
 		fmt.Fprintf(&b, "// Look implements %s.Look — each @loop aggregate's recurring look.\n// loom calls the aggregate's method on an interval and waits between\n// calls (the wait is built in); return commands to dispatch, or none\n// while there is nothing to do yet. Yours to edit.\ntype Look struct{}\n\n", g.genPkg)
 		for _, a := range loopers {
-			fmt.Fprintf(&b, "func (l *Look) %s(ctx context.Context) ([]loom.Command, error) {\n\tpanic(\"not implemented\")\n}\n\n", lookMethod(a))
+			fmt.Fprintf(&b, "func (l *Look) %s(ctx context.Context) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n", lookMethod(a))
 		}
 		out["look.go"] = b.String()
 	}

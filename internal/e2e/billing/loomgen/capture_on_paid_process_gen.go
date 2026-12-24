@@ -17,7 +17,7 @@ var (
 )
 
 type CaptureOnPaidReactions interface {
-	OnInvoicePaid(ctx context.Context, evt *loom.Event, data *InvoicePaid) ([]loom.Command, error)
+	OnInvoicePaid(ctx context.Context, evt *loom.Event, data *InvoicePaid) (loom.Commands, error)
 }
 
 // CaptureOnPaid binds h as the process captureOnPaid's reactions, and answers impl so that bindings chain.
@@ -44,7 +44,7 @@ func init() {
 					{Event: "InvoicePaid", Dispatches: nil},
 				},
 				Effects: []string{"gateway_capture"},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *InvoicePaid:
 						cmds, err := reactions.OnInvoicePaid(ctx, evt, data)

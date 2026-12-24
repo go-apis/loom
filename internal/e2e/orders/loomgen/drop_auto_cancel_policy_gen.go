@@ -17,7 +17,7 @@ var (
 )
 
 type DropAutoCancelReactions interface {
-	OnOrderShipped(ctx context.Context, evt *loom.Event, data *OrderShipped) ([]loom.Command, error)
+	OnOrderShipped(ctx context.Context, evt *loom.Event, data *OrderShipped) (loom.Commands, error)
 }
 
 // DropAutoCancel binds h as the policy dropAutoCancel's reactions, and answers impl so that bindings chain.
@@ -43,7 +43,7 @@ func init() {
 				Subs: []loom.SubscriptionDef{
 					{Event: "OrderShipped", Dispatches: []string{"CancelOrder"}},
 				},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *OrderShipped:
 						cmds, err := reactions.OnOrderShipped(ctx, evt, data)

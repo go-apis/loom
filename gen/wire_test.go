@@ -323,3 +323,33 @@ func TestWireRefusesWhatItCannotConvention(t *testing.T) {
 		t.Errorf("constructors with two dependency types: %v", err)
 	}
 }
+
+// The handwritten handlers in TestWireByConvention still spell the old
+// slice signatures. Newly generated interfaces and stubs use the aliases.
+func TestHandlerResultSignatures(t *testing.T) {
+	s, err := sdl.Parse(wireSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfg := gen.Config{Dir: dir, Module: "example.test/shop", Package: "shop"}
+	if _, err := gen.Generate(s, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ stub, generated, result string }{
+		{"cart.go", "cart_gen.go", "loom.Events"},
+		{"wallet.go", "wallet_gen.go", "loom.Events"},
+		{"tidy.go", "tidy_policy_gen.go", "loom.Commands"},
+		{"notify.go", "notify_process_gen.go", "loom.Commands"},
+	} {
+		for _, path := range []string{tc.stub, filepath.Join("loomgen", tc.generated)} {
+			raw, err := os.ReadFile(filepath.Join(dir, path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), ") ("+tc.result+", error)") {
+				t.Errorf("%s: missing %s result", path, tc.result)
+			}
+		}
+	}
+}

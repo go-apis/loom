@@ -61,8 +61,8 @@ func (s *Lamp) Fold(eventType string, data any) error {
 }
 
 type LampHandlers interface {
-	CheckLamp(ctx context.Context, state *Lamp, cmd *CheckLamp) ([]loom.DomainEvent, error)
-	LightLamp(ctx context.Context, state *Lamp, cmd *LightLamp) ([]loom.DomainEvent, error)
+	CheckLamp(ctx context.Context, state *Lamp, cmd *CheckLamp) (loom.Events, error)
+	LightLamp(ctx context.Context, state *Lamp, cmd *LightLamp) (loom.Events, error)
 }
 
 func aggregateDefLamp(h LampHandlers) *loom.AggregateDef {

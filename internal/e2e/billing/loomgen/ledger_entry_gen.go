@@ -43,7 +43,7 @@ type LedgerEntry struct {
 }
 
 type LedgerEntryHandlers interface {
-	PostLedgerEntry(ctx context.Context, state *LedgerEntry, cmd *PostLedgerEntry) ([]loom.DomainEvent, error)
+	PostLedgerEntry(ctx context.Context, state *LedgerEntry, cmd *PostLedgerEntry) (loom.Events, error)
 }
 
 func recordDefLedgerEntry(h LedgerEntryHandlers) *loom.RecordDef {

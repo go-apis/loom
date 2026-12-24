@@ -128,7 +128,7 @@ Rules enforced at parse/validate time:
 - `@loop` belongs to aggregates only (rejected on a record, naming the file
   and line); it declares one recurring look for the aggregate TYPE, not its
   instances. `loom generate` emits a service-wide `Look` interface — one
-  `Look<Name>(ctx) ([]loom.Command, error)` method per looping aggregate —
+  `Look<Name>(ctx) (loom.Commands, error)` method per looping aggregate —
   and a once-only stub, the same shape as `EventUpcasts`/`Upcasts`; the
   wait between calls is the runtime's to keep, not the implementation's to
   hand-roll ([ADR 0012](docs/adr/0012-a-loop-is-declared-per-aggregate-and-a-wait-is-built-in.md)).

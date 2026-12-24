@@ -105,10 +105,10 @@ func (s *Parcel) Fold(eventType string, data any) error {
 }
 
 type ParcelHandlers interface {
-	AttachParcelPhoto(ctx context.Context, state *Parcel, cmd *AttachParcelPhoto) ([]loom.DomainEvent, error)
-	DiscardParcel(ctx context.Context, state *Parcel, cmd *DiscardParcel) ([]loom.DomainEvent, error)
-	RegisterParcel(ctx context.Context, state *Parcel, cmd *RegisterParcel) ([]loom.DomainEvent, error)
-	RelabelParcel(ctx context.Context, state *Parcel, cmd *RelabelParcel) ([]loom.DomainEvent, error)
+	AttachParcelPhoto(ctx context.Context, state *Parcel, cmd *AttachParcelPhoto) (loom.Events, error)
+	DiscardParcel(ctx context.Context, state *Parcel, cmd *DiscardParcel) (loom.Events, error)
+	RegisterParcel(ctx context.Context, state *Parcel, cmd *RegisterParcel) (loom.Events, error)
+	RelabelParcel(ctx context.Context, state *Parcel, cmd *RelabelParcel) (loom.Events, error)
 }
 
 func aggregateDefParcel(h ParcelHandlers) *loom.AggregateDef {

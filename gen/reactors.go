@@ -143,7 +143,7 @@ var (
 	iface := exported(x.name) + "Reactions"
 	fmt.Fprintf(&b, "type %s interface {\n", iface)
 	for _, sub := range x.r.Subscriptions {
-		fmt.Fprintf(&b, "\tOn%s(ctx context.Context, evt *loom.Event, data *%s) ([]loom.Command, error)\n", sub.Event, sub.Event)
+		fmt.Fprintf(&b, "\tOn%s(ctx context.Context, evt *loom.Event, data *%s) (loom.Commands, error)\n", sub.Event, sub.Event)
 	}
 	b.WriteString("}\n\n")
 	field := "Policies"
@@ -188,7 +188,7 @@ func (g *generator) reactorDef(b *strings.Builder, r *schema.Reactor) {
 		fmt.Fprintf(b, "\t\t\t\tRetry: &loom.RetryPolicy{Max: %d, Min: %d, MaxBackoff: %d}, // @retry(%d, %s..%s)\n",
 			r.Retry.Max, int64(lo), int64(hi), r.Retry.Max, r.Retry.Min, r.Retry.MaxBackoff)
 	}
-	fmt.Fprintf(b, "\t\t\t\tReact: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {\n\t\t\t\t\tswitch data := evt.Data.(type) {\n")
+	fmt.Fprintf(b, "\t\t\t\tReact: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {\n\t\t\t\t\tswitch data := evt.Data.(type) {\n")
 	for _, sub := range r.Subscriptions {
 		fmt.Fprintf(b, "\t\t\t\t\tcase *%s:\n", sub.Event)
 		fmt.Fprintf(b, "\t\t\t\t\t\tcmds, err := reactions.On%s(ctx, evt, data)\n", sub.Event)

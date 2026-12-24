@@ -83,8 +83,8 @@ func (s *Invoice) Fold(eventType string, data any) error {
 }
 
 type InvoiceHandlers interface {
-	MarkInvoicePaid(ctx context.Context, state *Invoice, cmd *MarkInvoicePaid) ([]loom.DomainEvent, error)
-	RaiseInvoice(ctx context.Context, state *Invoice, cmd *RaiseInvoice) ([]loom.DomainEvent, error)
+	MarkInvoicePaid(ctx context.Context, state *Invoice, cmd *MarkInvoicePaid) (loom.Events, error)
+	RaiseInvoice(ctx context.Context, state *Invoice, cmd *RaiseInvoice) (loom.Events, error)
 }
 
 func aggregateDefInvoice(h InvoiceHandlers) *loom.AggregateDef {
