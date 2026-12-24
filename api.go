@@ -2,10 +2,14 @@ package loom
 
 import (
 	"net/http"
+
+	"github.com/go-apis/loom/opprofile"
 )
 
 // HTTPHandler mounts the whole service as an HTTP API, driven entirely by
-// the registry — no per-service handler code. Mount it behind whatever
+// the registry — no per-service handler code.
+// Bound job profiles are refused here: this raw surface does not enforce
+// GraphQL operation policy. Always mount it behind the deployment's
 // auth middleware the deployment uses:
 //
 //	mux.Handle("/loom/", http.StripPrefix("/loom", cli.HTTPHandler()))
@@ -104,5 +108,13 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /batches/{id}", c.apiGetBatch)
 	mux.HandleFunc("GET /batches/{id}/failures", c.apiBatchFailures)
 	mux.HandleFunc("GET /batches/{id}/stream", c.apiBatchStream)
-	return mux
+	// The raw API has no GraphQL root fields or per-operation policy.
+	// A job restricted to gateway operations cannot use this mount.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := opprofile.Check(r.Context(), "rest", "", false); err != nil {
+			apiError(w, http.StatusForbidden, "access denied")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

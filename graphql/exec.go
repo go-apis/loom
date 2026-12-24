@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/gateway"
+	"github.com/go-apis/loom/opprofile"
 )
 
 // Result is one in-process execution's answer: the data GraphQL
@@ -108,7 +109,7 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 func (h *handler) Allowed(ctx context.Context, field string) bool {
 	a, has := AccessFrom(ctx)
 	if !has {
-		return h.auth == nil
+		return h.auth == nil && !opprofile.Restricted(ctx)
 	}
 	g, ok := h.gates[field]
 	if !ok {

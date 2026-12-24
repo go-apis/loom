@@ -299,6 +299,9 @@ func policyFrom(ctx context.Context) Policy {
 // context's Policy — or DefaultPolicy when none is mounted.
 func decide(ctx context.Context, d Decision) error {
 	d.Access, d.HasAccess = AccessFrom(ctx)
+	if err := checkProfile(ctx, d); err != nil {
+		return err
+	}
 	if p := policyFrom(ctx); p != nil {
 		return p(ctx, d)
 	}

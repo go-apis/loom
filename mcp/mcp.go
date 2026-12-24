@@ -34,6 +34,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/go-apis/loom/internal/gateway"
+	"github.com/go-apis/loom/opprofile"
 )
 
 // Config mounts the tools over one gateway.
@@ -106,7 +107,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r)
 		return
 	}
-	s.http.ServeHTTP(w, authed)
+	s.http.ServeHTTP(w, authed.WithContext(gateway.WithMCP(authed.Context())))
 }
 
 type searchIn struct {
@@ -207,6 +208,11 @@ func (s *server) describe(ctx context.Context, in describeIn) *sdk.CallToolResul
 		return refused(fmt.Sprintf("no operation or type is named %q; search for it", in.Name))
 	}
 	if op == nil {
+		// Standalone type names include the entire Query and Mutation roots.
+		// Restricted jobs discover input and output shapes through operations.
+		if opprofile.Restricted(ctx) {
+			return refused(fmt.Sprintf("no operation or type is named %q; search for it", in.Name))
+		}
 		if t := s.cat.describeType(in.Name, 3, s.ex.Hidden(ctx, in.Name)); t != nil {
 			return answer(t)
 		}
@@ -239,7 +245,9 @@ func (s *server) toolFor(op *operation) string {
 
 func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool) *sdk.CallToolResult {
 	op := s.cat.ops[in.Name]
-	if op == nil {
+	// Check before returning any hints about the tool, arguments or fields.
+	// The gateway checks again at execution with the actual arguments.
+	if op == nil || !profileAllowsCall(ctx, op) {
 		return refused(fmt.Sprintf("no operation is named %q; search for it", in.Name))
 	}
 	if tool := s.toolFor(op); op.kind != kind || (kind == kindRead && op.typ.list != wantList) {
@@ -279,4 +287,15 @@ func refused(msg string) *sdk.CallToolResult {
 func firstLine(s string) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
 	return line
+}
+
+func profileAllowsCall(ctx context.Context, op *operation) bool {
+	if !opprofile.Restricted(ctx) {
+		return true
+	}
+	kind := "query"
+	if op.kind == kindCommand {
+		kind = "mutation"
+	}
+	return opprofile.Check(ctx, "mcp", kind+":"+op.name, false) == nil
 }
