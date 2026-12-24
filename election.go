@@ -271,6 +271,7 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 			return false, false, err
 		}
 	}
+	c.leader.term.Add(1)
 	c.leader.Store(true)
 	defer c.leader.Store(false)
 	defer func() {
@@ -284,6 +285,15 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 			}
 		}
 	}()
+	if c.electsResourceRunner() {
+		// Until this is known the sweep takes the lead for lost.
+		c.leader.pid.Store(0)
+		var pid int32
+		if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			return true, false, err
+		}
+		c.leader.pid.Store(pid)
+	}
 	c.log.InfoContext(ctx, "process lease acquired", c.genAttrs()...)
 	// the runners may be asleep on their tick: the lease is new work
 	c.fan.wakeAll()
@@ -436,5 +446,11 @@ func (c *Client) takeOver(ctx context.Context, to *takeover, poll time.Duration)
 	return true, nil
 }
 
-// leaderFlag is the process lease as this instance sees it.
-type leaderFlag struct{ atomic.Bool }
+// leaderFlag is the process lease as this instance sees it. term counts the
+// times it was acquired, and pid is the PostgreSQL session that acquired it
+// last (resource_sweep.go).
+type leaderFlag struct {
+	atomic.Bool
+	term atomic.Int64
+	pid  atomic.Int32
+}

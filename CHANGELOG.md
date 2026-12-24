@@ -33,8 +33,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   reply it looks for the instance first, and repeats the start only if the
   driver is `ReplaySafe`. Otherwise the attempt stays `unknown` with the error
   `start_unresolved`. `Client.Resources` gives operators each attempt's next
-  action and deadline. Leave the runner off in production: it does not find
-  orphans yet, and an operator cannot yet resolve a start that stays unknown.
+  action and deadline. Leave the runner off in production: an operator cannot
+  yet resolve a start that stays unknown.
+- With `Config.ResourceRunner`, the drivers' inventories are compared with the
+  store at startup and every `LoopEvery`. An instance that no attempt, or only
+  a released one, accounts for is logged and audited as an orphan.
+  `Config.ResourceSweepCleanup`, off by default, also stops it once every sweep
+  for `Config.ResourceOrphanGrace` (default two `LoopEvery`) suspected it.
+  With more than `Config.ResourceSweepMax` orphans (default 50), an incomplete
+  inventory, doubtful ownership, an untrusted store or a lost lead, nothing is
+  stopped. Disable cleanup before restoring a store, and call
+  `ResetResourceTrust` after it: until then, work started since the backup
+  looks orphaned.
 - With `Config.ResourceRunner`, released resources are stopped one at a time
   per loop, the last opened first, and a restarted one starts again only after
   the earlier attempt is confirmed gone. A start still under way blocks both:

@@ -17,7 +17,8 @@ import (
 // for the instance first, and launches the same key again only if the driver
 // is safe to replay and time is left. It also observes what runs
 // (resource_watch.go), and stops what is to be released
-// (resource_release.go). A failed probe never starts anything.
+// (resource_release.go), and looks for orphans (resource_sweep.go). A failed
+// probe never starts anything.
 
 const (
 	// resourceStartTimeout is the start_timeout of a definition without one.

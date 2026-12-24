@@ -152,6 +152,8 @@ type heldLease struct {
 	extend  func(*loom.Registry) // changes the registry before it is used
 	stop    time.Duration        // stop_timeout, a second if zero
 	fails   int                  // Config.LoopFailureLimit
+	cleanup bool                 // Config.ResourceSweepCleanup
+	grace   time.Duration        // Config.ResourceOrphanGrace
 
 	watched  bool          // the client sees that the backend can be watched
 	again    time.Duration // until the next look; 0 waits for LoopEvery or a wake-up
@@ -270,6 +272,8 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 		ResourceRunner:         runner,
 		ResourceFreshness:      h.fresh,
 		LoopFailureLimit:       h.fails,
+		ResourceSweepCleanup:   h.cleanup,
+		ResourceOrphanGrace:    h.grace,
 	})
 	if err != nil {
 		t.Fatal(err)

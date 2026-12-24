@@ -65,7 +65,7 @@ func (f *fence) running(t *testing.T) (stop func()) {
 		}
 		stacks := make([]byte, 1<<20)
 		stacks = stacks[:runtime.Stack(stacks, true)]
-		for _, left := range []string{"runResources", "watchResources", "followResources", "workDueResource"} {
+		for _, left := range []string{"runResources", "watchResources", "followResources", "workDueResource", "sweepResources"} {
 			if strings.Contains(string(stacks), "(*Client)."+left) {
 				t.Fatalf("%s outlived the runner:\n%s", left, stacks)
 			}

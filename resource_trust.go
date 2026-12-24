@@ -390,7 +390,7 @@ func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error
 	var all []ResourceHandle
 	for name, driver := range c.resourceDrivers {
 		scope := c.resourceScope(name)
-		handles, err := driver.List(ctx, scope)
+		handles, err := c.listResources(ctx, driver, scope)
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -405,6 +405,17 @@ func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error
 		all = append(all, handles...)
 	}
 	return all, nil
+}
+
+// listResources is List, where a panic is one more failed inventory.
+func (c *Client) listResources(ctx context.Context, d ResourceDriver, scope ResourceScope) (handles []ResourceHandle, err error) {
+	defer func() {
+		if r := recover(); r != nil { // the value may hold backend text
+			c.log.ErrorContext(ctx, "resource driver panicked", "driver", scope.Driver, "type", fmt.Sprintf("%T", r))
+			handles, err = nil, errors.New("loom: resource inventory panicked")
+		}
+	}()
+	return d.List(ctx, scope)
 }
 
 func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []ResourceHandle, evidence []ResourceOwnership) (ResourceReconciliation, error) {

@@ -87,6 +87,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
 | Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |
 | Stops, and the ending of a loop that holds resources | [release](../../resource_release.go) | `releaseResource` |
+| Orphan reports and cleanup | [sweep](../../resource_sweep.go) | `sweepResources` |
 | Operator view of attempts | [inspection](../../resource_inspect.go) | `Resources` |
 | A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
 | Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
@@ -121,6 +122,14 @@ or is gone. A watcher's hint, or the loss of a watcher, only makes attempts
 due. A failed probe records `unknown` and keeps the last confirmed state, and
 one canceled by a shutdown records nothing. Take a slot with
 `takeResourceProbe` before a call that probes.
+The sweep compares each driver's inventory with the store, reading the store
+last. It only reports unless `Config.ResourceSweepCleanup` is set. What it saw
+in earlier sweeps is kept in memory alone, so whatever breaks the watch starts
+the grace over (`reset`). Add a doubt as an error: an error stops nothing and
+resets, for every driver. Stop an orphan only through `clean`, whose cleanup
+claim excludes adoption and whose `confirm` repeats the checks. An attempt
+that is not listed is only probed. Decisions go to `loom_resource_audit` with
+the action `sweep`, without backend identities or error text.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.

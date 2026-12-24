@@ -1,7 +1,9 @@
 package loom
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -232,10 +234,28 @@ type Config struct {
 	// ResourceRunner lets this client call the drivers: it starts what looks
 	// hold, reconciles starts whose outcome is unknown, observes what runs and
 	// stops what is released. Off by default, because the runtime is
-	// incomplete: nothing finds orphans, and an operator cannot yet resolve a
-	// start that stays unknown, which keeps its loop from ending. Without a
-	// client that sets it, a loop that holds a started resource cannot end.
+	// incomplete: an operator cannot yet resolve a start that stays unknown,
+	// which keeps its loop from ending. Without a client that sets it, a loop
+	// that holds a started resource cannot end.
+	//
+	// The runner also compares each driver's inventory with the store every
+	// LoopEvery, and reports instances no attempt accounts for: orphans.
 	ResourceRunner bool
+	// ResourceSweepCleanup lets the runner stop orphans. Off by default: they
+	// are only logged and audited. Enable it once the reports have been
+	// reviewed, on a store whose inventory TrustResources accepted, and turn
+	// it off before restoring the store. A restored store does not know that
+	// it was: without ResetResourceTrust, everything started since the backup
+	// looks orphaned.
+	ResourceSweepCleanup bool
+	// ResourceOrphanGrace is how long every sweep must find an instance
+	// orphaned before it may be stopped, and never less than two sweeps.
+	// Default 2*LoopEvery.
+	ResourceOrphanGrace time.Duration
+	// ResourceSweepMax is the most orphans, of all drivers together, that the
+	// runner still stops any of. Above it, it stops none and logs an error
+	// until an operator has dealt with them. Default 50.
+	ResourceSweepMax int
 	// ResourceFreshness is how old the last observation of a running resource
 	// may be when its loop is looked at. An older one is refreshed first.
 	// Default LoopSoon.
@@ -347,6 +367,9 @@ type Client struct {
 	resourceHints          resourceHints
 	resourceRefreshes      sync.WaitGroup // probes made for looks
 	resourceLate           lateStarts
+	resourceSweepCleanup   bool
+	resourceOrphanGrace    time.Duration
+	resourceSweepMax       int
 }
 
 func New(cfg Config) (*Client, error) {
@@ -359,6 +382,9 @@ func New(cfg Config) (*Client, error) {
 	resourceDrivers, err := registeredResourceDrivers(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ResourceOrphanGrace < 0 || cfg.ResourceSweepMax < 0 {
+		return nil, errors.New("loom: Config.ResourceOrphanGrace and Config.ResourceSweepMax cannot be negative")
 	}
 	var resourceSecretRefs map[string]struct{}
 	if len(resourceDrivers) != 0 {
@@ -503,6 +529,9 @@ func New(cfg Config) (*Client, error) {
 		resourceNudge:          make(chan struct{}, 1),
 		resourceFreshness:      cfg.ResourceFreshness,
 		resourceProbe:          make(chan struct{}, resourceProbes),
+		resourceSweepCleanup:   cfg.ResourceSweepCleanup,
+		resourceOrphanGrace:    cmp.Or(cfg.ResourceOrphanGrace, defaultResourceOrphanGrace),
+		resourceSweepMax:       cmp.Or(cfg.ResourceSweepMax, defaultResourceSweepMax),
 	}
 	if c.resourceFreshness <= 0 {
 		c.resourceFreshness = LoopSoon

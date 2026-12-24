@@ -74,15 +74,7 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 // stopResource stops the instance on record. Only the driver's confirmation
 // releases it.
 func (c *Client) stopResource(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
-	err := func() (err error) {
-		defer func() {
-			if r := recover(); r != nil { // the value may hold backend text
-				c.log.ErrorContext(ctx, "resource driver panicked", "outside", claim.outside, "driver", claim.driver, "type", fmt.Sprintf("%T", r))
-				err = errors.New("loom: resource stop panicked")
-			}
-		}()
-		return d.Stop(ctx, ResourceHandle{Key: claim.key(c.reg.Service), Ref: slices.Clone(claim.ref)})
-	}()
+	err := c.stopInstance(ctx, d, ResourceHandle{Key: claim.key(c.reg.Service), Ref: claim.ref})
 	switch {
 	case err == nil:
 		c.resourceMisses.clear(claim.outside)
@@ -91,6 +83,18 @@ func (c *Client) stopResource(ctx context.Context, d ResourceDriver, claim resou
 		return unsettled(claim)
 	}
 	return resourceAnswer{status: resourceStopping, err: ResourceDriverError, retry: LoopBackoff(claim.stopTries)}
+}
+
+// stopInstance is Stop, where a panic is one more failed stop.
+func (c *Client) stopInstance(ctx context.Context, d ResourceDriver, h ResourceHandle) (err error) {
+	defer func() {
+		if r := recover(); r != nil { // the value may hold backend text
+			c.log.ErrorContext(ctx, "resource driver panicked", "outside", h.Key.Name, "driver", h.Key.Scope.Driver, "type", fmt.Sprintf("%T", r))
+			err = errors.New("loom: resource stop panicked")
+		}
+	}()
+	h.Ref = slices.Clone(h.Ref)
+	return d.Stop(ctx, h)
 }
 
 // paceStop sets when a stop that failed is tried again, and answers whether

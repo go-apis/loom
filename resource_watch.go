@@ -195,7 +195,8 @@ func (c *Client) resourceNames(ctx context.Context, where string, args ...any) (
 
 // observeResources begins this controller's turn at the service's resources:
 // it has every held attempt probed, and subscribes to each driver that can
-// be watched. The subscriptions end with ctx, or when stop is called.
+// be watched. It also sweeps for orphans (resource_sweep.go). All of it ends
+// with ctx, or when stop is called.
 func (c *Client) observeResources(ctx context.Context, watchers *sync.WaitGroup) (stop func()) {
 	ctx, stop = context.WithCancel(ctx)
 	for name, driver := range c.resourceDrivers {
@@ -204,6 +205,7 @@ func (c *Client) observeResources(ctx context.Context, watchers *sync.WaitGroup)
 			watchers.Go(func() { c.watchResources(ctx, name, w) })
 		}
 	}
+	watchers.Go(func() { c.sweepResources(ctx) })
 	return stop
 }
 

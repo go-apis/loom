@@ -435,6 +435,9 @@ type resourceInstanceClaim struct {
 	epoch   int64
 }
 
+// resourceBackendID stands for a canonical backend identity in the store.
+func resourceBackendID(ref []byte) string { return resourceIdentityDigest("backend", string(ref)) }
+
 func (c *Client) takeResourceInstance(ctx context.Context, tx Tx, h ResourceHandle, purpose, worker string, lease time.Duration) (claim resourceInstanceClaim, ok bool, err error) {
 	ref, err := canonicalResourceRef(h.Ref)
 	if err != nil {
@@ -443,7 +446,7 @@ func (c *Client) takeResourceInstance(ctx context.Context, tx Tx, h ResourceHand
 	if h.Key.Scope != c.resourceScope(h.Key.Scope.Driver) || h.Key.Name == "" {
 		return claim, false, errResourceIdentity
 	}
-	claim = resourceInstanceClaim{handle: h, backend: resourceIdentityDigest("backend", string(ref)), id: uuid.New()}
+	claim = resourceInstanceClaim{handle: h, backend: resourceBackendID(ref), id: uuid.New()}
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO loom_resource_cleanups (installation, service, driver, outside, backend_id, purpose, claim_id, claim_epoch, claimed_by, lease_until, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,clock_timestamp() + $9 * interval '1 microsecond',clock_timestamp())
@@ -465,7 +468,7 @@ func (c *Client) resourceClaimArgs(claim resourceInstanceClaim, more ...any) []a
 	return append([]any{c.resourceInstallationID, c.reg.Service, claim.handle.Key.Scope.Driver, claim.handle.Key.Name, claim.backend}, more...)
 }
 
-// claimResourceCleanup takes an instance no unreleased attempt accounts for,
+// claimResourceCleanup takes an instance no attempt accounts for,
 // in a transaction over before the caller stops it.
 func (c *Client) claimResourceCleanup(ctx context.Context, h ResourceHandle, worker string, lease time.Duration) (resourceInstanceClaim, bool, error) {
 	var none resourceInstanceClaim
@@ -483,13 +486,24 @@ func (c *Client) claimResourceCleanup(ctx context.Context, h ResourceHandle, wor
 	}
 	// Read ownership after taking the exclusion key, so an adoption that held
 	// it first is visible.
-	var owned bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_resources
-		WHERE installation=$1 AND service=$2 AND driver=$3 AND outside=$4 AND status<>'released')`,
-		c.resourceClaimArgs(claim)[:4]...).Scan(&owned); err != nil || owned {
+	if orphaned, err := c.resourceOrphaned(ctx, tx, h); err != nil || !orphaned {
 		return none, false, err
 	}
 	return claim, true, tx.Commit(ctx)
+}
+
+// resourceOrphaned reports that no attempt accounts for an instance: there is
+// none of its name, or it is released and is the owner the instance names.
+func (c *Client) resourceOrphaned(ctx context.Context, tx Tx, h ResourceHandle) (bool, error) {
+	rows, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND driver=$3 AND outside=$4`,
+		c.resourceInstallationID, c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
+	if err != nil || len(rows) == 0 {
+		return err == nil, err
+	}
+	a := rows[0]
+	// Derive the key again: a row edited or half restored proves nothing.
+	key, err := newResourceKey(c.resourceScope(a.driver), a.incarnation, a.instance.aggregate, a.instance.namespace, a.instance.id, a.name, a.attempt, a.spec)
+	return err == nil && a.status == resourceReleased && !a.uncertainStart && key == h.Key && a.key(c.reg.Service) == key, nil
 }
 
 // settleResourceInstance records an outcome code and gives the claim up. It

@@ -46,6 +46,15 @@ func (d *fenceBackend) Start(_ context.Context, key ResourceKey, _ json.RawMessa
 	return h, err
 }
 
+func (d *fenceBackend) List(context.Context, ResourceScope) (all []ResourceHandle, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, h := range d.live {
+		all = append(all, h)
+	}
+	return all, nil
+}
+
 func (d *fenceBackend) Find(_ context.Context, key ResourceKey) (ResourceHandle, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
