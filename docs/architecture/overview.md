@@ -83,6 +83,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | SQLite schema | [DDL](../../internal/sqlite/schema.go) | `DDL` |
 | SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |
 | Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
+| A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
 | Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
 
@@ -93,8 +94,9 @@ runtime-owned interfaces. Moving those behind the same boundary would
 introduce a reverse dependency. Migration planning and execution consume
 the same DDL constants; transaction lifetime and append ordering stay in Loom.
 
-Resource storage calls no driver. Pass `trustedResourceBinding` in the same
-transaction before opening or claiming anything that starts or stops work.
+Resource storage and look settlement call no driver. Pass
+`trustedResourceBinding` in the same transaction before opening or claiming
+anything that starts or stops work.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.

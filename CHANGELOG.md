@@ -19,8 +19,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   PostgreSQL and SQLite. A service that declares resources must call
   `BindResources` and then `TrustResources` before it can hold any, and
   `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
-  one bound to another installation or host. Holds do not run yet. Services
-  without resources need no change.
+  one bound to another installation or host. Services without resources need
+  no change.
+- A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
+  `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
+  Intents and note acknowledgements commit with the look's commands or not at
+  all. `LookDone` releases what is held, and the loop ends after the last
+  release. Nothing starts or stops a resource yet: intents are only recorded.
+  `loomtest.LoopScenario` takes resource records and notes and answers what
+  the look asked for (`ResourceIntents`).
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

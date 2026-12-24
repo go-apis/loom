@@ -566,6 +566,11 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return fail(err)
 		}
 	}
+	if len(def.Resources) > 0 {
+		if err := c.prepareLookResources(work, told, &turn.said.resources, def.Resources); err != nil {
+			return fail(err)
+		}
+	}
 	lctx := turn.Context(withReader(work, c))
 	var atomicAfter *lookedAs
 	var sent []string // the commands the look answered with, by type
@@ -601,8 +606,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			dctx := withOwnLook(work, loopInstance{l.aggregate, l.namespace, l.id})
 			dctx = WithMeta(dctx, Metadata{CausationID: "loop:" + l.aggregate + "/" + l.id.String()})
 			// Staged operation decisions and their commands share the fenced
-			// settlement, just like a supervised handoff.
-			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
+			// settlement, just like a supervised handoff. So do resource
+			// intents and note acknowledgements.
+			if parent == nil && len(def.Resources) == 0 && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
 				return c.Dispatch(dctx, cmds...)
 			}
 			if c.pool != nil {
@@ -743,6 +749,9 @@ func (c *Client) prepareLookRequests(ctx context.Context, tx Tx, l dueLook, star
 			if !opened {
 				said.waits = slices.DeleteFunc(said.waits, func(w Wait) bool { return w.Name == approvalWait(a.Name) })
 			}
+		}
+		if err := c.settleLookResources(ctx, tx, loopInstance{l.aggregate, l.namespace, l.id}, said); err != nil {
+			return err
 		}
 	}
 	return nil

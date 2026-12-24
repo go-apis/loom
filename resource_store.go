@@ -263,7 +263,8 @@ func (c *Client) resourceAttempt(ctx context.Context, q querier, a resourceAttem
 
 // claimResourceAttempt takes the right to launch, observe or stop an attempt
 // as the caller last read it. It is a transaction of its own, over before
-// any driver call. ok is false when the row moved on or another claim lives.
+// any driver call. ok is false when the row moved on or another claim lives,
+// and for a request queued behind an attempt that is not yet released.
 func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, worker string, lease time.Duration) (claimed resourceAttempt, ok bool, err error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -277,7 +278,11 @@ func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, wo
 		UPDATE loom_resources SET claim_id=$9, claim_epoch=claim_epoch+1, claimed_by=$10,
 			lease_until=clock_timestamp() + $11 * interval '1 microsecond'
 		WHERE `+resourceAttemptIs+` AND claim_epoch=$12 AND observation_rev=$13 AND status=$14 AND desired=$15
-		AND (lease_until IS NULL OR lease_until <= clock_timestamp()) AND (retry_at IS NULL OR retry_at <= clock_timestamp())`,
+		AND (lease_until IS NULL OR lease_until <= clock_timestamp()) AND (retry_at IS NULL OR retry_at <= clock_timestamp())
+		AND (status<>'requested' OR NOT EXISTS (SELECT 1 FROM loom_resources earlier
+			WHERE earlier.installation=$1 AND earlier.service=$2 AND earlier.aggregate_type=$3 AND earlier.namespace=$4
+			AND earlier.aggregate_id=$5 AND earlier.name=$7 AND earlier.attempt <= $8
+			AND earlier.outside<>loom_resources.outside AND earlier.status<>'released'))`,
 		c.resourceAttemptArgs(a, uuid.New(), worker, lease.Microseconds(), a.claimEpoch, a.observationRev, a.status, a.desired)...)
 	if err != nil || tag.RowsAffected() == 0 {
 		return a, false, err

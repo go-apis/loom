@@ -68,13 +68,20 @@ type LoopScenario struct {
 	approvals  map[string]loom.ApprovalRecord
 	// the instance's agent requests, the agents its last look asked, and
 	// the fake Mesh their jobs are offered to (Mesh)
-	agents  map[string]loom.AgentRecord
-	asks    []loom.AgentAsked
-	mesh    *mesh.Fake
-	tenant  string
-	done    bool
-	made    []LookMade
-	looking bool
+	agents map[string]loom.AgentRecord
+	asks   []loom.AgentAsked
+	mesh   *mesh.Fake
+	tenant string
+	// what the look is told of its resources, what validates their specs,
+	// and what the last look said about them (ResourceDrivers)
+	resources     []loom.ResourceRecord
+	resourceNotes []loom.ResourceNote
+	drivers       map[string]loom.ResourceDriver
+	secretRefs    []string
+	intents       []loom.ResourceIntent
+	done          bool
+	made          []LookMade
+	looking       bool
 
 	now    time.Time
 	told   loom.Looking
@@ -299,6 +306,35 @@ func (s *LoopScenario) Timers() *TimerScenario {
 	return s.timers
 }
 
+// ResourceDrivers registers what validates the specs of the instance's
+// declared resources (loom.Hold, loom.Restart), as loom.Config does. A
+// scenario starts and stops nothing: say how the resources stand with
+// Resources and ResourceNotes, and read what a look wants with
+// ResourceIntents.
+func (s *LoopScenario) ResourceDrivers(drivers map[string]loom.ResourceDriver, secretRefs ...string) *LoopScenario {
+	s.drivers, s.secretRefs = drivers, secretRefs
+	return s
+}
+
+// Resources sets the attempts the looks are told, in place of any before.
+func (s *LoopScenario) Resources(records ...loom.ResourceRecord) *LoopScenario {
+	s.resources = records
+	return s
+}
+
+// ResourceNotes adds notes for the next look. They are kept until one
+// succeeds.
+func (s *LoopScenario) ResourceNotes(notes ...loom.ResourceNote) *LoopScenario {
+	s.resourceNotes = append(s.resourceNotes, notes...)
+	return s
+}
+
+// ResourceIntents is what the last look said about its resources; none when
+// it failed.
+func (s *LoopScenario) ResourceIntents() []loom.ResourceIntent {
+	return s.intents
+}
+
 // NextLook is when the runtime would look next, by the same rule it
 // uses (loom.LoopState.NextLook, or sooner when a look asked with
 // LookAgain or an answer made it due). The zero time is at once.
@@ -361,6 +397,12 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 		agentDefs = s.def.Agents
 	}
 	turn.Mesh(agentDefs, true, cmpOr(s.tenant, "loomtest"))
+	if s.def != nil {
+		if err := turn.Resources(s.def.Resources, s.drivers, s.secretRefs...); err != nil {
+			s.t.Fatalf("loomtest: %v", err)
+		}
+	}
+	turn.Told.Resources, turn.Told.ResourceNotes = slices.Clone(s.resources), slices.Clone(s.resourceNotes)
 	s.told = turn.Told
 
 	s.cmds, s.err = s.call(turn.Context(loom.WithStateReader(context.Background(), s.reader)))
@@ -389,8 +431,9 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 		s.asked = next
 	}
 	s.fired = turn.Fired
-	s.asks = nil
+	s.asks, s.intents = nil, turn.ResourceIntents()
 	if s.err == nil {
+		s.resourceNotes = nil
 		s.asks = turn.Agents()
 		if err := s.openAgents(now); err != nil {
 			s.t.Fatalf("loomtest: offering an agent's job: %v", err)
@@ -399,8 +442,10 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 	for _, a := range turn.Approvals() {
 		s.approvals[a.Name] = loom.ApprovalRecord{Approval: a, Aggregate: s.told.Aggregate, Namespace: s.told.Namespace, ID: s.told.ID, Status: loom.ApprovalOpen, AskedAt: now}
 	}
-	// done, unless an event has arrived since the look began
-	s.done = turn.Done() && !s.state.Event.After(now)
+	// done, unless an event has arrived since the look began or a resource
+	// is still to be released
+	s.done = turn.Done() && !s.state.Event.After(now) &&
+		!slices.ContainsFunc(s.resources, func(r loom.ResourceRecord) bool { return r.Status != "released" })
 	s.made = append(s.made, LookMade{At: now, Told: s.told, Commands: s.cmds, Events: s.events, Err: s.err, State: s.state, Next: next, Done: s.done})
 	return s
 }

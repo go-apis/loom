@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-apis/loom/internal/e2e"
 	"github.com/google/uuid"
 )
 
@@ -119,6 +120,17 @@ func TestASpecIsLimited(t *testing.T) {
 		if _, err := c.prepareResourceSpec("test", json.RawMessage(input)); err != nil {
 			t.Errorf("valid Unicode rejected in %s: %v", input, err)
 		}
+	}
+
+	// A look's Hold meets the same limit, and nothing is written.
+	h := newIntentTurns(t, e2e.ResourceStore{SQLitePath: filepath.Join(t.TempDir(), "loom.db")})
+	in := newResourceTestInstance()
+	h.refused(t, in, errResourceSpecSize, func(ctx context.Context) error {
+		return Hold(ctx, "pod", map[string]string{"template": strings.Repeat("x", 65<<10)})
+	})
+	h.turn(t, in, func(ctx context.Context) error { return Hold(ctx, "pod", json.RawMessage(exact)) })
+	if all := h.attempts(t, in); len(all) != 1 || len(all[0].spec) != 64<<10 {
+		t.Fatalf("%d attempts at the exact limit", len(all))
 	}
 }
 

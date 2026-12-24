@@ -77,7 +77,10 @@ func resourceReferenceSet(names []string) (map[string]struct{}, error) {
 // prepareResourceSpec is the validation boundary before an intent can be
 // persisted. The returned bytes are owned by Loom. No driver I/O takes place.
 func (c *Client) prepareResourceSpec(driver string, spec any) (json.RawMessage, error) {
-	d := c.resourceDrivers[driver]
+	return validateResourceSpec(c.resourceDrivers[driver], c.resourceSecretRefs, spec)
+}
+
+func validateResourceSpec(d ResourceDriver, refs map[string]struct{}, spec any) (json.RawMessage, error) {
 	if d == nil {
 		return nil, errors.New("loom: resource driver is not registered for this service")
 	}
@@ -109,7 +112,7 @@ func (c *Client) prepareResourceSpec(driver string, spec any) (json.RawMessage, 
 	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
 		return nil, errResourceSpecJSON
 	}
-	if err := checkResourceObject(dec, c.resourceSecretRefs); err != nil {
+	if err := checkResourceObject(dec, refs); err != nil {
 		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {

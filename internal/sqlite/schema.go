@@ -434,6 +434,7 @@ CREATE TABLE IF NOT EXISTS loom_resources (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);
 CREATE INDEX IF NOT EXISTS loom_resources_work ON loom_resources (service, status, retry_at);
+CREATE INDEX IF NOT EXISTS loom_resources_owner ON loom_resources (installation, service, aggregate_type, namespace, aggregate_id, name, attempt);
 
 CREATE TABLE IF NOT EXISTS loom_resource_instances (
 	installation      text NOT NULL,
