@@ -59,6 +59,10 @@ const (
 
 	ResourceDriverError  = "driver_error"
 	ResourceStartRefused = "not_started"
+	// ResourceStartUnresolved: a start got no usable answer and no instance is
+	// found. It may still take effect, or have run and gone, so Loom starts
+	// nothing in its place.
+	ResourceStartUnresolved = "start_unresolved"
 )
 
 // Driver-supplied reasons must use one of these codes.
@@ -159,7 +163,7 @@ func (n ResourceNote) public() ResourceNote {
 // The fixed code set keeps public diagnostics well below 1 KiB.
 func safeResourceError(code string) string {
 	switch code {
-	case "", ResourceStartRefused, ResourceDriverError:
+	case "", ResourceStartRefused, ResourceStartUnresolved, ResourceDriverError:
 		return code
 	default:
 		return ResourceDriverError

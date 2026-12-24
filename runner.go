@@ -123,11 +123,15 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	c.startTimerRunner(ctx, poll)
 	c.startBatchRunner(ctx, poll)
 	loopDone := c.startLoopRunner(ctx)
+	resourcesDone := c.startResourceRunner(ctx)
 	if resourceLock != nil {
 		go func() {
 			<-ctx.Done()
 			if loopDone != nil {
 				<-loopDone
+			}
+			if resourcesDone != nil {
+				<-resourcesDone
 			}
 			_ = resourceLock.Close()
 		}()
@@ -166,8 +170,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
 	go c.runCheckpointFlusher(ctx)
 	// the watchdog runs on the lease holder: a service watched for its
-	// dead letters or lag stands for the lease even with no local process
-	if localProcesses || c.watching() {
+	// dead letters or lag stands for the lease even with no local process,
+	// and so does one whose leader reconciles its resources
+	if localProcesses || c.watching() || c.electsResourceRunner() {
 		go c.runElection(ctx, poll)
 	}
 	if c.watching() {

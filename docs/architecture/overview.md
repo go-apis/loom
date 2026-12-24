@@ -84,6 +84,8 @@ Do not carry a database transaction across a process reaction's dispatch.
 | SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |
 | Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
 | Resource claims, launches and fenced answers | [claims](../../resource_claim.go) | `workResource` |
+| Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
+| Operator view of attempts | [inspection](../../resource_inspect.go) | `Resources` |
 | A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
 | Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
@@ -100,6 +102,9 @@ Resource storage and look settlement call no driver. Pass
 anything that starts or stops work. Make driver calls through `workResource`:
 it holds no transaction during the call, records a possible start before it,
 and refuses the answer of a claim that expired or was superseded.
+The resource runner is off unless `Config.ResourceRunner` is set. It looks for
+an instance before it repeats an uncertain start, and repeats one only for a
+driver that is safe to replay. It does not yet stop or watch anything.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.

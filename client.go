@@ -229,6 +229,11 @@ type Config struct {
 	// ResourceSecretRefs lists the secret aliases that this service permits in
 	// resource specs. Drivers resolve these aliases at launch.
 	ResourceSecretRefs []string
+	// ResourceRunner lets this client call the drivers: it starts what looks
+	// hold and reconciles starts whose outcome is unknown. Off by default,
+	// because the runtime is incomplete: it does not yet watch, stop or
+	// release a resource, so a loop with a claimed one cannot end.
+	ResourceRunner bool
 }
 
 type Client struct {
@@ -328,6 +333,8 @@ type Client struct {
 	resourceStateDir       string
 	resourceHostID         string
 	resourceSecretRefs     map[string]struct{}
+	resourceRunner         bool
+	resourceNudge          chan struct{} // a look's intents committed: wake the resource runner
 }
 
 func New(cfg Config) (*Client, error) {
@@ -480,6 +487,8 @@ func New(cfg Config) (*Client, error) {
 		resourceStateDir:       cfg.ResourceStateDir,
 		resourceHostID:         cfg.ResourceHostID,
 		resourceSecretRefs:     resourceSecretRefs,
+		resourceRunner:         cfg.ResourceRunner && len(resourceDrivers) != 0,
+		resourceNudge:          make(chan struct{}, 1),
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold

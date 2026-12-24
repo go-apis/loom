@@ -690,6 +690,10 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	if len(def.Agents) > 0 {
 		c.offerAgents(ctx, l.aggregate, l.namespace, l.id)
 	}
+	// the look's intents are committed: a failed look has none
+	if lookErr == nil && len(turn.said.resources.intents) > 0 {
+		c.nudgeResources()
+	}
 	return lookErr
 }
 

@@ -25,9 +25,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
   Intents and note acknowledgements commit with the look's commands or not at
   all. `LookDone` releases what is held, and the loop ends after the last
-  release. Nothing starts or stops a resource yet: intents are only recorded.
+  release. By default intents are only recorded.
   `loomtest.LoopScenario` takes resource records and notes and answers what
   the look asked for (`ResourceIntents`).
+- `Config.ResourceRunner`, off by default, starts held resources after the
+  look commits. It retries a start the driver proves did not happen within
+  `start_timeout`, then reports `start_failed`. After a crash, timeout or lost
+  reply it looks for the instance first, and repeats the start only if the
+  driver is `ReplaySafe`. Otherwise the attempt stays `unknown` with the error
+  `start_unresolved`. `Client.Resources` gives operators each attempt's next
+  action and deadline. Leave the runner off in production: it does not watch,
+  stop or release resources yet.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

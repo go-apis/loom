@@ -1,0 +1,687 @@
+package e2e_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/loomtest"
+)
+
+// resourceBackend is a FakeDriver that logs the calls made to it and can
+// interfere with a Start. It outlives the controllers that use it.
+type resourceBackend struct {
+	*loomtest.FakeDriver
+
+	mu    sync.Mutex
+	calls []string
+	keys  []loom.ResourceKey // of each Start, in order
+	// start stands in for the fake's Start when set. try counts from 1.
+	start func(ctx context.Context, try int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error)
+}
+
+func (b *resourceBackend) called(call string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, call)
+}
+
+func (b *resourceBackend) log() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.Join(b.calls, " ")
+}
+
+func (b *resourceBackend) key(t *testing.T) loom.ResourceKey {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.keys) == 0 {
+		t.Fatal("nothing was started")
+	}
+	for _, k := range b.keys {
+		if k != b.keys[0] {
+			t.Fatalf("started under two keys: %+v", b.keys)
+		}
+	}
+	return b.keys[0]
+}
+
+// starts counts the calls, including those the fake never saw.
+func (b *resourceBackend) starts() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.keys)
+}
+
+// want checks the Start calls and, apart from them, the actual creations.
+func (b *resourceBackend) want(t *testing.T, starts, creations int) {
+	t.Helper()
+	got := b.Counts(b.key(t))
+	if n := b.starts(); n != starts || got.Creations != creations || got.Stops != 0 {
+		t.Fatalf("%d starts and %+v, want %d starts, %d creations and no stop; calls: %s", n, got, starts, creations, b.log())
+	}
+}
+
+func (b *resourceBackend) Start(ctx context.Context, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+	b.called("start")
+	b.mu.Lock()
+	b.keys = append(b.keys, key)
+	try, start := len(b.keys), b.start
+	b.mu.Unlock()
+	if start != nil {
+		return start(ctx, try, key, spec)
+	}
+	return b.FakeDriver.Start(ctx, key, spec)
+}
+
+func (b *resourceBackend) Find(ctx context.Context, key loom.ResourceKey) (loom.ResourceHandle, bool, error) {
+	b.called("find")
+	return b.FakeDriver.Find(ctx, key)
+}
+
+func (b *resourceBackend) Alive(ctx context.Context, h loom.ResourceHandle) (loom.ResourceStatus, error) {
+	b.called("alive")
+	return b.FakeDriver.Alive(ctx, h)
+}
+
+type leaseState struct{}
+
+func (*leaseState) Fold(string, any) error { return nil }
+
+type takeLease struct{ loom.CommandBase }
+
+func (*takeLease) LoomCommand() string { return "TakeLease" }
+
+type leaseTaken struct{}
+
+func (*leaseTaken) LoomEvent() string { return "LeaseTaken" }
+
+// heldLease is a service with one lease, whose loop holds a pod.
+type heldLease struct {
+	store   e2e.ResourceStore
+	service string
+	timeout time.Duration
+	backend *resourceBackend
+	base    loom.CommandBase
+
+	mu    sync.Mutex
+	look  func(context.Context) error
+	looks int
+	told  loom.Looking
+	notes []loom.ResourceNote // delivered to a successful look
+}
+
+var heldInstallation = uuid.MustParse("6f0f3f0e-6f0a-4b57-9d5e-0a4f9c2f5b11")
+
+func newHeldLease(t *testing.T, store e2e.ResourceStore, timeout time.Duration, replaySafe bool) *heldLease {
+	service := "lease-" + uuid.NewString()[:8] // cases share a store
+	return &heldLease{
+		store: store, service: service, timeout: timeout,
+		backend: &resourceBackend{FakeDriver: loomtest.NewFakeDriver(loomtest.FakeDriverConfig{
+			ReplaySafe: replaySafe,
+			Scope:      loom.ResourceScope{InstallationID: heldInstallation.String(), Service: service, Driver: "fake"},
+		})},
+		base: loom.CommandBase{Namespace: "ns", AggregateID: uuid.New()},
+		look: holdPod,
+	}
+}
+
+// apart lets a case run beside the others: it mostly waits. Connections of
+// its own keep the cases from starving each other, and SQLite has one writer.
+func apart(t *testing.T, store e2e.ResourceStore) e2e.ResourceStore {
+	t.Helper()
+	t.Parallel()
+	if store.DB == nil {
+		return e2e.ResourceStore{SQLitePath: filepath.Join(t.TempDir(), "loom.db")}
+	}
+	cfg := store.DB.Config()
+	cfg.MaxConns = 6
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return e2e.ResourceStore{DB: pool}
+}
+
+// migrateShared migrates a database the cases share before any of them runs:
+// its DDL can deadlock with the controllers of another case.
+func migrateShared(t *testing.T, store e2e.ResourceStore) {
+	t.Helper()
+	if store.DB == nil {
+		return
+	}
+	if err := newHeldLease(t, store, time.Minute, false).client(t, false).Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func holdPod(ctx context.Context) error {
+	return loom.Hold(ctx, "pod", loomtest.FakeResourceSpec{Template: "job"})
+}
+
+func (h *heldLease) say(look func(context.Context) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.look = look
+}
+
+func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
+	t.Helper()
+	aggregate := &loom.AggregateDef{
+		Name: "Lease", NewState: func() loom.AggregateState { return &leaseState{} },
+		Resources: []loom.ResourceDef{{Name: "pod", Driver: "fake", StartTimeout: h.timeout, StopTimeout: time.Second}},
+		Look: func(ctx context.Context) ([]loom.Command, error) {
+			h.mu.Lock()
+			look := h.look
+			h.mu.Unlock()
+			err := look(ctx)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.looks++
+			h.told = loom.LookingAt(ctx)
+			if err == nil {
+				h.notes = append(h.notes, h.told.ResourceNotes...)
+				loom.LookAgain(ctx, 200*time.Millisecond)
+			}
+			return nil, err
+		},
+		Commands: []*loom.CommandDef{{
+			Name: "TakeLease", New: func() loom.Command { return &takeLease{} }, Emits: []string{"LeaseTaken"},
+			Handle: func(context.Context, loom.AggregateState, loom.Command) ([]any, error) {
+				return []any{&leaseTaken{}}, nil
+			},
+		}},
+	}
+	c, err := loom.New(loom.Config{
+		Registry: &loom.Registry{
+			Service: h.service, Aggregates: []*loom.AggregateDef{aggregate},
+			Events: []*loom.EventDef{{Name: "LeaseTaken", SchemaVersion: 1, New: func() any { return &leaseTaken{} }}},
+		},
+		DB: h.store.DB, SQLitePath: h.store.SQLitePath, Generation: -1,
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ResourceDrivers:        map[string]loom.ResourceDriver{"fake": h.backend},
+		ResourceInstallationID: heldInstallation,
+		ResourceRunner:         runner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// start runs a controller. The returned function stops it.
+func (h *heldLease) start(t *testing.T, c *loom.Client) context.CancelFunc {
+	t.Helper()
+	ctx, stop := context.WithCancel(t.Context())
+	t.Cleanup(stop)
+	if err := c.Start(ctx, 200*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	return stop
+}
+
+// open provisions the store, starts a controller and takes the lease.
+func (h *heldLease) open(t *testing.T, runner bool) (*loom.Client, context.CancelFunc) {
+	t.Helper()
+	ctx := t.Context()
+	c := h.client(t, runner)
+	if _, _, err := c.ResourceBinding(ctx); err != nil { // not migrated yet
+		if err := c.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth := loom.ResourceAuthority{InstallationID: heldInstallation, Actor: "operator", Reason: "test", Evidence: "record-1"}
+	b, err := c.BindResources(ctx, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.Incarnation = b.Incarnation
+	if _, err := c.TrustResources(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	stop := h.start(t, c)
+	if err := c.Dispatch(ctx, &takeLease{h.base}); err != nil {
+		t.Fatal(err)
+	}
+	return c, stop
+}
+
+// attempts reads the lease's attempts as an operator does.
+func (h *heldLease) attempts(t *testing.T, c *loom.Client) []loom.ResourceInspection {
+	t.Helper()
+	all, err := c.Resources(t.Context(), "Lease", h.base.Namespace, h.base.AggregateID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return all
+}
+
+// pod is the only attempt there is.
+func (h *heldLease) pod(t *testing.T, c *loom.Client) loom.ResourceInspection {
+	t.Helper()
+	all := h.attempts(t, c)
+	if len(all) != 1 || all[0].Attempt != 1 {
+		t.Fatalf("attempts %+v, want one", all)
+	}
+	return all[0]
+}
+
+func (h *heldLease) until(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(40 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			t.Fatalf("timed out waiting for %s; told %+v, notes %+v; calls: %s", what, h.told.Resources, h.notes, h.backend.log())
+		}
+	}
+}
+
+// sees waits until a look is told the pod has this status, and answers it.
+func (h *heldLease) sees(t *testing.T, status string) (pod loom.ResourceRecord) {
+	t.Helper()
+	h.until(t, "a look to see "+status, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		pod, _ = h.told.Resource("pod")
+		return pod.Status == status
+	})
+	return pod
+}
+
+// more waits for n further looks.
+func (h *heldLease) more(t *testing.T, n int) {
+	t.Helper()
+	made := func() int { h.mu.Lock(); defer h.mu.Unlock(); return h.looks }
+	from := made()
+	h.until(t, "more looks", func() bool { return made() >= from+n })
+}
+
+// heard is what the notes said so far, in order.
+func (h *heldLease) heard(t *testing.T, want ...string) {
+	t.Helper()
+	h.more(t, 3)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var got []string
+	for _, n := range h.notes {
+		got = append(got, n.What)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("notes %v, want %v", got, want)
+	}
+}
+
+func TestAHeldResourceStartsOnce(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = apart(t, store)
+		h := newHeldLease(t, store, time.Minute, false)
+		c, _ := h.open(t, true)
+		if store.DB != nil {
+			h.start(t, h.client(t, true)) // a second controller competes
+		}
+		pod := h.sees(t, loom.ResourceRunning)
+		h.more(t, 10) // each holds it again
+		h.heard(t, "started")
+		h.backend.want(t, 1, 1)
+		if pod.Attempt != 1 || pod.StartedAt == nil || pod.Outside != h.backend.key(t).Name || pod.Error != "" {
+			t.Fatalf("running %+v", pod)
+		}
+		handle, found, err := h.backend.FakeDriver.Find(t.Context(), h.backend.key(t))
+		if err != nil || !found {
+			t.Fatalf("found=%v err=%v", found, err)
+		}
+		h.mu.Lock()
+		told, err := json.Marshal(map[string]any{"resources": h.told.Resources, "notes": h.notes})
+		h.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, private := range []string{`"handle"`, `"ref"`, `"Ref"`, `"spec"`, handle.Key.SpecDigest} {
+			if strings.Contains(string(told), private) {
+				t.Fatalf("a look was told %s: %s", private, told)
+			}
+		}
+		if p := h.pod(t, c); p.NextAction != loom.ResourceActionObserve || p.Deadline != nil || p.LastConfirmedAt == nil {
+			t.Fatalf("inspected %+v", p)
+		}
+	})
+}
+
+func TestACrashAfterTheTurnStillStarts(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = apart(t, store)
+		h := newHeldLease(t, store, time.Minute, false)
+		// Without the runner, which is off by default, the first controller
+		// commits the turn and never claims what it asked for.
+		c, crash := h.open(t, false)
+		h.sees(t, "requested")
+		h.more(t, 8) // past a LoopSoon
+		if p := h.pod(t, c); p.ClaimEpoch != 0 || p.NextAction != loom.ResourceActionStart || h.backend.log() != "" {
+			t.Fatalf("claimed by a client without a runner: %+v; calls: %s", p, h.backend.log())
+		}
+		crash()
+
+		h.start(t, h.client(t, true))
+		h.sees(t, loom.ResourceRunning)
+		h.heard(t, "started")
+		h.backend.want(t, 1, 1)
+	})
+}
+
+func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = apart(t, store)
+		h := newHeldLease(t, store, 2*time.Second, false)
+		// A Start that ignores its context never returns to the first
+		// controller, which therefore records nothing more, as if killed.
+		blocked := make(chan *loomtest.FakeStartBarrier, 1)
+		h.backend.start = func(ctx context.Context, _ int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+			b := h.backend.AfterCreate(key, true)
+			blocked <- b
+			return h.backend.FakeDriver.Start(ctx, key, spec)
+		}
+		_, kill := h.open(t, true)
+		barrier := <-blocked
+		defer barrier.Release()
+		<-barrier.Reached
+		kill()
+
+		c := h.client(t, true)
+		h.start(t, c)
+		if p := h.pod(t, c); p.Status != "starting" || p.Deadline == nil {
+			t.Fatalf("after the crash %+v", p)
+		}
+		h.sees(t, loom.ResourceRunning)
+		h.backend.want(t, 1, 1)
+		if got := h.backend.log(); got != "start find alive" {
+			t.Fatalf("calls: %s", got)
+		}
+		before := h.pod(t, c)
+		barrier.Release() // the dead controller's answer changes nothing
+		h.heard(t, "started")
+		if after := h.pod(t, c); after.Status != loom.ResourceRunning || after.ClaimEpoch != before.ClaimEpoch {
+			t.Fatalf("a late answer changed %+v to %+v", before, after)
+		}
+		h.backend.want(t, 1, 1)
+	})
+}
+
+func TestANewControllerAdoptsLiveResources(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = apart(t, store)
+		h := newHeldLease(t, store, time.Minute, false)
+		_, stop := h.open(t, true)
+		first := h.sees(t, loom.ResourceRunning)
+		h.heard(t, "started")
+		stop()
+		h.mu.Lock()
+		h.told = loom.Looking{}
+		h.mu.Unlock()
+
+		c := h.client(t, true)
+		h.start(t, c)
+		again := h.sees(t, loom.ResourceRunning)
+		h.more(t, 8)
+		if again.Outside != first.Outside || again.Attempt != 1 || !again.StartedAt.Equal(*first.StartedAt) {
+			t.Fatalf("was %+v, now %+v", first, again)
+		}
+		h.pod(t, c)
+		h.heard(t, "started")
+		h.backend.want(t, 1, 1)
+	})
+}
+
+func TestStartFailuresRetryThenFail(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		migrateShared(t, store)
+		t.Run("retried within its budget", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, time.Minute, false)
+			h.backend.FailStarts(2)
+			h.open(t, true)
+			pod := h.sees(t, loom.ResourceRunning)
+			if took, least := pod.StartedAt.Sub(pod.OpenedAt), loom.LoopBackoff(1)+loom.LoopBackoff(2); took < least {
+				t.Fatalf("running after %s: the retries did not back off %s", took, least)
+			}
+			h.heard(t, "started") // the retries are no news
+			h.backend.want(t, 3, 1)
+			if got := h.backend.log(); strings.Contains(got, "find") {
+				t.Fatalf("a proven failure was reconciled: %s", got)
+			}
+		})
+		t.Run("out of time", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, 4*time.Second, false)
+			h.backend.FailStarts(-1)
+			c, _ := h.open(t, true)
+			pod := h.sees(t, "start_failed")
+			if pod.Error != loom.ResourceStartRefused || pod.EndedAt == nil {
+				t.Fatalf("failed %+v", pod)
+			}
+			if took := pod.EndedAt.Sub(pod.OpenedAt); took < h.timeout {
+				t.Fatalf("failed after %s of %s", took, h.timeout)
+			}
+			tries := h.backend.starts()
+			if tries < 2 {
+				t.Fatalf("%d tries", tries)
+			}
+			// The loop holds it all along, and nothing starts it again.
+			h.backend.FailStarts(0)
+			h.more(t, 10)
+			h.heard(t, "start_failed")
+			h.backend.want(t, tries, 0)
+			if p := h.pod(t, c); p.NextAction != loom.ResourceActionDecide {
+				t.Fatalf("inspected %+v", p)
+			}
+		})
+	})
+}
+
+func TestResourceUncertainStart(t *testing.T) {
+	errLost := errors.New("connection reset by secret-backend.internal")
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		migrateShared(t, store)
+		// lose has the first Start create the instance, runs then on it, and
+		// loses the response.
+		lose := func(h *heldLease, then func(outside string)) {
+			h.backend.start = func(ctx context.Context, try int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+				handle, err := h.backend.FakeDriver.Start(ctx, key, spec)
+				if try > 1 || err != nil {
+					return handle, err
+				}
+				then(key.Name)
+				return loom.ResourceHandle{}, errLost
+			}
+		}
+		// refuse has the first Start fail before it creates anything, which
+		// the driver cannot prove.
+		refuse := func(h *heldLease) {
+			h.backend.start = func(ctx context.Context, try int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+				if try == 1 {
+					return loom.ResourceHandle{}, errLost
+				}
+				return h.backend.FakeDriver.Start(ctx, key, spec)
+			}
+		}
+
+		for _, replaySafe := range []bool{false, true} {
+			t.Run(fmt.Sprintf("the instance survives, replay safe %v", replaySafe), func(t *testing.T) {
+				store := apart(t, store)
+				h := newHeldLease(t, store, time.Minute, replaySafe)
+				lose(h, func(string) {})
+				h.open(t, true)
+				h.sees(t, loom.ResourceRunning)
+				h.heard(t, "started")
+				h.backend.want(t, 1, 1)
+				if got := h.backend.log(); got != "start find alive" {
+					t.Fatalf("calls: %s", got)
+				}
+			})
+		}
+
+		t.Run("the job already exited", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, time.Minute, false)
+			lose(h, func(outside string) { h.backend.Kill(outside, 3) })
+			c, _ := h.open(t, true)
+			pod := h.sees(t, loom.ResourceExited)
+			h.heard(t, "exited")
+			if pod.Last == nil || pod.Last.ExitCode == nil || *pod.Last.ExitCode != 3 {
+				t.Fatalf("exited %+v", pod)
+			}
+			if p := h.pod(t, c); p.NextAction != loom.ResourceActionDecide {
+				t.Fatalf("inspected %+v", p)
+			}
+			h.backend.want(t, 1, 1) // it ran, and is not run again
+		})
+
+		t.Run("the job already exited and is gone", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, 2*time.Second, false)
+			lose(h, func(outside string) { h.backend.Lose(outside) })
+			h.open(t, true)
+			if pod := h.sees(t, "unknown"); pod.Error != loom.ResourceStartUnresolved {
+				t.Fatalf("unknown %+v", pod)
+			}
+			h.more(t, 15) // past its deadline
+			h.heard(t, "unknown")
+			h.backend.want(t, 1, 1)
+
+			// A driver that remembers the whole attempt says so itself.
+			h = newHeldLease(t, store, time.Minute, true)
+			lose(h, func(outside string) { h.backend.Lose(outside) })
+			h.open(t, true)
+			h.sees(t, loom.ResourceGone)
+			h.heard(t, "gone")
+			h.backend.want(t, 2, 1) // called twice, created once
+			if got := h.backend.log(); got != "start find start alive" {
+				t.Fatalf("calls: %s", got)
+			}
+		})
+
+		t.Run("nothing found, safe to replay", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, time.Minute, true)
+			refuse(h)
+			h.open(t, true)
+			h.sees(t, loom.ResourceRunning)
+			h.heard(t, "started")
+			h.backend.want(t, 2, 1)
+			if got := h.backend.log(); got != "start find start alive" {
+				t.Fatalf("calls: %s", got)
+			}
+		})
+
+		t.Run("nothing found, not safe to replay", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, 4*time.Second, false)
+			refuse(h)
+			c, _ := h.open(t, true)
+			h.sees(t, "unknown")
+			p := h.pod(t, c)
+			if p.Error != loom.ResourceStartUnresolved || p.Deadline == nil {
+				t.Fatalf("unresolved %+v", p)
+			}
+			h.until(t, "the deadline to pass", func() bool { return h.pod(t, c).NextAction == loom.ResourceActionResolve })
+			if after := h.pod(t, c); after.Status != "unknown" || !after.Deadline.Equal(*p.Deadline) {
+				t.Fatalf("past its deadline %+v, before %+v", after, p)
+			}
+			// No restart replaces it.
+			var refused error
+			h.say(func(ctx context.Context) error {
+				refused = loom.Restart(ctx, "pod", loomtest.FakeResourceSpec{Template: "other"})
+				return nil
+			})
+			h.more(t, 2)
+			h.say(holdPod)
+			h.more(t, 2)
+			if refused == nil || !strings.Contains(refused.Error(), "unresolved") {
+				t.Fatalf("restart: %v", refused)
+			}
+			h.heard(t, "unknown") // once, however often it was looked for
+			h.backend.want(t, 1, 0)
+
+			// The start takes effect after all, and is adopted.
+			if _, err := h.backend.PlantKey(h.backend.key(t)); err != nil {
+				t.Fatal(err)
+			}
+			h.sees(t, loom.ResourceRunning)
+			h.heard(t, "unknown", "started")
+			h.backend.want(t, 1, 1)
+			if told, err := json.Marshal(h.attempts(t, c)); err != nil || strings.Contains(string(told), "secret-backend") {
+				t.Fatalf("a backend error is public: %s %v", told, err)
+			}
+		})
+
+		t.Run("released while unresolved", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, 2*time.Second, false)
+			refuse(h)
+			c, _ := h.open(t, true)
+			h.sees(t, "unknown")
+			h.say(func(ctx context.Context) error { return loom.Release(ctx, "pod") })
+			h.more(t, 2)
+			// Neither the release nor time settles it, so no hold succeeds it.
+			h.say(holdPod)
+			h.more(t, 15)
+			if p := h.pod(t, c); p.Status != "unknown" || p.EndedAt != nil || p.NextAction != loom.ResourceActionResolve {
+				t.Fatalf("released %+v", p)
+			}
+			h.heard(t, "unknown")
+			h.backend.want(t, 1, 0)
+		})
+
+		t.Run("another owner has the name", func(t *testing.T) {
+			store := apart(t, store)
+			h := newHeldLease(t, store, time.Minute, true)
+			h.backend.start = func(ctx context.Context, _ int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+				other := key
+				other.OwnerDigest = "other"
+				if _, err := h.backend.PlantKey(other); err != nil {
+					t.Error(err)
+				}
+				return h.backend.FakeDriver.Start(ctx, key, spec)
+			}
+			h.open(t, true)
+			if pod := h.sees(t, "unknown"); pod.Error != loom.ResourceDriverError {
+				t.Fatalf("conflict %+v", pod)
+			}
+			h.heard(t, "unknown")
+			h.backend.want(t, 1, 0)
+		})
+	})
+}
+
+func TestARolledBackTurnContactsNoDriver(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = apart(t, store)
+		h := newHeldLease(t, store, time.Minute, false)
+		h.say(func(ctx context.Context) error { return errors.Join(holdPod(ctx), errors.New("the look fails")) })
+		c, _ := h.open(t, true)
+		h.more(t, 2)
+		time.Sleep(2 * loom.LoopSoon)
+		if all := h.attempts(t, c); len(all) != 0 || h.backend.log() != "" {
+			t.Fatalf("attempts %+v; calls: %s", all, h.backend.log())
+		}
+		h.say(holdPod)
+		h.sees(t, loom.ResourceRunning)
+		h.backend.want(t, 1, 1)
+	})
+}

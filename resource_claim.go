@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +23,10 @@ import (
 // resourceClaimMargin is how much longer a lease lasts than the call it
 // covers, and the bound on recording that call's answer.
 const resourceClaimMargin = 5 * time.Second
+
+// resourceLease bounds how long an abandoned claim keeps others out. The
+// claim of a longer call is renewed while the call runs.
+var resourceLease = time.Minute
 
 var errResourceAnswer = errors.New("loom: a resource answer contradicts its attempt")
 
@@ -47,11 +53,22 @@ const resourceDueIs = `(lease_until IS NULL OR lease_until <= clock_timestamp())
 	AND status<>'released' AND (desired='release' OR status NOT IN ('exited', 'gone', 'start_failed'))
 	AND (status<>'requested' OR desired='release' OR uncertain_start OR (` + resourceLaunchIs + `))`
 
-// dueResourceAttempts reads up to limit attempts to claim, longest due first.
+// dueResourceAttempts reads up to limit attempts to claim, longest due first,
+// of the drivers this client has and matching every condition in only.
 // Reading one gives no right to it: only claimResourceAttempt does.
-func (c *Client) dueResourceAttempts(ctx context.Context, limit int) ([]resourceAttempt, error) {
-	return c.queryResourceAttempts(ctx, c.db, `installation=$1 AND service=$2 AND `+resourceDueIs+`
-		ORDER BY coalesce(retry_at, opened_at), seq LIMIT $3`, c.resourceInstallationID, c.reg.Service, limit)
+func (c *Client) dueResourceAttempts(ctx context.Context, limit int, only ...string) ([]resourceAttempt, error) {
+	where := `installation=$1 AND service=$2 AND ` + resourceDueIs
+	for _, condition := range only {
+		where += ` AND (` + condition + `)`
+	}
+	args := []any{c.resourceInstallationID, c.reg.Service, limit}
+	var drivers []string
+	for name := range c.resourceDrivers {
+		args = append(args, name)
+		drivers = append(drivers, fmt.Sprintf("$%d", len(args)))
+	}
+	return c.queryResourceAttempts(ctx, c.db, where+` AND driver IN (`+strings.Join(drivers, ", ")+`)
+		ORDER BY coalesce(retry_at, opened_at), seq LIMIT $3`, args...)
 }
 
 // claimResourceAttempt takes the right to launch, observe or stop an attempt
@@ -186,6 +203,8 @@ func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) 
 		}
 	case resourceStopping:
 		valid, note = a.desired == resourceRelease, nil
+	case resourceStarting: // unsettled, and to be looked into before the loop is told
+		valid, note = len(a.ref) == 0 && a.uncertainStart && a.desired == resourceHold, nil
 	case resourceUnknown:
 	case ResourceExited, ResourceGone, resourceStartFailed, resourceReleased:
 		valid = !a.uncertainStart && (a.status != resourceReleased || a.desired == resourceRelease)
@@ -266,7 +285,7 @@ func (c *Client) hastenResource(ctx context.Context, tx Tx, claim resourceAttemp
 // records its answer. No transaction is open during the call, and with
 // launch the possible start is on record before it. call must not write to
 // the store. accepted is false if there was nothing to claim or launch, or
-// if the answer came too late.
+// if the answer came too late. A claim that may not launch is given up.
 func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker string, timeout time.Duration, launch bool,
 	call func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer) (accepted bool, err error) {
 	driver := c.resourceDrivers[a.driver]
@@ -277,18 +296,29 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	// the lease whatever the two clocks say.
 	work, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	claim, ok, err := c.claimResourceAttempt(work, a, worker, timeout+resourceClaimMargin)
+	claim, ok, err := c.claimResourceAttempt(work, a, worker, min(timeout, resourceLease)+resourceClaimMargin)
 	if err != nil || !ok {
 		return false, err
 	}
+	if timeout > resourceLease {
+		defer c.renewResourceClaim(work, cancel, claim)()
+	}
 	before := claim
+	launched := true
 	if launch {
-		if claim, ok, err = c.beginResourceStart(work, claim); err != nil || !ok {
+		if claim, launched, err = c.beginResourceStart(work, claim); err != nil {
 			return false, err
 		}
 	}
 	var answer resourceAnswer
-	if launch && work.Err() != nil && !before.uncertainStart {
+	if !launched {
+		// It may not start now, by a barrier or a newer intent. Give the
+		// claim up rather than let it run out.
+		answer = resourceAnswer{status: resourceRequested, err: claim.err}
+		if claim.uncertainStart {
+			answer = resourceAnswer{status: resourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: LoopEvery}
+		}
+	} else if launch && work.Err() != nil && !before.uncertainStart {
 		answer = resourceAnswer{status: resourceRequested} // the call was never made
 	} else {
 		answer = call(work, driver, claim)
@@ -296,5 +326,39 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	// Record what the call established even if the worker is shutting down.
 	record, done := context.WithTimeout(context.WithoutCancel(ctx), resourceClaimMargin)
 	defer done()
-	return c.completeResourceClaim(record, claim, answer)
+	accepted, err = c.completeResourceClaim(record, claim, answer)
+	return accepted && launched, err
+}
+
+// renewResourceClaim extends a claim until work ends, never further than the
+// call's own deadline and the margin. A claim that was superseded cancels
+// the call, whose answer could not be recorded. The returned function ends
+// the renewal and waits for it.
+func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelFunc, claim resourceAttempt) func() {
+	end, _ := work.Deadline()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		t := time.NewTicker((resourceLease + resourceClaimMargin) / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-work.Done():
+				return
+			case <-t.C:
+			}
+			lease := min(time.Until(end), resourceLease) + resourceClaimMargin
+			tag, err := c.db.Exec(work, `UPDATE loom_resources SET lease_until=clock_timestamp() + $12 * interval '1 microsecond'
+				WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND desired=$11 AND lease_until > clock_timestamp()`,
+				c.resourceAttemptArgs(claim, claim.claimID, claim.claimEpoch, claim.desired, lease.Microseconds())...)
+			if err == nil && tag.RowsAffected() == 0 {
+				cancel()
+				return
+			}
+			// After an error the lease still has two more tries in it.
+		}
+	})
+	return func() { close(stop); wg.Wait() }
 }
