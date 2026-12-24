@@ -10,7 +10,7 @@ import (
 // the registry — no per-service handler code.
 // Bound job profiles are refused here: this raw surface does not enforce
 // GraphQL operation policy. Always mount it behind the deployment's
-// auth middleware the deployment uses:
+// authentication middleware:
 //
 //	mux.Handle("/loom/", http.StripPrefix("/loom", cli.HTTPHandler()))
 //

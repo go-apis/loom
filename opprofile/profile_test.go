@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -284,23 +285,25 @@ func TestCanceledLease(t *testing.T) {
 }
 
 func TestExpiryDuringCheck(t *testing.T) {
-	job := testJob()
-	job.ExpiresAt = time.Now().Add(200 * time.Millisecond)
-	var duringCheck bool
-	var reason string
-	cfg := testConfig()
-	cfg.LeaseActive = func(context.Context, Job) bool {
-		if duringCheck {
-			time.Sleep(time.Until(job.ExpiresAt))
+	synctest.Test(t, func(t *testing.T) {
+		job := testJob()
+		job.ExpiresAt = time.Now().Add(200 * time.Millisecond)
+		var duringCheck bool
+		var reason string
+		cfg := testConfig()
+		cfg.LeaseActive = func(context.Context, Job) bool {
+			if duringCheck {
+				time.Sleep(time.Until(job.ExpiresAt))
+			}
+			return true
 		}
-		return true
-	}
-	cfg.OnDeny = func(_ context.Context, d Denial) { reason = d.Reason }
-	ctx := bindTestJob(t, newTestProfiles(t, cfg), context.Background(), job)
-	duringCheck = true
-	if err := Check(ctx, "graphql", "query:Read", false); err == nil || reason != "expired" {
-		t.Fatalf("expired check returned %v, reason %q", err, reason)
-	}
+		cfg.OnDeny = func(_ context.Context, d Denial) { reason = d.Reason }
+		ctx := bindTestJob(t, newTestProfiles(t, cfg), context.Background(), job)
+		duringCheck = true
+		if err := Check(ctx, "graphql", "query:Read", false); err == nil || reason != "expired" {
+			t.Fatalf("expired check returned %v, reason %q", err, reason)
+		}
+	})
 }
 
 func TestConcurrentBindAndCheck(t *testing.T) {

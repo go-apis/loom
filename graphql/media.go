@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/opprofile"
 )
 
 // Streams exposes the services' watch endpoints (entity/aggregate SSE,
@@ -22,6 +23,10 @@ func Streams(services ...*loom.Client) http.Handler {
 		byName[cli.Registry().Service] = cli.HTTPHandler()
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := opprofile.Check(r.Context(), "stream", "", false); err != nil {
+			http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
+			return
+		}
 		service, rest, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 		h := byName[service]
 		if !ok || h == nil {
@@ -59,6 +64,10 @@ func Files(services ...*loom.Client) http.Handler {
 		byName[cli.Registry().Service] = cli
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := opprofile.Check(r.Context(), "file", "", false); err != nil {
+			http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodGet {
 			http.Error(w, `{"error":"GET only"}`, http.StatusMethodNotAllowed)
 			return

@@ -11,6 +11,9 @@ import (
 )
 
 // checkProfile is a ceiling even when the product replaces DefaultPolicy.
+// decide is called for root gates (including the actual command behind
+// runPlan), not for nested field selections. Nested fields reach product
+// policy via Decision.Fields and retain the usual per-field rules.
 // Check again at resolution for live leases and indirect decisions such as
 // runPlan's second decision about the actual command. File and stream
 // mounts, like the raw REST API, have no grantable operation name.

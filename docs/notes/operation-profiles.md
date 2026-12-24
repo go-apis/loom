@@ -59,7 +59,9 @@ human continues to use normal product policy, not a job profile.
   make multiple mutations transactional. Normal policy failures or a lease
   change during execution cannot roll back an already committed command.
 - Each gateway decision checks the profile before the built-in or custom policy,
-  including a planned command at `runPlan` time. Keep tenant, resource, nested
+  including a planned command at `runPlan` time. To execute a held plan, include
+  **both** `mutation:runPlan` and the original mutation, e.g.
+  `mutation:discardParcel`. Keep tenant, resource, nested
   field and workflow checks in product policy. A custom policy still replaces
   default role and namespace rules unless it delegates to `DefaultPolicy`.
 - MCP filters operation discovery and checks direct calls. Restricted callers
@@ -76,7 +78,8 @@ human continues to use normal product policy, not a job profile.
   side. Log the structured denial, not the request context. Profile denials
   omit lease ID, arguments, raw paths and headers. Unknown GraphQL fields and
   raw mounts have an empty operation label. Discovery probes are silent. This
-  hook is not a durable audit sink or a feed of all product policy failures.
+  hook passes verified identity labels through unchanged, so validate those
+  values in the authenticator. It is not a durable audit sink or a feed of all product policy failures.
 
 See the [integration test](../../internal/e2e/operation_profile_test.go) and
 [GraphQL admission tests](../../graphql/operation_profile_test.go).
