@@ -211,6 +211,15 @@ type Config struct {
 	Mesh           Mesh
 	MeshTenant     string
 	MeshHookSecret []byte
+
+	// ResourceDrivers registers the drivers named by the schema's resources.
+	ResourceDrivers map[string]ResourceDriver
+	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
+	// in one installation. Required when the service declares resources.
+	ResourceInstallationID uuid.UUID
+	// ResourceSecretRefs lists the secret aliases that this service permits in
+	// resource specs. Drivers resolve these aliases at launch.
+	ResourceSecretRefs []string
 }
 
 type Client struct {
@@ -304,6 +313,10 @@ type Client struct {
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
 	meshSecret []byte // Config.MeshHookSecret
+
+	resourceDrivers        map[string]ResourceDriver // only drivers declared in the registry
+	resourceInstallationID uuid.UUID
+	resourceSecretRefs     map[string]struct{}
 }
 
 func New(cfg Config) (*Client, error) {
@@ -312,6 +325,17 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
+	}
+	resourceDrivers, err := registeredResourceDrivers(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var resourceSecretRefs map[string]struct{}
+	if len(resourceDrivers) != 0 {
+		resourceSecretRefs, err = resourceReferenceSet(cfg.ResourceSecretRefs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, a := range cfg.Registry.Aggregates {
 		if a.ArchiveDays < 0 || a.ArchiveDays > int((1<<63-1)/(24*time.Hour)) {
@@ -439,6 +463,10 @@ func New(cfg Config) (*Client, error) {
 		maxPackedBytes:    maxBlock - archiveSealOverhead,
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 		sqlitePath:        cfg.SQLitePath,
+
+		resourceDrivers:        resourceDrivers,
+		resourceInstallationID: cfg.ResourceInstallationID,
+		resourceSecretRefs:     resourceSecretRefs,
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold
@@ -467,6 +495,7 @@ func New(cfg Config) (*Client, error) {
 	if n, ok := cfg.Blobs.(UploadNotifier); ok {
 		n.NotifyUploads(c.FinalizeUpload)
 	}
+	c.warnUnusedResourceDrivers(cfg.ResourceDrivers)
 	return c, nil
 }
 

@@ -1,0 +1,212 @@
+package loom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// ResourceDriver manages a loop's external resources. Driver I/O must be
+// bounded by ctx. ValidateSpec is pure and must enforce a closed, typed schema.
+type ResourceDriver interface {
+	ValidateSpec(spec json.RawMessage) error
+	// ReplaySafe reports atomic create-or-adopt and durable deduplication for
+	// the entire key's attempt, including after the instance exits or is removed.
+	ReplaySafe() bool
+	Start(ctx context.Context, key ResourceKey, spec json.RawMessage) (ResourceHandle, error)
+	// Find returns an exact owned match, authoritative absence, or an error.
+	// Mismatched ownership or spec metadata is an error.
+	Find(ctx context.Context, key ResourceKey) (ResourceHandle, bool, error)
+	Alive(ctx context.Context, h ResourceHandle) (ResourceStatus, error)
+	// Stop is repeatable and succeeds only on confirmed removal or verified
+	// absence of this immutable instance.
+	Stop(ctx context.Context, h ResourceHandle) error
+	// List must report an error if any part of the scope's inventory is missing.
+	List(ctx context.Context, scope ResourceScope) ([]ResourceHandle, error)
+	// Local reports that management is tied to a single host.
+	Local() bool
+}
+
+type ResourceScope struct {
+	InstallationID, Service, Driver string
+}
+
+type ResourceKey struct {
+	Scope                         ResourceScope
+	Name, OwnerDigest, SpecDigest string
+}
+
+type ResourceHandle struct {
+	Key ResourceKey
+	Ref json.RawMessage // immutable backend instance identity, private to the runner
+}
+
+// ResourceWatcher optionally supplies hints to refresh an observation.
+type ResourceWatcher interface {
+	Watch(ctx context.Context, scope ResourceScope) (<-chan ResourceHandle, error)
+}
+
+const (
+	ResourceRunning = "running"
+	ResourceExited  = "exited"
+	ResourceGone    = "gone"
+
+	ResourceDriverError  = "driver_error"
+	ResourceStartRefused = "not_started"
+)
+
+// Driver-supplied reasons must use one of these codes.
+const (
+	ResourceReasonCompleted = "completed"
+	ResourceReasonFailed    = "failed"
+	ResourceReasonKilled    = "killed"
+	ResourceReasonMissing   = "missing"
+)
+
+type ResourceStatus struct {
+	State    string `json:"state"` // ResourceRunning, ResourceExited or ResourceGone
+	ExitCode *int   `json:"exit_code,omitempty"`
+	Reason   string `json:"reason,omitempty"` // allowlisted code, never backend text
+}
+
+// ResourceNotStarted proves that this start created nothing and no request is
+// still pending. Timeout and transport errors alone cannot provide that proof.
+type ResourceNotStarted struct{}
+
+func (*ResourceNotStarted) Error() string { return ResourceStartRefused }
+
+func resourceErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if _, ok := errors.AsType[*ResourceNotStarted](err); ok {
+		return ResourceStartRefused
+	}
+	return ResourceDriverError
+}
+
+// ResourceRecord is the public view of one attempt. Specs and backend
+// identities belong to private controller state.
+type ResourceRecord struct {
+	Name      string          `json:"name"`
+	Attempt   int             `json:"attempt"`
+	Outside   string          `json:"outside"`
+	Queued    bool            `json:"queued"`
+	Blocked   bool            `json:"blocked"`
+	Status    string          `json:"status"`
+	Last      *ResourceStatus `json:"last,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	OpenedAt  time.Time       `json:"opened_at"`
+	StartedAt *time.Time      `json:"started_at,omitempty"`
+	EndedAt   *time.Time      `json:"ended_at,omitempty"`
+}
+
+type ResourceNote struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Attempt  int       `json:"attempt"`
+	What     string    `json:"what"`
+	ExitCode *int      `json:"exit_code,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	At       time.Time `json:"at"`
+}
+
+// public sanitizes diagnostics when projecting an attempt into a look or read.
+func (r ResourceRecord) public() ResourceRecord {
+	r.Error = safeResourceError(r.Error)
+	switch r.Status {
+	case "requested", "starting", ResourceRunning, "unknown", ResourceExited, ResourceGone, "start_failed", "stopping", "released":
+	default:
+		r.Status = "unknown"
+	}
+	if r.Last != nil {
+		status := *r.Last
+		switch status.State {
+		case ResourceRunning, ResourceExited, ResourceGone:
+			switch status.Reason {
+			case ResourceReasonCompleted, ResourceReasonFailed, ResourceReasonKilled, ResourceReasonMissing:
+			default:
+				status.Reason = ""
+			}
+			if status.ExitCode != nil {
+				code := *status.ExitCode
+				status.ExitCode = &code
+			}
+			r.Last = &status
+		default:
+			r.Last = nil
+		}
+	}
+	return r
+}
+
+func (n ResourceNote) public() ResourceNote {
+	n.Error = safeResourceError(n.Error)
+	switch n.What {
+	case "started", "start_failed", "unknown", "recovered", ResourceExited, ResourceGone, "released", "stop_failed":
+	default:
+		n.What = "unknown"
+	}
+	return n
+}
+
+// The fixed code set keeps public diagnostics well below 1 KiB.
+func safeResourceError(code string) string {
+	switch code {
+	case "", ResourceStartRefused, ResourceDriverError:
+		return code
+	default:
+		return ResourceDriverError
+	}
+}
+
+func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
+	var used map[string]ResourceDriver
+	for _, aggregate := range cfg.Registry.Aggregates {
+		for _, resource := range aggregate.Resources {
+			driver := cfg.ResourceDrivers[resource.Driver]
+			if resource.Driver == "" || nilResourceDriver(driver) {
+				return nil, fmt.Errorf("loom: %s resource %s requires a registered driver %q", aggregate.Name, resource.Name, resource.Driver)
+			}
+			if used == nil {
+				used = make(map[string]ResourceDriver)
+			}
+			used[resource.Driver] = driver
+		}
+	}
+	if len(used) != 0 && cfg.ResourceInstallationID == uuid.Nil {
+		return nil, errors.New("loom: resources require a nonzero Config.ResourceInstallationID")
+	}
+	return used, nil
+}
+
+func nilResourceDriver(driver ResourceDriver) bool {
+	if driver == nil {
+		return true
+	}
+	v := reflect.ValueOf(driver)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
+}
+
+func (c *Client) warnUnusedResourceDrivers(registrations map[string]ResourceDriver) {
+	var unused []string
+	for name := range registrations {
+		if _, ok := c.resourceDrivers[name]; !ok {
+			unused = append(unused, name)
+		}
+	}
+	slices.Sort(unused)
+	for _, name := range unused {
+		c.log.Warn("unused resource driver", "driver", name)
+	}
+}
