@@ -83,3 +83,38 @@ human continues to use normal product policy, not a job profile.
 
 See the [integration test](../../internal/e2e/operation_profile_test.go) and
 [GraphQL admission tests](../../graphql/operation_profile_test.go).
+
+## Caller-specific GraphQL introspection
+
+For interactive callers, opt in when building the gateway:
+
+```go
+gateway, err := graphql.New(graphql.Config{
+    Services: []*loom.Client{client},
+    Auth: authenticateUser,
+    FilterIntrospection: true,
+})
+```
+
+The default remains the full schema for existing clients and code generators.
+The option affects `__schema` and `__type` on HTTP and `Executor.Exec`.
+For example, a read-only caller sees `mutationType: null`; a type reachable
+only from a denied command is absent from `types` and a direct `__type`
+lookup returns `null`. GraphQL subscriptions have their own policy probes.
+Declared output field `@allow` rules also hide those fields in the schema.
+The server builds the view per request. Do not share discovery responses
+between principals. The trusted, context-free `Executor.Introspect()` is
+still the complete catalogue for server-side tooling, not a user endpoint.
+Restricted jobs still cannot introspect GraphQL; use scoped MCP discovery.
+
+Discovery means **potentially callable in at least one granted namespace**.
+With a custom policy, handle `Decision.Probe` without reading arguments,
+a target or a selection. Return a denial for operations the caller should
+not discover. The real resolver still checks each invocation, including
+namespace, arguments, selected fields and ownership. The filter does not
+infer field restrictions from arbitrary Go policy or scrub descriptions,
+validation errors or other application output. It is not an access control
+boundary. A document mixing introspection and data is validated against
+the filtered view; send discovery separately to avoid validation errors
+when requesting a hidden field. Ordinary operations retain the usual
+resolver and field-redaction behaviour.

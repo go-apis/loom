@@ -226,7 +226,12 @@ func baseline(d Decision) error {
 			if !a.All {
 				return fmt.Errorf(`access denied: namespace "*" needs all-namespace access`)
 			}
-			return nil
+			// At discovery, * is also a probe for the caller's wildcard
+			// role. Only lists actually accept * as a cross-namespace
+			// document read; a single read still needs a matching role.
+			if !d.Probe || d.List {
+				return nil
+			}
 		}
 		if !a.allows(d.Namespace) {
 			return fmt.Errorf("access denied: namespace %q", d.Namespace)

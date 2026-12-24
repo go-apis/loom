@@ -81,6 +81,11 @@ type Config struct {
 	// gateway: every namespace, all mutations — mount behind trusted
 	// middleware or keep it off the public edge.
 	Auth Auth
+	// FilterIntrospection limits __schema and __type to operations the
+	// caller can discover in at least one namespace and their reachable
+	// types. Declared field-level @allow rules also apply. This does not
+	// grant execution rights or enable introspection for restricted jobs.
+	FilterIntrospection bool
 	// Fields adds hand-written root queries and mutations (see Field).
 	Fields []Field
 	// Policy, when set, replaces the built-in authorization: every
@@ -205,16 +210,16 @@ func New(cfg Config) (http.Handler, error) {
 	// every root field can be probed: one whose builder declared no
 	// gate (series reads and writes) is gated by namespace alone
 	for name := range b.queries {
-		if _, ok := b.gates[name]; !ok {
+		if _, ok := b.gates["query:"+name]; !ok {
 			b.gated("query", gate{}, true, name)
 		}
 	}
 	for name := range b.muts {
-		if _, ok := b.gates[name]; !ok {
+		if _, ok := b.gates["mutation:"+name]; !ok {
 			b.gated("mutation", gate{}, true, name)
 		}
 	}
-	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, fieldRules: b.fieldRules}
+	h := &handler{filterIntrospection: cfg.FilterIntrospection, schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, fieldRules: b.fieldRules}
 	if err := h.mountMCP(cfg); err != nil {
 		return nil, err
 	}

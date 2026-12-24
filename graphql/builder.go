@@ -33,7 +33,7 @@ type builder struct {
 	// docs is what the schema's comments say, by declaration and by
 	// field (registerDocs).
 	docs map[string]string
-	// gates is every root query and mutation's gate, by field name —
+	// gates is each root's gate by kind:field (names may coincide) —
 	// what a probe decides over (handler.Allowed).
 	gates map[string]rootGate
 	// fieldRules is each type's per-field @allow rules, by type and then
@@ -52,8 +52,17 @@ func (b *builder) gated(kind string, g gate, namespaced bool, fields ...string) 
 		b.gates = map[string]rootGate{}
 	}
 	for _, f := range fields {
-		b.gates[f] = rootGate{gate: g, kind: kind, namespaced: namespaced}
+		b.gates[kind+":"+f] = rootGate{gate: g, kind: kind, namespaced: namespaced}
 	}
+}
+
+// The generated document and list subscriptions carry the same read
+// rules as the corresponding queries, but policy sees their own kind/name.
+func (b *builder) gatedReads(g gate, get string) {
+	b.gated("query", g, true, get)
+	b.gated("subscription", g, true, get+"Changed")
+	b.gates["query:"+get+"s"] = rootGate{gate: g, kind: "query", namespaced: true, list: true}
+	b.gates["subscription:"+get+"sChanged"] = rootGate{gate: g, kind: "subscription", namespaced: true, list: true}
 }
 
 // registerEnums turns the registry's EnumDefs into shared GraphQL enum
@@ -156,7 +165,7 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		aggGate := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow}
-		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
+		b.gatedReads(aggGate, lowerFirst(agg.Name))
 		if err := b.addQuery(lowerFirst(agg.Name), b.described(aggregateGet(cli, agg, aggGate, obj), "One "+agg.Name+" by id.", agg.Name)); err != nil {
 			return err
 		}
@@ -200,7 +209,7 @@ func (b *builder) service(cli *loom.Client) error {
 		}
 		recSecrets := rec.StateSecret
 		recGate := gate{roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow}
-		b.gated("query", recGate, true, lowerFirst(rec.Name), lowerFirst(rec.Name)+"s")
+		b.gatedReads(recGate, lowerFirst(rec.Name))
 		if err := b.addQuery(lowerFirst(rec.Name), b.described(docGet(obj, recGate, len(rec.StatePII)+len(recSecrets) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
 			state, err := cli.Record(ctx, rec.Name, ns, id)
 			if err != nil || state == nil {
@@ -246,7 +255,7 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		entGate := gate{roles: p.EntityReadRoles, rules: p.EntityReadAllow, fields: p.EntityFieldAllow}
-		b.gated("query", entGate, true, lowerFirst(entity), lowerFirst(entity)+"s")
+		b.gatedReads(entGate, lowerFirst(entity))
 		if err := b.addQuery(lowerFirst(entity), b.described(docGet(obj, entGate, len(p.PII) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
 			state, err := cli.Entity(ctx, entity, ns, id)
 			if state == nil {

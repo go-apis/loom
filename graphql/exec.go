@@ -3,7 +3,9 @@ package graphql
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 
 	gql "github.com/graphql-go/graphql"
 
@@ -98,8 +100,12 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 	if e := h.admit(ctx, query, variables, ""); e != nil {
 		return Result{Errors: []string{e.msg}}
 	}
+	schema, err := h.requestSchema(ctx, query)
+	if err != nil {
+		return Result{Errors: []string{"schema unavailable"}}
+	}
 	return result(gql.Do(gql.Params{
-		Schema:         h.schema,
+		Schema:         schema,
 		RequestString:  query,
 		VariableValues: variables,
 		Context:        withLoader(ctx),
@@ -107,27 +113,51 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 }
 
 func (h *handler) Allowed(ctx context.Context, field string) bool {
-	a, has := AccessFrom(ctx)
-	if !has {
-		return h.auth == nil && !opprofile.Restricted(ctx)
-	}
-	g, ok := h.gates[field]
-	if !ok {
+	if _, has := AccessFrom(ctx); !has && (h.auth != nil || opprofile.Restricted(ctx)) {
 		return false
+	}
+	// The name-only catalogue cannot disambiguate a query and mutation
+	// with the same name. GraphQL probes each root separately.
+	q, query := h.gates["query:"+field]
+	m, mutation := h.gates["mutation:"+field]
+	query = query && h.schema.QueryType().Fields()[field] != nil
+	mutation = mutation && h.schema.MutationType() != nil && h.schema.MutationType().Fields()[field] != nil
+	if query == mutation {
+		return false
+	}
+	if mutation {
+		q = m
 	}
 	if h.policy != nil {
 		ctx = withPolicy(ctx, h.policy)
 	}
-	spaces := a.Namespaces
-	switch {
-	case !g.namespaced:
-		spaces = []string{""}
-	case a.All:
-		spaces = []string{AllNamespaces}
+	return q.visible(ctx, field)
+}
+
+func (g rootGate) visible(ctx context.Context, field string) bool {
+	a, has := AccessFrom(ctx)
+	probe := func(ns string) bool {
+		return decide(ctx, Decision{
+			Kind: g.kind, Field: field, Namespace: ns, Roles: g.roles, Rules: g.rules,
+			List: g.list, Probe: true,
+		}) == nil
 	}
-	for _, ns := range spaces {
-		if decide(ctx, Decision{Kind: g.kind, Field: field, Namespace: ns, Roles: g.roles, Rules: g.rules, Probe: true}) == nil {
+	if !g.namespaced {
+		return probe("")
+	}
+	if (!has || a.All) && probe(AllNamespaces) {
+		return true
+	}
+	for _, ns := range a.Namespaces {
+		if probe(ns) {
 			return true
+		}
+	}
+	if a.All {
+		for _, ns := range slices.Sorted(maps.Keys(a.Roles)) {
+			if ns != AllNamespaces && !slices.Contains(a.Namespaces, ns) && probe(ns) {
+				return true
+			}
 		}
 	}
 	return false

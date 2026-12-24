@@ -22,12 +22,13 @@ type gate struct {
 }
 
 // rootGate is a root field as a probe needs it: whether it is a query
-// or a mutation, what the schema declares about who may run it, and
+// mutation or subscription, what the schema declares about who may run it, and
 // whether it takes a namespace (a hand-written Field may not).
 type rootGate struct {
 	gate
 	kind       string
 	namespaced bool
+	list       bool
 }
 
 // stateLoader reads the stored state of the thing an operation touches
