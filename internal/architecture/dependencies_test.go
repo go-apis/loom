@@ -3,7 +3,12 @@
 package architecture_test
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -69,6 +74,43 @@ func TestArchitectureIndependentPackages(t *testing.T) {
 		deps := list(t, "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", path)
 		if len(deps) != 1 || deps[0] != path {
 			t.Errorf("%s should be standard library only; non-standard packages: %v", path, deps)
+		}
+	}
+}
+
+func TestWorkflowT01ClaimantOpenerBoundary(t *testing.T) {
+	const faultPackage = module + "/internal/faultschedule"
+	// go list selects the same non-test sources as the runtime dependency
+	// check. Inspect only packages that can refer to the internal opener.
+	const format = `{{if ne .ImportPath "` + module + `/loomtest"}}{{range .Imports}}{{if eq . "` +
+		faultPackage + `"}}{{range $.GoFiles}}{{$.ImportPath}}/{{.}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}`
+	for _, path := range list(t, "-f", format, "./...") {
+		file := filepath.Join("../..", strings.TrimPrefix(path, module+"/"))
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range f.Imports {
+			path, _ := strconv.Unquote(imp.Path.Value)
+			if path != faultPackage {
+				continue
+			}
+			name := "faultschedule"
+			if imp.Name != nil {
+				name = imp.Name.Name
+			}
+			if name == "." {
+				t.Errorf("%s uses a dot import for the fixture package", filepath.Base(file))
+				continue
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "OpenClaimant" {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == name {
+						t.Errorf("%s reaches the fixture opener outside loomtest", filepath.Base(file))
+					}
+				}
+				return true
+			})
 		}
 	}
 }

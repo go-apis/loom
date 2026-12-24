@@ -204,6 +204,87 @@ func TestItemReleasedAfterADay(t *testing.T) {
 }
 ```
 
+### Reproducible workflow faults
+
+Use `loomtest.NewFaultSchedule(seed, start)` to script checkpoints with
+`At` and deliveries with `Message`. Each callback receives its scheduled
+time. `MessageResult` also logs the callback's result, such as a stored
+inbox cursor.
+
+```go
+s := loomtest.NewFaultSchedule(280, start)
+worker, err := s.OpenWorkflowClaimant(cfg) // Registry and a disposable SQLitePath or DB
+if err != nil {
+	t.Fatal(err)
+}
+t.Cleanup(func() { _ = worker.Close() })
+if err := worker.Client.Migrate(ctx); err != nil {
+	t.Fatal(err)
+}
+// Dispatch the fixture command that opens the loop before running the script.
+s.MessageResult(time.Second, "review report", func(time.Time) (string, error) {
+	cursor, err := worker.Client.DeliverWorkflowMessage(ctx, aggregate, namespace, id, report)
+	return fmt.Sprintf("cursor=%d", cursor), err
+}, 2*time.Second, 11*time.Second)
+s.Message(2*time.Second, "completion notification", nil) // dropped
+s.At(13*time.Second, "restart before acting", func(time.Time) error {
+	next, err := worker.Restart()
+	if err != nil {
+		return err
+	}
+	worker = next
+	_, err = worker.Poll(ctx, 1)
+	return err
+})
+if err := s.Run(t.Logf); err != nil {
+	t.Fatal(err)
+}
+```
+
+Offsets are relative to `start`. Delays are relative to the send. The
+example delivers the report at +3s, repeats it at +12s with the same
+cursor, and reopens the client at +13s. Deliveries at the same instant
+use the seed to choose their order. Checkpoints follow them in registration
+order. To replay a failure, use the seed and start from the trace, the same
+script and Go toolchain, and a fresh fixture.
+
+Open two claimants on the same store and service to exercise a takeover.
+From one checkpoint, run the first `Poll` in a goroutine and wait for its
+look handler to signal entry. Leave that handler blocked on a channel
+while the second claimant polls during and after the lease. Release the
+handler and join the poll before closing or restarting it. The schedule
+advances workflow clocks without sleeps or updates to stored deadlines.
+`Restart` closes the claimant's SQLite handles or PostgreSQL pool and opens
+fresh connections to the same store. Each PostgreSQL claimant copies the
+configuration of `cfg.DB` into its own pool. The caller still owns `cfg.DB`.
+Use connection hooks for any session setup the claimant needs. Inspect
+`LoopDue`, `WorkflowInbox`, and committed state to verify that the retry,
+pending messages, and waits survive the restart.
+
+Use claimants for manually polled workflow turns. They do not drive other
+background runners. Workflow queries sample the fixture clock at microsecond
+precision. The fixture rejects uses of `now()` and `clock_timestamp()` in
+statement forms it cannot bind. PostgreSQL dispatch can batch multiple
+events and read a snapshot and its event tail in one query. Lease and retry
+timing follow the schedule. The look handler's context deadline counts down
+in wall-clock time. Migration SQL, database defaults, and other application
+clocks use their normal clocks. Set `mesh.Fake.Clock` to `s.Now` to share the
+schedule's time with a fake provider. No schema migration is needed for
+existing stores.
+
+In database-free scenarios, `RunFor` and `RunUntil` compare the fake's
+recorded end time with the request deadline. Leave `mesh.Fake.Clock`
+unset in a `testing/synctest` bubble so the fake records the finish on
+the same clock as the look. A job that ends at 29m30s is visible at a
+look scheduled for 30m, with `EndedAt` at 29m30s and
+`Told().At` at 30m. The fake finish does not wake the look, so timers due
+in between still run before that look. A real Mesh hook can wake the loop
+on delivery and only settles a request before its deadline on the store
+clock. An end at or after the deadline causes expiry in the fake scenario.
+An explicit `Look(at)` treats the pending outcome as delivered at `at`.
+With the same 29m30s finish, supplying 30m as the explicit delivery time
+expires the request.
+
 ## Calling the outside world
 
 ### Effects: `loom.Once`

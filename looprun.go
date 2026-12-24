@@ -351,7 +351,7 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 		return due, err
 	}
 
-	leaseTo := nowUTC().Add(loopLease)
+	leaseTo := c.workflowNow().Add(loopLease)
 	for _, cand := range candidates {
 		tag, err := c.db.Exec(ctx, `
 			UPDATE loom_loop_due SET leased_until = $5, lease_worker = $6, lease_worker_until = $5

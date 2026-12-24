@@ -41,6 +41,20 @@ func (p *pgPool) Acquire(ctx context.Context) (Conn, error) {
 // pgTx adapts pgx.Tx to Tx.
 type pgTx struct{ tx pgx.Tx }
 
+// nativePGTx recognizes only Loom's own transaction adapters. The workflow
+// fixture binds SQL clocks without changing the underlying transaction.
+func nativePGTx(q querier) *pgTx {
+	switch q := q.(type) {
+	case *pgTx:
+		return q
+	case *workflowTestTx:
+		pg, _ := q.tx.(*pgTx)
+		return pg
+	default:
+		return nil
+	}
+}
+
 func (t *pgTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
 	return t.tx.Query(ctx, sql, args...)
 }

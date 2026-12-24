@@ -22,6 +22,10 @@ import (
 // instances of a rollout, or a test suite's packages on one DSN, wait
 // their turn on a lock held for the whole migration.
 func (c *Client) Migrate(ctx context.Context) error {
+	if _, fixture := c.db.(*workflowTestStorage); fixture {
+		// Schema defaults and database functions keep the store's native clock.
+		ctx = context.WithValue(ctx, workflowMigrationKey{}, true)
+	}
 	unlock, err := c.migrateLock(ctx)
 	if err != nil {
 		return err

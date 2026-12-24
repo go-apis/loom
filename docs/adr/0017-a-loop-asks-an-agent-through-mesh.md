@@ -105,7 +105,12 @@ which are the same shape for a person (a record plus a wait).
   declares it, and runsheet's client implements it (`external/meshv1`), or
   `mesh.Fake` in tests, which converges on the key as Mesh does and posts
   signed hooks. `loomtest.LoopScenario.Mesh` and `AgentAnswered` test a
-  look's agent decisions with no database.
+  look's agent decisions with no database. Clock-driven scenarios compare
+  the fake's recorded end time with the request deadline, even when the
+  next look is at the deadline. The fake outcome is read at that look and
+  does not schedule an earlier turn. Explicit `Look(at)` uses its supplied
+  time for delivery. The runtime's hook can wake a look and checks the
+  store clock at settlement.
 
 ## Consequences
 
