@@ -487,8 +487,9 @@ func (s *LoopScenario) RunFor(d time.Duration) *LoopScenario {
 // time order (a timer before a look due at the same instant): it sleeps
 // to the next of them and makes it at time.Now(). It ends at until,
 // with anything due at until made. Each look checks any pending fake Mesh
-// outcome against the deadline using its recorded end time. Inside a
-// synctest bubble the sleeps take no real time.
+// outcome against the deadline using its recorded end time. Finishing a fake
+// job does not wake RunUntil. Told().At remains the time of the scheduled look.
+// Inside a synctest bubble the sleeps take no real time.
 func (s *LoopScenario) RunUntil(until time.Time) *LoopScenario {
 	s.t.Helper()
 	for {

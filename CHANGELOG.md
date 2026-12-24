@@ -19,8 +19,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   scope after normal migration and read it through the Go API with the
   application registry.
 - `loomtest.NewFaultSchedule` scripts logical-time checkpoints and dropped,
-  delayed, duplicated or reordered messages. Replay uses the seed printed
-  in the trace. [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
+  delayed, duplicated or reordered messages. Its workflow claimants can
+  compete, cross lease and retry boundaries, and restart on SQLite or
+  PostgreSQL. Replay uses the seed and delivery results in the trace.
+  No schema migration is required. [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
 - [December feature set](docs/notes/implemented-features.md): durable foreign
   projection inbox, online rebuild with progress and cancellation, exact
   receipt compaction, legacy replay parity gate, and console Performance tab.

@@ -206,42 +206,72 @@ func TestItemReleasedAfterADay(t *testing.T) {
 
 ### Reproducible workflow faults
 
-Build a `loomtest.NewFaultSchedule(seed, start)` around a local fixture.
-Register checkpoints with `At` and transport events with `Message`. Each
-callback receives its scheduled time. In this example, `deliver` writes
-a named result and `reopen` reconnects to the same test store.
+Use `loomtest.NewFaultSchedule(seed, start)` to script checkpoints with
+`At` and deliveries with `Message`. Each callback receives its scheduled
+time. `MessageResult` also logs the callback's result, such as a stored
+inbox cursor.
 
 ```go
-s := loomtest.NewFaultSchedule(280, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
-s.Message(time.Second, "report-1", deliver("report-1"), 2*time.Second, 11*time.Second)
-s.Message(2*time.Second, "report-2", deliver("report-2"), 0)
+s := loomtest.NewFaultSchedule(280, start)
+worker, err := s.OpenWorkflowClaimant(cfg) // Registry and a disposable SQLitePath or DB
+if err != nil {
+    t.Fatal(err)
+}
+t.Cleanup(func() { _ = worker.Close() })
+if err := worker.Client.Migrate(ctx); err != nil {
+    t.Fatal(err)
+}
+// Dispatch the fixture command that opens the loop before running the script.
+s.MessageResult(time.Second, "review report", func(time.Time) (string, error) {
+    cursor, err := worker.Client.DeliverWorkflowMessage(ctx, aggregate, namespace, id, report)
+    return fmt.Sprintf("cursor=%d", cursor), err
+}, 2*time.Second, 11*time.Second)
 s.Message(2*time.Second, "completion notification", nil) // dropped
-s.At(13*time.Second, "reopen before acting", reopen)
+s.At(13*time.Second, "restart before acting", func(time.Time) error {
+    next, err := worker.Restart()
+    if err != nil {
+        return err
+    }
+    worker = next
+    _, err = worker.Poll(ctx, 1)
+    return err
+})
 if err := s.Run(t.Logf); err != nil {
 	t.Fatal(err)
 }
 ```
 
-Offsets are relative to the start. Each message delay is relative to its
-send. Deliveries due at the same instant use the seed to choose their
-order. Checkpoints run after deliveries at that instant, in registration
-order. The example delivers report 2 at +2s, report 1 at +3s and its
-duplicate at +12s. Replaying after a failure uses the seed from the trace,
-the same start and script, and freshly initialized fixture state.
+Offsets are relative to `start`. Delays are relative to the send. The
+example delivers the report at +3s, repeats it at +12s with the same
+cursor, and reopens the client at +13s. Deliveries at the same instant
+use the seed to choose their order. Checkpoints follow them in registration
+order. To replay a failure, use the seed and start from the trace, the same
+script and Go toolchain, and a fresh fixture.
 
-The script advances logical time without sleeping. Use explicit `Look(at)`
-for database-free turns. For durability tests, fixture callbacks control
-claimants with barriers, set up clock-dependent store state, and reopen
-the store. The database continues to use its own clock. Test actual
-provider deliveries separately.
+Open two claimants on the same store and service to exercise a takeover.
+From one checkpoint, run the first `Poll` in a goroutine and wait for its
+look handler to signal entry. Leave that handler blocked on a channel
+while the second claimant polls during and after the lease. Release the
+handler and join the poll before closing or restarting it. The schedule
+advances workflow clocks without sleeps or updates to stored deadlines.
+`Restart` closes the SQLite handles and reopens the same file. On PostgreSQL
+it replaces the client on the caller-owned pool. Inspect `LoopDue` and the
+committed state to verify failure, retry, and completion.
 
-With fake Mesh, `RunFor` and `RunUntil` compare the fake's recorded end
-time to the deadline. A job ended at 29m30s still settles at the 30m look.
-If the job ends at or after 30m, the request expires. An explicit
-`Look(at)` treats a pending fake outcome as delivered at the supplied
-time, so use a checkpoint at the desired delivery time. Real Mesh callbacks
-can settle requests only before the deadline on the store clock. A late
-callback may still confirm termination. No storage migration is needed.
+Use claimants for manually polled workflow turns. They do not drive other
+background runners. Store statements sample the fixture clock at microsecond
+precision. Database defaults, context timeouts, and other application clocks
+still run normally. Set `mesh.Fake.Clock` to `s.Now` to share the schedule's
+time with a fake provider. No schema migration is needed for existing stores.
+
+In database-free scenarios, `RunFor` and `RunUntil` compare the fake's
+recorded end time with the request deadline. A job that ends at 29m30s
+is visible at a look scheduled for 30m, with `EndedAt` at 29m30s and
+`Told().At` at 30m. The fake finish does not wake the look, so timers due
+in between still run before that look. A real Mesh hook can wake the loop
+on delivery and only settles a request before its deadline on the store
+clock. An end at or after the deadline causes expiry in the fake scenario.
+An explicit `Look(at)` treats the pending outcome as delivered at `at`.
 
 ## Calling the outside world
 

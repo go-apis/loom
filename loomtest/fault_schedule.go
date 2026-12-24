@@ -20,6 +20,10 @@ func NewFaultSchedule(seed uint64, start time.Time) *FaultSchedule {
 	return &FaultSchedule{schedule: faultschedule.New(seed, start)}
 }
 
+// Now returns the start before Run, or the instant of the most recent step.
+// It can also serve as the clock for a mesh.Fake.
+func (s *FaultSchedule) Now() time.Time { return s.schedule.Clock().Now() }
+
 // At adds a checkpoint at the schedule's start plus offset. Checkpoints at
 // the same instant run in registration order, after deliveries at that time.
 func (s *FaultSchedule) At(offset time.Duration, name string, run func(time.Time) error) {
@@ -33,9 +37,16 @@ func (s *FaultSchedule) Message(offset time.Duration, name string, deliver func(
 	s.schedule.Message(offset, name, deliver, delays...)
 }
 
+// MessageResult is Message with a delivery callback whose nonempty result
+// is printed in the trace. Return stable test data such as an inbox cursor.
+func (s *FaultSchedule) MessageResult(offset time.Duration, name string, deliver func(time.Time) (string, error), delays ...time.Duration) {
+	s.schedule.MessageResult(offset, name, deliver, delays...)
+}
+
 // Run executes the schedule without sleeping and stops at the first error.
 // Pass t.Logf for a trace, or nil for a quiet run. To replay, use the same
-// seed, start time, and script with freshly initialized fixture state.
+// Go toolchain, seed, start time, and script with freshly initialized fixture
+// state. Call Run from one goroutine at a time.
 func (s *FaultSchedule) Run(logf func(string, ...any)) error {
 	return s.schedule.Run(logf)
 }

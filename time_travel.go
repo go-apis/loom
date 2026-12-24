@@ -165,7 +165,11 @@ func (c *Client) beginHistory(ctx context.Context) (Tx, error) {
 		}
 		return &pgTx{tx: tx}, nil
 	}
-	tx, err := c.db.(*sqliteStorage).db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	store := c.db
+	if fixture, ok := store.(*workflowTestStorage); ok {
+		store = fixture.store
+	}
+	tx, err := store.(*sqliteStorage).db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}

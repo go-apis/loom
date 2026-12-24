@@ -22,6 +22,9 @@ type Fake struct {
 	Secret []byte
 	// Hook receives them; nil keeps them only for Ended.
 	Hook http.Handler
+	// Clock supplies offer and end timestamps. Set before use. Nil uses the
+	// calling goroutine's clock, including time inside a synctest bubble.
+	Clock func() time.Time
 
 	mu     sync.Mutex
 	offers []Offer
@@ -62,7 +65,14 @@ func (f *Fake) OfferJob(_ context.Context, o Offer) (Offered, error) {
 	f.byKey[o.IdempotencyKey] = id
 	f.jobs[id] = &fakeJob{offer: o}
 	f.offers = append(f.offers, o)
-	return Offered{JobID: id, Status: "queued", QueuedSince: time.Now().UTC()}, nil
+	return Offered{JobID: id, Status: "queued", QueuedSince: f.now().UTC()}, nil
+}
+
+func (f *Fake) now() time.Time {
+	if f.Clock != nil {
+		return f.Clock()
+	}
+	return time.Now()
 }
 
 // CancelJob notes the cancel. A queued job in Mesh would end cancelled;
@@ -153,7 +163,7 @@ func (f *Fake) End(ctx context.Context, jobID string, o Outcome) error {
 		return fmt.Errorf("mesh fake: job %s has ended already", jobID)
 	}
 	j.ended = &o
-	j.endedAt = time.Now()
+	j.endedAt = f.now()
 	f.seq++
 	change := JobChange{Seq: f.seq, Event: EventJobEnded, Outcome: &o, Job: JobRef{
 		ID: jobID, Key: j.offer.Key, Kind: j.offer.Kind, Subject: j.offer.Subject, Tenant: j.offer.Tenant, Refs: j.offer.Refs,

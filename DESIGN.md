@@ -195,8 +195,9 @@ Rules enforced at parse/validate time:
   supervisors' children; a durable `@retry`'s backoff is jittered
   (`math/rand`), so it is not walked in a bubble either.
   `loomtest.FaultSchedule` drives logical-time checkpoints and seeded
-  message delivery order. Store fixtures supply the actual claim,
-  restart and clock-boundary steps.
+  message delivery order. Its `WorkflowClaimant` fixtures poll real
+  SQLite or PostgreSQL workflow claims with that clock. A fixture can
+  restart its client on the same store to check durable state.
   [Fault schedule guide](docs/features.md#reproducible-workflow-faults)
 - an `upload` needs an `on uploaded` command; both lifecycle commands must
   belong to the enclosing aggregate/record and carry exactly one required

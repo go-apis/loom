@@ -7,19 +7,30 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync/atomic"
 	"time"
 )
 
 // Schedule runs a script on a logical clock. Callbacks receive the scheduled
 // instant. They can drive a loop, send a real message to a test store, wait on
 // a claimant's barrier, or reopen a fixture at an exact checkpoint.
-// The runner itself neither sleeps nor changes a store's clock.
+// The runner advances Clock before each step and does not sleep.
 type Schedule struct {
 	seed  uint64
-	start time.Time
+	clock Clock
 	steps []step
 	err   error
 }
+
+// Clock is shared by the schedule and its fixtures, including paused claimants.
+type Clock struct {
+	start  time.Time
+	offset atomic.Int64
+}
+
+func (c *Clock) Now() time.Time { return c.start.Add(time.Duration(c.offset.Load())) }
+
+func (s *Schedule) Clock() *Clock { return &s.clock }
 
 type phase uint8
 
@@ -34,13 +45,13 @@ type step struct {
 	phase  phase
 	name   string
 	copy   int
-	run    func(time.Time) error
+	run    func(time.Time) (string, error)
 }
 
 // New anchors a schedule at start and seeds the ordering of simultaneous
 // message deliveries.
 func New(seed uint64, start time.Time) *Schedule {
-	return &Schedule{seed: seed, start: start}
+	return &Schedule{seed: seed, clock: Clock{start: start}}
 }
 
 // At runs a named checkpoint at start plus offset. Checkpoints at the same
@@ -50,7 +61,7 @@ func (s *Schedule) At(offset time.Duration, name string, run func(time.Time) err
 		s.invalid(name, "checkpoint requires a nonnegative offset, name, and callback")
 		return
 	}
-	s.steps = append(s.steps, step{offset: offset, phase: checkpoint, name: name, run: run})
+	s.steps = append(s.steps, step{offset: offset, phase: checkpoint, name: name, run: withoutResult(run)})
 }
 
 // Message sends a synthetic message at offset. Each delay is relative to
@@ -58,6 +69,18 @@ func (s *Schedule) At(offset time.Duration, name string, run func(time.Time) err
 // message, zero delivers without delay, and multiple delays duplicate it.
 // A later send with a shorter delay can arrive first.
 func (s *Schedule) Message(offset time.Duration, name string, run func(time.Time) error, delays ...time.Duration) {
+	s.MessageResult(offset, name, withoutResult(run), delays...)
+}
+
+func withoutResult(run func(time.Time) error) func(time.Time) (string, error) {
+	if run == nil {
+		return nil
+	}
+	return func(at time.Time) (string, error) { return "", run(at) }
+}
+
+// MessageResult includes a nonempty delivery result in the execution trace.
+func (s *Schedule) MessageResult(offset time.Duration, name string, run func(time.Time) (string, error), delays ...time.Duration) {
 	if offset < 0 || name == "" || (len(delays) > 0 && run == nil) {
 		s.invalid(name, "message requires a nonnegative offset, name, and a callback for deliveries")
 		return
@@ -85,7 +108,7 @@ func (s *Schedule) invalid(name, reason string) {
 // the same script with the same seed and fresh fixture state to replay it.
 func (s *Schedule) Run(logf func(string, ...any)) error {
 	if logf != nil {
-		logf("fault schedule seed=%d start=%s", s.seed, s.start.Format(time.RFC3339Nano))
+		logf("fault schedule seed=%d start=%s", s.seed, s.clock.start.Format(time.RFC3339Nano))
 	}
 	if s.err != nil {
 		return s.err
@@ -112,11 +135,16 @@ func (s *Schedule) Run(logf func(string, ...any)) error {
 		first = last - 1
 	}
 	for _, step := range steps {
+		s.clock.offset.Store(int64(step.offset))
 		if logf != nil {
 			step.log(logf)
 		}
 		if step.run != nil {
-			if err := step.run(s.start.Add(step.offset)); err != nil {
+			result, err := step.run(s.clock.Now())
+			if result != "" && logf != nil {
+				logf("+%s result %q %s", step.offset, step.name, result)
+			}
+			if err != nil {
 				return fmt.Errorf("fault schedule seed=%d at +%s %q: %w", s.seed, step.offset, step.name, err)
 			}
 		}
