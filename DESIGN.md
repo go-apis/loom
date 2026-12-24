@@ -793,6 +793,12 @@ generated switches, folds from generated assignments.
   drop table → `Migrate` → `Rebuild`; a storage swap is exactly the same
   move — a perf change, not a semantic one). `@table` + `@pii` is a
   validation error.
+- **Incremental projection reads**: an application can enable revision
+  tracking per service, projection and namespace for eligible public
+  document and `@table` entities. Database triggers update the revision
+  index in the row write's transaction. Typed scopes bind the declared
+  columns and use the application registry. Rebuild and Reset invalidate
+  saved cursors. See [projection paging](docs/notes/projection-paging.md).
 - **Declared indexes**: a `@table` entity's SDL `index` lines generate
   `TableDef.Indexes` (`[]loom.TableIndex{Name, DDL}`), each DDL
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS <name> ON <table> ("col" [DESC]

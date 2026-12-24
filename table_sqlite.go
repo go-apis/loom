@@ -56,9 +56,9 @@ func sqliteTableDDL(def *TableDef) string {
 }
 
 // sqliteColumnJSON is the expression for one column's value as a member
-// of the document, reading the unaliased column.
-func sqliteColumnJSON(col TableColumn) string {
-	c := quoteIdent(col.Name)
+// of the document, with an optional table alias prefix.
+func sqliteColumnJSON(col TableColumn, prefix string) string {
+	c := prefix + quoteIdent(col.Name)
 	switch col.Type {
 	case "boolean":
 		// -> keeps the JSON subtype, so json_object writes true/false
@@ -80,6 +80,10 @@ func sqliteColumnJSON(col TableColumn) string {
 // argument list, so past the first 50 members json_set extends it (it
 // keeps nulls and JSON-subtyped values, unlike json_patch).
 func sqliteDocSQL(cols []TableColumn) string {
+	return sqliteQualifiedDocSQL(cols, "")
+}
+
+func sqliteQualifiedDocSQL(cols []TableColumn, prefix string) string {
 	if len(cols) == 0 {
 		return "'{}'"
 	}
@@ -91,7 +95,7 @@ func sqliteDocSQL(cols []TableColumn) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "'%s', %s", col.Name, sqliteColumnJSON(col))
+		fmt.Fprintf(&b, "'%s', %s", col.Name, sqliteColumnJSON(col, prefix))
 	}
 	b.WriteString(")")
 	doc := b.String()
@@ -100,7 +104,7 @@ func sqliteDocSQL(cols []TableColumn) string {
 		var s strings.Builder
 		s.WriteString("json_set(" + doc)
 		for _, col := range rest[:n] {
-			fmt.Fprintf(&s, `, '$."%s"', %s`, col.Name, sqliteColumnJSON(col))
+			fmt.Fprintf(&s, `, '$."%s"', %s`, col.Name, sqliteColumnJSON(col, prefix))
 		}
 		s.WriteString(")")
 		doc, rest = s.String(), rest[n:]

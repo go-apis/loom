@@ -75,15 +75,17 @@ func parsePagePosition(s string) (p pagePosition, err error) {
 // ReadProjectionPage returns current documents and deletion markers in revision
 // order. More continues the same high-water mark. Poll the final cursor again
 // to start the next window. Changes to the same key coalesce. The registry must
-// declare a public document projection matching the enabled scope.
+// declare a public document or typed entity projection matching the enabled
+// scope. Typed payloads contain the declared state columns.
 func (c *Client) ReadProjectionPage(ctx context.Context, r ProjectionPageRequest) (ProjectionPage, error) {
 	return c.projectionPage(ctx, r, false)
 }
 
 // ReadTrustedProjectionPage permits a storage operator with a service-only
-// registry to read the registered entity. The operator must independently
-// verify that the current model is public. Clients with projection declarations
-// are subject to the same checks as ReadProjectionPage.
+// registry to read a registered document projection. The operator must
+// independently verify that the current model is public. Typed scopes require
+// the application registry. Clients with projection declarations are subject
+// to the same checks as ReadProjectionPage.
 func (c *Client) ReadTrustedProjectionPage(ctx context.Context, r ProjectionPageRequest) (ProjectionPage, error) {
 	return c.projectionPage(ctx, r, true)
 }
@@ -96,9 +98,9 @@ func (c *Client) projectionPage(ctx context.Context, r ProjectionPageRequest, tr
 	if err != nil {
 		return ProjectionPage{}, err
 	}
-	var entity string
+	source := pageSource{table: pageDocumentTable}
 	if !trustRegistration || len(c.reg.Projections) != 0 {
-		entity, err = c.pagingEntity(r.Projection)
+		source, err = c.pagingSource(r.Projection)
 		if err != nil {
 			return ProjectionPage{}, err
 		}
@@ -113,7 +115,7 @@ func (c *Client) projectionPage(ctx context.Context, r ProjectionPageRequest, tr
 		q = tr.q
 	}
 	for {
-		page, reached, err := c.readPage(ctx, q, r, pos, entity)
+		page, reached, err := c.readPage(ctx, q, r, pos, source)
 		if err != nil || reached {
 			return page, err
 		}
@@ -128,28 +130,45 @@ func (c *Client) projectionPage(ctx context.Context, r ProjectionPageRequest, tr
 	}
 }
 
-func (c *Client) readPage(ctx context.Context, q querier, r ProjectionPageRequest, pos pagePosition, entity string) (ProjectionPage, bool, error) {
-	hooks := `5=(SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid='loom_entities'::regclass AND tgenabled='A'
+func (c *Client) readPage(ctx context.Context, q querier, r ProjectionPageRequest, pos pagePosition, source pageSource) (ProjectionPage, bool, error) {
+	hooks := `5=(SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass($10) AND tgenabled='A'
 	AND tgname IN ('loom_page_'||s.scope||'_ins','loom_page_'||s.scope||'_del','loom_page_'||s.scope||'_upd','loom_page_'||s.scope||'_move','loom_page_'||s.scope||'_trunc'))
-	AND 3=(SELECT count(*) FROM pg_catalog.pg_class WHERE oid IN ('loom_entities'::regclass,'loom_page_keys'::regclass,'loom_page_scopes'::regclass) AND relkind='r' AND NOT relhassubclass AND NOT relrowsecurity)`
+	AND 2=(SELECT count(*) FROM pg_catalog.pg_class WHERE oid IN ('loom_page_keys'::regclass,'loom_page_scopes'::regclass) AND relkind='r' AND NOT relhassubclass AND NOT relrowsecurity)`
 	if c.pool == nil {
-		hooks = `4=(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='loom_entities' AND name IN
-			('loom_page_'||s.scope||'_ins','loom_page_'||s.scope||'_del','loom_page_'||s.scope||'_upd','loom_page_'||s.scope||'_move'))
-		AND NOT EXISTS (SELECT 1 FROM pragma_index_list('loom_entities') WHERE "unique"=1 AND origin<>'pk')`
+		hooks = `4=(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name=$10 AND name IN
+			('loom_page_'||s.scope||'_ins','loom_page_'||s.scope||'_del','loom_page_'||s.scope||'_upd','loom_page_'||s.scope||'_move'))`
+	}
+	hooks += " AND " + c.pageTableValidSQL("$10", source.typed != nil)
+	join := `LEFT JOIN ` + quoteIdent(source.table) + ` e ON e.service=s.service AND e.namespace=s.namespace AND e.id=k.id`
+	dataSQL := "e.data"
+	if source.typed == nil {
+		join += ` AND e.entity_type=s.entity`
+	} else {
+		var doc string
+		if c.pool == nil {
+			doc = sqliteQualifiedDocSQL(source.typed.Columns, "e.")
+		} else {
+			pairs := make([]string, 0, len(source.typed.Columns))
+			for _, col := range source.typed.Columns {
+				pairs = append(pairs, "'"+col.Name+"', e."+quoteIdent(col.Name))
+			}
+			doc = buildObjectSQL(pairs)
+		}
+		dataSQL = "CASE WHEN e.id IS NOT NULL THEN " + doc + " END"
 	}
 	// One statement snapshot ties generation, checkpoint, key revisions,
 	// deletions and the returned live payloads together on both engines.
 	rows, err := q.Query(ctx, `WITH s AS MATERIALIZED (
-			SELECT s.*, `+hooks+` AS valid, (cast($9 as text)='' OR s.entity=$9) AS matches,
+			SELECT s.*, `+hooks+` AS valid, (s.entity=$9 OR (cast($9 as text)='' AND substr(s.entity,1,1)<>'/')) AS matches,
 				coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$7),0) >= $8 AS ready
 			FROM loom_page_scopes s WHERE service=$1 AND namespace=$2 AND projection=$3),
 		k AS MATERIALIZED (SELECT id,revision FROM loom_page_keys
 			WHERE scope=(SELECT scope FROM s WHERE ready AND valid AND matches) AND revision>$4 AND revision<=CASE WHEN cast($5 as bigint)=0 THEN (SELECT revision FROM s) ELSE $5 END
 			ORDER BY revision LIMIT $6)
 		SELECT s.epoch,s.revision,s.valid,s.ready,s.matches,
-			coalesce(k.revision,0),coalesce(cast(k.id as text),''),e.data
-		FROM s LEFT JOIN k ON true LEFT JOIN loom_entities e ON e.service=s.service AND e.namespace=s.namespace AND e.entity_type=s.entity AND e.id=k.id
-		ORDER BY k.revision`, c.reg.Service, r.Namespace, r.Projection, pos.after, pos.until, r.Limit+1, "projection:"+r.Projection, r.MinSeq, entity)
+			coalesce(k.revision,0),coalesce(cast(k.id as text),''),`+dataSQL+`
+		FROM s LEFT JOIN k ON true `+join+`
+		ORDER BY k.revision`, c.reg.Service, r.Namespace, r.Projection, pos.after, pos.until, r.Limit+1, "projection:"+r.Projection, r.MinSeq, source.binding, source.table)
 	if err != nil {
 		return ProjectionPage{}, false, err
 	}
@@ -166,7 +185,10 @@ func (c *Client) readPage(ctx context.Context, q querier, r ProjectionPageReques
 			return ProjectionPage{}, false, err
 		}
 		if !matches {
-			return ProjectionPage{}, false, errors.New("loom: registered paging entity differs from the declared projection")
+			if source.binding == "" {
+				return ProjectionPage{}, false, errors.New("loom: typed projection paging requires the application registry")
+			}
+			return ProjectionPage{}, false, errors.New("loom: paging registration differs from the declared projection; re-enable paging")
 		}
 		gen, err := uuid.Parse(epoch)
 		if err != nil || !valid {
