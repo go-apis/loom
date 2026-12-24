@@ -31,6 +31,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   and macOS. It starts trusted templates in process groups of their own,
   adopts them after a restart of the controller, and never repeats a start
   whose outcome is not known ([README](providers/proc/README.md)).
+- `providers/podman`, a resource driver for containers and pods of a local
+  Podman service, over a configured Unix socket. It adopts and removes only what
+  its labels and immutable ID prove to be the resource, and never repeats a
+  start ([README](providers/podman/README.md)).
 - `Config.ResourceRunner`, off by default, starts held resources after the
   look commits. It retries a start the driver proves did not happen within
   `start_timeout`, then reports `start_failed`. After a crash, timeout or lost
