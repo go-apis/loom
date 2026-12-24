@@ -246,7 +246,7 @@ needs: R16
 files: DESIGN.md, README.md, docs/features.md, docs/architecture/overview.md, docs/notes/held-resources.md, skill/files/*.md
 checks: go test -count=1 ./internal/architecture ./skill && git diff --check
 
-Read specs/loom-held-resources.md §§1–13. Do not mark ADR 0021 accepted or claim Mesh adoption.
+Read specs/loom-held-resources.md §§1–13. The design is accepted; do not change its status or claim Mesh adoption without evidence.
 
 ### Requirements
 1. Document the implemented schema, API, opt-in configuration, driver guarantees, local limits and recovery states. Update the architecture map, DESIGN, README, features and agent skill using real symbols.

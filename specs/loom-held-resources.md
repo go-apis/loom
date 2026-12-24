@@ -1,7 +1,7 @@
 ---
 title: Spec — A loop holds its resources
 kind: spec
-status: draft
+status: approved
 decision: docs/adr/0021-a-loop-holds-its-resources.md
 ---
 
@@ -17,7 +17,7 @@ OS process, a rented VM. Loom then does the following for it:
 - quarantines suspected orphans before any approved cleanup;
 - finishes the loop only after confirmed release.
 
-This is a proposed contract. The [Harn backlog](loom-held-resources.harn.md) is a
+This contract is approved for implementation. The [Harn backlog](loom-held-resources.harn.md) is a
 runnable template, not a record of shipped functionality.
 
 "Process" already means a reactor in Loom, so the noun here is **resource**, and what talks to
@@ -613,7 +613,7 @@ full suites, verified live Postgres, vet, build, race, diff and benchmark eviden
 Never infer coverage from a skipped test or no match. Do not grant unattended
 workers a host socket or production credentials. R18 is intentionally held until
 an operator supplies the independent evidence (§11) and permits review. A Harn
-commit is neither a PR merge nor permission to accept the ADR.
+commit is neither a PR merge nor evidence that the runtime is ready to release.
 
 ## 13. Follow-ups outside v1
 

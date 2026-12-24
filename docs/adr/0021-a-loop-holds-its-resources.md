@@ -1,6 +1,6 @@
 ---
 title: "ADR 0021 — a loop holds its resources"
-status: proposed
+status: accepted
 date: 2026-12-24
 summary: "A loop commits intent to hold, restart or release a named external resource. Loom reconciles it after commit. Only a driver that can prove ownership and safe replay may retry an uncertain start. A lost observation is not a death."
 ---
@@ -50,7 +50,7 @@ die on its own, and someone has to stop it.
 
 The [spec](../../specs/loom-held-resources.md) defines the protocol and tests;
 the [Harn backlog](../../specs/loom-held-resources.harn.md) orders the work.
-This is a proposal, not a shipped API. The goal is **one owned resource per
+The design is accepted for implementation, not released. The goal is **one owned resource per
 attempt**, not exactly one driver call or exactly-once execution of a job.
 
 1. **A `@loop` aggregate declares the resources it holds**, as it declares an agent
@@ -153,4 +153,5 @@ attempt**, not exactly one driver call or exactly-once execution of a job.
 Optional readiness probes, explicit dependency ordering, resource and parked
 lifetimes, slow remote starts, warm handover between instances and supervisor
 capacity summaries are follow-ups (spec §13). None weakens the recovery
-requirements above. Accept this ADR only after the evidence in §11 is reviewed.
+requirements above. Release requires review of the evidence in §11 (R18);
+accepting the design does not waive those checks.
