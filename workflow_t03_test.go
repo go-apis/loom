@@ -21,6 +21,16 @@ const (
 
 var t03Quiet = slog.New(slog.DiscardHandler)
 
+func TestWorkflowT03DueAge(t *testing.T) {
+	due := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, offset := range []time.Duration{-time.Microsecond, 0, 16 * time.Millisecond} {
+		age, err := t03DueAge(due.Add(offset), due)
+		if age != offset || (err != nil) != (offset < 0) {
+			t.Errorf("due age at offset %s: got %s, err=%v; want the signed offset and an error only for a negative age", offset, age, err)
+		}
+	}
+}
+
 func t03Delivery(ref ChildRef) WorkflowDelivery {
 	// Unique across fixtures, stable within a burst.
 	return WorkflowDelivery{Source: "synthetic", DeliveryID: ref.ID.String(), Payload: []byte(`{"result":"original"}`)}
@@ -74,7 +84,9 @@ func TestWorkflowT03DuplicateBurstRecoversFailedTurn(t *testing.T) {
 		if !found || failed.Failures != 1 || failed.Parked || failed.Ready || calls != 1 {
 			t.Fatalf("after failed turn: due=%+v found=%t calls=%d", failed, found, calls)
 		}
-		if n := t03Count(t, c, "loom_workflow_inbox", "aggregate_id=$1 AND NOT handled", ref.ID); n != 1 {
+		if n := t03Count(t, c, "loom_workflow_inbox",
+			"service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND NOT handled",
+			c.reg.Service, ref.Namespace, ref.Aggregate, ref.ID); n != 1 {
 			t.Fatalf("failed turn left %d pending inbox rows, want one", n)
 		}
 		if err := closeStore(); err != nil {
@@ -264,6 +276,10 @@ func t03SeedBacklog(t testing.TB, c *Client, count int) *t03Backlog {
 
 func (b *t03Backlog) look(ctx context.Context) ([]Command, error) {
 	look := LookingAt(ctx)
+	latency, err := t03DueAge(look.At, b.due)
+	if err != nil {
+		return nil, err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, known := b.visits[look.ID]; !known || look.Namespace != "ns" || look.Aggregate != "Item" {
@@ -271,7 +287,7 @@ func (b *t03Backlog) look(ctx context.Context) ([]Command, error) {
 		return nil, fmt.Errorf("unexpected backlog look: %s/%s/%s", look.Namespace, look.Aggregate, look.ID)
 	}
 	b.visits[look.ID]++
-	b.latencies = append(b.latencies, look.At.Sub(b.due))
+	b.latencies = append(b.latencies, latency)
 	LookDone(ctx)
 	return nil, nil
 }
@@ -439,6 +455,23 @@ func t03StoreTime(t testing.TB, c *Client) time.Time {
 		t.Fatal(err)
 	}
 	return at
+}
+
+func t03StoreDueAge(t testing.TB, c *Client, due time.Time) time.Duration {
+	t.Helper()
+	age, err := t03DueAge(t03StoreTime(t, c), due)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return age
+}
+
+func t03DueAge(at, due time.Time) (time.Duration, error) {
+	age := at.Sub(due)
+	if age < 0 {
+		return age, fmt.Errorf("negative due age %s: due=%s store time=%s", age, due, at)
+	}
+	return age, nil
 }
 
 func t03Count(t testing.TB, c *Client, table, where string, args ...any) int {

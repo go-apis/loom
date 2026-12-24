@@ -20,7 +20,7 @@ func (s *t03WakeSample) poll(t testing.TB, c *Client, ref ChildRef) {
 	if !ok {
 		t.Fatal("wake did not leave a due row")
 	}
-	s.oldest = max(0, t03StoreTime(t, c).Sub(due.NextLook))
+	s.oldest = t03StoreDueAge(t, c, due.NextLook)
 	s.at = time.Time{}
 	g05PollCompletionWake(t, c, ref)
 	if s.at.IsZero() || s.at.Before(due.NextLook) {
@@ -159,6 +159,11 @@ func t03BenchmarkWake(b *testing.B, store string, burst bool) {
 		}
 	}
 
+	// Warm the same delivery, claim and settlement path before sampling it.
+	setup()
+	exercise()
+	check()
+
 	var samples []time.Duration
 	var oldest time.Duration
 	b.ReportAllocs()
@@ -256,7 +261,7 @@ func BenchmarkWorkflowT03RestartDrain(b *testing.B) {
 				for b.Loop() {
 					b.StopTimer()
 					backlog, claimants, closeWorkers := t03RestartBacklog(b, c, t03ActiveInstances, workers)
-					oldest = max(oldest, t03StoreTime(b, c).Sub(backlog.due))
+					oldest = max(oldest, t03StoreDueAge(b, c, backlog.due))
 					b.StartTimer()
 					t03CheckClaims(b, t03StartDrains(b.Context(), claimants, remaining), remaining)
 					b.StopTimer()
@@ -293,7 +298,7 @@ func BenchmarkWorkflowT03Status(b *testing.B) {
 				t03CheckBacklogStatus(b, c, t03ActiveInstances, backlog.due)
 			}
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "reads/s")
-			b.ReportMetric(float64(t03StoreTime(b, c).Sub(backlog.due).Microseconds()), "oldest_due_us")
+			b.ReportMetric(float64(t03StoreDueAge(b, c, backlog.due))/float64(time.Microsecond), "oldest_due_us")
 		})
 		for _, size := range []int{5, 20, 100} {
 			b.Run(fmt.Sprintf("%s/grouped=%d", store, size), func(b *testing.B) {
