@@ -2,7 +2,7 @@
 title: "ADR 0021 — a loop holds its resources"
 status: proposed
 date: 2026-12-24
-summary: "An @loop aggregate declares the long-running things outside the process it owns (`resource pod { driver: \"podman\" }`). In a look, loom.Hold, loom.Restart and loom.Release record intent as AskAgent does. The turn writes the row, and after commit the runtime starts the resource under a name derived from the instance, so a crash never starts a second one. Loom checks held resources before each look and tells the loop what died (Looking.Resources, ResourceNotes). It stops orphans its table does not account for, and releases whatever a finished loop still holds in reverse order. Drivers are a small Go interface; Loom ships proc and podman drivers under providers/, and its core imports neither."
+summary: "A loop commits intent to hold, restart or release a named external resource. Loom reconciles it after commit. Only a driver that can prove ownership and safe replay may retry an uncertain start. A lost observation is not a death."
 ---
 
 # ADR 0021 — a loop holds its resources
@@ -48,7 +48,10 @@ die on its own, and someone has to stop it.
 
 ## Decision
 
-The detailed design is [the spec](../../specs/loom-held-resources.md).
+The [spec](../../specs/loom-held-resources.md) defines the protocol and tests;
+the [Harn backlog](../../specs/loom-held-resources.harn.md) orders the work.
+This is a proposal, not a shipped API. The goal is **one owned resource per
+attempt**, not exactly one driver call or exactly-once execution of a job.
 
 1. **A `@loop` aggregate declares the resources it holds**, as it declares an agent
    ([ADR 0017](0017-a-loop-asks-an-agent-through-mesh.md)):
@@ -65,128 +68,89 @@ The detailed design is [the spec](../../specs/loom-held-resources.md).
    from. "Process" already means a reactor in Loom, so the noun is resource, and what talks to
    the outside world is a **driver**.
 
-2. **A driver is a small Go interface that the service registers.**
+2. **The loop decides; Loom records and reconciles.** `Hold`, `Restart` and
+   `Release` record intent during a look, like `AskAgent`. Commit each intent
+   with the turn's commands. On rollback nothing starts or stops. Only after
+   commit does a runner claim the row and call a driver, outside the database
+   transaction. A sweep resumes unfinished work after a crash. A repeated
+   `Hold` is not an instruction to replace a dead or uncertain resource.
 
-   ```go
-   type ResourceDriver interface {
-       Start(ctx context.Context, name string, spec json.RawMessage) (ResourceHandle, error) // safe to repeat for a name
-       Find(ctx context.Context, name string) (ResourceHandle, bool, error)
-       Alive(ctx context.Context, h ResourceHandle) (ResourceStatus, error) // running, exited(code), gone
-       Stop(ctx context.Context, h ResourceHandle) error                    // nil if already gone
-       List(ctx context.Context, prefix string) ([]ResourceHandle, error)
-       Local() bool
-   }
-   ```
+3. **An attempt has one identity across controller restarts.** Derive its
+   external name from the installation, service, aggregate, **namespace**,
+   full instance UUID, resource, attempt and store incarnation. Keep ownership metadata and a
+   spec digest with the external object. A display prefix, PID or resource
+   name alone never proves ownership. An independent installation sharing a
+   backend must not adopt or remove this one's work. A restore must reconcile
+   the inventory before resuming writes.
 
-   Registration is `Config.ResourceDrivers["podman"] = ...`. `New` refuses a schema whose
-   driver is not registered. Loom's core imports no driver. `providers/proc` and
-   `providers/podman` sit beside the existing providers, and `loomtest` ships a fake one that
-   tests can kill, wedge or lose a resource in.
+4. **Recovery depends on the driver.** `Config.ResourceDrivers` registers
+   drivers implementing `Start`, `Find`, `Alive`, `Stop`, `List`, `Local`
+   and an explicit replay capability (spec §3). Core imports none. A driver
+   that atomically creates or adopts by durable identity may retry the same
+   attempt. A process spawn followed by a PID file is **not** atomic. If a
+   launch may have happened and the driver cannot settle that outcome, mark
+   it `unknown`, notify the owner and reconcile; never start a replacement on
+   a guess. An exited job must not run again just because its handle vanished.
 
-3. **A look says what it wants; the runtime acts after the turn commits.** `loom.Hold(ctx,
-   "pod", spec)`, `loom.Restart` and `loom.Release` work as `AskAgent` does: they record intent,
-   and no driver call happens inside a look.
+   Claims have an owner, unique token, increasing epoch and deadline. A
+   stale completion cannot change the current row. Database fencing cannot
+   cancel external work: reconcile a late start against the latest intent.
+   Release and restart must wait for proof that the old attempt is stopped
+   and cannot appear later. A new name alone does not provide that proof.
 
-   The turn's transaction writes the row (`loom_resources`: instance, name, attempt, driver,
-   spec, status `requested`) along with the look's commands. After commit, the runtime claims
-   the row and calls `Start` under a name derived from the instance, not chosen by the look:
-   `loom-<service>-<aggregate>-<id>-<resource>-<attempt>`.
+5. **Observations aren't decisions.** `Looking.Resources` reports current
+   attempts. `ResourceNotes` survive failed turns. Watchers wake the loop;
+   periodic reconciliation covers missed notifications, including while
+   parked. Probe stale observations with bounded concurrency. A driver error
+   or incomplete listing means `unknown`, not `gone`. Confirmed exits carry
+   exit codes when available. The loop chooses whether to report, give up or
+   explicitly restart. Running does not imply application readiness.
 
-   **Why nothing starts twice:**
-   - the row exists before any `Start`;
-   - one claim at a time;
-   - `Start` is idempotent by name.
+6. **End only after cleanup.** `Release` requests a stop. `LookDone` enters
+   a durable ending phase: stop in reverse acquisition order, then complete
+   and send `ChildDone` once. A failed stop wakes the loop with `stop_failed`;
+   an unresolved attempt remains visible and blocks completion. Parking or
+   `RestartChild` does not restart or destroy external work. Parking does not
+   extend an execution lease: revocation and expiry can still demand release
+   outside a look. A durable barrier prevents fresh holds after administrative
+   release until a trusted authority explicitly reauthorizes them. The product
+   sets that policy, not the driver.
 
-   A crash at any point ends in another `Start` for the same name, which returns the existing
-   resource. No call is ever "in doubt" the way an effect can be.
+7. **Orphan cleanup is conservative.** Start in report-only mode. Even when
+   explicitly enabled, require verified installation ownership, a trusted
+   store, complete inventories, repeated observations and a grace period.
+   Preflight the entire candidate set: above the limit stop **none**. Recheck
+   each candidate before acting. An unknown installation, missing database
+   history or mismatched handle calls for investigation, not bulk deletion.
 
-   The spec is stored in that table, never in the event log, so a crash between the turn and
-   `Start` can still start it. A spec names secrets and never holds them. Hold does nothing
-   while the current attempt is requested, starting or running.
+8. **Local resources require one controller on their host.** SQLite is the
+   first deployment. For Postgres, disabling generation handover alone does
+   not establish exclusive access or host affinity. Require an explicit
+   single-host deployment with an exclusive controller lock; refuse local
+   drivers where this cannot be guaranteed. A remote driver can support
+   handover subject to the same claim and recovery rules.
 
-4. **Loom checks held resources before each look and tells the loop
-   what died.** Before running a look, the runner calls `Alive` on each
-   of the instance's held resources. `Looking` gains:
-   - `Resources`: each held resource as it stands;
-   - `ResourceNotes`: what changed since the last successful look
-     (`exited` with a code, or `gone`).
-
-   A driver may also implement `Watch`. Its exits
-   then wake the loop as an event does (`LoopSoon`) instead of waiting
-   for the next look.
-
-   Loom does not restart a dead resource by itself. The loop decides,
-   just as a parent decides about a parked child:
-   - report the result, as a finished job does;
-   - give up;
-   - start it again with `Restart`, which stops the old attempt before
-     starting the next. The new attempt gets a new name, so it never
-     collides with a dead one still being removed.
-
-5. **`loom.Release` stops a resource, and a finished loop releases what
-   it still holds.** `Release(ctx, "pod")` marks the row `stopping`,
-   calls `Stop`, and then marks it `released`. When a look calls
-   `LookDone`, Loom releases every resource the instance still holds,
-   in the reverse of the order they were taken. The loop is not looked
-   at while that happens, and is done once the last resource is released.
-   A `Stop` that keeps failing brings the loop back with a `stop_failed`
-   note, so it can retry or let failures park it where a person sees it.
-
-6. **Loom stops orphans.** On `Start`, and then every `LoopEvery`, the
-   runner calls `List` on each driver with the service's prefix. It
-   stops anything that matches either case:
-   - no row in `loom_resources` has that name;
-   - the row's instance is done, or the row was released.
-
-   It never touches names outside its own prefix. Because the row is
-   written before `Start`, a resource between intent and start always has
-   a row and is never mistaken for an orphan.
-
-7. **Supervision keeps resources where they are.** A parked loop keeps
-   holding what it holds: parking stops the looks, not the work. Liveness
-   is still checked, and its notes wait for the next successful look.
-   `RestartChild` therefore finds the child's resources running. This is
-   the property a job runner needs: the controller can die, be upgraded or
-   be parked, and the job keeps going.
-
-8. **A local driver needs a single process.** A driver declares
-   `Local() bool`. A pod on one machine cannot be found from another, so
-   `Client.Start` refuses a local driver when a generation election is
-   on. That leaves the SQLite store, or Postgres with a negative
-   `Config.Generation`. Remote drivers, such as a cloud VM, have no
-   such limit.
+9. **Persist references, not secrets.** Validate typed driver specs before
+   recording intent. Resolve credential references only at execution. Do not
+   expose raw specs, handles, environment values or backend errors through
+   events, notes, telemetry or the console.
 
 ## Consequences
 
-- The spike's lease goes from six phases to four: taken, running,
-  reporting, done. `IntendPod`, `ConfirmPod`, the `stopping` phase and
-  the parent's orphan sweep are deleted. Each lease saves two `LoopSoon`
-  hops.
-- The crash-safety tests now test Loom rather than each service. These
-  are: a new controller carries on without restarting live work, never
-  starts a pod twice, and removes an orphan while keeping an owned one.
-  Loom's own suite runs them against the `loomtest` fake driver, on
-  both stores.
-- One new table, `loom_resources`. It has a column per field of the record and
-  an index on (service prefix, name) for the orphan sweep. Released rows
-  are archived with the instance under the retention notes.
-- A look must not start outside resources by itself if it wants these
-  guarantees. Nothing stops it doing so, just as nothing stops a reaction
-  calling out without `Once`.
-- Liveness costs one `Alive` call per held resource per look. Drivers
-  that can push exits, as podman's event stream can, should implement
-  `Watch`. Polling is the floor, not the plan.
+- Mesh's lease can go from six phases to four: taken, running, reporting,
+  done. The proposed saving is two `LoopSoon` hops; measure it in the port.
+- Resource state and controller identity are durable, not reconstructed
+  from domain events. Deletion, retention and disaster recovery must account
+  for live attempts. An operator may have to resolve an uncertain launch.
+- Test the protocol on both stores with `loomtest.FakeDriver`. Prove driver
+  claims separately using actual processes, Podman and a Mesh controller
+  killed while work continues. A fake can't establish those guarantees.
+- Direct calls from a look to an external provider do not get this protocol.
+  The effects journal remains the solution for one-off calls.
 
-## Open questions
+## Deferred decisions
 
-- **Holding across instances.** Can a resource move from one loop to
-  another, such as a warm pod handed to the next lease? Not in this
-  decision. A hand-over would need the row to change owner in
-  one transaction with an event on each side.
-- **Children's resources in `Looking`.** Should a supervisor see its
-  children's resources in `Children`? It would let a node report
-  capacity without its own bookkeeping, but it widens what a parent's
-  look reads.
-- **Slow starts.** Starting a VM takes minutes. `Start` could return a
-  pending handle that `Alive` later reports as running. Settle this with
-  the first remote driver.
+Optional readiness probes, explicit dependency ordering, resource and parked
+lifetimes, slow remote starts, warm handover between instances and supervisor
+capacity summaries are follow-ups (spec §13). None weakens the recovery
+requirements above. Accept this ADR only after the evidence in §11 is reviewed.

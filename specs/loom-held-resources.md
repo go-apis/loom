@@ -11,11 +11,14 @@ This spec builds [ADR 0021](../docs/adr/0021-a-loop-holds-its-resources.md). A `
 aggregate declares the long-running things outside the process that it owns: a container, an
 OS process, a rented VM. Loom then does the following for it:
 
-- starts each resource exactly once;
-- finds it again after a crash;
-- tells the loop when it dies;
-- stops orphans;
-- releases everything when the loop ends.
+- commits intent before touching a driver;
+- adopts verified work after a crash, or reports uncertainty rather than duplicating it;
+- reports confirmed exits and lost observations separately;
+- quarantines suspected orphans before any approved cleanup;
+- finishes the loop only after confirmed release.
+
+This is a proposed contract. The [Harn backlog](loom-held-resources.harn.md) is a
+runnable template, not a record of shipped functionality.
 
 "Process" already means a reactor in Loom, so the noun here is **resource**, and what talks to
 the outside world is a **driver**.
@@ -64,7 +67,7 @@ aggregate Lease @loop @supervised_by(Node, node_id) {
   - a resource on an aggregate without `@loop` or on a record;
   - a name declared twice in one aggregate;
   - a name that clashes with an agent of the same aggregate;
-  - a missing `driver`;
+  - a missing or empty `driver`, repeated key or non-positive timeout;
   - an unknown key.
 - Names are lowercase `[a-z][a-z0-9_]*`, since they become part of a resource's outside name
   (section 5).
@@ -82,66 +85,83 @@ aggregate Lease @loop @supervised_by(Node, node_id) {
 ```go
 package loom
 
-// A ResourceDriver starts and stops one kind of resource outside the process.
-// Every method must be safe to call again with the same arguments.
+// All calls are bounded by ctx. ValidateSpec is pure, not a backend call.
 type ResourceDriver interface {
-    // Start starts the named resource from spec. Called again for a name it
-    // already started, it returns that one and starts nothing.
-    Start(ctx context.Context, name string, spec json.RawMessage) (ResourceHandle, error)
-    // Find reports the named resource, if it exists in any state.
-    Find(ctx context.Context, name string) (ResourceHandle, bool, error)
-    // Alive reports how the resource stands now.
+    ValidateSpec(spec json.RawMessage) error
+    ReplaySafe() bool
+    Start(ctx context.Context, key ResourceKey, spec json.RawMessage) (ResourceHandle, error)
+    Find(ctx context.Context, key ResourceKey) (ResourceHandle, bool, error)
     Alive(ctx context.Context, h ResourceHandle) (ResourceStatus, error)
-    // Stop ends it and frees what it held. It returns nil when it is already gone.
-    // It must return within ctx; the runtime gives it stop_timeout.
     Stop(ctx context.Context, h ResourceHandle) error
-    // List returns every resource whose name starts with prefix.
-    List(ctx context.Context, prefix string) ([]ResourceHandle, error)
-    // Local reports whether a resource can only be reached from this machine.
+    List(ctx context.Context, scope ResourceScope) ([]ResourceHandle, error)
     Local() bool
 }
 
-// Optional: a driver that can push exits implements it, and the runtime
-// stops polling Alive for its resources between looks.
-type ResourceWatcher interface {
-    Watch(ctx context.Context, prefix string) (<-chan ResourceHandle, error)
+type ResourceScope struct { InstallationID, Service, Driver string }
+type ResourceKey struct {
+    Scope ResourceScope
+    Name, OwnerDigest, SpecDigest string
+}
+type ResourceHandle struct {
+    Key ResourceKey
+    Ref json.RawMessage // immutable backend instance identity, private to the runner
 }
 
-type ResourceHandle struct {
-    Name string          `json:"name"`
-    Ref  json.RawMessage `json:"ref,omitempty"` // the driver's own id: container id, pid and start time, VM id
+// Optional; events hint that an observation needs refreshing.
+type ResourceWatcher interface {
+    Watch(ctx context.Context, scope ResourceScope) (<-chan ResourceHandle, error)
 }
 
 type ResourceStatus struct {
     State    string `json:"state"` // ResourceRunning, ResourceExited, ResourceGone
     ExitCode *int   `json:"exit_code,omitempty"`
-    Detail   string `json:"detail,omitempty"` // the driver's words, clipped to 1 KiB
+    Reason   string `json:"reason,omitempty"` // allowlisted code; never backend text
 }
 ```
 
-- **Registration** is `Config.ResourceDrivers map[string]ResourceDriver`.
-- **What `New` refuses:**
-  - a schema resource whose driver is not registered;
-  - a registered driver no resource names. This is a warning, not a refusal.
-- **What `Client.Start` refuses:** a `Local()` driver when a generation election is on, that is
-  `Config.Generation` ≥ 0, `LOOM_GENERATION`, or a pending Cloud Run lookup. It uses the same
-  path and message shape as `sqliteGenerationRefused` (`election.go`). A local resource cannot
-  be found from the next instance, so a handover would orphan it.
-- **Specs are stored, so they hold no secrets.** A spec is the JSON of a Go value the look
-  passes to `Hold`. It is kept in `loom_resources` so that a crash between the look and `Start`
-  can still start it. It names secrets (a Latchkey reference, a file path, an env var name) and
-  never contains them. `Hold` refuses a spec over 64 KiB.
+**Registration.** Register `Config.ResourceDrivers map[string]ResourceDriver`.
+`New` rejects unknown drivers and invalid installation IDs for services with
+resources. An unused driver warns; do not sweep it. No registration, identity or
+background I/O is required from existing services without resources.
+
+**Locality.** Check the resolved generation (positive value or pending Cloud Run
+lookup, as in `refuseMultiInstanceSQLite`), not `Generation >= 0`: zero is the
+default. Refuse a local driver with handover. Require a host-local exclusive
+lock on the installation/service state directory for the controller lifetime.
+Local Postgres additionally needs an explicit single-host binding checked against
+the stored host ID. Negative `Generation` alone only disables generation ordering.
+Refuse takeover on another host. For remote drivers only the current Postgres
+leader runs reconciliation; per-call claims still fence competing workers.
+
+**Driver obligations.** `Find` returns an exact owned match, authoritative absence
+or error. A mismatched identity is an error, never a match. A successful `List`
+means a complete inventory of the scope, including all pages; a partial response
+is an error. `Stop` targets the immutable backend instance, is repeatable, and
+returns success only for confirmed removal or verified absence of that instance.
+Do not act on a reused name or PID. `ReplaySafe` requires atomic create-or-adopt
+and durable deduplication for the **whole attempt**, including after exit or
+removal. A name uniqueness check on live objects alone does not qualify. If false,
+never replay an ambiguous start. Timeout and transport errors are ambiguous unless
+the driver proves nothing started and no request is still pending. Use a typed
+`ResourceNotStarted` error only for that proof. See §6.3.
+
+**Stored specs.** Limit encoded JSON to 64 KiB. Use closed, typed schemas with
+allowlisted fields and secret references, not arbitrary environment maps, raw
+manifests or inline credentials. Reject unknown fields, inline secret fields and
+Loom secret/PII markers before persistence. Reference resolution belongs at launch;
+allowlist the references the service can resolve. Validation cannot detect every
+secret in free text: use trusted templates, not user-supplied command lines. Cap
+public diagnostics at 1 KiB and use safe reason codes, not raw driver errors.
 
 ## 4. The look's API
 
 These calls follow `AskAgent`. A look only **says** what it wants. The runtime writes the
 intent in the same transaction as the look's commands, and calls the driver after that
-transaction commits. No driver call happens inside a look.
+transaction commits. No backend call happens inside a look. Only pure validation is allowed.
 
 ```go
-// Hold wants the named resource running from spec. While the current attempt
-// is requested, starting or running, it does nothing: the spec is not compared
-// and not changed. It never starts a new attempt over one that has ended.
+// Hold requests the first attempt or one after confirmed release. For any
+// unreleased attempt it does nothing; changing the spec requires Restart.
 func Hold(ctx context.Context, name string, spec any) error
 
 // Restart ends the current attempt (stopping it if it still runs) and opens
@@ -157,10 +177,10 @@ func Release(ctx context.Context, name string) error
 ```go
 type Looking struct {
     ...
-    // Resources is each declared resource's current attempt, as it stands.
+    // Include the current and any queued successor, ordered by name and attempt.
     Resources []ResourceRecord
     // ResourceNotes is what happened to them since the last successful look:
-    // started, start_failed, exited, gone, released, stop_failed. A failed turn
+    // started, start_failed, unknown, recovered, exited, gone, released, stop_failed. A failed turn
     // sees them again, as ChildNotes are.
     ResourceNotes []ResourceNote
 }
@@ -171,8 +191,9 @@ type ResourceRecord struct {
     Name      string         `json:"name"`
     Attempt   int            `json:"attempt"`
     Outside   string         `json:"outside"` // the name the driver knows it by (section 5)
-    Status    string         `json:"status"`  // requested, starting, running, exited, gone, start_failed, stopping, released
-    Handle    *ResourceHandle `json:"handle,omitempty"`
+    Queued    bool           `json:"queued"`
+    Blocked   bool           `json:"blocked"` // an administrative hold barrier is set
+    Status    string         `json:"status"`  // requested, starting, running, unknown, exited, gone, start_failed, stopping, released
     Last      *ResourceStatus `json:"last,omitempty"`
     Error     string         `json:"error,omitempty"`
     OpenedAt  time.Time      `json:"opened_at"`
@@ -181,6 +202,7 @@ type ResourceRecord struct {
 }
 
 type ResourceNote struct {
+    ID       string    `json:"id"`
     Name     string    `json:"name"`
     Attempt  int       `json:"attempt"`
     What     string    `json:"what"`
@@ -190,40 +212,71 @@ type ResourceNote struct {
 }
 ```
 
+`Resource(name)` returns the oldest unreleased attempt (or last released if
+none remain). During restart, `Resources` also contains the queued successor.
+The predecessor and its stop failures stay visible until release. All public
+`Error` strings are safe codes, including on notes.
+
 **Errors** follow `AskAgent`'s:
 - `Hold`, `Restart` or `Release` outside a look;
 - a name the aggregate does not declare;
-- a spec that is not JSON-encodable or is over the limit.
+- invalid or oversized specs, or conflicting intents for one name in a turn.
+
+Exact repeated intents coalesce. Reject restart while outcome or cleanup is unresolved.
+`LookDone` overrides new holds: reject a simultaneous hold/restart rather than starting work.
 
 **`LookDone`** with resources still held is allowed. It means "release everything, then end"
 (section 6.5).
 
 ## 5. Outside names
 
-The name a driver sees is derived, never chosen by the look:
+Set `Config.ResourceInstallationID` to a stable, nonzero UUID per installation,
+shared across its controllers but never across independent installations. Persist
+it with the service and verify it **before** operating on any resource. Bind it
+explicitly on initial provisioning, never infer ownership from an empty database.
+
+Use a versioned, length-prefixed encoding of the original identity components,
+not lossy lowercasing or delimiter concatenation:
 
 ```
-loom-<service>-<aggregate>-<id>-<resource>-<attempt>
-e.g. loom-node-lease-6f1c…e2-pod-1
+scope = (installation UUID, service, driver registration key)
+owner = (scope, incarnation UUID, aggregate type, namespace, full aggregate UUID, resource, attempt)
+outside = loom-<readable prefix>-<digest of owner>
 ```
 
-- It is lowercased, and every character outside `[a-z0-9-]` becomes `-`. The service and
-  aggregate are already identifier-safe, so the mapping cannot collide.
-- `<id>` is the full UUID, with no truncation.
-- A driver whose backend limits name length maps the name to a legal one by hashing, keeping a
-  readable prefix. It must use the same mapping in `Find` and `List`, and must stay injective.
-- The service prefix `loom-<service>-` is what the orphan sweep lists (section 7). A service
-  touches no name outside it.
+Use SHA-256 for the owner and canonical validated spec digests. A backend may
+shorten the display name to fit; always persist and compare both full digests,
+scope and immutable backend identity in driver metadata. Verify before adoption,
+observation and stop. Keep namespace and spec contents out of labels. A collision,
+foreign owner or changed spec is a visible hold, not permission to overwrite.
+Retain attempt high-water marks across deletion and retention. On provisioning
+and each trust reset, mint and persist a fresh random incarnation for **future**
+attempts; a restored counter alone can repeat. Existing rows retain their original
+incarnation. Before resuming, explicitly reconcile pre-restore handles against
+stored keys and independent ownership evidence. Adopt verified matches under
+their original keys. Advance high-water marks past all verified attempts before
+resuming. Quarantine missing history, unaccounted work or revoked
+authority. Block new launches for unresolved owners. Never re-key live work.
 
 ## 6. Lifecycle
 
 ### 6.1 Storage
 
-There is one new table, in `internal/postgres/schema.go` and folded flat into
-`internal/sqlite/schema.go`:
+Use equivalent migrations for `internal/postgres/schema.go` and
+`internal/sqlite/schema.go`. The following is the logical attempt table; also
+persist the service binding (installation ID, optional host ID, inventory trust),
+current incarnation, per-owner attempt high-water marks, durable hold barriers
+and loop ending generation/deadline. Persist cleanup claims independently of
+attempt rows, keyed by scope, outside name and immutable backend ID (a no-row
+orphan has no attempt to lock). Adoption and cleanup take the same exclusion
+key. Maintain an append-only operator audit with the fields in §9. Allocate attempt and
+instance-wide acquisition sequence numbers under the turn's transaction. Use
+store time for leases. Internal timestamps and names below are not the public API.
 
 ```sql
 CREATE TABLE IF NOT EXISTS loom_resources (
+    installation   uuid NOT NULL,
+    incarnation    uuid NOT NULL,
     service        text NOT NULL,
     aggregate_type text NOT NULL,
     namespace      text NOT NULL,
@@ -233,7 +286,10 @@ CREATE TABLE IF NOT EXISTS loom_resources (
     seq            bigint NOT NULL,          -- opening order, for reverse release
     driver         text NOT NULL,
     outside        text NOT NULL,
+    owner_digest   text NOT NULL,
+    spec_digest    text NOT NULL,
     spec           jsonb NOT NULL,
+    desired        text NOT NULL,            -- hold or release
     status         text NOT NULL,            -- section 4's statuses
     handle         jsonb,
     last           jsonb,                    -- last ResourceStatus seen
@@ -241,178 +297,210 @@ CREATE TABLE IF NOT EXISTS loom_resources (
     start_tries    int  NOT NULL DEFAULT 0,
     stop_tries     int  NOT NULL DEFAULT 0,
     retry_at       timestamptz,
-    claimed_at     timestamptz,              -- a driver call in flight
+    first_start_at timestamptz,
+    first_stop_at  timestamptz,
+    observed_at    timestamptz,
+    observation_rev bigint NOT NULL DEFAULT 0,
+    uncertain_start boolean NOT NULL DEFAULT false,
+    claim_id       uuid,
+    claim_epoch    bigint NOT NULL DEFAULT 0,
+    claimed_by     text,
+    lease_until    timestamptz,
     opened_at      timestamptz NOT NULL DEFAULT now(),
     started_at     timestamptz,
     ended_at       timestamptz,
     notes          jsonb NOT NULL DEFAULT '[]', -- ResourceNotes not yet seen by a successful look
-    PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name, attempt)
+    PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (service, outside);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);
 CREATE INDEX IF NOT EXISTS loom_resources_work ON loom_resources (service, status, retry_at);
 ```
 
-A resource's current attempt is its highest `attempt`. Earlier attempts stay as history until
-retention removes them.
+Use §4 for current versus queued attempts. Keep earlier rows through cleanup and retention.
+`desired` is independent of observed status; observation never cancels a release.
+A `stop_failed` note is not a terminal status.
 
-### 6.2 Opening (in the look's transaction)
+### 6.2 Opening and claims
 
-`settleLookTx` → `prepareLookRequests` gains `openResources`, beside `openAgents`.
+`prepareLookRequests` opens resources beside `openAgents`, **before** the final
+lease check in `settleLookTx`. Use both the command and no-command settlement
+paths. A failed turn rolls back requests and note acknowledgements together.
 
-- **`Hold` with no current attempt, or a `released` one:** insert attempt n+1 as `requested`,
-  with its spec, outside name and the next `seq`.
-- **`Restart`:** the current attempt is moved to `stopping` if it is `requested`, `starting` or
-  `running`, and attempt n+1 is inserted as `requested`. The runtime will not start n+1 until n
-  is `released`. Outside names differ by attempt, so the two never collide in the backend.
-- **`Release`:** a `requested` attempt goes straight to `released`, since nothing was started.
-  `starting` and `running` go to `stopping`.
+- Recheck the hold barrier and its generation in the turn transaction, including
+  immediately before a new launch claim. Reject stale or barred holds and restarts.
+- `Hold`: if absent or released, allocate a new `requested` attempt. Otherwise
+  preserve the original spec and attempt. No implicit retry of a terminal exit.
+- `Restart`: request release of the old attempt, including `exited`, `gone` or
+  `start_failed`. Insert one successor as `requested`. No successor may start
+  while **any** predecessor is unreleased. Expose it as queued until then.
+  Reject a second pending restart.
+- `Release`: cancel a never-claimed request immediately. Otherwise set desired
+  release and reconcile until stopped. Also cancel any unstarted successor.
+- Claims use a short compare-and-set transaction. Match exact owner including incarnation, attempt,
+  status, desired state, due time and no live lease. Issue a fresh token, owner,
+  incremented epoch and deadline. Do not hold a database transaction during I/O.
+  Apply an answer, append its note and wake the loop atomically only if the
+  token, epoch, attempt, expected intent and unexpired lease still match. A
+  timeout, supersession or release invalidates the old result. A stale result
+  can request reconciliation, never publish success or blindly stop by name.
 
-All of this commits with the look's commands or not at all. A crash before commit leaves no
-intent, and nothing outside was touched.
+### 6.3 Starting and recovery
 
-### 6.3 Starting (after commit)
+After commit, and every `LoopSoon` for missed work, claim due rows. Persist
+`starting`, `first_start_at` and possible in-flight start **before** `Start`.
+Use the remaining `start_timeout` budget. A confirmed matching handle records
+`running`, clears uncertainty and queues `started` once. Record confirmed exits
+as exits, not a reason to replay. Wake via `noteLoopAnswer`.
 
-After the turn commits, the runtime calls `startResources(instance)`, as it calls `offerAgents`.
-The resource runner also sweeps for due rows every `LoopSoon`, which covers a process that died
-after the commit.
+| Outcome | Required action |
+| --- | --- |
+| Definitely not started | Clear uncertainty, back off with `LoopBackoff` and retry within the original budget. On exhaustion record `start_failed`, notify, await explicit policy. |
+| Crash, expired claim, timeout or ambiguous response | Reconcile with `Find` first. Adopt a verified match under a fresh claim if still wanted; otherwise stop that exact instance. |
+| No match after ambiguous launch | Absence now does not exclude a late start or completed job. Retry the **same** key only with `ReplaySafe`, remaining budget and a live hold intent. Otherwise enter `unknown`; preserve the unresolved-start flag. |
+| Ownership conflict or unresolved outcome | No replacement or automatic release. Emit one actionable note per transition, retain a bounded next probe with backoff and operator escalation deadline. Never turn ambiguity into `start_failed` merely because time passed. |
 
-1. **Claim:** compare-and-set `requested` (or `starting` with `claimed_at` older than
-   `start_timeout`) to `starting`, setting `claimed_at`, in its own transaction.
-2. Call `driver.Start(outside, spec)` under `start_timeout`.
-3. **Success:** set `running`, the handle, `started_at`, and add a `started` note. Wake the loop
-   (`noteLoopAnswer`, within `LoopSoon`).
-4. **Error:**
-   - increment `start_tries`, record `error`, set `retry_at` with `LoopBackoff(start_tries)` and
-     clear the claim;
-   - when the time since the first try exceeds `start_timeout`, set `start_failed` with a
-     `start_failed` note and wake the loop.
-   - The loop decides what to do: hand back, `Restart`, or give up.
-
-**Why this never starts twice:**
-- the row exists before any `Start`;
-- one claim at a time;
-- `Start` is idempotent by outside name.
-
-A crash anywhere between steps 1 and 3 ends in another `Start` for the same name, which returns
-the existing resource.
+For release during launch, invalidate the start claim, keep reconciling even
+when `Find` initially returns nothing, and stop a verified late arrival. Require
+proof no start can still take effect before final release. When the backend
+cannot settle this, require explicit, audited operator resolution (§9).
 
 ### 6.4 Watching
 
-**Before each look**, `runLook` loads the instance's rows into `told.Resources`, in
-`prepareLookResources` beside `prepareLookAgents`. For each `running` row whose driver is not a
-`ResourceWatcher`, it calls `Alive`.
-- The calls run in parallel, bounded at 8, with 5 s each.
-- **A changed state:** set `exited` or `gone` with `last` and `ended_at`, add the note, and put
-  the row in `told` as updated. This is in its own transaction, before the look runs.
-- **An `Alive` error** is not a death. It is recorded in `last.Detail` and the row stays
-  `running`. Three consecutive errors make it `gone`, with the errors in the note.
+A `ResourceWatcher` event is a wake-up hint, not a state transition. Subscribe
+once per scope; on disconnect, closure or startup reconcile immediately, poll
+while disconnected and reconnect with backoff. Periodically reconcile **all**
+held attempts, including parked loops and healthy watchers, every `LoopEvery`.
+Before a look refresh observations older than `Config.ResourceFreshness`
+(default `LoopSoon`). Bound concurrent probes to eight per controller and each
+call to five seconds. Reuse fresh observations; avoid a call per hot turn.
 
-**A `ResourceWatcher` driver:**
-- the runner holds one `Watch` per driver for the client's life;
-- each handle it yields is checked with `Alive`, its row updated as above, and its loop woken;
-- if `Watch` fails, the runner falls back to polling and retries `Watch` with backoff.
+Only confirmed `Alive` results establish `running`, `exited` (retain exit code)
+or `gone` (authoritative absence). Timeout, communication error or incomplete
+inventory is not death. On failed probe enter `unknown`, keep the last confirmed
+observation and probe again. Report `recovered` on return to running. Never start
+work merely because a probe failed. Use conditional writes against the same
+attempt and observation revision so old probes cannot undo release or newer
+observations. Acknowledge only note IDs delivered to a **successful** turn.
 
-**Exits only.** Loom never starts a resource again because it ended. The note goes to the
-loop's next look.
+### 6.5 Stopping and ending
 
-### 6.5 Stopping
+For desired release, claim in descending `seq`, **one stop at a time per
+instance**. Resolve missing handles by §6.3. Stop only verified backend instances.
+An exited resource may still need removal. Confirm removal and settle outstanding
+starts before marking `released`. Retry failures with backoff. After three
+`stop_timeout` intervals from the first stop, report `stop_failed`, continue
+reconciling every `LoopEvery` and let the loop handle or park the failure.
 
-- **After a turn** that moved rows to `stopping`, `stopResources(instance)` claims each row and
-  calls `driver.Stop(handle)` under `stop_timeout`. Rows not yet started have no handle; for
-  those it uses `Find(outside)` first.
-- **Success:** set `released` with `ended_at`, and add a `released` note.
-- **Error:** retry with backoff. After `stop_timeout` × 3, set the note `stop_failed` and wake
-  the loop. The row stays `stopping` and is retried every `LoopEvery`.
-- **Order:** an instance's rows are stopped one at a time, in descending `seq`, last taken first.
-
-**`LookDone` with resources held:**
-- the turn moves every unreleased row to `stopping`, and records the loop as **ending**;
-- an ending loop is not looked at again while its resources stop;
-- when the last row is `released`, the runtime records the loop done, as `LookDone` does today;
-- **if a row reaches `stop_failed`**, the loop leaves ending and is looked at again with that
-  note. It can then retry (`Release` again) or let failures park it, so a person sees it.
-
-**`Restart`** stops attempt n as above, and only then claims attempt n+1 for starting.
+`LookDone` atomically requests release of all attempts and enters durable
+`ending`. Suppress normal looks; remain live to the parent. On the last confirmed
+release, complete and send `ChildDone` once in the same transaction. Recover this
+step after restart, including a crash after backend stop but before recording it.
+On `stop_failed` or unresolved cleanup past its deadline, leave ending, keep the
+release intent and wake the loop with the reason. A later explicit `LookDone`
+opens a fresh ending generation and escalation window; emit at most one escalation
+per generation. Retain cumulative retry history. Never report false completion.
 
 ## 7. Orphans
 
-At `Client.Start`, and then every `LoopEvery`, the resource runner sweeps each driver.
+Inventory at startup and every `LoopEvery` (§3). The default is **report only**.
+Explicitly enable `Config.ResourceSweepCleanup` only on a trusted binding. On
+first boot, replacement, restoration or ownership uncertainty, quarantine the
+inventory. Require operator verification against an independent installation
+record before trusting it. A restore procedure must explicitly reset trust;
+a restored database cannot detect its own rollback from its contents alone.
+Do not launch or delete against an unreconciled store.
 
-1. `List(ctx, "loom-<service>-")`.
-2. For each handle, look up `outside`. **Stop** it if either case holds:
-   - no row has that name;
-   - its row is `released`.
-3. Leave every other handle alone. A row in `requested`/`starting` is mid-start, and the row
-   was written first, so a resource never runs without a row.
-4. A `running` row whose outside name is missing from the list is set `gone`, with a note, as
-   in 6.4. This is how a parked loop, which is not looked at, still has its deaths recorded.
-
-**Guards:**
-- Each stop is logged with the name and the reason (`no_row`, `released`).
-- The sweep refuses to stop more than `Config.ResourceSweepMax` (default 50) in one pass. Past
-  it, the sweep stops and logs an error, since that many orphans more likely means the wrong
-  database than real orphans.
-- **SQLite / single process:** the sweep runs in the one process.
-- **Postgres:** the sweep runs only on the instance that leads the election. Local drivers are
-  refused under election anyway, so this matters only for remote drivers.
+1. Collect complete inventories and read consistent ownership rows for the
+   service. Errors, partial pages, scope conflicts, unknown ownership or lost
+   leadership abort destructive work. Never use a name prefix as authority.
+2. Report only verified, in-scope immutable instances with **no row** or a
+   confirmed `released` row as candidates. A done loop with live rows needs
+   normal cleanup; requested, starting, unknown, running, parked and stopping
+   work is never an orphan. Missing list entries trigger `Find`/`Alive`, not death.
+3. Require at least two consecutive successful observations of the same identity
+   spanning `ResourceOrphanGrace` (default two `LoopEvery` intervals); every
+   intermediate observation must agree. Reset eligibility on inconsistency or restart.
+4. Preflight the **whole** candidate set across drivers before the first stop.
+   Above `ResourceSweepMax` (default 50) stop **zero**, alert and require review.
+   Recheck trust, leadership, ownership and row eligibility immediately before
+   each stop under a cleanup claim. Exclude concurrent adoption. Stop by immutable
+   handle only. Record decisions and outcomes for report-only and cleanup modes.
 
 ## 8. Supervision, parking and restarts
 
-- **Parking stops looks, not resources.** A parked instance keeps its rows as they are. The
-  sweep and any watcher still record deaths, and the notes wait for the next successful look.
-- **`RestartChild`** clears the child's failures. Its next look sees its resources as they
-  stand, still running. Nothing is restarted.
-- **A done or deleted instance holds nothing.** Before an instance can be deleted
-  (`delete.go`), its unreleased rows are stopped, or deletion is refused naming them.
-- **Retention:** `released` rows older than the loop retention window are archived with the
-  instance (`retention.go`). The current attempt of a live instance is never archived.
+- Parking stops looks, not resources or reconciliation. Retain notes for the next
+  successful look. `RestartChild` clears failures without restarting resources.
+- Parking never extends authority. A trusted supervisor can durably request
+  release by exact instance and attempt even while parked (§9); release wins
+  over a stale hold. Applications must revoke execution authority independently
+  and must not rely on resource shutdown to revoke credentials.
+- Refuse deletion while anything is unreleased, including unknown and ending
+  attempts. Retain the current live attempt, pending notes, barriers and identity counters.
+  Archive only settled history older than the retention window.
 
 ## 9. Reading and operating
 
-- **`Client.Resources(ctx, aggregate, namespace, id) ([]ResourceRecord, error)`** returns all
-  attempts. `Client.HeldResources(ctx, driver)` returns every unreleased row for one driver,
-  for capacity views.
-- **`loom resources [--driver d] [--status s] [--instance agg/id]`** lists them in the CLI.
-  - `loom resources release <agg/id> <name>` asks for a release the next turn applies, through
-    the stored-commands path.
-  - `loom resources forget <outside>` marks a row `released` without calling the driver, for a
-    resource a person removed by hand. It needs `--yes`, and the fact is recorded.
-- **Console:** the instance page shows its resources and notes.
-- **Telemetry:**
-  - a span per driver call (`loom.resource.start|alive|stop|list`), with driver, name and
-    attempt;
-  - counters for starts, start failures, exits, orphans stopped and stop failures;
-  - a gauge of held resources per driver.
+`Client.Resources(ctx, aggregate, namespace, id)` returns all retained attempts;
+`Client.HeldResources(ctx, driver)` returns all unreleased attempts for a driver.
+Both return `([]ResourceInspection, error)` to trusted operators:
+
+```go
+type ResourceInspection struct {
+    ResourceRecord
+    Scope ResourceScope
+    Incarnation, Aggregate, Namespace, InstanceID string
+    Notes []ResourceNote
+    ClaimEpoch, BarrierGeneration uint64
+    NextAction string
+    LastConfirmedAt, Deadline *time.Time
+}
+```
+
+- `loom resources [--driver d] [--status s] [--namespace ns]` and the console
+  display redacted attempts, notes, last confirmation, next action and deadline.
+  Never display specs or raw handles. Restrict operations to authorised operators.
+- `loom resources release` writes a durable request, not a direct backend call.
+  Require incarnation, namespace, aggregate, ID, resource, expected attempt and reason; reject
+  stale targets. Reconciliation runs even when parked. A supervisor uses the same
+  path. Unlike a loop's voluntary `Release`, administrative release atomically
+  sets a durable barrier for the owner and resource across all attempts, invalidates
+  in-flight claims and cancels queued starts. It survives release, `RestartChild`,
+  controller restart and retention. Only a trusted authority with a fresh grant
+  and matching barrier generation can clear it after cleanup via an audited
+  `reauthorize` operation. Increment generation on set and clear; never replay a
+  pre-barrier hold. Clearing permits a new look, not an automatic launch.
+- `loom resources reconcile` reports inventory differences by default. Initial
+  binding or restoring trust requires explicit confirmation of the installation
+  and host against independent configuration and a complete verified inventory.
+  `resolve` records operator proof of termination and no pending launch for an
+  uncertain attempt. Require exact ownership, expected epoch, evidence reference,
+  reason and confirmation. Refuse a known live match. Never just forget a row.
+- Record actor, time, outcome and safe reason for each administrative action.
+  Trace driver calls and measure latency, retry counts, unknowns, stale claims,
+  suppressed sweeps, cleanup failures, exits and held counts. Bound metric labels
+  to driver, operation and outcome. Never log raw specs, handles or errors.
 
 ## 10. Drivers shipped with Loom
 
-These live under `providers/`, beside gcs, s3 and pubsub. They're imported only by a service
-that wants them, and add no module dependency to the core.
+Keep providers opt-in; neither is imported by core. Both are local and initially
+return `ReplaySafe() == false`. A durable launch record and a stable backend ID
+permit adoption, not necessarily replay.
 
-- **`providers/proc`** runs an OS process.
-  - **Spec:** `{argv, env_names, dir, stdout, stderr}`. Environment values come from the
-    service's own environment by name.
-  - **`Start`:** starts it in its own process group (`Setpgid`) and writes
-    `<state dir>/<outside>.json` with the pid and the process's start time. The start time
-    guards against pid reuse.
-  - **`Find` / `Alive`:** read that file and check the pid exists with the same start time
-    (`/proc/<pid>/stat` on Linux, `sysctl kern.proc` on macOS).
-  - **`Stop`:** SIGTERM to the group, then SIGKILL after `grace` (default 10 s), then remove the
-    file.
-  - **`List`:** reads the state directory.
-  - `Local()` is true. Pure Go standard library.
-- **`providers/podman`** runs a podman pod or container.
-  - **Transport:** podman's REST API over its unix socket, with `net/http`. It does not use
-    podman's Go bindings, which bring a large dependency tree.
-  - **Spec:** either `{kube: "<kube YAML>"}`, played as a pod, or `{container: <create body>}`.
-    Every object gets the labels `io.loom.name=<outside>` and `io.loom.service=<service>`.
-  - **`Find` / `List`** filter by those labels. **`Alive`** inspects. **`Stop`** stops with a
-    timeout, then removes with force.
-  - **`Watch`** reads `/events` filtered by `io.loom.service`.
-  - `Local()` is true.
-
-A remote driver, such as a cloud VM for burst, is not shipped here. Section 12 has the
-question it raises.
+- **`providers/proc`**: trusted executable template, working directory and named
+  environment references only. Reserve identity in a private durable state
+  directory **before** spawn. Run in its own process group. Atomically persist
+  PID, process start time, group and ownership metadata after launch. An
+  incomplete reservation after a crash is `unknown`, not permission to spawn.
+  Match process identity and group before signalling; on mismatch do nothing.
+  Stop the verified group with a bounded graceful period and verify cleanup.
+  Process exit alone does not prove all members of the group are gone.
+- **`providers/podman`**: REST over a configured Unix socket using `net/http`.
+  Trusted pod/container templates and validated references only. Create with a
+  unique name and labels for exact scope, owner and spec digests. Adopt by
+  verifying labels **and** immutable ID; never re-run an exited container. Handle
+  partial pod creation explicitly. List all states, inspect by ID, watch scoped
+  events, and stop/remove by verified ID, never by name alone. An unavailable
+  socket or an ambiguous create is not proof of absence.
 
 ## 11. Testing
 
@@ -420,75 +508,118 @@ question it raises.
 - `Kill(outside, code)`: the next `Alive` says exited;
 - `Lose(outside)`: it vanishes, and `Alive` says gone;
 - `Wedge(outside)`: `Stop` and `Alive` hang until ctx ends;
-- `FailStarts(n)`: the next n `Start`s error;
+- `FailStarts(n)`: the next n starts definitely do not run;
 - `Plant(outside)`: a resource with no row, for orphan tests.
 
-It also exposes call counts per method and name, and `Local()` is configurable.
+Expose call counts **and actual creations** per key. Configure locality and replay
+capability independently. Support barriers before and after creation, delayed
+completion past cancellation, partial inventories, a controllable clock and a
+watch channel that can disconnect, drop, duplicate or reorder notifications.
 
-**Acceptance tests** run on both stores, unless noted. Each is in `internal/e2e/resources_test.go`:
+**Acceptance tests** exercise the runtime on both stores. Use `internal/e2e/resources*_test.go`
+for integration, package tests for parser/driver specifics and Postgres for competing
+controllers. Count creations, not just calls. Give every test marked `+` in the
+[queue](loom-held-resources.harn.md) explicit `postgres` and `sqlite` subtests.
+Use a shared fixture that pings the disposable Postgres server and fails on
+unreachability. `TestResourceStore` runs it before later integration gates. The
+[check helper](loom-held-resources-check.sh) verifies the required names and
+store subtests in Go JSON output, rejecting skips and no-match results.
 
 | Test | Requires |
 | --- | --- |
-| `TestAHeldResourceStartsOnce` | A look holding `pod` every turn calls `Start` once; `Looking.Resource("pod")` is running with its handle. |
-| `TestACrashAfterTheTurnStillStarts` | Kill the client after the turn commits, before `Start`; a new client on the same store starts it exactly once. |
-| `TestACrashDuringStartDoesNotStartTwice` | Kill during `Start` (the fake blocks); after restart, one resource exists and `Start`'s second call returned it. |
+| `TestAHeldResourceStartsOnce` | A look holding `pod` every turn calls `Start` once; `Looking.Resource("pod")` reports running without exposing the private handle. |
+| `TestACrashAfterTheTurnStillStarts` | Kill the client after the turn commits but before any claim; a new client on the same store starts it once. |
+| `TestACrashDuringStartDoesNotStartTwice` | Kill during `Start` (the fake blocks); after restart, adopt the existing resource with `Find`; no second creation. |
 | `TestANewControllerAdoptsLiveResources` | Stop the client with resources running; a new client's looks see them running and call no `Start`. |
 | `TestAnExitReachesTheLook` | `Kill` → the next look has an `exited` note with the code; no restart happens. |
-| `TestAWatchedExitWakesTheLoop` | With a watcher driver, an exit is in a look within `LoopSoon` and `Alive` is not polled between looks. |
+| `TestAWatchedExitWakesTheLoop` | With a watcher driver, an exit is in a look within `LoopSoon` with no redundant probe of a fresh observation. |
 | `TestRestartStopsThenStartsTheNextAttempt` | `Restart` stops attempt 1 before `Start` of attempt 2, under a different outside name. |
 | `TestStartFailuresRetryThenFail` | `FailStarts(2)` → running on the third try; `FailStarts(∞)` → `start_failed` note after `start_timeout`. |
 | `TestLookDoneReleasesInReverse` | Hold egress then pod; `LookDone` stops pod before egress, then the loop is done, and its look is not called while ending. |
 | `TestAStopThatFailsComesBackToTheLoop` | `Wedge` on `Stop` → the loop is looked at again with `stop_failed`, then parks after its failure limit. |
 | `TestAParkedLoopKeepsItsResources` | Park the loop; `Kill` its pod; `RestartChild`; the first look has the `exited` note, and an un-killed sibling was never restarted. |
-| `TestAnOrphanIsStoppedAndAnOwnedOneKept` | `Plant` a name with no row and one with a released row: both stopped; a requested and a running one kept. |
-| `TestTheSweepStopsAtItsLimit` | 60 planted orphans → none stopped beyond the limit, and an error logged. |
-| `TestALocalDriverRefusesAnElection` | `Client.Start` with a local driver and a generation set fails, naming the driver; Generation −1 runs. |
+| `TestAnOrphanIsStoppedAndAnOwnedOneKept` | `Plant` a name with no row and one with a released row: only verified candidates stopped after opt-in and grace; a requested and a running one kept. |
+| `TestTheSweepStopsAtItsLimit` | 60 eligible orphans across two drivers with limit 50 → zero stops and an alert. |
+| `TestALocalDriverRefusesAnElection` | `Client.Start` rejects handover, host mismatch and competing controller; negative generation alone is insufficient. |
 | `TestTheSchemaRefusesBadResources` | sdl: on a non-loop aggregate, on a record, twice, clashing with an agent, no driver, unknown key. |
 | `TestASpecIsLimited` | A 65 KiB spec → `Hold` returns an error; nothing is written. |
+| `TestResourceScope` | Same UUID across namespaces, installations, drivers, case and punctuation variants; no collisions, adoption or cleanup across owners, even with shortened backend names. |
+| `TestResourceRollback` | Failed command or lost loop claim leaves no durable request, no external call and no acknowledged note. |
+| `TestResourceClaimFence` | Two claimants, expired lease, delayed result and competing stop: only the current epoch changes state or emits a note. |
+| `TestResourceUncertainStart` | Lose a start response with and without a surviving handle. Reconcile before replay. Non-replayable attempts remain unknown until resolved. |
+| `TestResourceReleaseDuringStart` | A late start is stopped by verified identity. Neither release nor a successor completes early. |
+| `TestResourceRestartStates` | Exercise exited, gone, start_failed, unknown and repeated restart while stopping. Show the retiring attempt and queued successor; never overlap live work. |
+| `TestResourceObservationLoss` | Repeated timeouts, missed exit, watcher disconnect, reconnect and out-of-order probes. No false death or implicit restart; polling eventually reports actual exit. |
+| `TestResourceEndingRecovery` | Crash mid-cleanup and after stop. Retry `LookDone` after escalation with a fresh deadline. Parent receives exactly one `ChildDone`, only after confirmed release. |
+| `TestResourceSweepQuarantine` | Empty, wrong or restored store, incomplete list, interrupted grace, scope mismatch, ownership change and dry run: zero destructive actions. |
+| `TestResourceParkedRelease` | Revoke while parked; after cleanup, controller restart and `RestartChild`, reject holds until fresh reauthorization. |
+| `TestResourceOperator` | Enforce expected identity, epoch and evidence, audit successful and refused actions and refuse stale reauthorization. |
+| `TestResourceBinding` | Trust reset rotates incarnation even with restored counters; old verified work is adopted without re-keying, ambiguous work stays quarantined. |
+| `TestResourceRetention` | No deletion with unresolved work, no lost live notes, no identity reuse after archive or recreation. |
+| `TestResourceRedaction` | Reject inline credentials, unknown fields and unsafe public records. |
+| `TestResourceSurfaceRedaction` | Sentinel values in refs, handles and backend errors never appear in public records, traces, metrics, notes or logs. |
 
-Driver tests:
-- `providers/proc` has its own tests with real processes: start, find after the test's client
-  restarts, pid reuse refused, group stop.
-- `providers/podman` tests run only when `LOOM_TEST_PODMAN_SOCKET` is set.
+**Real driver proof:** run process-group tests on Linux and macOS. Exercise
+controller death between spawn and PID persistence, PID reuse and group cleanup.
+Use only a dedicated disposable `LOOM_TEST_PODMAN_SOCKET` for real Podman tests;
+include partial starts, a dropped reply and a second installation on that backend.
+Fixture-only runs are not proof of the real drivers.
 
-**Proof on a real consumer:** port Mesh's supervision spike to resources. Its ten scenarios
-must pass with `IntendPod`, `PodConfirmed`, the `preparing` and `stopping` phases and the
-Node's orphan sweep deleted. Add a real `kill -9` of the process, not an in-process cancel.
+**Consumer gate:** port Mesh's supervision spike on a separate Mesh branch. Its
+ten scenarios must pass without `IntendPod`, `PodConfirmed`, the `preparing`
+and `stopping` phases or the Node orphan sweep. Kill only the disposable test
+controller with `SIGKILL` during a running Harn job, then start a new build on the
+same store. Capture before/after attempt, external ID, work progress, one result,
+creation count and cleanup. A context cancellation is not this experiment.
 
-## 12. Items
+**Measurements:** benchmark hold/lookup, startup adoption, orphan inventory,
+probe vs watcher overhead, claim contention and release. Use geometrically
+increasing sizes up to 100,000 inventory entries, 10,000 active attempts and
+128 claimants where supported. Report store, hardware, concurrency, throughput,
+latency distribution, allocations, idle CPU/memory and backend call counts.
+Separate fake-driver runtime costs from real launch latency. Compare the Mesh
+phase count and elapsed time against the original spike. Report unavailable
+sizes or platforms explicitly; no invented baseline.
 
-| Seq | Item | Done when |
-| --- | --- | --- |
-| 1 | Schema and generator: `resource` in `sdl`, `schema.Resource`, `AggregateDef.Resources`, constants | `TestTheSchemaRefusesBadResources`; `loom generate --check` clean on a fixture |
-| 2 | Table, `ResourceDriver`, `Config.ResourceDrivers`, `New` and `Start` refusals, `loomtest.FakeDriver` | `TestALocalDriverRefusesAnElection`; DDL runs on both stores (`gen/sqlite_ddl_test.go` style) |
-| 3 | `Hold`/`Release`/`Restart`, opening in the turn, starting after commit, `Looking.Resources` | the start-once, crash and adopt tests; `TestRestart…`; `TestStartFailures…`; `TestASpecIsLimited` |
-| 4 | Watching: `Alive` before looks, notes, `ResourceWatcher` | `TestAnExitReachesTheLook`, `TestAWatchedExitWakesTheLoop` |
-| 5 | Stopping and ending: reverse release, the ending state, `stop_failed` | `TestLookDoneReleasesInReverse`, `TestAStopThatFails…` |
-| 6 | Orphan sweep and supervision | `TestAnOrphan…`, `TestTheSweepStops…`, `TestAParkedLoop…` |
-| 7 | Reading and operating: `Client.Resources`, CLI, console, telemetry, delete and retention | CLI tests; `delete` refuses or stops; retention keeps current attempts |
-| 8 | `providers/proc` | its tests on Linux and macOS |
-| 9 | `providers/podman` | its tests against a real socket |
-| 10 | Docs: DESIGN.md grammar and runtime sections, README, `docs/features.md`, the agent skill; ADR 0021 accepted | `loom` docs checks; the Mesh spike ported (section 11) |
+## 12. Implementation order and evidence
 
-Items 1–7 are the feature. Items 8–9 can run in parallel once item 3 lands.
+Use the [Harn task template](loom-held-resources.harn.md). R01–R04 establish
+schemas, drivers, ownership and storage. R05–R09 implement intent, claims,
+reconciliation, observation and ending. R10–R12 add guarded sweeps, supervision
+and operations. R13–R14 build the providers independently. R15–R17 cover fault
+schedules, benchmarks and documentation. R18 is the external evidence gate.
 
-## 13. Not in this spec
+Use a clean Loom feature checkout containing this PR. Put a writable copy of
+the template **outside** it; Harn adds run history and commits approved items.
+Run from the repository root with Harn, Codex and Claude configured. Checks
+require Go with race support, `sh`, `jq` and, from R04, `LOOM_TEST_PG` for an
+isolated disposable server accessible inside the runner. Do not use production
+credentials. For a read-only planning check run `harn coordinate` with `--plan`
+on a separate copy: `outcome: planned` can return exit 6 with items pending.
+Leave `LOOM_TEST_STORE` unset for checks requiring both stores.
 
-- Moving a resource from one loop to another, such as a warm pod handed to the next lease.
-- A supervisor seeing its children's resources in `Looking.Children`.
-- Starts that take minutes and resume, as a cloud VM would. `start_timeout` caps a start today;
-  a remote driver may need `Start` to return a pending handle that `Alive` later reports as
-  running.
-- Resource limits or quotas across loops (how many pods a node may hold). That is the service's
-  own logic, which `Client.HeldResources` makes cheap to write.
+```sh
+run=$(mktemp -d)
+cp specs/loom-held-resources.harn.md "$run/resources.md"
+harn coordinate "$run/resources.md" --only 1 --result "$run/first.json"
+# After reviewing R01 and provisioning the disposable test stores:
+harn coordinate "$run/resources.md" --result "$run/result.json"
+```
 
-## 14. Open questions
+Keep the copy and its `.d` directory to resume. The default is sequential;
+`needs` encodes prerequisites. Use scoped test commands for iteration. Before
+merging, follow [AGENTS.md](../AGENTS.md) on the exact head including the two
+full suites, verified live Postgres, vet, build, race, diff and benchmark evidence.
+Never infer coverage from a skipped test or no match. Do not grant unattended
+workers a host socket or production credentials. R18 is intentionally held until
+an operator supplies the independent evidence (§11) and permits review. A Harn
+commit is neither a PR merge nor permission to accept the ADR.
 
-1. **`Alive` before every look.** Is that the right floor, or should a non-watcher's liveness
-   come only from the sweep, every `LoopEvery`? Polling before looks gives fresher notes at one
-   call per resource per look.
-2. **Ending.** Should an ending loop count as live for `@supervised_by` parents, which today
-   get `ChildDone` at `LookDone`? Proposed: `ChildDone` is sent when ending finishes, not when
-   it starts.
-3. **Secrets in specs.** Is "names, never values" enough, or should `Hold` reject a spec that
-   holds anything matching Loom's PII and secret markers (`pii.go`)?
+## 13. Follow-ups outside v1
+
+- Readiness distinct from liveness; explicit dependency order for parallel
+  starts and reverse topological release. V1 uses acquisition order only.
+- Optional maximum lifetime and parked TTL, with product-defined expiry action.
+  These are not a substitute for revocation in §8.
+- Warm handover between loops, supervisor capacity summaries, quotas and slow
+  remote VM starts. V1 does not transfer ownership or allocate cloud resources.
