@@ -120,7 +120,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 - [x] **G06 — Human intervention** (G03, W02). Pause, resume, cancel or retry a
   child with actor, reason and expected version. Race an operator action against
   timeout and completion. Keep one outcome and an audit trail; never edit history.
-- [ ] **G07 — Incremental reads for typed projections** (independent). Extend
+- [x] **G07 — Incremental reads for typed projections** (independent). Extend
   [projection paging](projection-paging.md) to eligible [typed entities](typed.md).
   Prove full-read parity for inserts, updates, deletes, concurrent windows and
   rebuilds, including stale cursors, namespace isolation and policy changes.
@@ -275,3 +275,6 @@ G04: [#290 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:G06 -->
 G06: [#292 — implementation, tests and review](https://github.com/go-apis/loom/pull/292).
+
+<!-- shipped:G07 -->
+G07: [#293 — implementation, tests and review](https://github.com/go-apis/loom/pull/293).

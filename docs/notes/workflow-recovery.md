@@ -103,8 +103,9 @@ the same child ID. Reading A still shows the original snapshot.
 Use `Client.OperationPlan(ctx, aggregate, namespace, aggregateID, operationID)`
 for an authorized read outside a look, including after `LookDone`. Plan
 snapshots are stored separately from events and are absent from event exports.
-`loom workflow inspect` can show the waits recorded by the look. Read the plan
-itself through the Go API. `LoadOperationPlan` requires a database-backed look.
+`loom workflow inspect` can show the waits recorded by the look and the
+grouped progress once a run exists. Read the full plan through the Go API.
+`LoadOperationPlan` requires a database-backed look.
 A product can use the snapshot with its own scheduler or opt in to Loom's
 child dispatch and join.
 
@@ -114,7 +115,7 @@ Run `Client.Migrate` before deploying this version on PostgreSQL or SQLite.
 It adds `loom_operation_runs`. Existing plans stay readable and acquire
 execution state when a look first advances them. Copy the runtime tables
 along with the event log when moving an active deployment. Plan and run
-state are absent from event exports.
+state and grouped history are absent from event exports.
 
 In the parent look, call `AdvanceOperation` once per active operation ID on
 every turn. You can freeze a new plan in the same look. The first advance
@@ -188,9 +189,10 @@ a parent with any open operation scheduled. While work is open,
 `loom workflow inspect` can show its `loom.operation:` wait, owner and next
 retry or deadline. Use `LoadOperationRun` in a database-backed look or
 `Client.OperationRun` for an authorized read, including after closure.
-The run gives the current attempt and its finish for each child. Record
-attempt history or product evidence in domain events if needed. Finish
-writes for a parent serialize on its loop row and update the run snapshot.
+The run gives the current attempt and its finish for each child. Use the
+[grouped view](#inspecting-grouped-operations) for earlier attempts and
+evidence references. Finish writes for a parent serialize on its loop row
+and update the run snapshot and history.
 The limit and snapshot are scoped per operation. Deployments needing a
 shared provider quota should enforce it in the execution provider.
 
@@ -250,9 +252,9 @@ Synthetic candidate A with default **Build** and all-settled **Quality**:
 | Compatibility reports a skip | Passed | Blocked while Benchmark runs | Blocked |
 | The parent closes with a bounded wait that expires | Passed, Unit cancelled | Blocked, Benchmark cancelled | Blocked and joined. Stop commands are committed, with provider confirmation still pending. |
 
-G03 uses the existing plan and run JSON. There is no additional database
-migration. Earlier plans that omit the mode use all-required, and earlier
-accepted results retain their meaning. Use keyed Go literals for
+Group outcomes use the existing plan and run JSON. Earlier plans that omit
+the mode use all-required, and earlier accepted results retain their meaning.
+Use keyed Go literals for
 `OperationGroup`, `OperationFinish`, and `OperationTurn` when updating a
 caller because those structs have new fields. Upgrade writers before
 enabling explicit skips. An older writer can discard the skip reason when
@@ -407,9 +409,127 @@ Synthetic timeline for candidate A, with Build and Quality both required:
 | v8 | Compile passed | Benchmark cancelled | Parent joins once |
 
 Run `Client.Migrate` to add the intervention journal on PostgreSQL and
-SQLite. Existing runs need no backfill. Upgrade all operation writers before
-enabling interventions. Older writers can discard pause and pending-stop
-state, so resolve those states before rolling back.
+SQLite. The intervention journal starts with newly accepted actions. Upgrade
+all operation writers before enabling interventions. Older writers can discard
+pause and pending-stop state, so resolve those states before rolling back.
+
+### Inspecting grouped operations
+
+Stop old workflow runners and finish handlers for each service, run
+`Client.Migrate`, then start the upgraded writers. Migration creates
+`loom_operation_history` on PostgreSQL and SQLite and records a baseline from
+each existing run whose current revision is ahead of its recorded history.
+If the shared table already exists, the first upgraded write to change such
+a run records its prior snapshot and new revision together. A concurrent
+or later migration leaves those rows intact. `MigrationPlan` checks the
+database catalog. Run `Client.Migrate` on re-upgrade even if the catalog
+reports `current`.
+
+Keep the history and frozen plan tables alongside the run table in database
+backups. An older writer can advance the snapshot without recording a history
+revision after recording has begun. Until recovery, `OperationView` returns
+`ErrOperationHistoryGap` and the CLI points to `Client.Migrate`. A rebuild can
+still show the last recorded revision during this interval. On re-upgrade,
+the baseline restores current states, active controls, and verdicts from the
+run. Grouped inspection starts its timeline at that baseline, with older
+history rows retained in storage. A missing delta after the latest baseline
+is still a history error. The existing plan, run, finish and outcome APIs
+keep their signatures. Finishes keep the indexed `joined` flag in sync with
+the run snapshot.
+
+Call `Client.OperationView(ctx, parentRef, operationID)` after authorizing
+the parent and namespace. It returns the headings in frozen plan order,
+group verdicts, child states, active controls, pending prerequisites,
+blocking reasons and the recorded attempts. A pause appears as `paused`
+while the child's execution status remains unchanged. Cancelling a running
+child shows `stop_pending` until the parent turn commits the stop command.
+An operator retry reopens the child's elapsed interval and retains the
+failed attempt. The next dispatch starts a new attempt. The grouped views
+show the effects of operator actions. Use `Client.OperationInterventions`
+for the actor, reason, and before and after states.
+
+For new runs, the view is available once the first advance commits. It remains
+readable after `LookDone`. Use
+`Client.RebuildOperationView(ctx, parentRef, operationID)` to reconstruct it
+through the latest recorded history revision using the frozen plan. A rebuild
+leaves the database untouched. Plan snapshots and operation history are
+stored outside the aggregate event log. Each changed revision retains child
+state and control changes and any accepted report. Each live read and rebuild
+replays from the latest baseline or the first dispatch. Read work grows with
+revision count, including retries and child completions on long-lived operations. The
+[T03 scale baseline](workflow-backlog.md#p1--prove-recovery-and-measure-cost)
+includes grouped status reads.
+
+On a first upgrade, suppose another service has created the history table
+while this service still has a legacy run at revision 2. The upgraded finish
+handler can commit a baseline at revision 2 and the finish at revision 3 in
+one transaction. Grouped inspection shows the new finish and its evidence,
+with the start time unavailable and `history_complete=false`. A subsequent
+restart and `Client.Migrate` preserve that view.
+
+In a separate rollback example, an upgraded writer starts four checks at
+revision 1. The service later rolls back to a writer that supports operator
+actions and predates grouped history.
+
+| Synthetic revision | Writer and action | Grouped inspection |
+| --- | --- | --- |
+| 2 | Upgraded writer accepts Compile's finish | Compile succeeded. Attempt timing and its evidence are visible. |
+| 3 | Operator pauses Benchmark before rollback | Benchmark is running with `paused` control. The action is in the intervention journal. |
+| 4–5 | Older writer accepts Unit and Compatibility finishes | Live inspection reports a history gap. Rebuild still shows revision 3. |
+| 5 | Upgraded `Client.Migrate` records a baseline | All three finishes and Benchmark's pause are visible. Earlier timing and evidence are unavailable in the grouped view. `history_complete=false`. |
+| 6–7 | Upgraded writer accepts Benchmark's finish, then the parent joins | The finish clears the pause. The new evidence and join are visible after restart, with the operator action still in the intervention journal. |
+
+When the history table already exists, the revision 6 finish can also record
+the revision 5 baseline atomically if the service has yet to run migration.
+
+An authorized finish handler can record references with the accepted attempt:
+
+```go
+accepted, err := client.FinishOperationChildWithEvidence(
+    ctx, parentRef, "candidate-a", "compile", 2,
+    loom.OperationFinish{Result: json.RawMessage(`{"compiled":true}`)},
+    []string{"artifact:compile-report-2"},
+)
+```
+
+Use product-authorized reference IDs that are safe to display. Loom treats
+them as opaque strings. The product controls their contents and access.
+Duplicate or superseded finishes leave the original attempt and references
+intact. A retry preserves the previous attempt and opens a new interval.
+The grouped view shows reference IDs and outcome metadata. Full result
+payloads remain in storage and can be read for the current attempt through
+`Client.OperationRun`.
+
+```sh
+loom workflow inspect --service workflow --namespace north --aggregate Item \
+  --id 40000000-0000-4000-8000-000000000008 --operation candidate-a --sqlite workflow.db
+```
+
+The summary uses a check list under each frozen heading. Add `--format json`
+for the nested version of the summary, or use the existing
+`--postgres` connection flag. Inspecting an operation is scoped and read-only.
+The default inspect command still shows the loop lease, wait and next action.
+
+Use `ElapsedAt(at)` in Go with the same observation time to compare views.
+The JSON includes `observed_at` and the recorded start and end timestamps.
+An open interval uses the inspection clock, so clock skew can affect the
+display. Operation time spans first advance to parent join. Group time
+spans first child dispatch to the last child's disposition. Child time
+includes waits between attempts. An attempt starts at Loom dispatch and
+ends at the committed finish or local stop or transfer disposition. Provider
+execution and termination are observed separately. Baselines report
+`history_complete=false`. Attempts before the baseline are available only
+to the extent represented by the snapshot, which carries each child's
+current state and attempt number. Evidence and timing recorded in later
+revisions are visible. The CLI shows unavailable elapsed time where the
+start cannot be established.
+
+| Synthetic time | Build | Quality | Operation summary |
+| --- | --- | --- | --- |
+| 12:00:00 | Compile and Unit start in parallel | Compatibility starts | Pending |
+| 12:00:20 | Compile attempt 1 fails and schedules retry. Unit succeeds. | Compatibility reports a required skip with a fixture reference | Blocked while Compile waits to retry |
+| 12:00:30 | After restart, Compile attempt 2 starts | Skipped, reason and reference retained | Blocked |
+| 12:00:45 | Compile succeeds with a report reference. Both attempts remain visible. | Skipped | Blocked and joined, 45s elapsed |
 
 ### Classifying a failure
 
@@ -851,11 +971,12 @@ next_look=2026-12-22T11:23:14.190793Z next_action=run_look wait=unavailable owne
 ```
 
 `unavailable` means there is no recorded value for that field. `run_look`
-means a turn is ready to run. If the loop row is absent, the CLI reports
-that the outcome is unavailable and exits with an error. Use product state
-or recorded results to establish the outcome. The CLI displays the failure
-class or lock-contention reason when available. For example, a classified
-capacity retry at 12:30 shows `reason=capacity` and a 12:30 action deadline.
+means a turn is ready to run. A loop inspection without an active loop row
+reports that the outcome is unavailable. Use `--operation ID` for a retained
+grouped run, or consult product state for other outcomes. The loop inspection
+displays the failure class or lock-contention reason when available. A
+classified capacity retry at 12:30 shows `reason=capacity` and a 12:30 action
+deadline.
 At 12:30 a worker can claim it and a separate lease deadline appears. If that
 turn reaches the handoff contention limit, inspection shows `probe_handoff`,
 `reason=lock_contention` and the probe deadline while the lease fields show

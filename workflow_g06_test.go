@@ -102,7 +102,7 @@ func TestWorkflowG06PauseResumeAcrossRestart(t *testing.T) {
 		failure.RetryAt = at.Add(10 * time.Minute)
 		g02Report(t, c, ref, "check-000", 1, OperationFinish{Failure: &failure}, true, nil)
 		c = g03Restart(t, c)
-		pollWorkflow(t, c, 1, 1)
+		g05PollCompletionWake(t, c, ref)
 		due, active := w04Due(t, c, ref)
 		if !active || !slices.ContainsFunc(due.Waits, func(wait Wait) bool {
 			return wait.Name == operationWaitPrefix+plan.ID && wait.Owner == "operations" && wait.Deadline.Equal(plan.Deadline)

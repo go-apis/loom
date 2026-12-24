@@ -173,10 +173,12 @@ func g01Read(t *testing.T, c *Client, ref ChildRef, id string, found bool) Opera
 	return p
 }
 
-func g01Due(t *testing.T, c *Client, ref ChildRef) {
+func g01Due(t testing.TB, c *Client, ref ChildRef) {
 	t.Helper()
+	// These tests force a turn independently of the workflow's schedule.
+	// A clock step between this write and the claim must not delay it.
 	w05Exec(t, c, `UPDATE loom_loop_due SET next_look=$1 WHERE service=$2 AND aggregate_type=$3 AND namespace=$4 AND aggregate_id=$5`,
-		nowUTC().Add(-time.Second), c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID)
+		time.Unix(0, 0).UTC(), c.reg.Service, ref.Aggregate, ref.Namespace, ref.ID)
 }
 
 func g01AssertWrites(t *testing.T, c *Client, ref ChildRef, plan OperationPlan, committed bool) {

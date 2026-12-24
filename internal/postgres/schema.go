@@ -260,6 +260,18 @@ CREATE TABLE IF NOT EXISTS loom_operation_interventions (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
 
+CREATE TABLE IF NOT EXISTS loom_operation_history (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	recorded_at    timestamptz,
+	delta          bytea NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
+);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
