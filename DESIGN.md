@@ -147,6 +147,11 @@ Rules enforced at parse/validate time:
   its look asks of Mesh, a job of that kind waited on for `<d>` (both
   required; refused on an aggregate that is not `@loop`; see "An agent
   step is a wait on Mesh" below, ADR 0017). A `@loop` aggregate may
+  declare `resource <name> { driver: "<driver>", start_timeout: <d>,
+  stop_timeout: <d> }`: something outside the process that it holds
+  (`driver` required, the timeouts `5m` and `1m` by default; refused on an
+  aggregate that is not `@loop`; see "A loop holds its resources" below,
+  ADR 0021). A `@loop` aggregate may
   declare `@supervised_by(Parent, field)`: its instances are children of
   the Parent instance whose id `field` holds (the runner records it on the
   child's row at each look). A child that is parked, reaches its end
@@ -564,6 +569,35 @@ generated switches, folds from generated assignments.
   decisions with no database (`agent.go`, `mesh/`, ADR 0017). Clock-driven
   scenarios check the fake's recorded completion time at the next look.
   Explicit looks treat the supplied time as the delivery time.
+- **A loop holds its resources.** A `@loop` aggregate declares
+  `resource pod { driver: "podman" }`; the generator writes
+  `AggregateDef.Resources` and a constant per name. A look calls
+  `loom.Hold`, `loom.Restart` or `loom.Release`, which only stage intent:
+  `settleLookResources` commits it, with the note acknowledgements, in the
+  transaction of the look's commands, and no driver is called there. With
+  `Config.ResourceRunner` (off by default) a runner then claims due attempts
+  and calls the `ResourceDriver` outside any transaction (`workResource`).
+  A possible start is on record before `Start`. After a crash, timeout or
+  lost reply the runner looks for the instance (`Find`), and repeats the
+  start only for a `ReplaySafe` driver; otherwise the attempt stays
+  `unknown` until an operator resolves it. A claim has a token, an epoch and
+  a lease, and an answer that comes too late changes nothing. After a
+  confirmed start, only `Alive` establishes `running`, `exited` or `gone`. A failed probe is `unknown` and
+  starts nothing. `LookDone` releases everything, the last opened first, and
+  the loop ends with the last confirmed release.
+  An attempt's outside name derives from the installation, the store's
+  incarnation, the full owner and the attempt number, so it is never used
+  twice. A store holds nothing until an operator binds it
+  (`Client.BindResources`) and has its inventory accounted for
+  (`Client.TrustResources`); `Client.ResetResourceTrust` quarantines a
+  restored one. Orphans are reported, and stopped only with
+  `Config.ResourceSweepCleanup` and within `Config.ResourceSweepMax`.
+  Local drivers need one controller on one host, under a file lock. At
+  10,000 held attempts neither store finished a round of probes within
+  `LoopEvery`. Real-driver and Mesh evidence is still outstanding. States,
+  limits, runbook and what is deferred:
+  [held resources](docs/notes/held-resources.md) (`resource_*.go`,
+  `cli/resources`, ADR 0021).
 - **Agent operation timing is opt-in.** `AgentAsk.Timeouts` keeps the
   earliest limit on the managed wait and records its cause in
   `loom_agents.timing`. The request-opening transaction samples the store

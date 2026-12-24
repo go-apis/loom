@@ -65,9 +65,10 @@ type service struct {
 	installation uuid.UUID
 	lease        loom.CommandBase
 	holds        atomic.Bool
+	config       loom.Config
 }
 
-func newService(t *testing.T, store e2e.ResourceStore) *service {
+func newService(t *testing.T, store e2e.ResourceStore, configure ...func(*loom.Config)) *service {
 	t.Helper()
 	s := &service{t: t, store: store, installation: uuid.New(), lease: loom.CommandBase{Namespace: "ns", AggregateID: uuid.New()}}
 	s.driver = &driver{FakeDriver: loomtest.NewFakeDriver(loomtest.FakeDriverConfig{
@@ -96,20 +97,30 @@ func newService(t *testing.T, store e2e.ResourceStore) *service {
 			}},
 		}},
 	}
-	var err error
-	if s.client, err = loom.New(loom.Config{
+	s.config = loom.Config{
 		Registry: registry, DB: store.DB, SQLitePath: store.SQLitePath, Generation: -1,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		ResourceDrivers: map[string]loom.ResourceDriver{"fake": struct{ loom.ResourceDriver }{s.driver}},
 		// The host is part of what an operator confirms.
 		ResourceInstallationID: s.installation, ResourceHostID: "host-1", ResourceRunner: true,
-	}); err != nil {
-		t.Fatal(err)
 	}
-	if err := s.client.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
+	for _, f := range configure {
+		f(&s.config)
 	}
+	s.open()
 	return s
+}
+
+// open has a new client of the service take over.
+func (s *service) open() {
+	s.t.Helper()
+	var err error
+	if s.client, err = loom.New(s.config); err != nil {
+		s.t.Fatal(err)
+	}
+	if err := s.client.Migrate(s.t.Context()); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 // run is the command's output, which never holds the backend's text.

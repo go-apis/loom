@@ -174,6 +174,33 @@ func (l *Look) LookItem(ctx context.Context) ([]loom.Command, error) {
 		return []loom.Command{&loomgen.Triage{Verdict: v.Label /* ... */}}, nil
 	}
 	return nil, nil // failed or expired: decide what happens instead
+}
+```
+
+### Held resources: `resource`, `Hold`, `Restart` and `Release`
+
+**Since** unreleased · **adopt rule** none
+
+A `@loop` aggregate declares `resource pod { driver: "podman" }`, and its look
+calls `loom.Hold(ctx, "pod", spec)`. Loom commits the intent with the look's
+commands. With `Config.ResourceRunner` it then starts the instance, probes it,
+adopts it after a crash of the controller and stops it at `loom.Release` or
+`loom.LookDone`. The look reads `LookingAt(ctx).Resource("pod")` and
+`ResourceNotes`. Drivers are `providers/proc`, `providers/podman` or your own
+`loom.ResourceDriver`. Operators use `cli/resources` and the console's Resources
+tab.
+
+Makes unnecessary: recording "about to start" and "started" as events of your
+own; start-or-find by name; polling for liveness in a look; a stopping phase; a
+sweeper that removes orphans by a name prefix.
+
+It is opt-in, and an operator has to bind and trust the store first. An uncertain
+start can need a person. It does not provide readiness, start order, lifetimes or
+handover between loops. At 10,000 held attempts neither store finished a round of
+probes within `LoopEvery`, and the real-driver and Mesh gates are open. See
+[held resources](notes/held-resources.md) for the setup, driver guarantees,
+limits and runbook.
+
 ### Time in a bubble: `loomtest` and `testing/synctest`
 
 **Since** the release after v0.127.0 · **adopt rule** none yet

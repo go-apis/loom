@@ -1244,6 +1244,30 @@ Through the gateway, `approvals` and `answerApproval` are served for
 any service with a `@loop` aggregate, and the caller must hold the
 approval's role in the namespace.
 
+**A resource** is something outside the process that the loop holds, such
+as a container or a process:
+
+```
+aggregate Lease @loop {
+  resource pod { driver: "podman", start_timeout: 2m, stop_timeout: 30s }
+  ...
+}
+```
+
+```go
+return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"})
+```
+
+Loom commits the intent with the look, then starts, watches and stops the
+instance through a driver. A restarted controller adopts what runs. A start
+whose outcome is not known is reported, not repeated on a guess. It is off
+until you configure drivers, bind the store and set `Config.ResourceRunner`.
+`providers/proc` (processes) and `providers/podman` work on the controller's
+own host. The release evidence is not complete, and neither store kept up with
+10,000 held attempts when measured. Read
+[held resources](docs/notes/held-resources.md) for setup, limits and the
+operator runbook before you use it.
+
 `loomtest.Loop` tests a look with no database: when it would next be
 called, what it is told, and what it decides.
 
@@ -1907,7 +1931,8 @@ node to trace its edges — plus the schema tables: aggregates, reactions
 with dispatch contracts and effects, projections, uploads), **Data**
 (browse read models and records with filters, fetch any row or aggregate
 by id), **Events** (log browser: filter by type/aggregate/correlation,
-inspect payloads), **Issues** (runner lag against the log head, a stalled
+inspect payloads), **Resources** (held attempts, their next action and
+deadline, read only), **Issues** (runner lag against the log head, a stalled
 projection's failing event and error with skip, in-doubt
 effects with resolve, dead letters with redrive, overdue timers). One
 embedded self-contained page over the JSON endpoints — no build step, no

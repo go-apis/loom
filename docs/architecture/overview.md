@@ -15,6 +15,8 @@ the symbol alongside its path when moving code.
 | Snapshot rendered bytes | [plan](../../gen/plan.go) | `Plan` |
 | Read-only changes, including missing stubs | [preview](../../gen/preview.go) | `Preview` |
 | Table SQL | [tables](../../gen/tables.go) | `tablesSQL` |
+| Resource declarations | [schema](../../schema/resource.go) | `Resource` |
+| Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
 | Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |
 
@@ -82,6 +84,10 @@ Do not carry a database transaction across a process reaction's dispatch.
 | PostgreSQL schema | [DDL](../../internal/postgres/schema.go) | `DDL` |
 | SQLite schema | [DDL](../../internal/sqlite/schema.go) | `DDL` |
 | SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |
+| Driver and watcher contracts, public records | [drivers](../../resource_driver.go) | `ResourceDriver` |
+| Spec limits, closed schemas and secret references | [specs](../../resource_spec.go) | `validateResourceSpec` |
+| Outside names and ownership digests | [identity](../../resource_identity.go) | `newResourceKey` |
+| Host lock and stored binding checks | [binding](../../resource_binding.go) | `lockLocalResources` |
 | Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
 | Resource claims, launches and fenced answers | [claims](../../resource_claim.go) | `workResource` |
 | Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
@@ -104,6 +110,13 @@ schema text and statement translation, not execution. The adapters in
 runtime-owned interfaces. Moving those behind the same boundary would
 introduce a reverse dependency. Migration planning and execution consume
 the same DDL constants; transaction lifetime and append ordering stay in Loom.
+
+[Held resources](../notes/held-resources.md) is the guide for services and
+operators, with the limits that were measured and the gates still open. Its
+runbook commands are run by `TestResourceRunbook` on SQLite, so change the two
+together. The local drivers are
+[process groups](../../providers/proc/README.md) and
+[Podman](../../providers/podman/README.md); the runtime imports neither.
 
 Resource storage and look settlement call no driver. Pass
 `trustedResourceBinding` in the same transaction before opening or claiming
