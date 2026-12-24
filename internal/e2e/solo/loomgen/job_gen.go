@@ -60,8 +60,8 @@ func (s *Job) Fold(eventType string, data any) error {
 }
 
 type JobHandlers interface {
-	FinishJob(ctx context.Context, state *Job, cmd *FinishJob) ([]loom.DomainEvent, error)
-	StartJob(ctx context.Context, state *Job, cmd *StartJob) ([]loom.DomainEvent, error)
+	FinishJob(ctx context.Context, state *Job, cmd *FinishJob) (loom.Events, error)
+	StartJob(ctx context.Context, state *Job, cmd *StartJob) (loom.Events, error)
 }
 
 func aggregateDefJob(h JobHandlers) *loom.AggregateDef {

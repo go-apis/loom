@@ -145,7 +145,7 @@ func asAny[T any](in []T) []any {
 	return out
 }
 
-func checkDispatches(reactor, event string, allowed []string, cmds []loom.Command) error {
+func checkDispatches(reactor, event string, allowed []string, cmds loom.Commands) error {
 	for _, cmd := range cmds {
 		ok := false
 		for _, a := range allowed {

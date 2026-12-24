@@ -17,7 +17,7 @@ var (
 )
 
 type PostLedgerReactions interface {
-	OnInvoicePaid(ctx context.Context, evt *loom.Event, data *InvoicePaid) ([]loom.Command, error)
+	OnInvoicePaid(ctx context.Context, evt *loom.Event, data *InvoicePaid) (loom.Commands, error)
 }
 
 // PostLedger binds h as the policy postLedger's reactions, and answers impl so that bindings chain.
@@ -43,7 +43,7 @@ func init() {
 				Subs: []loom.SubscriptionDef{
 					{Event: "InvoicePaid", Dispatches: []string{"PostLedgerEntry"}},
 				},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *InvoicePaid:
 						cmds, err := reactions.OnInvoicePaid(ctx, evt, data)

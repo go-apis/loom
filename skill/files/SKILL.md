@@ -94,9 +94,14 @@ for CLI examples, drift handling and limits of catalog inspection.
 
 ## Writing handlers
 
-- An aggregate handler returns events; state is only ever folded from
-  them. A command that changes nothing returns `nil, nil` (converge) —
-  repeat-safe commands are the norm.
+- An aggregate handler returns `(loom.Events, error)`; state is only ever
+  folded from events. Use `return loom.Emit(&loomgen.ItemAdded{...})` or
+  `return loom.NoChange()` when the command has already converged.
+- Policies, processes and looks return `(loom.Commands, error)`. Use
+  `return loom.Issue(cmd)` for follow-ups, or `return nil, nil` for none.
+- `Emit` and `Issue` preserve argument order and only build return values.
+  The old slice signatures remain valid; do not rewrite existing handlers
+  just to switch spelling.
 - **A fold copies event fields onto state fields of the same name.** An
   event that changes a list must carry the whole list as it stands after
   the change, not just the new element: `ItemAdded{Item, Items, Count}`,
@@ -230,10 +235,10 @@ instance stands and returns the next step — it is not a list of events
 arming and cancelling a timer:
 
 ```go
-func (l *Look) LookItem(ctx context.Context) ([]loom.Command, error) {
+func (l *Look) LookItem(ctx context.Context) (loom.Commands, error) {
 	told := loom.LookingAt(ctx)
 	if _, late := told.ExpiredWait("hold"); late {
-		return []loom.Command{&loomgen.ReleaseItem{…}}, nil
+		return loom.Issue(&loomgen.ReleaseItem{…})
 	}
 	state, _, err := loom.Load(ctx, "Item", told.Namespace, told.ID)
 	if err != nil {

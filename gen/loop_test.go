@@ -39,7 +39,7 @@ aggregate Order @loop {
 	if !strings.Contains(string(registry), "type Look interface {") {
 		t.Errorf("look_gen.go missing the Look interface")
 	}
-	if !strings.Contains(string(registry), "LookOrder(ctx context.Context) ([]loom.Command, error)") {
+	if !strings.Contains(string(registry), "LookOrder(ctx context.Context) (loom.Commands, error)") {
 		t.Errorf("Look interface missing LookOrder: %s", registry)
 	}
 	scaffold, err := os.ReadFile(filepath.Join(dir, "loomgen", "loom_gen.go"))
@@ -60,7 +60,7 @@ aggregate Order @loop {
 	if !strings.Contains(string(stub), "type Look struct{}") {
 		t.Errorf("look.go missing the Look stub type: %s", stub)
 	}
-	if !strings.Contains(string(stub), "func (l *Look) LookOrder(ctx context.Context) ([]loom.Command, error) {") {
+	if !strings.Contains(string(stub), "func (l *Look) LookOrder(ctx context.Context) (loom.Commands, error) {") {
 		t.Errorf("look.go missing LookOrder: %s", stub)
 	}
 

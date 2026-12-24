@@ -60,8 +60,8 @@ func (s *Oven) Fold(eventType string, data any) error {
 }
 
 type OvenHandlers interface {
-	HeatOven(ctx context.Context, state *Oven, cmd *HeatOven) ([]loom.DomainEvent, error)
-	RestOven(ctx context.Context, state *Oven, cmd *RestOven) ([]loom.DomainEvent, error)
+	HeatOven(ctx context.Context, state *Oven, cmd *HeatOven) (loom.Events, error)
+	RestOven(ctx context.Context, state *Oven, cmd *RestOven) (loom.Events, error)
 }
 
 func aggregateDefOven(h OvenHandlers) *loom.AggregateDef {

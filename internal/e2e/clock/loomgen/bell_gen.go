@@ -46,7 +46,7 @@ func (s *Bell) Fold(eventType string, data any) error {
 }
 
 type BellHandlers interface {
-	RingBell(ctx context.Context, state *Bell, cmd *RingBell) ([]loom.DomainEvent, error)
+	RingBell(ctx context.Context, state *Bell, cmd *RingBell) (loom.Events, error)
 }
 
 func aggregateDefBell(h BellHandlers) *loom.AggregateDef {

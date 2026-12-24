@@ -17,7 +17,7 @@ var (
 )
 
 type ImpatientReactions interface {
-	OnAnvilStruck(ctx context.Context, evt *loom.Event, data *AnvilStruck) ([]loom.Command, error)
+	OnAnvilStruck(ctx context.Context, evt *loom.Event, data *AnvilStruck) (loom.Commands, error)
 }
 
 // Impatient binds h as the process impatient's reactions, and answers impl so that bindings chain.
@@ -43,7 +43,7 @@ func init() {
 				Subs: []loom.SubscriptionDef{
 					{Event: "AnvilStruck", Dispatches: nil},
 				},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *AnvilStruck:
 						cmds, err := reactions.OnAnvilStruck(ctx, evt, data)

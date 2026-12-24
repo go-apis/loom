@@ -63,8 +63,8 @@ func (s *Loaf) Fold(eventType string, data any) error {
 }
 
 type LoafHandlers interface {
-	BakeLoaf(ctx context.Context, state *Loaf, cmd *BakeLoaf) ([]loom.DomainEvent, error)
-	FinishLoaf(ctx context.Context, state *Loaf, cmd *FinishLoaf) ([]loom.DomainEvent, error)
+	BakeLoaf(ctx context.Context, state *Loaf, cmd *BakeLoaf) (loom.Events, error)
+	FinishLoaf(ctx context.Context, state *Loaf, cmd *FinishLoaf) (loom.Events, error)
 }
 
 func aggregateDefLoaf(h LoafHandlers) *loom.AggregateDef {

@@ -48,7 +48,7 @@ func (s *Contact) Fold(eventType string, data any) error {
 }
 
 type ContactHandlers interface {
-	RecordContact(ctx context.Context, state *Contact, cmd *RecordContact) ([]loom.DomainEvent, error)
+	RecordContact(ctx context.Context, state *Contact, cmd *RecordContact) (loom.Events, error)
 }
 
 func aggregateDefContact(h ContactHandlers) *loom.AggregateDef {

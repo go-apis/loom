@@ -12,10 +12,10 @@ import (
 // calls the aggregate's method on an interval and waits between calls —
 // the wait is built in — until it has commands to dispatch.
 type Look interface {
-	LookKiln(ctx context.Context) ([]loom.Command, error)
-	LookLoaf(ctx context.Context) ([]loom.Command, error)
-	LookOven(ctx context.Context) ([]loom.Command, error)
-	LookTicket(ctx context.Context) ([]loom.Command, error)
+	LookKiln(ctx context.Context) (loom.Commands, error)
+	LookLoaf(ctx context.Context) (loom.Commands, error)
+	LookOven(ctx context.Context) (loom.Commands, error)
+	LookTicket(ctx context.Context) (loom.Commands, error)
 }
 
 // TicketTriageAgent names the triage agent a Ticket declares, for LookingAt(ctx).Agent.

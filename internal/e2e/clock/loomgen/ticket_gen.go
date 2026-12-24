@@ -65,8 +65,8 @@ func (s *Ticket) Fold(eventType string, data any) error {
 }
 
 type TicketHandlers interface {
-	CloseTicket(ctx context.Context, state *Ticket, cmd *CloseTicket) ([]loom.DomainEvent, error)
-	OpenTicket(ctx context.Context, state *Ticket, cmd *OpenTicket) ([]loom.DomainEvent, error)
+	CloseTicket(ctx context.Context, state *Ticket, cmd *CloseTicket) (loom.Events, error)
+	OpenTicket(ctx context.Context, state *Ticket, cmd *OpenTicket) (loom.Events, error)
 }
 
 func aggregateDefTicket(h TicketHandlers) *loom.AggregateDef {
