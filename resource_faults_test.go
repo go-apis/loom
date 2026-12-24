@@ -622,7 +622,7 @@ func noGoroutinesLeft(t *testing.T, test func()) {
 
 // goroutinesEnd answers labels, which goroutines inherit from the one that
 // starts them. The test's cleanup waits for all that carry them to end.
-func goroutinesEnd(t *testing.T) pprof.LabelSet {
+func goroutinesEnd(t testing.TB) pprof.LabelSet {
 	t.Helper()
 	label := uuid.NewString()
 	t.Cleanup(func() {
@@ -647,7 +647,7 @@ func goroutinesEnd(t *testing.T) pprof.LabelSet {
 // close and delete. Start returns with work under way, which goes on for a
 // moment after ctx ends: the cleanups have to wait for it, or SQLite creates
 // its files again while their directory is being removed.
-func startResourceTest(t *testing.T, ctx context.Context, c *Client, every time.Duration) (err error) {
+func startResourceTest(t testing.TB, ctx context.Context, c *Client, every time.Duration) (err error) {
 	t.Helper()
 	labels := goroutinesEnd(t)
 	ctx, stop := context.WithCancel(ctx)

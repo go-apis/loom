@@ -53,7 +53,7 @@ func resourceTestConfig(store e2e.ResourceStore, driver ResourceDriver) Config {
 	}
 }
 
-func openResourceTest(t *testing.T, cfg Config) *Client {
+func openResourceTest(t testing.TB, cfg Config) *Client {
 	t.Helper()
 	c, err := New(cfg)
 	if err != nil {
@@ -73,7 +73,7 @@ func resourceTestAuthority(c *Client, incarnation uuid.UUID) ResourceAuthority {
 }
 
 // provisionResources migrates, binds and trusts a client's store.
-func provisionResources(t *testing.T, c *Client) ResourceBinding {
+func provisionResources(t testing.TB, c *Client) ResourceBinding {
 	t.Helper()
 	if err := c.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
