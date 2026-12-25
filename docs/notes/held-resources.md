@@ -288,8 +288,8 @@ A service with a **local** driver holds a lock in `ResourceStateDir` while it ru
 On SQLite the operator binary respects it, if its client has the same
 `ResourceStateDir`, installation and service:
 
-- `release`, `resolve`, `reauthorize` and `reconcile` with `--bind`, `--trust` or
-  `--reset-trust` are refused with `refused_controller_running` while another
+- `release`, `resolve`, `reauthorize`, `settle-grant` and `reconcile` with `--bind`,
+  `--trust` or `--reset-trust` are refused with `refused_controller_running` while another
   process holds the lock. Nothing is written, and so nothing is audited.
 - Such an action holds the lock itself until it is done. A service that is started
   in the middle fails to start, and has to be started again.
@@ -422,7 +422,7 @@ reasons and evidence are stored in the audit.
 
 | Variable | Value |
 | --- | --- |
-| `INSTALLATION`, `HOST_ID` | From a record kept **apart** from the store and the service's configuration. `HOST_ID` is empty if `ResourceHostID` is not set |
+| `INSTALLATION`, `HOST_ID` | From a record kept **apart** from the store and the service's configuration. `HOST_ID` is empty if `ResourceHostID` is not set. `list`, `reconcile` and `GET /resources` leave the installation out on purpose, also from their JSON |
 | `ACTOR`, `EVIDENCE` | Who decides, and a reference such as a ticket number |
 | `BINDING` | `incarnation` as `reconcile` prints it. A trust reset changes it |
 | `AGGREGATE`, `NAMESPACE`, `ID`, `RESOURCE` | The loop instance and the resource's name, from `list` |
@@ -437,6 +437,8 @@ Rules for all of it:
   before you repeat either.
 - On SQLite stop the service before you change something, or run the command
   inside it ([Turn it on](#turn-it-on)).
+- White space around an actor, a reason or an evidence reference is dropped before
+  it is stored or compared.
 - "The outcome is unknown" means just that. Read the state before repeating.
 - Never edit or delete rows of the `loom_resource*` tables.
 - Decisions write intent. A client with `ResourceRunner` has to run for anything
@@ -446,7 +448,9 @@ Rules for all of it:
 [`runbook_test.go`](../../cli/resources/runbook_test.go) reads the commands and
 queries below from this file and runs every one of them, on **SQLite only** and
 with a backend in memory. The runbook was not run on PostgreSQL. The queries use
-no syntax of either store's own, but on PostgreSQL they are untested too. Blocks
+no syntax of either store's own, but on PostgreSQL they are untested too. What a
+restore has to repeat before `--trust` is tested on both stores, by
+`TestRestoreReappliesRevocations` and `TestResourceCLIAfterARestore`. Blocks
 of a backend's own commands (`podman`) are not run by the test. They were run by
 hand on Podman 4.9.3, on objects made for that.
 
@@ -476,6 +480,11 @@ Once for each new store, after `Client.Migrate` and before the service starts.
    leasectl resources reconcile --trust --installation "$INSTALLATION" --host "$HOST_ID" \
      --binding-incarnation "$BINDING" --actor "$ACTOR" --reason "inventory checked" --evidence "$EVIDENCE"
    ```
+
+   `refused_trusted` means that the store is trusted already. No driver was asked,
+   and the evidence was not looked at. On a store you just made that is wrong: it
+   is not the store you think, or it was restored. Go to
+   [trust reset](#backup-restore-and-trust-reset).
 
 4. Start the service, and check what it holds.
 
@@ -524,10 +533,46 @@ ORDER BY id DESC
 LIMIT 50
 ```
 
+### Audit export
+
+**Do this regularly, from the first day.** The barrier of a released resource and
+the record of a used grant are in the store. A backup restored later has lost all
+of them since it was made, so a revoked resource could be held again, and a grant
+used twice. The store cannot detect that. Only a copy of its audit that is kept
+**outside the store and its backups** can put it right.
+
+1. Export every release and every used grant. Run this with every backup and at
+   short intervals between them, best after each `release` and `reauthorize`:
+   whatever is newer than the last export is in doubt after a loss.
+
+   ```sql
+   SELECT id, at, action, aggregate_type, namespace, aggregate_id, name, incarnation, attempt, evidence, actor, reason
+   FROM loom_resource_audit
+   WHERE service = 'lease' AND outcome = 'applied' AND action IN ('release', 'reauthorize', 'settle_grant')
+   ORDER BY id
+   ```
+
+2. Export what is held beside it. It proves whose an instance is that the backup
+   does not know. The spec is not in it, so keep that with your own records.
+
+   ```sh
+   leasectl resources list --json --limit 10000
+   ```
+
+3. Store both with the time of the export, where nobody who can write to the store
+   can change them. Keep the earlier files: after a restore the table is shorter,
+   and its `id` starts again from an older number.
+
+A restore without this record is still possible, but then
+[every resource in doubt counts as revoked](#without-a-complete-record).
+
 ### Backup restore and trust reset
 
 A restored store cannot know that it was restored. Until its trust is reset,
-everything started since the backup looks orphaned.
+everything started since the backup looks orphaned, `reconcile --trust` is
+`refused_trusted`, and what was revoked since can be held again. Have the
+[audit export](#audit-export) at hand. If the old store can still be read, export
+it once more before you replace it.
 
 1. Stop every controller of the service. Set `ResourceSweepCleanup` to false.
 2. Restore the store. Run `Client.Migrate`. **Do not start the service.**
@@ -547,7 +592,47 @@ everything started since the backup looks orphaned.
      --binding-incarnation "$BINDING" --actor "$ACTOR" --reason "restored from backup" --evidence "$EVIDENCE"
    ```
 
-5. Trust it again.
+   Its `next` names the step that follows. **Do not skip it**: nothing checks later
+   whether it was done.
+5. Repeat what the backup has forgotten, from the exported audit. Take every row
+   whose `at` is later than the start of the backup, and some from before it if you
+   are not sure. Repeating too much only withholds.
+
+   For each `release`, revoke the resource again. `AGGREGATE`, `NAMESPACE`, `ID`,
+   `RESOURCE`, `INCARNATION` and `ATTEMPT` are the row's `aggregate_type`,
+   `namespace`, `aggregate_id`, `name`, `incarnation` and `attempt`. On a quarantined
+   store this works also if the backup has no such attempt, or none at all of that
+   resource, and `--confirm` takes the resource in place of the `outside` name:
+
+   ```sh
+   leasectl resources release --aggregate "$AGGREGATE" --namespace "$NAMESPACE" --id "$ID" --resource "$RESOURCE" \
+     --incarnation "$INCARNATION" --attempt "$ATTEMPT" --actor "$ACTOR" --reason "revoked since the backup" --confirm "$ID/$RESOURCE"
+   ```
+
+   For each `reauthorize` and `settle_grant`, record that its grant is used.
+   `EVIDENCE` is the row's `evidence`:
+
+   ```sh
+   leasectl resources settle-grant --aggregate "$AGGREGATE" --namespace "$NAMESPACE" --id "$ID" --resource "$RESOURCE" \
+     --installation "$INSTALLATION" --host "$HOST_ID" --binding-incarnation "$BINDING" \
+     --actor "$ACTOR" --reason "used since the backup" --evidence "$EVIDENCE" --confirm "$ID/$RESOURCE"
+   ```
+
+   Then check each resource you released: `barred=true`.
+
+   ```sh
+   leasectl resources list --aggregate "$AGGREGATE" --namespace "$NAMESPACE" --id "$ID" --resource "$RESOURCE"
+   ```
+
+   - `refused_stale_target`: the schema has no such resource, or the store has a
+     later attempt of it, or this number under another incarnation. For a row from
+     after the backup, release the attempt that `list` shows instead.
+   - A resource that was reauthorized since the backup is barred again as well. That
+     is meant: allow it with a **new** grant once the store is trusted
+     ([parked release](#parked-release), step 4).
+   - If the record is missing, or ends before the store was lost, go through
+     [without a complete record](#without-a-complete-record) before you go on.
+6. Trust it again. `EVIDENCE` is your own reference once more, not a grant.
 
    ```sh
    leasectl resources reconcile --trust --installation "$INSTALLATION" --host "$HOST_ID" \
@@ -569,15 +654,18 @@ everything started since the backup looks orphaned.
      })
      ```
 
-     A regular `resources list --json`, kept apart from the store, has all of
-     this but the spec.
+     The `resources list --json` of the [audit export](#audit-export) has all of
+     this but the spec: `scope.driver`, `aggregate`, `namespace`, `instance_id`,
+     `name`, `attempt` and `incarnation`. The installation is not in it: that comes
+     from your separate record. An instance of a resource that is barred is not
+     adopted, whatever the proof.
    - **End it** with the backend's own tools, by its immutable ID.
 
-6. Start the service. `adopted` instances keep their names and are not started
+7. Start the service. `adopted` instances keep their names and are not started
    again. `missing` attempts are looked for, not declared dead. A request
    that the backup shows as not started is looked for before any start. If there is
    no instance and the driver is not `ReplaySafe`, it ends up as `resolve`.
-7. An adopted instance whose loop is not in the backup has nobody to release it.
+8. An adopted instance whose loop is not in the backup has nobody to release it.
    Do it for them:
 
    ```sh
@@ -585,8 +673,24 @@ everything started since the backup looks orphaned.
      --incarnation "$INCARNATION" --attempt "$ATTEMPT" --actor "$ACTOR" --reason "its loop was not restored" --confirm "$OUTSIDE"
    ```
 
-8. Set `ResourceSweepCleanup` again only after `reconcile` shows no orphans you
+9. Set `ResourceSweepCleanup` again only after `reconcile` shows no orphans you
    cannot explain.
+
+#### Without a complete record
+
+If the exported audit is missing, or ends before the store was lost, **treat every
+resource whose authority is in doubt as revoked**. In step 5, before `--trust`,
+release:
+
+- every attempt that `leasectl resources list --json --limit 10000` shows;
+- every other resource that a loop of this service could hold again, by your own
+  records of its instances. For one with released attempts give the last one that
+  `list` shows for its instance. For one without any give `--attempt 1`, and
+  `BINDING` as the incarnation.
+
+Take every grant issued before the restore as used: `settle-grant` each one you know
+of, and accept only grants issued after it. Then go on with step 6, and allow each
+resource again with a new grant once its authority is established.
 
 ### Late start
 
@@ -789,7 +893,7 @@ and started.
 A **trusted** store stays trusted. On a quarantined one `TrustResources`
 (`reconcile --trust`) is refused as well, with `refused_unaccounted` for the first
 form and `refused_inventory` for the second. Until it succeeds, no resource
-starts or stops.
+starts or stops. On a trusted one it is `refused_trusted`, and looks at nothing.
 
 **Where it shows.** The metric `loom.resource.sweeps` counts **every** sweep, with
 its outcome in `loom.resource.outcome`. The warning `resource sweep refused` and
@@ -1123,7 +1227,7 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Subject | Tests |
 | --- | --- |
 | Schema and generation | [`sdl/resource_test.go`](../../sdl/resource_test.go), [`cmd/loom/resources_test.go`](../../cmd/loom/resources_test.go) |
-| Binding, restore, trust | [`resource_trust_test.go`](../../resource_trust_test.go), [`resource_binding_test.go`](../../resource_binding_test.go) |
+| Binding, restore, trust | [`resource_trust_test.go`](../../resource_trust_test.go), [`resource_restore_test.go`](../../resource_restore_test.go), [`restore_test.go`](../../cli/resources/restore_test.go), [`resource_binding_test.go`](../../resource_binding_test.go) |
 | Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resource_plan_test.go`](../../resource_plan_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
 | Release and endings | [`resource_release_test.go`](../../resource_release_test.go), [`resources_release_test.go`](../../internal/e2e/resources_release_test.go) |
 | Observation, parking | [`resources_watch_test.go`](../../internal/e2e/resources_watch_test.go) |

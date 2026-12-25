@@ -219,6 +219,19 @@ func (p *procedure) refuses(n int, want string) string {
 // query runs one of the guide's queries read only and answers its rows.
 func (p *procedure) query(text string) string {
 	p.t.Helper()
+	var out strings.Builder
+	columns, rows := p.rows(text)
+	for _, row := range rows {
+		for _, column := range columns {
+			fmt.Fprintf(&out, "%s=%s ", column, row[column])
+		}
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+func (p *procedure) rows(text string) (columns []string, all []map[string]string) {
+	p.t.Helper()
 	db, err := sql.Open("sqlite", "file:"+p.config.SQLitePath+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		p.t.Fatal(err)
@@ -229,11 +242,9 @@ func (p *procedure) query(text string) string {
 		p.t.Fatalf("%s: %v", text, err)
 	}
 	defer rows.Close()
-	columns, err := rows.Columns()
-	if err != nil {
+	if columns, err = rows.Columns(); err != nil {
 		p.t.Fatal(err)
 	}
-	var out strings.Builder
 	for rows.Next() {
 		row := make([]any, len(columns))
 		for i := range row {
@@ -242,15 +253,16 @@ func (p *procedure) query(text string) string {
 		if err := rows.Scan(row...); err != nil {
 			p.t.Fatal(err)
 		}
+		named := map[string]string{}
 		for i := range row {
-			fmt.Fprintf(&out, "%s=%v ", columns[i], *row[i].(*any))
+			named[columns[i]] = fmt.Sprint(*row[i].(*any))
 		}
-		out.WriteByte('\n')
+		all = append(all, named)
 	}
 	if err := rows.Err(); err != nil {
 		p.t.Fatal(err)
 	}
-	return out.String()
+	return columns, all
 }
 
 // bound binds and trusts the empty store, without the guide.
@@ -343,6 +355,7 @@ func TestResourceRunbook(t *testing.T) {
 	procedures := map[string]func(*testing.T, []*runbookStep){
 		"First binding":                  runbookFirstBinding,
 		"Dry-run inventory":              runbookInventory,
+		"Audit export":                   runbookAuditExport,
 		"Backup restore and trust reset": runbookRestore,
 		"Late start":                     runbookLateStart,
 		"Unknown outcome":                runbookUnknown,
@@ -415,25 +428,101 @@ func runbookInventory(t *testing.T, steps []*runbookStep) {
 	p.wantCounts(1, 0)
 }
 
+// revoke releases the lease's nth attempt, as "Parked release" does, and waits
+// for its end.
+func (p *procedure) revoke(n int) {
+	p.t.Helper()
+	r, _ := p.attempt(n)
+	target := loom.ResourceTarget{ResourceOwner: p.owner(), Incarnation: uuid.MustParse(r.Incarnation), Attempt: n}
+	if _, err := p.client.ReleaseResource(p.t.Context(), target, "operator", "authority revoked"); err != nil {
+		p.t.Fatal(err)
+	}
+	p.becomes(n, loom.ResourceReleased)
+}
+
+func (p *procedure) owner() loom.ResourceOwner {
+	return loom.ResourceOwner{Aggregate: "Lease", Namespace: "ns", InstanceID: p.lease.AggregateID, Resource: "pod"}
+}
+
+func (p *procedure) reauthorize(generation uint64, grant string) error {
+	auth := p.authority()
+	auth.Evidence = grant
+	_, err := p.client.ReauthorizeResource(p.t.Context(), p.owner(), generation, auth)
+	return err
+}
+
+// another has the service take a lease of its own.
+func (p *procedure) another() loom.CommandBase {
+	p.t.Helper()
+	p.lease.AggregateID = uuid.New()
+	p.take()
+	p.becomes(1, loom.ResourceRunning)
+	return p.lease
+}
+
+// apply fills in the variables from a row of the exported audit, by the names
+// that the guide gives them.
+func (p *procedure) apply(row map[string]string) {
+	for name, column := range map[string]string{"AGGREGATE": "aggregate_type", "NAMESPACE": "namespace", "ID": "aggregate_id", "RESOURCE": "name",
+		"INCARNATION": "incarnation", "ATTEMPT": "attempt", "EVIDENCE": "evidence"} {
+		p.vars[name] = row[column]
+	}
+}
+
+func runbookAuditExport(t *testing.T, steps []*runbookStep) {
+	p := newProcedure(t, steps).bound()
+	p.start()
+	p.another()
+	id := p.vars["ID"]
+	p.do(2, `"driver": "fake"`, `"instance_id": "`+id+`"`, `"incarnation": "`+p.vars["INCARNATION"]+`"`, `"attempt": 1`)
+	p.revoke(1)
+	if err := p.reauthorize(0, "grant-0"); err == nil { // refused, and so not in it
+		t.Fatal("cleared another generation")
+	}
+	if err := p.reauthorize(1, "grant-1"); err != nil {
+		t.Fatal(err)
+	}
+	out := p.do(1, "action=release aggregate_type=Lease namespace=ns aggregate_id="+id+" name=pod incarnation="+p.vars["INCARNATION"]+" attempt=1 ",
+		"action=reauthorize aggregate_type=Lease namespace=ns aggregate_id="+id+" name=pod ", "evidence=grant-1 ")
+	if strings.Count(out, "\n") != 2 {
+		t.Fatalf("exported\n%s", out)
+	}
+}
+
 func runbookRestore(t *testing.T, steps []*runbookStep) {
 	p := newProcedure(t, steps).bound()
 	stop := p.start()
 	p.take()
-	kept := p.becomes(1, loom.ResourceRunning)
+	kept, first := p.becomes(1, loom.ResourceRunning), p.lease
+	revoked := p.another() // since the backup, which shows it running
+	granted := p.another() // before it, and reauthorized since
+	p.revoke(1)
 	backup := loomtest.SQLitePath(t) + ".backup"
 	db, err := sql.Open("sqlite", "file:"+p.config.SQLitePath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	export := readRunbook(t)["Audit export"][0].text
+	_, before := p.rows(export)
 	if _, err := db.ExecContext(t.Context(), `VACUUM INTO ?`, backup); err != nil {
 		t.Fatal(err)
 	}
-	// Work that the backup has never heard of.
-	first := p.lease
-	p.lease.AggregateID = uuid.New()
+	// What the backup has never heard of: work, two revocations and a grant.
+	work := p.another()
+	since, _ := p.attempt(1)
+	opened := p.another()
+	p.revoke(1)
+	p.lease = revoked
+	p.revoke(1)
+	p.lease = granted
+	if err := p.reauthorize(1, "grant-1"); err != nil {
+		t.Fatal(err)
+	}
 	p.take()
-	since := p.becomes(1, loom.ResourceRunning)
+	regranted := p.becomes(2, loom.ResourceRunning)
+	_, audit := p.rows(export)
+	audit = audit[len(before):]
 	stop()
 
 	p.config.SQLitePath = backup
@@ -443,38 +532,108 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 	if p.vars["BINDING"] != old {
 		t.Fatal("the backup has another incarnation")
 	}
-	p.binding(p.do(2, `"action": "reset_trust"`, `"trusted": false`))
+	p.refuses(6, "--reset-trust") // the operator who missed step 4
+	p.binding(p.do(2, `"action": "reset_trust"`, `"trusted": false`, "before --trust", "settle-grant"))
 	if p.vars["BINDING"] == old {
 		t.Fatal("the reset kept the incarnation")
 	}
-	if out := p.refuses(3, "refused_unaccounted"); !strings.Contains(out, since.Outside) || strings.Contains(out, kept.Outside) {
+
+	var actions []string
+	for _, row := range audit {
+		p.apply(row)
+		actions = append(actions, row["action"])
+		if row["action"] == "release" {
+			p.do(3, `"outcome": "applied"`)
+			p.do(5, "barrier barred=true generation=1")
+		} else {
+			p.do(4, `"outcome": "applied"`)
+		}
+	}
+	if !slices.Equal(actions, []string{"release", "release", "reauthorize"}) {
+		t.Fatalf("exported %q", actions)
+	}
+	p.vars["EVIDENCE"] = "record-1"
+
+	if out := p.refuses(6, "refused_unaccounted"); !strings.Contains(out, since.Outside) || !strings.Contains(out, regranted.Outside) || strings.Contains(out, kept.Outside) {
 		t.Fatalf("unaccounted\n%s", out)
 	}
-	// The guide's Go: independent evidence of the attempt without a row.
+	// The guide's Go: independent evidence of the attempts without a row.
 	spec, err := json.Marshal(loomtest.FakeResourceSpec{Template: "job"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := p.client.TrustResources(t.Context(), p.authority(), loom.ResourceOwnership{
-		Driver: "fake", Aggregate: since.Aggregate, Namespace: since.Namespace, InstanceID: p.lease.AggregateID,
-		Resource: since.Name, Attempt: since.Attempt, Incarnation: uuid.MustParse(since.Incarnation), Spec: spec,
-	})
-	if err != nil || len(report.Adopted) != 2 || len(report.Missing) != 0 {
+	proof := func(r loom.ResourceInspection) loom.ResourceOwnership {
+		return loom.ResourceOwnership{
+			Driver: r.Scope.Driver, Aggregate: r.Aggregate, Namespace: r.Namespace, InstanceID: uuid.MustParse(r.InstanceID),
+			Resource: r.Name, Attempt: r.Attempt, Incarnation: uuid.MustParse(r.Incarnation), Spec: spec,
+		}
+	}
+	// Proof does not bring back what is barred, so the operator ends that one.
+	report, err := p.client.TrustResources(t.Context(), p.authority(), proof(since), proof(regranted))
+	if loom.ResourceRefusal(err) != "refused_unaccounted" || !slices.Equal(report.Unaccounted, []string{regranted.Outside}) {
+		t.Fatalf("%+v, %v", report, err)
+	}
+	p.end(regranted.Outside)
+	report, err = p.client.TrustResources(t.Context(), p.authority(), proof(since))
+	if err != nil || len(report.Adopted) != 2 || len(report.Missing) != 1 {
 		t.Fatalf("%+v, %v", report, err)
 	}
 	p.start()
 	// No loop of the backup holds it, so an operator releases it.
+	p.lease = work
 	adopted := p.becomes(1, loom.ResourceRunning)
 	if adopted.Outside != since.Outside {
 		t.Fatalf("re-keyed as %+v", adopted)
 	}
-	p.do(4, `"barrier_generation": 1`)
+	p.do(7, `"barrier_generation": 1`)
 	p.becomes(1, "released")
 	p.lease = first
 	if r := p.becomes(1, loom.ResourceRunning); r.Outside != kept.Outside {
 		t.Fatalf("re-keyed as %+v", r)
 	}
-	p.wantCounts(2, 1)
+
+	// What was revoked stays so, however often its loop asks for it.
+	p.lease = revoked
+	p.becomes(1, "released")
+	for _, lease := range []loom.CommandBase{revoked, opened, granted} {
+		p.lease = lease
+		p.take()
+	}
+	time.Sleep(time.Second)
+	for lease, attempts := range map[loom.CommandBase]int{revoked: 1, opened: 0, granted: 1} {
+		p.lease = lease
+		if _, more := p.attempt(attempts + 1); more {
+			t.Errorf("a revoked resource of %s was held again", lease.AggregateID)
+		}
+		if b, err := p.client.ResourceBarrier(t.Context(), p.owner()); err != nil || !b.Barred || b.Generation != 1 {
+			t.Errorf("barrier %+v, %v", b, err)
+		}
+	}
+	p.lease = granted
+	if err := p.reauthorize(1, "grant-1"); loom.ResourceRefusal(err) != "refused_grant" {
+		t.Errorf("the grant was used again: %v", err)
+	}
+	if c, _ := p.counts(); c != 6 {
+		t.Errorf("%d created, want the 6 from before the restore", c)
+	}
+}
+
+// end is what an operator does with the backend's own tools.
+func (p *procedure) end(outside string) {
+	p.t.Helper()
+	all, err := p.driver.List(p.t.Context(), loom.ResourceScope{InstallationID: p.installation.String(), Service: "lease", Driver: "fake"})
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	for _, h := range all {
+		if h.Key.Name == outside {
+			if err := p.driver.Stop(p.t.Context(), h); err != nil {
+				p.t.Fatal(err)
+			}
+			return
+		}
+	}
+	p.t.Fatalf("no %s", outside)
 }
 
 func runbookLateStart(t *testing.T, steps []*runbookStep) {

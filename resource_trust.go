@@ -22,6 +22,7 @@ var (
 	errResourceConfirmation = errors.New("loom: the confirmed installation or host differs from this client's configuration")
 	errResourceStale        = errors.New("loom: the resource binding changed since it was read")
 	errResourceInventory    = errors.New("loom: the resource inventory is incomplete")
+	errResourceTrusted      = errors.New("loom: the resource store is trusted already, so nothing was checked. After a restore reset its trust first (ResetResourceTrust, reconcile --reset-trust)")
 	errResourceUnaccounted  = errors.New("loom: the resource inventory holds work this store does not account for")
 	errResourceEvidence     = errors.New("loom: resource evidence is invalid or matches no instance in the inventory")
 )
@@ -52,6 +53,9 @@ type ResourceBinding struct {
 // ResourceAuthority is an operator's explicit confirmation of what a binding
 // operation acts on. Take the installation and host from a record kept apart
 // from the store and the service's own configuration.
+//
+// Every operator method trims white space around Actor, Reason and Evidence
+// before it compares or stores them.
 type ResourceAuthority struct {
 	InstallationID uuid.UUID
 	HostID         string
@@ -168,7 +172,8 @@ func (c *Client) ResourceBinding(ctx context.Context) (binding ResourceBinding, 
 // This and the other binding operations authorize nobody. Expose them only
 // to trusted operators.
 func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
-	if err := c.checkResourceAuthority(auth, true); err != nil {
+	auth, err := c.checkResourceAuthority(auth, true)
+	if err != nil {
 		return ResourceBinding{}, err
 	}
 	if c.localResources() && c.pool != nil && strings.TrimSpace(c.resourceHostID) == "" {
@@ -206,8 +211,13 @@ func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (Res
 // before starting a controller on it. It mints a new incarnation, so attempts
 // opened later cannot repeat an identity the backup has forgotten, and
 // invalidates every outstanding claim. Existing attempts keep their identity.
+//
+// The backup has also forgotten every revocation and every used grant since it
+// was made, and nothing in the store shows that. Before TrustResources repeat
+// them from a record kept elsewhere: ReleaseResource and SettleResourceGrant.
 func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
-	if err := c.checkResourceAuthority(auth, false); err != nil {
+	auth, err := c.checkResourceAuthority(auth, false)
+	if err != nil {
 		return ResourceBinding{}, err
 	}
 	unlock, err := c.lockResourceOperation(ctx)
@@ -232,9 +242,13 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 // instances that match an attempt under their original identity, and records
 // attempts missing from a restored store when evidence proves them. Any
 // instance left over keeps the store quarantined and is reported.
+//
+// A store that is trusted already is refused, and no driver is asked: call
+// ResetResourceTrust first to have its inventory checked again.
 func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evidence ...ResourceOwnership) (ResourceReconciliation, error) {
 	var report ResourceReconciliation
-	if err := c.checkResourceAuthority(auth, true); err != nil {
+	auth, err := c.checkResourceAuthority(auth, true)
+	if err != nil {
 		return report, err
 	}
 	unlock, err := c.lockResourceOperation(ctx)
@@ -262,7 +276,7 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 		case read == nil || b.revision != read.revision:
 			return errResourceStale
 		case b.Trusted:
-			return nil
+			return errResourceTrusted
 		case incomplete != nil:
 			return incomplete
 		}
@@ -276,23 +290,28 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 	return report, err
 }
 
-// checkResourceAuthority refuses what cannot be put on record.
-func (c *Client) checkResourceAuthority(auth ResourceAuthority, evidence bool) error {
+// checkResourceAuthority refuses what cannot be put on record. Go on with the
+// authority it answers: this is the one place where the text of an operator
+// call is normalized, so that what is compared is what was stored.
+func (c *Client) checkResourceAuthority(auth ResourceAuthority, evidence bool) (ResourceAuthority, error) {
 	if len(c.resourceDrivers) == 0 {
-		return errNoResources
+		return auth, errNoResources
 	}
-	if strings.TrimSpace(auth.Actor) == "" || strings.TrimSpace(auth.Reason) == "" || evidence && strings.TrimSpace(auth.Evidence) == "" {
-		return resourceRequestError("loom: a resource binding operation requires an actor, a reason and an evidence reference")
+	for _, text := range []*string{&auth.Actor, &auth.Reason, &auth.Evidence} {
+		*text = strings.TrimSpace(*text)
+	}
+	if auth.Actor == "" || auth.Reason == "" || evidence && auth.Evidence == "" {
+		return auth, resourceRequestError("loom: a resource binding operation requires an actor, a reason and an evidence reference")
 	}
 	for _, text := range []string{auth.Actor, auth.Reason, auth.Evidence} {
 		if len(text) > maxResourceReason {
-			return resourceRequestError("loom: a resource actor, reason or evidence reference exceeds 1 KiB")
+			return auth, resourceRequestError("loom: a resource actor, reason or evidence reference exceeds 1 KiB")
 		}
 		if err := checkResourceString(text); err != nil {
-			return resourceRequestError("loom: a resource actor, reason or evidence reference contains a marker or NUL")
+			return auth, resourceRequestError("loom: a resource actor, reason or evidence reference contains a marker or NUL")
 		}
 	}
-	return nil
+	return auth, nil
 }
 
 func (c *Client) confirmResourceAuthority(auth ResourceAuthority) error {
@@ -406,6 +425,7 @@ func resourceRefusal(err error) string {
 		{errResourceUnaccounted, "refused_unaccounted"},
 		{errResourceEvidence, "refused_evidence"},
 		{errResourceQuarantined, "refused_quarantined"},
+		{errResourceTrusted, "refused_trusted"},
 		{errResourceTarget, "refused_stale_target"},
 		{errResourceBarred, "refused_barrier"},
 		{errResourceHeld, "refused_held"},

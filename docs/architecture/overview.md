@@ -97,7 +97,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Orphan reports and cleanup | [sweep](../../resource_sweep.go) | `sweepResources` |
 | Operator view of attempts | [inspection](../../resource_inspect.go) | `Resources` |
 | A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
-| Operator release, reauthorization and resolution | [operations](../../resource_operate.go) | `ReleaseResource` |
+| Operator release, reauthorization, resolution and used grants | [operations](../../resource_operate.go) | `ReleaseResource` |
 | Resource archive, and refusals to delete held work | [resource retention](../../resource_retention.go) | `archiveResources` |
 | Redacted resource list and inventory report | [report](../../resource_report.go) | `ListResources` |
 | Driver call traces and resource measurements | [measurements](../../resource_telemetry.go) | `beginResourceCall` |
@@ -153,13 +153,16 @@ it changes. A complete one is recorded only if the last on record is not
 (`settle`). Decisions go to `loom_resource_audit` with
 the action `sweep`, without backend identities or error text.
 Run an operator's decision through `decideResources`, which audits a refusal
-as well. Give each refusal an error listed in `resourceRefusal`: any other
+as well, and go on with the authority that `checkResourceAuthority` answers: it
+trims the texts, and nothing else does. Give each refusal an error listed in `resourceRefusal`: any other
 error leaves no record. On SQLite take `lockResourceOperation` first: it keeps a
 controller in another process out until the decision is made. A decision only writes intent or settles an uncertain
 start through `recordResourceAnswer`, and never releases what has an instance
 on record. Delete attempts only by `moveResourcesToArchive`, and never delete
 from `loom_resource_owners`: its numbers and barriers keep a name from being
-used twice and a revoked resource revoked.
+used twice and a revoked resource revoked. A restored store has lost the
+barriers and used grants since its backup and cannot tell: `ReleaseResource`
+therefore takes an attempt it does not know, on a quarantined store only.
 Call a driver only through `startInstance`, `findResource`, `resourceAlive`,
 `stopInstance`, `listResources` and `followResources`: they trace and time the
 call. Label a resource metric with the driver, operation and outcome alone,

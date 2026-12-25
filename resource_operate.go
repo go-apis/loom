@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,8 +12,8 @@ import (
 )
 
 // What an operator can decide about held resources beside their binding
-// (spec §8 and §9): revoke one, allow it again, and settle a start whose
-// outcome no driver can tell. Each decision names exactly what it is about,
+// (spec §8 and §9): revoke one, allow it again, settle a start whose outcome no
+// driver can tell, and settle a grant that a restored store has forgotten. Each decision names exactly what it is about,
 // as the operator last read it, and is refused if that has changed. None of
 // them starts or stops anything: they write intent, and the runner acts on
 // it, whether or not the loop is parked. Applied and refused decisions are
@@ -90,10 +91,15 @@ func (c *Client) ResourceBarrier(ctx context.Context, owner ResourceOwner) (Reso
 // until ReauthorizeResource clears the barrier, whose generation it answers.
 // Neither RestartChild, a restart of the controller, retention nor deletion
 // clears it. It works on a quarantined store too, where the stop waits for
-// TrustResources. It does not revoke credentials the instance already has.
+// TrustResources. There target may also be an attempt that the store does not
+// know, unless it knows that one or a later one of the resource: a restored
+// store has forgotten what was opened since the backup, and the barrier has to
+// be set again all the same. It does not revoke credentials the instance
+// already has.
 func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, actor, reason string) (generation uint64, err error) {
 	auth := ResourceAuthority{Actor: actor, Reason: reason}
-	if err := c.checkResourceOperation(auth, target.ResourceOwner); err != nil {
+	auth, err = c.checkResourceOperation(auth, target.ResourceOwner)
+	if err != nil {
 		return 0, err
 	}
 	unlock, err := c.lockResourceOperation(ctx)
@@ -112,7 +118,7 @@ func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, act
 		if err != nil {
 			return err
 		}
-		if _, ok := target.in(attempts); !ok {
+		if _, ok := target.in(attempts); !ok && (b.Trusted || !c.forgottenResource(target, attempts)) {
 			return errResourceTarget
 		}
 		if record.barrierGeneration, err = c.barResource(ctx, tx, in, target.Resource); err != nil {
@@ -149,7 +155,8 @@ func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, act
 // It starts nothing. The loop may hold the resource again from its next look;
 // a hold decided before the clear stays refused.
 func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, generation uint64, grant ResourceAuthority) (cleared uint64, err error) {
-	if err := c.checkResourceOperation(grant, owner); err != nil {
+	grant, err = c.checkResourceOperation(grant, owner)
+	if err != nil {
 		return 0, err
 	}
 	unlock, err := c.lockResourceOperation(ctx)
@@ -163,7 +170,7 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 		if err := c.confirmTrustedBinding(grant, b); err != nil {
 			return err
 		}
-		if strings.TrimSpace(grant.Evidence) == "" {
+		if grant.Evidence == "" {
 			return errResourceGrant
 		}
 		attempts, err := c.lockCurrentResources(ctx, tx, owner)
@@ -179,12 +186,9 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 				return errResourceHeld
 			}
 		}
-		var used bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_resource_audit
-			WHERE service=$1 AND action='reauthorize' AND outcome='applied' AND evidence=$2)`, c.reg.Service, grant.Evidence).Scan(&used); err != nil {
+		if used, err := c.resourceGrantUsed(ctx, tx, grant.Evidence); err != nil {
 			return err
-		}
-		if used {
+		} else if used {
 			return errResourceGrant
 		}
 		record.barrierGeneration = next
@@ -194,6 +198,52 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 		return 0, err
 	}
 	return uint64(record.barrierGeneration), nil
+}
+
+// SettleResourceGrant puts on record that a grant, named by its Evidence, was
+// used for owner, so that ReauthorizeResource refuses it from now on. Call it
+// on a restored store, before TrustResources, for each grant used since the
+// backup. It needs no trusted store and may be repeated: it only withholds. It
+// neither clears nor sets a barrier.
+func (c *Client) SettleResourceGrant(ctx context.Context, owner ResourceOwner, grant ResourceAuthority) error {
+	grant, err := c.checkResourceOperation(grant, owner)
+	if err != nil {
+		return err
+	}
+	if grant.Evidence == "" {
+		return resourceRequestError("loom: settling a grant requires the evidence that names it")
+	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	record := owner.audit("settle_grant", grant)
+	_, err = c.decideResources(ctx, &record, func(_ Tx, b *ResourceBinding) error {
+		return c.confirmResourceBinding(grant, b) // the audit record is all of it
+	})
+	return err
+}
+
+// resourceGrantUsed reports that the audit has a grant as used. The caller
+// has the binding locked, so no other decision can use it meanwhile. Evidence
+// was once stored with the white space around it.
+func (c *Client) resourceGrantUsed(ctx context.Context, tx Tx, evidence string) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT evidence FROM loom_resource_audit WHERE service=$1 AND outcome='applied'
+		AND action IN ('reauthorize', 'settle_grant') AND replace(evidence, $2, '')<>evidence`, c.reg.Service, evidence)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	used := false
+	for rows.Next() { // each contains it
+		var stored string
+		if err := rows.Scan(&stored); err != nil {
+			return false, err
+		}
+		used = used || strings.TrimSpace(stored) == evidence
+	}
+	return used, rows.Err()
 }
 
 // ResolveResource settles a start that stays unknown because its driver
@@ -209,7 +259,8 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 // it finds none. If the backend is lost for good, register a driver that can
 // say so. A stopped instance is confirmed by its driver, never by this.
 func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth ResourceAuthority) error {
-	if err := c.checkResourceOperation(auth, r.ResourceOwner); err != nil {
+	auth, err := c.checkResourceOperation(auth, r.ResourceOwner)
+	if err != nil {
 		return err
 	}
 	unlock, err := c.lockResourceOperation(ctx)
@@ -229,7 +280,7 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 			if err := c.confirmTrustedBinding(auth, b); err != nil {
 				return err
 			}
-			if strings.TrimSpace(auth.Evidence) == "" || !r.Terminated || !r.NoPendingLaunch {
+			if auth.Evidence == "" || !r.Terminated || !r.NoPendingLaunch {
 				return errResourceProof
 			}
 			attempts, err := c.lockCurrentResources(ctx, tx, r.ResourceOwner)
@@ -368,6 +419,16 @@ func (t ResourceTarget) in(attempts []resourceAttempt) (resourceAttempt, bool) {
 	return resourceAttempt{}, false
 }
 
+// forgottenResource reports that a restored store can have lost this attempt:
+// the schema has the resource, and the store knows neither an attempt of that
+// number nor a later one.
+func (c *Client) forgottenResource(t ResourceTarget, current []resourceAttempt) bool {
+	def := c.reg.aggregateDef(t.Aggregate)
+	return t.Attempt > 0 && def != nil &&
+		slices.ContainsFunc(def.Resources, func(r ResourceDef) bool { return r.Name == t.Resource }) &&
+		!slices.ContainsFunc(current, func(a resourceAttempt) bool { return a.attempt >= t.Attempt })
+}
+
 // lockCurrentResources locks a resource against looks and workers, and
 // answers its attempts not yet released and its last one, oldest first.
 func (c *Client) lockCurrentResources(ctx context.Context, tx Tx, o ResourceOwner) ([]resourceAttempt, error) {
@@ -396,18 +457,20 @@ func (c *Client) confirmTrustedBinding(auth ResourceAuthority, b *ResourceBindin
 	return nil
 }
 
-// checkResourceOperation refuses what cannot be put on record.
-func (c *Client) checkResourceOperation(auth ResourceAuthority, o ResourceOwner) error {
-	if err := c.checkResourceAuthority(auth, false); err != nil {
-		return err
+// checkResourceOperation is checkResourceAuthority for a decision about one
+// resource.
+func (c *Client) checkResourceOperation(auth ResourceAuthority, o ResourceOwner) (ResourceAuthority, error) {
+	auth, err := c.checkResourceAuthority(auth, false)
+	if err != nil {
+		return auth, err
 	}
 	if o.Aggregate == "" || o.Resource == "" || o.InstanceID == uuid.Nil {
-		return resourceRequestError("loom: a resource operation requires an aggregate, an instance and a resource name")
+		return auth, resourceRequestError("loom: a resource operation requires an aggregate, an instance and a resource name")
 	}
 	for _, text := range []string{o.Aggregate, o.Namespace, o.Resource} {
 		if len(text) > maxResourceReason || checkResourceString(text) != nil {
-			return resourceRequestError("loom: a resource operation's target is too long or contains a marker or NUL")
+			return auth, resourceRequestError("loom: a resource operation's target is too long or contains a marker or NUL")
 		}
 	}
-	return nil
+	return auth, nil
 }

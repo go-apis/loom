@@ -250,6 +250,7 @@ func TestOperatorOnALiveSQLiteStore(t *testing.T) {
 				replace(release(s, pod), "--attempt", "2"), // refused anyway, and that would be audited
 				slices.Concat([]string{"resolve"}, release(s, pod)[1:len(release(s, pod))-4], auth, []string{"--epoch", "1", "--terminated", "--no-pending-launch"}),
 				slices.Concat([]string{"reauthorize"}, owner(s), auth, []string{"--generation", "1", "--confirm", pod.InstanceID + "/pod"}),
+				slices.Concat([]string{"settle-grant"}, owner(s), auth, []string{"--confirm", pod.InstanceID + "/pod"}),
 				slices.Concat([]string{"reconcile", "--bind"}, auth),
 				slices.Concat([]string{"reconcile", "--trust"}, auth),
 				slices.Concat([]string{"reconcile", "--reset-trust"}, auth),

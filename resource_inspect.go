@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -20,7 +21,10 @@ const (
 )
 
 // ResourceInspection is an operator's view of one attempt. It holds neither
-// the spec nor the backend's identity of the instance.
+// the spec nor the backend's identity of the instance. Its JSON, which
+// GET /resources and list --json show, also leaves out Scope.InstallationID: an
+// operator confirms that one from a record kept elsewhere, and must not be able
+// to copy it from here.
 type ResourceInspection struct {
 	ResourceRecord
 	Scope             ResourceScope  `json:"scope"`
@@ -39,6 +43,19 @@ type ResourceInspection struct {
 	// EndingDeadline is set while the loop is ending, on what it still has to
 	// release: when it is told that this takes too long.
 	EndingDeadline *time.Time `json:"ending_deadline,omitempty"`
+}
+
+// MarshalJSON leaves the installation out of the scope.
+func (r ResourceInspection) MarshalJSON() ([]byte, error) {
+	type inspection ResourceInspection // without this method
+	type scope struct {
+		Service string `json:"service"`
+		Driver  string `json:"driver"`
+	}
+	return json.Marshal(struct {
+		inspection
+		Scope scope `json:"scope"` // in place of the embedded one
+	}{inspection(r), scope{r.Scope.Service, r.Scope.Driver}})
 }
 
 // Resources reads every retained attempt of one instance, by name and

@@ -50,6 +50,20 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `ResolveResource` settles a start that stays unknown, on evidence that it
   ended and nothing is pending. It is refused if the driver finds an instance
   or cannot answer. Refusals are audited too, in `loom_resource_audit`.
+- A restored store has forgotten every revocation and used grant since the backup.
+  Before `TrustResources`, repeat them from an exported audit: `ReleaseResource` on
+  a quarantined store also bars a resource whose attempt the backup does not
+  hold, and `Client.SettleResourceGrant` (`resources settle-grant`) records a
+  grant as used. The [guide](docs/notes/held-resources.md#audit-export) says how
+  to export the audit, and `reconcile --reset-trust` names the step.
+- `TrustResources` refuses a store that is trusted already (`refused_trusted`)
+  and points to the trust reset. It used to answer success without asking any
+  driver.
+- Operator calls trim white space around the actor, reason and evidence, so a
+  grant with a space added is still the same, used grant.
+- The JSON of a `ResourceInspection`, and so of `GET /resources` and
+  `resources list --json`, leaves out the installation ID, which operators confirm
+  from a separate record. `Scope.InstallationID` is still set in Go.
 - `cli/resources` is an operator command to link into a service's own binary,
   as `cli/migrate` is. It lists held resources, releases, resolves and
   reauthorizes one exactly confirmed target, and compares the drivers'
@@ -70,7 +84,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   one that was refused or over the limit writes a `complete` row to
   `loom_resource_audit`, also from a new controller. Each controller logs its
   first complete sweep.
-- On SQLite, `release`, `resolve`, `reauthorize` and `reconcile` with `--bind`,
+- On SQLite, `release`, `resolve`, `reauthorize`, `settle-grant` and `reconcile` with `--bind`,
   `--trust` or `--reset-trust`, and the `Client` methods under them, are refused
   with `refused_controller_running` while another process holds the controller
   lock in `Config.ResourceStateDir`. They hold it while they work. `list` and

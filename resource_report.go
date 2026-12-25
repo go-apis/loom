@@ -12,7 +12,8 @@ import (
 )
 
 // What the console and the resources command show (spec §9). It is read
-// only and redacted: no spec, no backend identity, no text of a driver's.
+// only and redacted: no spec, no backend identity, no text of a driver's, and
+// not the installation, which an operator confirms from a record kept elsewhere.
 
 const (
 	defaultResourceListLimit = 500
@@ -118,8 +119,9 @@ type ResourceInventory struct {
 	Bound   bool `json:"bound"`
 	Trusted bool `json:"trusted"`
 	// Incarnation is the binding's current one, which its operations need. The
-	// installation and the host are left out: an operator confirms those from
-	// a record kept elsewhere.
+	// installation and the host are left out here, and the installation of
+	// ResourceInspection's JSON too: an operator confirms both from a record
+	// kept elsewhere.
 	Incarnation string `json:"incarnation,omitempty"`
 	Listed      int    `json:"listed"`
 	Matched     int    `json:"matched"`

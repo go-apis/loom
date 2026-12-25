@@ -1,5 +1,6 @@
 // Package resources implements the operator's resources command: it lists,
-// releases, reconciles, resolves and reauthorizes a service's held resources.
+// releases, reconciles, resolves and reauthorizes a service's held resources,
+// and settles the grants that a restored store has forgotten.
 //
 // Bound to the application's client it does all of that through the client's
 // operator methods, which audit what they decide. Without one it only lists,
@@ -29,14 +30,19 @@ const usage = `usage: resources list [--driver D] [--status S] [--namespace NS] 
        resources release TARGET --actor WHO --reason WHY --confirm OUTSIDE
        resources resolve TARGET --epoch N --terminated --no-pending-launch AUTHORITY --confirm OUTSIDE
        resources reauthorize --aggregate A --namespace NS --id UUID --resource NAME --generation N AUTHORITY --confirm UUID/NAME
+       resources settle-grant --aggregate A --namespace NS --id UUID --resource NAME AUTHORITY --confirm UUID/NAME
        resources reconcile
        resources reconcile (--bind | --trust | --reset-trust) AUTHORITY
 
 TARGET is --aggregate A --namespace NS --id UUID --resource NAME --incarnation UUID --attempt N, as list shows the attempt.
-OUTSIDE is the attempt's outside name, and confirms the target.
+OUTSIDE is the attempt's outside name, and confirms the target. On a quarantined store release also takes
+UUID/NAME there, since a backup may not hold the attempt.
 AUTHORITY is --installation UUID [--host ID] --binding-incarnation UUID --actor WHO --reason WHY --evidence REF.
 Take the installation and host from a record kept apart from the service, and the binding incarnation from reconcile.
 --bind needs no binding incarnation, and --reset-trust no evidence.
+
+After a restore: reconcile --reset-trust, then release everything revoked since the backup and settle-grant every
+grant used since, both from the exported audit, and only then reconcile --trust.
 
 reconcile alone reports how the drivers' inventories differ from the store, and changes nothing.
 On SQLite, while a controller in another process holds the lock in ResourceStateDir, list and reconcile
@@ -74,10 +80,10 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 	}
 	run := map[string]func(*command, context.Context, []string) error{
 		"list": (*command).list, "release": (*command).release, "resolve": (*command).resolve,
-		"reauthorize": (*command).reauthorize, "reconcile": (*command).reconcile,
+		"reauthorize": (*command).reauthorize, "settle-grant": (*command).settleGrant, "reconcile": (*command).reconcile,
 	}
 	if len(args) == 0 || run[args[0]] == nil {
-		return errors.New("resources requires list, release, reconcile, resolve or reauthorize. See resources --help")
+		return errors.New("resources requires list, release, reconcile, resolve, reauthorize or settle-grant. See resources --help")
 	}
 	c := &command{client: client, out: out, name: args[0], flags: flag.NewFlagSet("resources "+args[0], flag.ContinueOnError)}
 	c.flags.SetOutput(io.Discard)
@@ -190,7 +196,9 @@ func (c *command) authorityFlags() []string {
 }
 
 // target reads the attempt the flags name and checks the confirmation. An
-// attempt that is not there is left for the client to refuse, on record.
+// attempt that is not there is left for the client to refuse, on record. A
+// release on a quarantined store may be of one that the backup does not hold:
+// then the resource confirms it.
 func (c *command) target(ctx context.Context) (loom.ResourceTarget, error) {
 	t := loom.ResourceTarget{ResourceOwner: c.owner, Attempt: c.attempt}
 	var err error
@@ -200,17 +208,36 @@ func (c *command) target(ctx context.Context) (loom.ResourceTarget, error) {
 	if c.attempt < 1 {
 		return t, c.errorf("--attempt must be positive")
 	}
+	forgotten := false
+	if c.name == "release" {
+		binding, bound, err := c.client.ResourceBinding(ctx)
+		if err != nil {
+			return t, c.errorf("the binding could not be read, so nothing was changed")
+		}
+		if forgotten = bound && !binding.Trusted; forgotten && c.confirm == c.resource() {
+			return t, nil
+		}
+	}
 	all, err := c.client.Resources(ctx, c.owner.Aggregate, c.owner.Namespace, c.owner.InstanceID)
 	if err != nil {
 		return t, c.errorf("the target could not be read, so nothing was changed")
 	}
 	for _, r := range all {
-		if r.Name == c.owner.Resource && r.Attempt == t.Attempt && r.Incarnation == t.Incarnation.String() && r.Outside != c.confirm {
-			return t, c.errorf("--confirm is not the outside name of this attempt, so nothing was changed")
+		if r.Name == c.owner.Resource && r.Attempt == t.Attempt && r.Incarnation == t.Incarnation.String() {
+			if r.Outside != c.confirm {
+				return t, c.errorf("--confirm is not the outside name of this attempt, so nothing was changed")
+			}
+			forgotten = false
 		}
+	}
+	if forgotten {
+		return t, c.errorf("the store does not hold this attempt, so --confirm must be the UUID/NAME of the resource. Nothing was changed")
 	}
 	return t, nil
 }
+
+// resource is what confirms a decision about a resource as a whole.
+func (c *command) resource() string { return c.owner.InstanceID.String() + "/" + c.owner.Resource }
 
 func (c *command) print(v any) error {
 	enc := json.NewEncoder(c.out)
@@ -276,7 +303,7 @@ func (c *command) reauthorize(ctx context.Context, args []string) error {
 	if err := c.needsClient(); err != nil {
 		return err
 	}
-	if c.confirm != c.owner.InstanceID.String()+"/"+c.owner.Resource {
+	if c.confirm != c.resource() {
 		return c.errorf("--confirm is not the UUID/NAME of this resource, so nothing was changed")
 	}
 	cleared, err := c.client.ReauthorizeResource(ctx, c.owner, *generation, c.auth)
@@ -286,6 +313,31 @@ func (c *command) reauthorize(ctx context.Context, args []string) error {
 	return c.print(applied{c.name, "applied", cleared})
 }
 
+// settleGrant records a grant that was used before the store was restored.
+func (c *command) settleGrant(ctx context.Context, args []string) error {
+	c.ownerFlags()
+	c.flags.StringVar(&c.confirm, "confirm", "", "UUID/NAME of the resource")
+	required := append(c.authorityFlags(), "aggregate", "namespace", "id", "resource", "binding-incarnation", "evidence", "confirm")
+	if err := c.parse(args, required...); err != nil {
+		return err
+	}
+	if err := c.needsClient(); err != nil {
+		return err
+	}
+	if c.confirm != c.resource() {
+		return c.errorf("--confirm is not the UUID/NAME of this resource, so nothing was changed")
+	}
+	if err := c.client.SettleResourceGrant(ctx, c.owner, c.auth); err != nil {
+		return c.failed(err)
+	}
+	return c.print(applied{Action: "settle_grant", Outcome: "applied"})
+}
+
+// afterReset is what the store cannot know that it needs.
+const afterReset = "before --trust: if the store was restored, release everything that the exported audit shows as revoked since the backup, " +
+	"and settle-grant every grant used since. The store cannot tell what it has forgotten. " +
+	"See 'Backup restore and trust reset' in docs/notes/held-resources.md"
+
 type reconciled struct {
 	Action      string   `json:"action"`
 	Outcome     string   `json:"outcome"`
@@ -294,6 +346,7 @@ type reconciled struct {
 	Adopted     []string `json:"adopted,omitempty"`
 	Missing     []string `json:"missing,omitempty"`
 	Unaccounted []string `json:"unaccounted,omitempty"`
+	Next        string   `json:"next,omitempty"` // what the operator has to do now
 }
 
 func (c *command) reconcile(ctx context.Context, args []string) error {
@@ -340,7 +393,8 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 	}
 	if *trust {
 		found, err := c.client.TrustResources(ctx, c.auth)
-		result := reconciled{"trust", "applied", c.auth.Incarnation.String(), true, found.Adopted, found.Missing, found.Unaccounted}
+		result := reconciled{Action: "trust", Outcome: "applied", Incarnation: c.auth.Incarnation.String(), Trusted: true,
+			Adopted: found.Adopted, Missing: found.Missing, Unaccounted: found.Unaccounted}
 		if err != nil {
 			err = c.failed(err)
 			if len(found.Unaccounted) == 0 {
@@ -350,15 +404,15 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 		}
 		return errors.Join(err, c.print(result))
 	}
-	action, operate := "bind", c.client.BindResources
+	action, operate, next := "bind", c.client.BindResources, ""
 	if *reset {
-		action, operate = "reset_trust", c.client.ResetResourceTrust
+		action, operate, next = "reset_trust", c.client.ResetResourceTrust, afterReset
 	}
 	binding, err := operate(ctx, c.auth)
 	if err != nil {
 		return c.failed(err)
 	}
-	return c.print(reconciled{Action: action, Outcome: "applied", Incarnation: binding.Incarnation.String(), Trusted: binding.Trusted})
+	return c.print(reconciled{Action: action, Outcome: "applied", Incarnation: binding.Incarnation.String(), Trusted: binding.Trusted, Next: next})
 }
 
 type listed struct {

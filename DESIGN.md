@@ -590,7 +590,9 @@ generated switches, folds from generated assignments.
   twice. A store holds nothing until an operator binds it
   (`Client.BindResources`) and has its inventory accounted for
   (`Client.TrustResources`); `Client.ResetResourceTrust` quarantines a
-  restored one. Orphans are reported, and stopped only with
+  restored one, whose revocations and used grants since the backup an operator
+  repeats from an exported audit (`ReleaseResource`, `SettleResourceGrant`)
+  before it is trusted again. Orphans are reported, and stopped only with
   `Config.ResourceSweepCleanup` and within `Config.ResourceSweepMax`.
   Local drivers need one controller on one host, under a file lock. At
   10,000 held attempts neither store finished a round of probes within

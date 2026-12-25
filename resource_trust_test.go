@@ -14,17 +14,21 @@ import (
 )
 
 // resourceStoreSnapshot stands for a backup: restore puts every resource
-// table back to what it held, including its counters.
+// table back to what it held, including its counters. The audit loses what was
+// written since, as every other table does.
 func resourceStoreSnapshot(t *testing.T, c *Client) (restore func()) {
 	t.Helper()
 	for _, table := range resourceTables {
+		execResource(t, c, "DROP TABLE IF EXISTS backup_"+table)
 		execResource(t, c, "CREATE TABLE backup_"+table+" AS SELECT * FROM "+table)
 	}
 	return func() {
 		t.Helper()
 		for _, table := range resourceTables {
 			if table == "loom_resource_audit" {
-				continue // its identity column takes no explicit value
+				// Its identity column takes no explicit value, and it only grows.
+				execResource(t, c, "DELETE FROM "+table+" WHERE id NOT IN (SELECT id FROM backup_"+table+")")
+				continue
 			}
 			execResource(t, c, "DELETE FROM "+table)
 			execResource(t, c, "INSERT INTO "+table+" SELECT * FROM backup_"+table)
