@@ -1287,7 +1287,7 @@ whose outcome is not known is reported, not repeated on a guess. It is off
 until you configure drivers, bind the store and set `Config.ResourceRunner` on
 the replicas that are to do this.
 `providers/proc` (processes) and `providers/podman` work on the controller's
-own host. The release evidence is not complete, and neither store kept up with
+own host. The release evidence is not complete, and SQLite did not keep up with
 10,000 held attempts when measured. Read
 [held resources](docs/notes/held-resources.md) for setup, limits and the
 operator runbook before you use it.

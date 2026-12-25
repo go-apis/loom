@@ -597,8 +597,8 @@ generated switches, folds from generated assignments.
   `Config.ResourceSweepCleanup` and within `Config.ResourceSweepMax`.
   A client without a runner cannot keep others from the work, and warns if
   nobody does it. Local drivers need one controller on one host, under a file lock. At
-  10,000 held attempts neither store finished a round of probes within
-  `LoopEvery`. Real-driver and Mesh evidence is still outstanding. States,
+  10,000 held attempts a round of probes took 8 to 11 s on PostgreSQL, and 87 s on
+  SQLite, longer than `LoopEvery`. Real-driver and Mesh evidence is still outstanding. States,
   limits, runbook and what is deferred:
   [held resources](docs/notes/held-resources.md) (`resource_*.go`,
   `cli/resources`, ADR 0021).

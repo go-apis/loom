@@ -2,6 +2,10 @@ module github.com/go-apis/loom
 
 go 1.26.4
 
+// Tagged by mistake on an old design commit: it lacks held resources and the
+// changes of v0.220.0. Use v0.223.0 or later.
+retract v0.222.0
+
 require (
 	cloud.google.com/go/kms v1.32.0
 	cloud.google.com/go/pubsub/v2 v2.6.1

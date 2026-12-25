@@ -274,11 +274,15 @@ start_timeout: 2m, stop_timeout: 30s }`. Do not start it from a look or an
 effect, and do not record your own "starting" and "started" events:
 
 ```go
+if lease.Closed { // on record, so a later event does not run the job again
+	loom.LookDone(ctx)
+	return nil, nil
+}
 pod, _ := loom.LookingAt(ctx).Resource(loomgen.LeaseResourcePod)
 switch pod.Status {
 case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed:
-	loom.LookDone(ctx) // or loom.Restart(ctx, name, spec), if it may run again
-	return nil, nil
+	// Read the job's own output first. Then loom.Restart(ctx, name, spec), if it may run again, or:
+	return []loom.Command{&loomgen.CloseLease{CommandBase: this}}, nil
 }
 return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"})
 ```

@@ -183,6 +183,11 @@ Why in this order:
   ever. `Restart` only if the work may run again: `start_failed` proves that
   nothing ran, a nonzero exit code is the job's own word, and `gone` says nothing
   of how it ended.
+- **If the job leaves a result, read it in this look, before you decide.** Loom can
+  report `exited` or `gone` before whatever else collects the job's output has seen
+  the last of it. A look that takes "no result yet" for "no result" runs a finished
+  job again. So read the output where the job wrote it, not a copy that is
+  brought up to date now and then.
 - **An attempt without proof that it ran is given up after a time.** See
   [below](#created-and-never-started).
 - **Then `Hold`, on every look.** It opens the first attempt and changes nothing
@@ -519,8 +524,9 @@ once when there are none any more. `next` is `operator_release`, and
 During a rolling deployment the older runners do not have the new driver, and one of
 them may lead. It cannot work on attempts of the new key. When it finds some, which it
 looks for every minute, it gives up the lead for two polls of `Start` (ten seconds by
-default), and logs `resource lease given up for a while`. So the new driver's first
-attempts start within about two minutes:
+default), and logs `resource lease given up for a while`. Any other runner may take it,
+also one that lacks the driver too, and keeps it for about a minute. So the new
+driver's first attempts can take a minute or two for each older runner still up:
 
 - A runner that has every driver takes the lead and keeps it. A newer generation that
   lacks a driver does not ask an older one for the lead for ten minutes.
@@ -878,6 +884,9 @@ everything started since the backup looks orphaned, `reconcile --trust` is
 it once more before you replace it.
 
 1. Stop every controller of the service. Set `ResourceSweepCleanup` to false.
+   Wait until no start that they sent can still take effect. One that lands after
+   `--trust` runs beside the attempt that its loop then opens, and is only
+   reported as a suspected orphan.
 2. Restore the store. Run `Client.Migrate`. **Do not start the service.**
 3. Read the binding. It still says `"trusted": true`, from before the backup. Put
    its `incarnation` in `BINDING`, and keep the report. While a driver refuses its
