@@ -294,7 +294,7 @@ func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 			unrecorded := h.fake.plant(h.key("fake"))
 			second := h.other.plant(h.key("other"))
 			a, released := h.held()
-			h.set(a, resourceReleased, released.Ref)
+			h.set(a, ResourceReleased, released.Ref)
 
 			if r := h.run("", 0); r.orphans != 3 || r.matured != 0 || r.listed != len(owned)+3 {
 				t.Fatalf("first sweep %+v", r)
@@ -713,7 +713,7 @@ func TestResourceSweepQuarantine(t *testing.T) {
 		t.Run("ownership changed", func(t *testing.T) {
 			h := newSweeps(t, store)
 			a, live := h.held()
-			h.set(a, resourceReleased, live.Ref)
+			h.set(a, ResourceReleased, live.Ref)
 			h.run("", 0)
 			h.advance(2 * LoopEvery)
 			// Its row went between two sweeps: they do not agree.
@@ -736,7 +736,7 @@ func TestResourceSweepQuarantine(t *testing.T) {
 			// released is a ripe orphan with a released attempt.
 			released := func(h *sweeps) (resourceAttempt, ResourceHandle) {
 				a, live := h.held()
-				h.set(a, resourceReleased, live.Ref)
+				h.set(a, ResourceReleased, live.Ref)
 				h.run("", 0)
 				h.advance(2 * LoopEvery)
 				return a, live

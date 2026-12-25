@@ -16,6 +16,7 @@ is claimed.
 - [States and recovery](#states-and-recovery)
 - [Limits](#limits)
 - [Operator runbook](#operator-runbook)
+- [Test a service that holds resources](#test-a-service-that-holds-resources)
 - [Tests and measurements](#tests-and-measurements)
 - [What is not proven yet](#what-is-not-proven-yet)
 - [Not in this version](#not-in-this-version)
@@ -55,17 +56,7 @@ A look says what it wants with three calls:
 loop with the last confirmed release. It cannot be combined with a `Hold` or
 `Restart`. Until then the loop is not looked at and its parent is not told.
 
-```go
-func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
-    told := loom.LookingAt(ctx)
-    pod, held := told.Resource(loomgen.LeaseResourcePod)
-    if held && pod.Status == loom.ResourceExited {
-        loom.LookDone(ctx) // or loom.Restart, if the work may run again
-        return nil, nil
-    }
-    return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"})
-}
-```
+[A complete look](#a-complete-look) puts them together.
 
 `Looking.Resources` has the current attempts (`ResourceRecord`), a queued
 successor included. `Looking.ResourceNotes` has what happened since the last
@@ -80,7 +71,102 @@ refuses unknown fields and its own secret and PII markers, but cannot recognize
 every secret in free text.
 
 Test a look without a store or driver with `loomtest.LoopScenario`, and the
-runtime with `loomtest.FakeDriver`.
+runtime with `loomtest.FakeDriver`. [Test it](#test-a-service-that-holds-resources) has the setup.
+
+### A complete look
+
+`Lease`, `MarkLeaseRunning`, `CloseLease` and `LeaseResourcePod` are what
+`loom generate` writes, without the `loomgen.` prefix. `TestHeldLeaseLook` in
+[`held_lease_test.go`](../../loomtest/held_lease_test.go) runs exactly this code
+for each case, and fails if the two differ.
+
+```go
+var job = podman.Spec{Template: "job"}
+
+// LookLease runs one job in a pod, and closes the lease when it has ended.
+func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
+	told := loom.LookingAt(ctx)
+	state, _, err := loom.Load(ctx, told.Aggregate, told.Namespace, told.ID)
+	if err != nil {
+		return nil, err
+	}
+	lease, this := state.(*Lease), loom.CommandBase{Namespace: told.Namespace, AggregateID: told.ID}
+
+	// 1. Nothing is wanted any more: release the pod and end the loop.
+	if lease.Closed {
+		loom.LookDone(ctx)
+		return nil, nil
+	}
+
+	// 2. The attempt has ended. Decide, because Hold never starts it again.
+	pod, _ := told.Resource(LeaseResourcePod)
+	switch pod.Status {
+	case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed:
+		if mayRunAgain(pod) {
+			return nil, loom.Restart(ctx, LeaseResourcePod, job)
+		}
+		return []loom.Command{&CloseLease{CommandBase: this}}, nil // the next look is at 1
+	}
+
+	// 3. Say on every look that it is wanted. Only the first one opens it.
+	if err := loom.Hold(ctx, LeaseResourcePod, job); err != nil {
+		return nil, err
+	}
+
+	// 4. Wait. Loom looks again when the pod's state changes.
+	if pod.Status != loom.ResourceRunning {
+		return nil, nil
+	}
+
+	// 5. It runs. Act on that once for each attempt.
+	if lease.Running != pod.Attempt {
+		return []loom.Command{&MarkLeaseRunning{CommandBase: this, Attempt: pod.Attempt}}, nil
+	}
+	return nil, nil
+}
+
+// mayRunAgain is this job's own rule: three attempts, and none after one that
+// may have done its work.
+func mayRunAgain(pod loom.ResourceRecord) bool {
+	if pod.Attempt >= 3 {
+		return false
+	}
+	switch pod.Status {
+	case loom.ResourceStartFailed:
+		return true // proved never to have run
+	case loom.ResourceExited:
+		return pod.Last != nil && pod.Last.ExitCode != nil && *pod.Last.ExitCode != 0
+	}
+	return false // gone: how it ended is not known
+}
+```
+
+Why in this order:
+
+- **The end comes first.** `LookDone` cannot be combined with a `Hold` in one
+  look. The lease records that it is closed, so an event that wakes the loop
+  later does not hold the pod again.
+- **An ended attempt is decided on before the `Hold`.** `Hold` does nothing for
+  an attempt that exited, is gone or failed to start, so the loop would wait for
+  ever. `Restart` only if the work may run again: `start_failed` proves that
+  nothing ran, a nonzero exit code is the job's own word, and `gone` says nothing
+  of how it ended.
+- **Then `Hold`, on every look.** It opens the first attempt and changes nothing
+  after that.
+- **Then wait until it runs.** `requested`, `starting`, `unknown` and `stopping`
+  are not ends. Loom works on them, and a change brings a note and a look. An
+  `unknown` that needs a person is the [runbook's](#manual-resolution).
+
+`Restart` is refused, and the look fails, while an attempt of that name is
+unresolved: `starting`, `unknown`, `stopping`, or with a successor queued. It
+could otherwise run twice. After a `Restart` there are two attempts, the old one
+`stopping` and the next one `requested`. `Looking.Resource` returns the oldest
+attempt not released, so the look sees the old one until that is confirmed gone.
+Only when none is left does it return the last released one. `Looking.Resources`
+has them all.
+
+While an operator bars the resource, `Hold` and `Restart` fail the look
+([parked release](#parked-release)).
 
 ## Turn it on
 
@@ -203,7 +289,7 @@ outcome only:
 | --- | --- |
 | `loom.resource.held` | Attempts by driver and status. `unknown` that stays needs a person |
 | `loom.resource.transitions` | `stop_failed`, `unknown`, `start_failed` |
-| `loom.resource.sweeps` | Any outcome but `complete`, above all `over_limit` |
+| `loom.resource.sweeps` | Any outcome but `complete` that lasts, above all `over_limit`, `refused_ownership` and `refused_inventory` ([refused sweep](#refused-sweep)) |
 | `loom.resource.orphans` | Decisions about suspected orphans |
 | `loom.resource.claims.stale` | A steady rate: controllers compete, or calls outlast their claims |
 | `loom.resource.retries`, `loom.resource.driver.duration` | A slow or refusing backend |
@@ -261,7 +347,9 @@ Rules for all of it:
 [`runbook_test.go`](../../cli/resources/runbook_test.go) reads the commands and
 queries below from this file and runs every one of them, on **SQLite only** and
 with a backend in memory. The runbook was not run on PostgreSQL. The queries use
-no syntax of either store's own, but on PostgreSQL they are untested too.
+no syntax of either store's own, but on PostgreSQL they are untested too. Blocks
+of a backend's own commands (`podman`) are not run by the test. They were run by
+hand on Podman 4.9.3, on objects made for that.
 
 ### First binding
 
@@ -316,7 +404,8 @@ leasectl resources reconcile
 | `conflicting` | Incomplete metadata, or another owner, spec or instance than on record. `unrecognized` hides a name Loom did not write |
 
 Work in progress can show up as a difference, so repeat it before you act.
-`refused_inventory` means that a driver could not list everything.
+`refused_inventory` means that a driver could not list everything, or refused to:
+see [refused sweep](#refused-sweep).
 
 Without the operator binary, list what a running service holds. `URL` is where
 its API is mounted, which must stay private:
@@ -567,6 +656,137 @@ a wrong or restored store.
    leasectl resources reconcile
    ```
 
+### Refused sweep
+
+One instance whose identity is in doubt stops the whole sweep: if one is not what
+it seems, the others may not be either. While it is there, **no orphan of any
+driver is stopped**, and every suspect's grace starts over. This is deliberate,
+and no setting turns it off. What is held goes on: it is still probed, released
+and started.
+
+| Outcome | Means | `reconcile` says |
+| --- | --- | --- |
+| `refused_ownership` | A driver lists an instance with incomplete metadata, or metadata that contradicts the store: another owner, spec or instance than its attempt's, or one listed twice | It lists it under `conflicting` |
+| `refused_inventory` | A driver refused to list. `providers/podman` does so for a container or pod of this installation whose labels it cannot trust. A backend that does not answer looks the same | `refused_inventory` as well, with the driver's name |
+
+A **trusted** store stays trusted. On a quarantined one `TrustResources`
+(`reconcile --trust`) is refused as well, with `refused_unaccounted` for the first
+form and `refused_inventory` for the second. Until it succeeds, no resource
+starts or stops.
+
+**Where it shows.** The metric `loom.resource.sweeps` counts **every** sweep, with
+its outcome in `loom.resource.outcome`. The warning `resource sweep refused` and
+the audit row are written only when the outcome **changes**, or a new controller
+takes over. One old row can therefore mean that sweeps are still refused. A sweep
+that is complete again writes no row.
+
+Alert on the metric, if one of these lasts for more than a few sweeps:
+
+| Outcome | Go to |
+| --- | --- |
+| `refused_ownership`, `refused_inventory` | This section |
+| `over_limit` | [Over-limit sweep](#over-limit-sweep) |
+| `refused_quarantined`, `refused_unbound`, `refused_installation_mismatch`, `refused_host_mismatch` | [First binding](#first-binding), or [trust reset](#backup-restore-and-trust-reset) after a restore |
+| `sweep_failed` | The store does not answer |
+
+Alert also if no sweep is counted for some minutes: then no controller sweeps. A
+single `refused_leadership`, `refused_stale` or `refused_claimed` is normal when
+the lead or an attempt changes hands.
+
+1. See since when, and whether cleanup is on (`reason`). The warning's `error` in
+   the controller's log names the driver.
+
+   ```sql
+   SELECT at, outcome, reason, actor
+   FROM loom_resource_audit
+   WHERE service = 'lease' AND action = 'sweep' AND evidence = ''
+   ORDER BY id DESC
+   LIMIT 10
+   ```
+
+2. Find the instance. This changes nothing.
+
+   ```sh
+   leasectl resources reconcile
+   ```
+
+   - With `conflicting`, `outside` is the attempt that it contradicts.
+     `unrecognized` hides a name that Loom did not write, so look for it at that
+     driver's backend.
+   - With `refused_inventory`, first check that the backend answers. If it does,
+     look there for an instance that breaks the driver's rules.
+
+   For Podman, list what the driver reads. Set `SOCKET` to the path in
+   `podman.Config.Socket`:
+
+   ```console
+   podman --url "unix://$SOCKET" ps --all --no-trunc \
+     --filter "label=io.github.go-apis.loom.installation=$INSTALLATION" \
+     --format '{{.ID}} {{.Names}} pod={{.Pod}} infra={{.IsInfra}} {{.State}} {{.CreatedAt}}'
+   podman --url "unix://$SOCKET" pod ps --no-trunc \
+     --filter "label=io.github.go-apis.loom.installation=$INSTALLATION" \
+     --format '{{.ID}} {{.Name}} {{.Status}} {{.Created}}'
+   ```
+
+   Put a suspect's full ID in `CONTAINER`, and read its labels (for a pod,
+   `podman pod inspect` and `.Labels`):
+
+   ```console
+   podman --url "unix://$SOCKET" inspect --type container \
+     --format '{{.Name}} {{.Created}} {{.ImageName}} {{json .Config.Labels}}' "$CONTAINER"
+   ```
+
+   All labels below start with `io.github.go-apis.loom.`. The driver trusts an
+   object only if `version` is `1`, `service` and `driver` are set, `name` is a
+   name Loom wrote, `owner` and `spec` have 64 hex digits, `part` fits its kind,
+   and its **own** name is the `name` label, with `-main` or `-sidecar-N` added
+   inside a pod. Ignore `infra=true`. A copy made with `podman container clone`,
+   or run from an image made with `podman commit`, has all the labels under
+   another name.
+
+3. Check whose it is. Compare the backend's name and the `name` label with
+   `outside` here:
+
+   ```sh
+   leasectl resources list --json
+   ```
+
+   | The instance | Is |
+   | --- | --- |
+   | Its own name is the `outside` of an attempt, and its labels agree | That attempt's. **Do not remove it.** Release the attempt if it has to go ([parked release](#parked-release)) |
+   | Its own name is such an `outside`, and its labels are missing or differ | Not proven to be anybody's. Loom does not touch it. Ask who made it |
+   | Its `name` label is such an `outside`, its own name is not | A copy. Ask who made it. The original stays. Until the copy is gone, an uncertain start of that attempt cannot be settled either |
+   | Neither | Of no attempt held now. Ask who made it, by image, labels and time of creation. If the store was restored or replaced, remove nothing: go to [backup restore and trust reset](#backup-restore-and-trust-reset) |
+
+   If you cannot tell, leave it. All that waits is the removal of orphans.
+
+4. Clear it. Keep the output of the inspection as evidence. Stop and remove it
+   by the **full immutable ID** that you inspected, never by a name or a label:
+   another instance can have those by now, and a copy shares its labels with the
+   original. Whoever needs its work starts it again without Loom's labels.
+
+   ```console
+   podman --url "unix://$SOCKET" stop "$CONTAINER"
+   podman --url "unix://$SOCKET" rm "$CONTAINER"
+   ```
+
+   For a pod, use `podman pod stop` and `podman pod rm`. A container inside a
+   held pod belongs to that attempt: release the attempt instead.
+
+5. Confirm that nothing is in doubt any more. `conflicting` is empty, and the
+   command is not refused. There can be more than one, so repeat from step 2
+   until it is so.
+
+   ```sh
+   leasectl resources reconcile
+   ```
+
+6. Confirm that sweeps are complete again: within `LoopEvery` (a minute)
+   `loom.resource.sweeps` counts the outcome `complete`, and goes on doing so.
+   The controller logs `resource sweep complete again` once. Orphans are stopped
+   only after a whole new `ResourceOrphanGrace`, and only with
+   `ResourceSweepCleanup`.
+
 ### Manual resolution
 
 Only for `next="resolve"`: the start's deadline passed and the driver cannot tell
@@ -610,6 +830,46 @@ waiting.
 | `refused_proof` | `--evidence`, `--terminated` or `--no-pending-launch` is missing |
 | `refused_quarantined` | The store is not trusted |
 
+## Test a service that holds resources
+
+`loomtest.TrustFreshResourceStore` does the [first binding](#first-binding) for a
+test, so that a client can start on an empty store:
+
+```go
+func TestLeaseService(t *testing.T) {
+	installation := uuid.New()
+	driver := loomtest.NewFakeDriver(loomtest.FakeDriverConfig{Scope: loom.ResourceScope{
+		InstallationID: installation.String(), Service: "lease", Driver: "podman",
+	}})
+	client, err := loom.New(loom.Config{
+		Registry: registry, SQLitePath: loomtest.SQLitePath(t), Generation: -1,
+		ResourceDrivers:        map[string]loom.ResourceDriver{"podman": driver},
+		ResourceInstallationID: installation, ResourceRunner: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	loomtest.TrustFreshResourceStore(t, client, installation, "") // "" is Config.ResourceHostID
+	if err := client.Start(t.Context(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// dispatch, and read client.Resources until the pod is loom.ResourceRunning
+}
+```
+
+It is for tests alone: it needs a `testing.TB` and panics outside a test binary.
+It fails the test if the store is bound already or if a driver lists anything, and
+adopts nothing. In a service an operator decides both steps.
+
+`FakeDriver.PlantOrphan("pod")` makes an instance that a sweep recognizes as an
+orphan. `Plant` makes one with incomplete metadata, which
+[suppresses the sweep](#refused-sweep). `Kill` and `Lose` end one, `FailStarts`
+refuses starts, and `Wedge` makes probes and stops time out. A sweep runs at the
+start and then every `LoopEvery`, on real time.
+
 ## Tests and measurements
 
 Each acceptance row of [spec §11](../../specs/loom-held-resources.md) names its
@@ -636,7 +896,8 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resource_plan_test.go`](../../resource_plan_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
 | Release and endings | [`resource_release_test.go`](../../resource_release_test.go), [`resources_release_test.go`](../../internal/e2e/resources_release_test.go) |
 | Observation, parking | [`resources_watch_test.go`](../../internal/e2e/resources_watch_test.go) |
-| Sweeps and their limit | [`resource_sweep_test.go`](../../resource_sweep_test.go) |
+| Sweeps, their limit and refusals | [`resource_sweep_test.go`](../../resource_sweep_test.go), [`resources_sweep_test.go`](../../internal/e2e/resources_sweep_test.go) |
+| The complete look, and what `loomtest` offers | [`held_lease_test.go`](../../loomtest/held_lease_test.go), [`resource_store_test.go`](../../loomtest/resource_store_test.go) |
 | Operator decisions | [`resource_operate_test.go`](../../resource_operate_test.go), [`cli/resources`](../../cli/resources/run_test.go) |
 | Replayable fault schedules | [`resource_faults_test.go`](../../resource_faults_test.go) |
 | Redaction | [`resources_redaction_test.go`](../../internal/e2e/resources_redaction_test.go) |

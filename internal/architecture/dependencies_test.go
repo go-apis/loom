@@ -70,7 +70,7 @@ func TestArchitectureRuntime(t *testing.T) {
 func TestArchitectureIndependentPackages(t *testing.T) {
 	// These implementation packages do not own runtime state or use each
 	// other. Keep their imports limited to the standard library.
-	for _, name := range []string{"postgres", "sqlite", "retry", "telemetry"} {
+	for _, name := range []string{"postgres", "sqlite", "retry", "telemetry", "resourceid"} {
 		path := module + "/internal/" + name
 		deps := list(t, "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", path)
 		if len(deps) != 1 || deps[0] != path {

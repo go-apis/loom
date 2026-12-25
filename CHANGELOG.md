@@ -60,6 +60,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - A [guide to held resources](docs/notes/held-resources.md) with setup, driver
   guarantees, recovery states, measured limits, what is not proven yet, and an
   operator runbook whose commands a test runs on SQLite.
+- `loom.ResourceRequested`, `ResourceStarting`, `ResourceUnknown`,
+  `ResourceStartFailed`, `ResourceStopping` and `ResourceReleased` name the
+  remaining statuses of a held resource. The values are unchanged.
+- `loomtest.TrustFreshResourceStore` binds and trusts the empty store of a test's
+  client, and `FakeDriver.PlantOrphan` plants an instance that a sweep recognizes
+  as an orphan.
 - The console's Resources tab shows each held attempt's status, waiting notes,
   deadlines and next action. It is read only.
 - Resource driver calls are traced (`loom.resource.start`, `find`, `alive`,

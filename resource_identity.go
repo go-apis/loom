@@ -2,9 +2,6 @@ package loom
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,29 +11,11 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/resourceid"
 )
 
-const resourceIdentityVersion byte = 1
-
 var errResourceIdentity = errors.New("loom: resource identity mismatch")
-
-// resourceIdentityDigest encodes the version followed by the domain and
-// individual components, each framed with an unsigned 64-bit big-endian
-// byte length. String fields enter the digest exactly as supplied.
-func resourceIdentityDigest(domain string, fields ...string) string {
-	encoded := []byte{resourceIdentityVersion}
-	encoded = appendResourceIdentityField(encoded, "loom-resource-"+domain)
-	for _, field := range fields {
-		encoded = appendResourceIdentityField(encoded, field)
-	}
-	digest := sha256.Sum256(encoded)
-	return hex.EncodeToString(digest[:])
-}
-
-func appendResourceIdentityField(dst []byte, field string) []byte {
-	dst = binary.BigEndian.AppendUint64(dst, uint64(len(field)))
-	return append(dst, field...)
-}
 
 func (c *Client) resourceScope(driver string) ResourceScope {
 	return ResourceScope{InstallationID: c.resourceInstallationID.String(), Service: c.reg.Service, Driver: driver}
@@ -52,14 +31,17 @@ func newResourceKey(scope ResourceScope, incarnation uuid.UUID, aggregate, names
 	if err != nil {
 		return ResourceKey{}, err
 	}
-	owner := resourceIdentityDigest("owner", scope.InstallationID, scope.Service, scope.Driver,
-		incarnation.String(), aggregate, namespace, id.String(), resource, strconv.Itoa(attempt))
-	// Resource names in the schema already have a restricted alphabet. Use
-	// only that component in the readable part, excluding namespace and spec.
-	return ResourceKey{
-		Scope: scope, Name: "loom-" + resource + "-" + owner,
-		OwnerDigest: owner, SpecDigest: resourceIdentityDigest("spec", string(canonical)),
-	}, nil
+	name, owner, spec := resourceid.Attempt{
+		Installation: scope.InstallationID, Service: scope.Service, Driver: scope.Driver, Incarnation: incarnation.String(),
+		Aggregate: aggregate, Namespace: namespace, InstanceID: id.String(), Resource: resource, Number: attempt,
+	}.Identity(string(canonical))
+	return ResourceKey{Scope: scope, Name: name, OwnerDigest: owner, SpecDigest: spec}, nil
+}
+
+// completeResourceKey reports that an instance's metadata has every part of
+// an identity Loom writes, and that they agree. The scope is compared apart.
+func completeResourceKey(key ResourceKey) bool {
+	return resourceid.Complete(key.Name, key.OwnerDigest, key.SpecDigest)
 }
 
 // verifyResourceHandle checks a newly started or found instance against the

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/resourceid"
 )
 
 // The durable state of held resources (spec §6.1). Every function that takes
@@ -18,13 +20,6 @@ import (
 const (
 	resourceHold    = "hold"
 	resourceRelease = "release"
-
-	resourceRequested   = "requested"
-	resourceStarting    = "starting"
-	resourceUnknown     = "unknown"
-	resourceStartFailed = "start_failed"
-	resourceStopping    = "stopping"
-	resourceReleased    = "released"
 
 	resourceCleanup = "cleanup"
 	resourceAdopt   = "adopt"
@@ -239,7 +234,7 @@ func (c *Client) openResourceAttempt(ctx context.Context, tx Tx, in loopInstance
 	a := resourceAttempt{
 		installation: binding.InstallationID, incarnation: binding.Incarnation, instance: in,
 		name: name, attempt: mark.lastAttempt + 1, driver: driver, spec: spec,
-		desired: resourceHold, status: resourceRequested, barrier: barrier,
+		desired: resourceHold, status: ResourceRequested, barrier: barrier,
 	}
 	key, err := newResourceKey(c.resourceScope(driver), a.incarnation, in.aggregate, in.namespace, in.id, name, a.attempt, spec)
 	if err != nil {
@@ -436,7 +431,7 @@ type resourceInstanceClaim struct {
 }
 
 // resourceBackendID stands for a canonical backend identity in the store.
-func resourceBackendID(ref []byte) string { return resourceIdentityDigest("backend", string(ref)) }
+func resourceBackendID(ref []byte) string { return resourceid.Digest("backend", string(ref)) }
 
 func (c *Client) takeResourceInstance(ctx context.Context, tx Tx, h ResourceHandle, purpose, worker string, lease time.Duration) (claim resourceInstanceClaim, ok bool, err error) {
 	ref, err := canonicalResourceRef(h.Ref)
@@ -503,7 +498,7 @@ func (c *Client) resourceOrphaned(ctx context.Context, tx Tx, h ResourceHandle) 
 	a := rows[0]
 	// Derive the key again: a row edited or half restored proves nothing.
 	key, err := newResourceKey(c.resourceScope(a.driver), a.incarnation, a.instance.aggregate, a.instance.namespace, a.instance.id, a.name, a.attempt, a.spec)
-	return err == nil && a.status == resourceReleased && !a.uncertainStart && key == h.Key && a.key(c.reg.Service) == key, nil
+	return err == nil && a.status == ResourceReleased && !a.uncertainStart && key == h.Key && a.key(c.reg.Service) == key, nil
 }
 
 // settleResourceInstance records an outcome code and gives the claim up. It

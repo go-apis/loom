@@ -328,11 +328,7 @@ func (p *procedure) binding(out string) {
 
 func (p *procedure) plant() loom.ResourceHandle {
 	p.t.Helper()
-	digest := strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
-	h, err := p.driver.PlantKey(loom.ResourceKey{
-		Scope: loom.ResourceScope{InstallationID: p.installation.String(), Service: "lease", Driver: "fake"},
-		Name:  "loom-pod-" + digest, OwnerDigest: digest, SpecDigest: strings.Repeat("ab", 32),
-	})
+	h, err := p.driver.PlantOrphan("pod")
 	if err != nil {
 		p.t.Fatal(err)
 	}
@@ -353,6 +349,7 @@ func TestResourceRunbook(t *testing.T) {
 		"Parked release":                 runbookParked,
 		"Stale claim":                    runbookStaleClaim,
 		"Over-limit sweep":               runbookOverLimit,
+		"Refused sweep":                  runbookRefusedSweep,
 		"Manual resolution":              runbookResolution,
 	}
 	runbook := readRunbook(t)
@@ -606,6 +603,42 @@ func runbookOverLimit(t *testing.T, steps []*runbookStep) {
 	}
 	if out := p.do(3, `"listed": 1`, orphans[1].Key.Name); strings.Contains(out, orphans[0].Key.Name) {
 		t.Fatalf("still listed\n%s", out)
+	}
+}
+
+// Both forms of a refusal, each on a service of its own: its first sweep is
+// the one at the start.
+func runbookRefusedSweep(t *testing.T, steps []*runbookStep) {
+	for _, outcome := range []string{"refused_ownership", "refused_inventory"} {
+		p := newProcedure(t, steps, func(cfg *loom.Config) { cfg.ResourceSweepCleanup = true }).bound()
+		orphan := p.plant()
+		foreign, err := p.driver.Plant(backendText + "-foreign")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// As providers/podman does for labels it cannot trust.
+		p.driver.PartialInventory(outcome == "refused_inventory")
+		p.start()
+		p.take()
+		pod := p.becomes(1, loom.ResourceRunning) // what is held goes on
+		p.until("the refusal", func() bool { return strings.Contains(p.do(1), "outcome="+outcome) })
+		p.do(1, "reason=cleanup")
+		if outcome == "refused_inventory" {
+			p.refuses(2, outcome)
+		} else {
+			p.do(2, `"conflicting": [`, `"outside": "unrecognized"`)
+		}
+		p.do(3, pod.Outside)
+		// The operator removes exactly that instance at the backend.
+		if err := p.driver.Stop(t.Context(), foreign); err != nil {
+			t.Fatal(err)
+		}
+		p.driver.PartialInventory(false)
+		p.do(4, `"conflicting": []`, `"listed": 2`, `"matched": 1`, orphan.Key.Name)
+		if n := p.driver.Counts(orphan.Key); n.Stops != 0 {
+			t.Fatalf("stopped by a refused sweep: %+v", n)
+		}
+		p.wantCounts(1, 0)
 	}
 }
 

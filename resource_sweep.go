@@ -306,7 +306,7 @@ func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]strin
 			&o.instance.aggregate, &o.instance.namespace, &o.instance.id, &o.name, &o.attempt); err != nil {
 			return nil, err
 		}
-		if o.status != resourceReleased && c.resourceDrivers[driver] == nil {
+		if o.status != ResourceReleased && c.resourceDrivers[driver] == nil {
 			return nil, fmt.Errorf("%w: driver %q holds attempts and is not registered", errResourceInventory, driver)
 		}
 		o.key.Scope, o.ref = c.resourceScope(driver), ref
@@ -341,7 +341,7 @@ func (c *Client) suspectOrphans(inventory []ResourceHandle, owners map[[2]string
 		if owner != nil && owner.key != h.Key {
 			return nil, doubt("another owner or spec than its attempt")
 		}
-		if owner != nil && (owner.status != resourceReleased || owner.uncertain) {
+		if owner != nil && (owner.status != ResourceReleased || owner.uncertain) {
 			if len(owner.ref) > 0 && verifyResourceInstance(ResourceHandle{Key: owner.key, Ref: owner.ref}, h) != nil {
 				return nil, doubt("another instance than its attempt's")
 			}
@@ -352,24 +352,10 @@ func (c *Client) suspectOrphans(inventory []ResourceHandle, owners map[[2]string
 	return suspects, nil
 }
 
-// completeResourceKey reports that an instance's metadata has every part of
-// an identity Loom writes, and that they agree. The scope was compared
-// before. A name alone never does.
-func completeResourceKey(key ResourceKey) bool {
-	digest := func(s string) bool { return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == "" }
-	resource, ok := strings.CutPrefix(key.Name, "loom-")
-	if !ok || !digest(key.OwnerDigest) || !digest(key.SpecDigest) {
-		return false
-	}
-	resource, ok = strings.CutSuffix(resource, "-"+key.OwnerDigest)
-	return ok && resource != "" && len(resource) <= 128 &&
-		strings.Trim(resource, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == ""
-}
-
 // expected reports that the attempt should have an instance.
 func (o *resourceOwnerRow) expected() bool {
 	switch o.status {
-	case resourceStarting, ResourceRunning, resourceUnknown, resourceStopping:
+	case ResourceStarting, ResourceRunning, ResourceUnknown, ResourceStopping:
 		return len(o.ref) > 0 || o.uncertain
 	}
 	return false

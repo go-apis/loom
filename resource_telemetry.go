@@ -159,8 +159,8 @@ func (a resourceAttempt) operation(launch bool) string {
 }
 
 // resourceStatuses are those an attempt can have before it is released.
-var resourceStatuses = [...]string{resourceRequested, resourceStarting, ResourceRunning, resourceUnknown,
-	ResourceExited, ResourceGone, resourceStartFailed, resourceStopping}
+var resourceStatuses = [...]string{ResourceRequested, ResourceStarting, ResourceRunning, ResourceUnknown,
+	ResourceExited, ResourceGone, ResourceStartFailed, ResourceStopping}
 
 // registerResourceGauge reports the attempts not released, by driver and
 // public status, zeros included.

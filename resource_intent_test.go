@@ -402,7 +402,7 @@ func TestResourceIntent(t *testing.T) {
 			in := newResourceTestInstance()
 			h.turn(t, in, holdPod("job"))
 			a := h.attempts(t, in)[0]
-			if status != resourceRequested {
+			if status != ResourceRequested {
 				h.observe(t, a, status)
 			}
 			return in, a
@@ -441,7 +441,7 @@ func TestResourceIntent(t *testing.T) {
 					Release(ctx, "egress"), Release(ctx, "egress"))
 			})
 			all := h.attempts(t, in)
-			if len(all) != 1 || all[0].name != "pod" || all[0].attempt != 1 || all[0].status != resourceRequested {
+			if len(all) != 1 || all[0].name != "pod" || all[0].attempt != 1 || all[0].status != ResourceRequested {
 				t.Fatalf("wrote %+v", all)
 			}
 			h.observe(t, all[0], ResourceRunning)
@@ -486,8 +486,8 @@ func TestResourceIntent(t *testing.T) {
 		})
 
 		t.Run("hold keeps an unreleased attempt and its spec", func(t *testing.T) {
-			in, a := held(t, resourceRequested)
-			for _, status := range []string{resourceRequested, resourceStarting, ResourceRunning, resourceUnknown, ResourceExited, ResourceGone, resourceStartFailed, resourceStopping} {
+			in, a := held(t, ResourceRequested)
+			for _, status := range []string{ResourceRequested, ResourceStarting, ResourceRunning, ResourceUnknown, ResourceExited, ResourceGone, ResourceStartFailed, ResourceStopping} {
 				h.observe(t, a, status)
 				before := h.attempts(t, in)[0]
 				told := h.turn(t, in, holdPod("changed"))
@@ -499,13 +499,13 @@ func TestResourceIntent(t *testing.T) {
 					t.Fatalf("%s: hold changed the attempt to %+v", status, all)
 				}
 			}
-			h.observe(t, a, resourceReleased)
+			h.observe(t, a, ResourceReleased)
 			told := h.turn(t, in, holdPod("changed"))
-			if r, ok := told.Resource("pod"); !ok || r.Status != resourceReleased || r.Attempt != 1 {
+			if r, ok := told.Resource("pod"); !ok || r.Status != ResourceReleased || r.Attempt != 1 {
 				t.Fatalf("last released: %+v", told.Resources)
 			}
 			all := h.attempts(t, in)
-			if len(all) != 2 || all[1].attempt != 2 || all[1].status != resourceRequested || !strings.Contains(string(all[1].spec), "changed") || !strings.Contains(string(all[0].spec), "job") {
+			if len(all) != 2 || all[1].attempt != 2 || all[1].status != ResourceRequested || !strings.Contains(string(all[1].spec), "changed") || !strings.Contains(string(all[0].spec), "job") {
 				t.Fatalf("after release: %+v", all)
 			}
 			// The released attempt no longer stands beside its successor.
@@ -519,19 +519,19 @@ func TestResourceIntent(t *testing.T) {
 		})
 
 		t.Run("restart queues one successor", func(t *testing.T) {
-			for _, status := range []string{ResourceRunning, ResourceExited, ResourceGone, resourceStartFailed} {
+			for _, status := range []string{ResourceRunning, ResourceExited, ResourceGone, ResourceStartFailed} {
 				t.Run(status, func(t *testing.T) {
 					in, a := held(t, status)
 					h.turn(t, in, restartPod("next"))
 					all := h.attempts(t, in)
 					if len(all) != 2 || all[0].status != status || all[0].desired != resourceRelease || !strings.Contains(string(all[0].spec), "job") ||
-						all[1].status != resourceRequested || all[1].desired != resourceHold || all[1].attempt != 2 || all[1].outside == a.outside {
+						all[1].status != ResourceRequested || all[1].desired != resourceHold || all[1].attempt != 2 || all[1].outside == a.outside {
 						t.Fatalf("restarted %+v", all)
 					}
 					next := all[1]
 					told := h.turn(t, in, func(context.Context) error { return nil })
-					if len(told.Resources) != 2 || told.Resources[0].Status != resourceStopping || told.Resources[0].Queued ||
-						told.Resources[1].Attempt != 2 || !told.Resources[1].Queued || told.Resources[1].Status != resourceRequested {
+					if len(told.Resources) != 2 || told.Resources[0].Status != ResourceStopping || told.Resources[0].Queued ||
+						told.Resources[1].Attempt != 2 || !told.Resources[1].Queued || told.Resources[1].Status != ResourceRequested {
 						t.Fatalf("told %+v", told.Resources)
 					}
 					if r, _ := told.Resource("pod"); r.Attempt != 1 {
@@ -547,13 +547,13 @@ func TestResourceIntent(t *testing.T) {
 						}
 						return ok
 					}
-					for _, s := range []string{resourceStarting, ResourceRunning, resourceUnknown, ResourceExited, ResourceGone, resourceStartFailed, resourceStopping} {
+					for _, s := range []string{ResourceStarting, ResourceRunning, ResourceUnknown, ResourceExited, ResourceGone, ResourceStartFailed, ResourceStopping} {
 						h.observe(t, a, s)
 						if claim() {
 							t.Fatalf("the successor could start beside a %s predecessor", s)
 						}
 					}
-					h.observe(t, a, resourceReleased)
+					h.observe(t, a, ResourceReleased)
 					told = h.turn(t, in, holdPod("job"))
 					if len(told.Resources) != 1 || told.Resources[0].Attempt != 2 || told.Resources[0].Queued {
 						t.Fatalf("after release told %+v", told.Resources)
@@ -567,12 +567,12 @@ func TestResourceIntent(t *testing.T) {
 			t.Run("nothing held", func(t *testing.T) {
 				in := newResourceTestInstance()
 				h.turn(t, in, restartPod("job"))
-				if all := h.attempts(t, in); len(all) != 1 || all[0].status != resourceRequested {
+				if all := h.attempts(t, in); len(all) != 1 || all[0].status != ResourceRequested {
 					t.Fatalf("opened %+v", all)
 				}
 			})
 			t.Run("never claimed", func(t *testing.T) {
-				in, _ := held(t, resourceRequested)
+				in, _ := held(t, ResourceRequested)
 				h.turn(t, in, restartPod("next"))
 				told := h.turn(t, in, func(context.Context) error { return nil })
 				if len(told.Resources) != 1 || told.Resources[0].Attempt != 2 || told.Resources[0].Queued ||
@@ -583,7 +583,7 @@ func TestResourceIntent(t *testing.T) {
 		})
 
 		t.Run("restart refuses an unresolved attempt", func(t *testing.T) {
-			for _, status := range []string{resourceStarting, resourceUnknown, resourceStopping} {
+			for _, status := range []string{ResourceStarting, ResourceUnknown, ResourceStopping} {
 				in, a := held(t, status)
 				h.refused(t, in, errResourceUnresolved, func(ctx context.Context) error {
 					if err := restartPod("next")(ctx); !errors.Is(err, errResourceUnresolved) {
@@ -602,7 +602,7 @@ func TestResourceIntent(t *testing.T) {
 					t.Fatalf("%s at settlement: %q, %+v", status, failed, h.attempts(t, in))
 				}
 			}
-			in, a := held(t, resourceRequested)
+			in, a := held(t, ResourceRequested)
 			execResource(t, h.Client, `UPDATE loom_resources SET claim_epoch=1 WHERE outside=$1`, a.outside)
 			h.refused(t, in, errResourceUnresolved, restartPod("next")) // a worker may be starting it
 			in, a = held(t, ResourceRunning)
@@ -611,23 +611,23 @@ func TestResourceIntent(t *testing.T) {
 		})
 
 		t.Run("release", func(t *testing.T) {
-			in, _ := held(t, resourceRequested)
+			in, _ := held(t, ResourceRequested)
 			h.turn(t, in, releasePod)
 			told := h.turn(t, in, releasePod)
-			if r, _ := told.Resource("pod"); r.Status != resourceReleased || r.EndedAt == nil || len(told.ResourceNotes) != 1 || told.ResourceNotes[0].What != "released" {
+			if r, _ := told.Resource("pod"); r.Status != ResourceReleased || r.EndedAt == nil || len(told.ResourceNotes) != 1 || told.ResourceNotes[0].What != "released" {
 				t.Fatalf("an unclaimed request: %+v %+v", told.Resources, told.ResourceNotes)
 			}
 			h.turn(t, newResourceTestInstance(), releasePod) // not held
 
 			// A live claim loses its right to answer.
-			in, _ = held(t, resourceRequested)
+			in, _ = held(t, ResourceRequested)
 			claimed, ok, err := h.claimResourceAttempt(t.Context(), h.attempts(t, in)[0], "worker", time.Minute)
 			if err != nil || !ok {
 				t.Fatal(ok, err)
 			}
 			h.turn(t, in, releasePod)
 			a := h.attempts(t, in)[0]
-			if a.desired != resourceRelease || a.status != resourceRequested || a.claimID != nil || a.claimEpoch != 1 {
+			if a.desired != resourceRelease || a.status != ResourceRequested || a.claimID != nil || a.claimEpoch != 1 {
 				t.Fatalf("claimed request: %+v", a)
 			}
 			if err := inResourceTx(t, h.Client, func(tx Tx) error {
@@ -651,10 +651,10 @@ func TestResourceIntent(t *testing.T) {
 			h.turn(t, in, restartPod("next"))
 			h.turn(t, in, releasePod)
 			all := h.attempts(t, in)
-			if len(all) != 2 || all[0].status != ResourceRunning || all[0].desired != resourceRelease || all[1].status != resourceReleased {
+			if len(all) != 2 || all[0].status != ResourceRunning || all[0].desired != resourceRelease || all[1].status != ResourceReleased {
 				t.Fatalf("released %+v", all)
 			}
-			if told := h.turn(t, in, holdPod("job")); len(told.Resources) != 1 || told.Resources[0].Attempt != 1 || told.Resources[0].Status != resourceStopping {
+			if told := h.turn(t, in, holdPod("job")); len(told.Resources) != 1 || told.Resources[0].Attempt != 1 || told.Resources[0].Status != ResourceStopping {
 				t.Fatalf("told %+v", told.Resources)
 			}
 			if all := h.attempts(t, in); len(all) != 2 {
@@ -718,7 +718,7 @@ func TestResourceIntent(t *testing.T) {
 			h.turn(t, in, func(ctx context.Context) error { return Hold(ctx, "egress", intentSpec("proxy")) })
 			h.turn(t, in, ended)
 			all := h.attempts(t, in)
-			if len(all) != 2 || all[0].status != ResourceRunning || all[0].desired != resourceRelease || all[1].status != resourceReleased || !live(in) {
+			if len(all) != 2 || all[0].status != ResourceRunning || all[0].desired != resourceRelease || all[1].status != ResourceReleased || !live(in) {
 				t.Fatalf("ending: live=%v %+v", live(in), all)
 			}
 			// It is ending: no look is made until the last release, and that
@@ -730,7 +730,7 @@ func TestResourceIntent(t *testing.T) {
 			if h.run(t, in, notLooked); !live(in) {
 				t.Fatal("ended with a resource held")
 			}
-			h.observe(t, a, resourceReleased)
+			h.observe(t, a, ResourceReleased)
 			if h.run(t, in, notLooked); live(in) {
 				t.Fatal("live after the last release")
 			}
@@ -755,7 +755,7 @@ func TestResourceIntentSupervised(t *testing.T) {
 		if h.turn(t, in, ended); told() != 0 {
 			t.Fatal("the parent was told of an end with a resource still held")
 		}
-		h.observe(t, a, resourceReleased)
+		h.observe(t, a, ResourceReleased)
 		h.run(t, in, func(context.Context) ([]Command, error) {
 			t.Error("looked at while ending")
 			return nil, nil
@@ -783,7 +783,7 @@ func TestResourceIntentQuarantine(t *testing.T) {
 		// neither replaced nor called released without a look at the backend.
 		h.refused(t, in, errResourceUnresolved, restartPod("next"))
 		h.turn(t, in, releasePod)
-		if a := h.attempts(t, in)[0]; a.status == resourceReleased || a.desired != resourceRelease {
+		if a := h.attempts(t, in)[0]; a.status == ResourceReleased || a.desired != resourceRelease {
 			t.Fatalf("released unseen: %+v", a)
 		}
 	})

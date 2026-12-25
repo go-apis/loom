@@ -737,15 +737,15 @@ func TestResourceRestartStates(t *testing.T) {
 				h.advance(LoopEvery)
 				h.work()
 			}, "stop pod/1"},
-			{resourceUnknown, func(h *releases) {
+			{ResourceUnknown, func(h *releases) {
 				h.work()
 				h.backend.alive = func(string) error { return errStop }
 				h.advance(LoopEvery)
 				h.work()
 			}, ""},
-			{resourceStartFailed, func(h *releases) {
+			{ResourceStartFailed, func(h *releases) {
 				h.backend.start = func(ResourceKey) (ResourceHandle, error) { return ResourceHandle{}, &ResourceNotStarted{} }
-				for h.attempt("pod", 1).status != resourceStartFailed {
+				for h.attempt("pod", 1).status != ResourceStartFailed {
 					h.work()
 					h.advance(5 * time.Second)
 				}
@@ -765,7 +765,7 @@ func TestResourceRestartStates(t *testing.T) {
 				h.work()
 				h.want("pod/1 hold "+c.from, "")
 
-				if c.from == resourceUnknown {
+				if c.from == ResourceUnknown {
 					// How it stands is not known, so it is not replaced.
 					h.says(func(ctx context.Context) error {
 						if err := restartPod("next")(ctx); !errors.Is(err, errResourceUnresolved) {
@@ -1032,7 +1032,7 @@ func TestResourceEndingRecovery(t *testing.T) {
 				if got := h.backend.took(); got != "stop "+name+"/1" {
 					t.Fatalf("calls %q", got)
 				}
-				if a := h.attempt(name, 1); a.status != resourceStopping || a.stopTries != 1 || a.firstStopAt == nil {
+				if a := h.attempt(name, 1); a.status != ResourceStopping || a.stopTries != 1 || a.firstStopAt == nil {
 					t.Fatalf("after the crash %+v", a)
 				}
 				h.Client = h.client()

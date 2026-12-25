@@ -140,7 +140,7 @@ func TestResourceRetention(t *testing.T) {
 			if err := h.db.QueryRow(ctx, `SELECT outside, status, notes FROM loom_resource_archive WHERE aggregate_id=$1 AND name='pod'`, h.in.id).Scan(&outside, &status, &notes); err != nil {
 				t.Fatal(err)
 			}
-			if outside != first || status != resourceReleased || !strings.Contains(notes, resourceReleased) {
+			if outside != first || status != ResourceReleased || !strings.Contains(notes, ResourceReleased) {
 				t.Fatalf("archived %s %s %s", outside, status, notes)
 			}
 			// The barrier and the numbers outlive the attempts.

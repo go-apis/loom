@@ -68,7 +68,7 @@ func TestResourceLaunchClaims(t *testing.T) {
 				case <-time.After(20 * time.Second):
 					t.Error("not canceled")
 				}
-				return resourceAnswer{status: resourceStarting, uncertain: true}
+				return resourceAnswer{status: ResourceStarting, uncertain: true}
 			}) {
 				t.Fatal("a superseded start published")
 			}
@@ -119,7 +119,7 @@ func TestResourceLaunchClaims(t *testing.T) {
 					t.Fatalf("%+v %v", all, err)
 				}
 				a := f.now(t)
-				if r := all[0]; r.Status != resourceUnknown || r.Error != ResourceStartUnresolved || r.NextAction != c.action ||
+				if r := all[0]; r.Status != ResourceUnknown || r.Error != ResourceStartUnresolved || r.NextAction != c.action ||
 					r.Deadline == nil || !r.Deadline.Equal(a.firstStartAt.Add(resourceStartTimeout)) {
 					t.Fatalf("after %ss: %+v", c.ago, r)
 				}

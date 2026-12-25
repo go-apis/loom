@@ -136,7 +136,7 @@ func sayResource(ctx context.Context, call, action, name string, spec any) error
 }
 
 func unresolvedResource(status string) bool {
-	return status == resourceStarting || status == resourceUnknown || status == resourceStopping
+	return status == ResourceStarting || status == ResourceUnknown || status == ResourceStopping
 }
 
 // validate refuses what cannot be settled, before any command runs.
@@ -159,7 +159,7 @@ func (l Looking) Resource(name string) (ResourceRecord, bool) {
 		if r.Name != name {
 			continue
 		}
-		if r.Status != resourceReleased {
+		if r.Status != ResourceReleased {
 			return r, true
 		}
 		last, found = r, true
@@ -171,15 +171,15 @@ func (l Looking) Resource(name string) (ResourceRecord, bool) {
 
 // neverClaimed reports that no worker can have acted on the attempt.
 func (a resourceAttempt) neverClaimed() bool {
-	return a.status == resourceRequested && a.claimEpoch == 0 && !a.uncertainStart
+	return a.status == ResourceRequested && a.claimEpoch == 0 && !a.uncertainStart
 }
 
 // record is the attempt's public view. An observed state says stopping once
 // release is wanted; an unsettled start stays visible as such.
 func (a resourceAttempt) record(queued, blocked bool) ResourceRecord {
 	status := a.status
-	if a.desired == resourceRelease && status != resourceReleased && !unresolvedResource(status) {
-		status = resourceStopping
+	if a.desired == resourceRelease && status != ResourceReleased && !unresolvedResource(status) {
+		status = ResourceStopping
 	}
 	return ResourceRecord{
 		Name: a.name, Attempt: a.attempt, Outside: a.outside, Queued: queued, Blocked: blocked, Status: status,
@@ -216,11 +216,11 @@ func (c *Client) prepareLookResources(ctx context.Context, told *Looking, said *
 			}
 			said.given = append(said.given, given)
 		}
-		held := slices.ContainsFunc(attempts[:i], func(b resourceAttempt) bool { return b.name == a.name && b.status != resourceReleased })
-		if a.status == resourceReleased && (held || slices.ContainsFunc(attempts[i+1:], func(b resourceAttempt) bool { return b.name == a.name })) {
+		held := slices.ContainsFunc(attempts[:i], func(b resourceAttempt) bool { return b.name == a.name && b.status != ResourceReleased })
+		if a.status == ResourceReleased && (held || slices.ContainsFunc(attempts[i+1:], func(b resourceAttempt) bool { return b.name == a.name })) {
 			continue
 		}
-		told.Resources = append(told.Resources, a.record(held && a.status == resourceRequested, said.marks[a.name].barred))
+		told.Resources = append(told.Resources, a.record(held && a.status == ResourceRequested, said.marks[a.name].barred))
 	}
 	slices.SortStableFunc(told.ResourceNotes, func(a, b ResourceNote) int { return a.At.Compare(b.At) })
 	return nil
@@ -304,7 +304,7 @@ func (c *Client) settleResourceIntent(ctx context.Context, tx Tx, in loopInstanc
 	}
 	if intent.Action == resourceRestart && slices.ContainsFunc(held, func(a resourceAttempt) bool {
 		return a.desired == resourceRelease || a.uncertainStart || unresolvedResource(a.status) ||
-			a.status == resourceRequested && !a.neverClaimed()
+			a.status == ResourceRequested && !a.neverClaimed()
 	}) {
 		return false, errResourceUnresolved
 	}
@@ -330,7 +330,7 @@ func (c *Client) releaseResourceAttempt(ctx context.Context, tx Tx, a resourceAt
 			c.resourceAttemptArgs(a)...); err != nil {
 			return false, err
 		}
-		_, err := c.addResourceNote(ctx, tx, a, ResourceNote{What: resourceReleased})
+		_, err := c.addResourceNote(ctx, tx, a, ResourceNote{What: ResourceReleased})
 		return err == nil, err
 	}
 	// Only the first release clears a retry time: a start's backoff must not

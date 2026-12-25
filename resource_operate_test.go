@@ -157,7 +157,7 @@ func TestResourceParkedRelease(t *testing.T) {
 			if h.look(); h.looks != looks || !h.parked() {
 				t.Fatal("a parked loop was looked at")
 			}
-			if r := h.inspect("pod", 1); !r.Blocked || r.BarrierGeneration != 1 || r.Status != resourceReleased || len(r.Notes) != 1 {
+			if r := h.inspect("pod", 1); !r.Blocked || r.BarrierGeneration != 1 || r.Status != ResourceReleased || len(r.Notes) != 1 {
 				t.Fatalf("inspected %+v", r)
 			}
 
@@ -489,7 +489,7 @@ func testResolveResource(t *testing.T, store e2e.ResourceStore) {
 				t.Fatal("resolved by nobody or for no reason")
 			}
 		}
-		if now := h.attempt("pod", 1); now.claimEpoch != state.claimEpoch || now.observationRev != state.observationRev || now.status != resourceUnknown || !now.uncertainStart {
+		if now := h.attempt("pod", 1); now.claimEpoch != state.claimEpoch || now.observationRev != state.observationRev || now.status != ResourceUnknown || !now.uncertainStart {
 			t.Fatalf("a refusal changed it to %+v", now)
 		}
 	})

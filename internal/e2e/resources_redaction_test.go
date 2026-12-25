@@ -403,8 +403,10 @@ func TestResourceSurfaceRedaction(t *testing.T) {
 		}
 		driver.set("list", "")
 		foreign := loom.ResourceHandle{Ref: json.RawMessage(fmt.Sprintf(sentinelRef, "x"))}
-		foreign.Key = h.orphanKey()
-		foreign.Key.Name = sentinel + "-name"
+		foreign.Key = loom.ResourceKey{
+			Scope: loom.ResourceScope{InstallationID: heldInstallation.String(), Service: h.service, Driver: "fake"},
+			Name:  sentinel + "-name", OwnerDigest: strings.Repeat("ab", 32), SpecDigest: strings.Repeat("cd", 32),
+		}
 		driver.mu.Lock()
 		driver.listed = append(driver.listed, foreign)
 		driver.mu.Unlock()

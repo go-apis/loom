@@ -10,7 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/resourceid"
 )
 
 // FakeDriverConfig controls the fixture's capabilities, scope for name-based
@@ -288,9 +291,34 @@ func cloneResourceHandle(h loom.ResourceHandle) loom.ResourceHandle {
 	return h
 }
 
-// Plant creates an unrecorded resource in the fixture's configured scope.
+// Plant creates an instance in the fixture's configured scope that has only a
+// name: its ownership metadata is incomplete. No sweep takes that for an orphan.
+// It suppresses the whole sweep (refused_ownership), so that nothing is stopped,
+// of any driver, until the instance is removed. Use PlantOrphan for an instance
+// that a sweep may stop.
 func (d *FakeDriver) Plant(outside string) (loom.ResourceHandle, error) {
 	return d.PlantKey(loom.ResourceKey{Scope: d.config.Scope, Name: outside})
+}
+
+// PlantOrphan creates an instance that no store has an attempt for, with the
+// complete metadata Loom gives an instance of the named resource. A sweep
+// recognizes it as an orphan, and with loom.Config.ResourceSweepCleanup stops it
+// after the grace. Each call plants another. The fixture's configured scope must
+// be that of the client: its installation, service and driver.
+func (d *FakeDriver) PlantOrphan(resource string) (loom.ResourceHandle, error) {
+	scope := d.config.Scope
+	if scope.InstallationID == "" || scope.Service == "" || scope.Driver == "" {
+		return loom.ResourceHandle{}, errors.New("loomtest: PlantOrphan needs the whole FakeDriverConfig.Scope")
+	}
+	key := loom.ResourceKey{Scope: scope}
+	key.Name, key.OwnerDigest, key.SpecDigest = resourceid.Attempt{
+		Installation: scope.InstallationID, Service: scope.Service, Driver: scope.Driver, Incarnation: uuid.NewString(),
+		Aggregate: "Orphan", Namespace: "loomtest", InstanceID: uuid.NewString(), Resource: resource, Number: 1,
+	}.Identity("{}")
+	if !resourceid.Complete(key.Name, key.OwnerDigest, key.SpecDigest) {
+		return loom.ResourceHandle{}, errors.New("loomtest: PlantOrphan needs the name of a resource")
+	}
+	return d.PlantKey(key)
 }
 
 // PlantKey creates an unrecorded resource with explicit ownership metadata.

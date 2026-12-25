@@ -69,7 +69,7 @@ func (r ResourceInspection) urgency() int {
 		return 0
 	case r.Error == ResourceStopFailed:
 		return 1
-	case r.Status == resourceUnknown:
+	case r.Status == ResourceUnknown:
 		return 2
 	case r.NextAction == ResourceActionDecide:
 		return 3
@@ -173,7 +173,7 @@ func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventor
 		ref, err := canonicalResourceRef(h.Ref)
 		backend := [2]string{name[0], resourceBackendID(ref)}
 		conflict := err != nil || !completeResourceKey(h.Key) || listed[name] || backends[backend] || owner != nil && owner.key != h.Key
-		released := owner == nil || owner.status == resourceReleased && !owner.uncertain
+		released := owner == nil || owner.status == ResourceReleased && !owner.uncertain
 		if !conflict && !released && len(owner.ref) > 0 {
 			conflict = verifyResourceInstance(ResourceHandle{Key: owner.key, Ref: owner.ref}, h) != nil
 		}

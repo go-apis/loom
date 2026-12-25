@@ -84,10 +84,10 @@ func (d *fenceBackend) counts() string {
 func fenceStart(ctx context.Context, d ResourceDriver, a resourceAttempt) resourceAnswer {
 	h, err := d.Start(ctx, a.key("Lease"), a.spec)
 	if resourceErrorCode(err) == ResourceStartRefused {
-		return resourceAnswer{status: resourceRequested, err: ResourceStartRefused, retry: time.Hour}
+		return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: time.Hour}
 	}
 	if err != nil {
-		return resourceAnswer{status: resourceUnknown, err: resourceErrorCode(err), uncertain: true}
+		return resourceAnswer{status: ResourceUnknown, err: resourceErrorCode(err), uncertain: true}
 	}
 	return fenceRunning(h)
 }
@@ -95,7 +95,7 @@ func fenceStart(ctx context.Context, d ResourceDriver, a resourceAttempt) resour
 func fenceFind(ctx context.Context, d ResourceDriver, a resourceAttempt) resourceAnswer {
 	h, ok, err := d.Find(ctx, a.key("Lease"))
 	if err != nil || !ok {
-		return resourceAnswer{status: resourceUnknown, uncertain: true}
+		return resourceAnswer{status: ResourceUnknown, uncertain: true}
 	}
 	return fenceRunning(h)
 }
@@ -106,9 +106,9 @@ func fenceStop(ctx context.Context, d ResourceDriver, a resourceAttempt) resourc
 		err = d.Stop(ctx, h)
 	}
 	if err != nil {
-		return resourceAnswer{status: resourceStopping, err: resourceErrorCode(err), uncertain: a.uncertainStart}
+		return resourceAnswer{status: ResourceStopping, err: resourceErrorCode(err), uncertain: a.uncertainStart}
 	}
-	return resourceAnswer{status: resourceReleased}
+	return resourceAnswer{status: ResourceReleased}
 }
 
 func fenceRunning(h ResourceHandle) resourceAnswer {
@@ -447,7 +447,7 @@ func TestResourceClaimFence(t *testing.T) {
 				t.Fatalf("an ambiguous start was repeated: ok=%v err=%v", ok, err)
 			}
 			held := "hold/starting epoch=2 claimed=true uncertain=true handle=false due=true notes=[] wakes=0"
-			for _, stale := range []resourceAnswer{answer, {status: ResourceGone}, {status: resourceRequested}} {
+			for _, stale := range []resourceAnswer{answer, {status: ResourceGone}, {status: ResourceRequested}} {
 				if f.complete(t, late, stale) {
 					t.Fatalf("a superseded claim published %+v", stale)
 				}
@@ -476,7 +476,7 @@ func TestResourceClaimFence(t *testing.T) {
 			f.want(t, "hold/requested epoch=2 claimed=true uncertain=false handle=false due=true notes=[] wakes=0", "starts=0 creations=0 stops=0")
 			f.begin(t, next)
 			// Nor does the claim as it was before the launch say how that went.
-			if f.complete(t, next, resourceAnswer{status: resourceStartFailed}) {
+			if f.complete(t, next, resourceAnswer{status: ResourceStartFailed}) {
 				t.Fatal("an answer from before the launch was accepted")
 			}
 			f.want(t, "hold/starting epoch=2 claimed=true uncertain=true handle=false due=true notes=[] wakes=0", "starts=0 creations=0 stops=0")
@@ -542,8 +542,8 @@ func TestResourceClaimFence(t *testing.T) {
 			}
 			code := 3
 			for _, answer := range []resourceAnswer{
-				{status: resourceUnknown, err: ResourceDriverError},
-				{status: resourceUnknown, err: ResourceDriverError}, // no news
+				{status: ResourceUnknown, err: ResourceDriverError},
+				{status: ResourceUnknown, err: ResourceDriverError}, // no news
 				{status: ResourceRunning, last: &ResourceStatus{State: ResourceRunning}},
 				{status: ResourceExited, last: &ResourceStatus{State: ResourceExited, ExitCode: &code}},
 			} {
@@ -579,9 +579,9 @@ func TestResourceClaimFence(t *testing.T) {
 				{fenceRunning(foreign), errResourceIdentity},
 				{fenceRunning(resourceTestHandle(claim, `{}`)), errResourceIdentity},
 				{resourceAnswer{status: ResourceRunning}, errResourceAnswer},                      // of what?
-				{resourceAnswer{status: resourceReleased}, errResourceAnswer},                     // still wanted
-				{resourceAnswer{status: resourceStartFailed, uncertain: true}, errResourceAnswer}, // not known to have failed
-				{resourceAnswer{status: resourceRequested, uncertain: true}, errResourceAnswer},   // nor to be startable
+				{resourceAnswer{status: ResourceReleased}, errResourceAnswer},                     // still wanted
+				{resourceAnswer{status: ResourceStartFailed, uncertain: true}, errResourceAnswer}, // not known to have failed
+				{resourceAnswer{status: ResourceRequested, uncertain: true}, errResourceAnswer},   // nor to be startable
 				{resourceAnswer{status: "done"}, errResourceAnswer},
 			} {
 				if ok, err := f.completeResourceClaim(ctx, claim, c.answer); ok || !errors.Is(err, c.want) {
@@ -593,7 +593,7 @@ func TestResourceClaimFence(t *testing.T) {
 			}
 			f.release(t)
 			f.claim(t, f.Client)
-			if ok, err := f.completeResourceClaim(ctx, f.now(t), resourceAnswer{status: resourceReleased, uncertain: true}); ok || !errors.Is(err, errResourceAnswer) {
+			if ok, err := f.completeResourceClaim(ctx, f.now(t), resourceAnswer{status: ResourceReleased, uncertain: true}); ok || !errors.Is(err, errResourceAnswer) {
 				t.Fatalf("released with a start outstanding: ok=%v err=%v", ok, err)
 			}
 		})
@@ -740,7 +740,7 @@ func TestResourceClaimFence(t *testing.T) {
 			f.want(t, backoff, "starts=1 creations=0 stops=0")
 			// Making it due would launch it, which is no way to look into a
 			// stale answer.
-			if f.complete(t, old, resourceAnswer{status: resourceUnknown, uncertain: true}) || f.due(t) {
+			if f.complete(t, old, resourceAnswer{status: ResourceUnknown, uncertain: true}) || f.due(t) {
 				t.Fatal("a stale answer cut the backoff short")
 			}
 			f.want(t, backoff, "starts=1 creations=0 stops=0")

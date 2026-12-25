@@ -445,7 +445,7 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 	// done, unless an event has arrived since the look began or a resource
 	// is still to be released
 	s.done = turn.Done() && !s.state.Event.After(now) &&
-		!slices.ContainsFunc(s.resources, func(r loom.ResourceRecord) bool { return r.Status != "released" })
+		!slices.ContainsFunc(s.resources, func(r loom.ResourceRecord) bool { return r.Status != loom.ResourceReleased })
 	s.made = append(s.made, LookMade{At: now, Told: s.told, Commands: s.cmds, Events: s.events, Err: s.err, State: s.state, Next: next, Done: s.done})
 	return s
 }

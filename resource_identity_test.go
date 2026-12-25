@@ -57,7 +57,7 @@ func TestResourceScope(t *testing.T) {
 
 	t.Run("encoding is pinned", func(t *testing.T) {
 		// Computed outside Go. A change here orphans live work: it needs a
-		// new resourceIdentityVersion, not a new expected value.
+		// new version in internal/resourceid, not a new expected value.
 		const owner = "e6365238809e85462e3cc0b646cdbdb00e3c42221d311c8fc3c40b697a37bfbd"
 		const specDigest = "5115d808fcd7f464980b5f1beb680c3c7c0aa6500dd6d239fdbcc87528261e41"
 		if own.OwnerDigest != owner || own.SpecDigest != specDigest || own.Name != "loom-pod-"+owner {

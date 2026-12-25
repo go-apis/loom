@@ -87,6 +87,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Driver and watcher contracts, public records | [drivers](../../resource_driver.go) | `ResourceDriver` |
 | Spec limits, closed schemas and secret references | [specs](../../resource_spec.go) | `validateResourceSpec` |
 | Outside names and ownership digests | [identity](../../resource_identity.go) | `newResourceKey` |
+| Their format, shared with `loomtest` | [format](../../internal/resourceid/resourceid.go) | `Identity` |
 | Host lock and stored binding checks | [binding](../../resource_binding.go) | `lockLocalResources` |
 | Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
 | Resource claims, launches and fenced answers | [claims](../../resource_claim.go) | `workResource` |

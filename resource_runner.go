@@ -186,7 +186,7 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt, work fu
 		log.WarnContext(ctx, "resource stop failed: its loop is told, and the stop is tried again",
 			"tries", now.stopTries, "since", now.firstStopAt)
 	}
-	if err == nil && now.status == resourceUnknown && a.status != resourceUnknown {
+	if err == nil && now.status == ResourceUnknown && a.status != ResourceUnknown {
 		if now.uncertainStart {
 			log.WarnContext(ctx, "resource is unknown: it is looked for until the deadline, and after it an operator must resolve it",
 				"error", safeResourceError(now.err), "deadline", c.resourceDeadline(now))
@@ -217,15 +217,15 @@ func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accept
 	// A last try cut short would turn a known failure into an unknown one.
 	spent := a.firstStartAt != nil && budget < LoopSoon
 
-	if a.status == resourceRequested && !a.uncertainStart {
+	if a.status == ResourceRequested && !a.uncertainStart {
 		if !spent {
 			return c.launchResource(ctx, a, end)
 		}
 		return c.workResource(ctx, a, c.loopWorker, resourceCallTimeout, false, func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer {
 			if budget > 0 { // it fails at its deadline, not before
-				return resourceAnswer{status: resourceRequested, err: ResourceStartRefused, retry: budget}
+				return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: budget}
 			}
-			return resourceAnswer{status: resourceStartFailed, err: ResourceStartRefused}
+			return resourceAnswer{status: ResourceStartFailed, err: ResourceStartRefused}
 		})
 	}
 
@@ -235,7 +235,7 @@ func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accept
 	}
 	// The next claim succeeds only on the row exactly as this one left it.
 	next := *missing
-	next.status = resourceStarting
+	next.status = ResourceStarting
 	next.observationRev++
 	return c.launchResource(ctx, next, end)
 }
@@ -260,12 +260,12 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 		case err != nil && abandoned(ctx):
 			return unsettled(claim)
 		case err != nil:
-			return resourceAnswer{status: resourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: wait}
+			return resourceAnswer{status: ResourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: wait}
 		case !found && replay && d.ReplaySafe():
 			missing = &claim
-			return resourceAnswer{status: resourceStarting, err: claim.err, uncertain: true}
+			return resourceAnswer{status: ResourceStarting, err: claim.err, uncertain: true}
 		case !found:
-			return resourceAnswer{status: resourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: wait}
+			return resourceAnswer{status: ResourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: wait}
 		}
 		return c.observeResource(ctx, d, claim, h)
 	})
@@ -307,9 +307,9 @@ func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time
 		case resourceErrorCode(err) == ResourceStartRefused && !a.uncertainStart:
 			// This proves nothing about an earlier try that is not settled.
 			// Due no later than the end of the budget, to report the failure.
-			return resourceAnswer{status: resourceRequested, err: ResourceStartRefused, retry: max(min(backoff, c.clock.Until(end)), time.Millisecond)}
+			return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: max(min(backoff, c.clock.Until(end)), time.Millisecond)}
 		}
-		return resourceAnswer{status: resourceStarting, err: resourceErrorCode(err), uncertain: true, retry: backoff}
+		return resourceAnswer{status: ResourceStarting, err: resourceErrorCode(err), uncertain: true, retry: backoff}
 	})
 }
 
@@ -360,7 +360,7 @@ func (c *Client) observeResource(ctx context.Context, d ResourceDriver, claim re
 		return unsettled(claim)
 	}
 	if err != nil || last == nil {
-		return resourceAnswer{status: resourceUnknown, handle: &h, err: ResourceDriverError, retry: c.resourceMisses.again(claim.outside)}
+		return resourceAnswer{status: ResourceUnknown, handle: &h, err: ResourceDriverError, retry: c.resourceMisses.again(claim.outside)}
 	}
 	c.resourceMisses.clear(claim.outside)
 	answer := resourceAnswer{status: last.State, handle: &h, last: last}

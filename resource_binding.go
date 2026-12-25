@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/resourceid"
 )
 
 var (
@@ -60,7 +62,7 @@ func (c *Client) lockLocalResources() (*os.File, error) {
 	if err := os.MkdirAll(c.resourceStateDir, 0700); err != nil {
 		return nil, fmt.Errorf("loom: creating local resource state directory: %w", err)
 	}
-	name := resourceIdentityDigest("controller", c.resourceInstallationID.String(), c.reg.Service) + ".lock"
+	name := resourceid.Digest("controller", c.resourceInstallationID.String(), c.reg.Service) + ".lock"
 	file, err := os.OpenFile(filepath.Join(c.resourceStateDir, name), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("loom: opening local resource controller lock: %w", err)

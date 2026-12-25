@@ -397,7 +397,7 @@ func (f *faultLife) lookAtLease(ctx context.Context) ([]Command, error) {
 			name, template = "pod", "job"
 		}
 		queued := slices.ContainsFunc(told.Resources, func(o ResourceRecord) bool { return o.Name == name && o.Attempt > r.Attempt })
-		if ended := r.Status == ResourceExited || r.Status == ResourceGone || r.Status == resourceStartFailed; ended && !queued {
+		if ended := r.Status == ResourceExited || r.Status == ResourceGone || r.Status == ResourceStartFailed; ended && !queued {
 			errs = append(errs, Restart(ctx, name, intentSpec(template)))
 		} else {
 			errs = append(errs, Hold(ctx, name, intentSpec(template)))
@@ -469,7 +469,7 @@ func (f *faultLife) outside() {
 		if r.NextAction != ResourceActionResolve {
 			continue
 		}
-		if r.Status != resourceUnknown || r.Error != ResourceStartUnresolved || r.Deadline == nil || r.Deadline.After(f.schedule.Clock().Now()) {
+		if r.Status != ResourceUnknown || r.Error != ResourceStartUnresolved || r.Deadline == nil || r.Deadline.After(f.schedule.Clock().Now()) {
 			f.t.Fatalf("%s needs an operator, and shows %+v", name, r)
 		}
 		binding, _, err := f.ResourceBinding(ctx)
@@ -572,7 +572,7 @@ func (f *faultLife) check() {
 	for _, a := range all {
 		name := fmt.Sprintf("%s/%d", a.name, a.attempt)
 		created, starts, stops := f.backend.created[name], f.starts[name], f.stops[name]
-		if a.status != resourceReleased || a.uncertainStart || a.claimID != nil {
+		if a.status != ResourceReleased || a.uncertainStart || a.claimID != nil {
 			f.t.Errorf("%s ended as %s, uncertain=%v", name, a.status, a.uncertainStart)
 		}
 		// Created once, unless an operator settled that it never was.

@@ -540,7 +540,7 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 		a = resourceAttempt{
 			installation: c.resourceInstallationID, incarnation: e.Incarnation, instance: in, name: e.Resource, attempt: e.Attempt,
 			driver: e.Driver, outside: h.Key.Name, ownerDigest: h.Key.OwnerDigest, specDigest: h.Key.SpecDigest, spec: e.Spec,
-			desired: resourceHold, status: resourceUnknown, barrier: mark.generation,
+			desired: resourceHold, status: ResourceUnknown, barrier: mark.generation,
 		}
 		if a.seq, err = c.nextResourceSeq(ctx, tx, in); err != nil {
 			return false, err
@@ -552,7 +552,7 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 	delete(claimed, h.Key)
 	// Derive the key again: a row edited or half restored proves nothing.
 	key, err := newResourceKey(c.resourceScope(a.driver), a.incarnation, a.instance.aggregate, a.instance.namespace, a.instance.id, a.name, a.attempt, a.spec)
-	if err != nil || key != a.key(c.reg.Service) || a.status == resourceReleased {
+	if err != nil || key != a.key(c.reg.Service) || a.status == ResourceReleased {
 		return false, nil
 	}
 	if len(a.ref) == 0 {
@@ -570,7 +570,7 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 	if len(a.ref) == 0 {
 		// Only a probe says it runs; the driver says it exists.
 		if _, err := tx.Exec(ctx, `UPDATE loom_resources SET handle=$9, status=$10, uncertain_start=false, observation_rev=observation_rev+1
-			WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, string(h.Ref), resourceUnknown)...); err != nil {
+			WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, string(h.Ref), ResourceUnknown)...); err != nil {
 			return false, err
 		}
 	}

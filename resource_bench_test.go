@@ -831,7 +831,7 @@ func BenchmarkResourceWrite(b *testing.B) {
 			{"release", func(b *testing.B, a resourceAttempt) resourceAttempt {
 				release(b, a)
 				return claim(b, reloadResource(b, h.Client, a))
-			}, func(b *testing.B, a resourceAttempt) { answer(b, a, resourceAnswer{status: resourceReleased}) }},
+			}, func(b *testing.B, a resourceAttempt) { answer(b, a, resourceAnswer{status: ResourceReleased}) }},
 		} {
 			b.Run(bc.name, func(b *testing.B) {
 				m := newMeter(b, h.backend)

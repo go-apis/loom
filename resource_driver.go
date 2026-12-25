@@ -54,19 +54,51 @@ type ResourceWatcher interface {
 	Watch(ctx context.Context, scope ResourceScope) (<-chan ResourceHandle, error)
 }
 
+// The statuses of an attempt, in ResourceRecord.Status and so also in
+// Client.Resources. A driver's ResourceStatus.State is only ever running, exited
+// or gone.
+//
+// A ResourceNote.What says what happened, not how the attempt stands. Some of
+// its values are spelled like a status (unknown, exited, gone, start_failed and
+// released). "started", "recovered" and ResourceStopFailed are never a status:
+// an attempt whose stop fails is not settled and goes on being stopped, with
+// ResourceStopFailed as its Error.
 const (
+	// ResourceRequested: committed and not started, or proved not to have
+	// started and to be tried again.
+	ResourceRequested = "requested"
+	// ResourceStarting: a start may be under way.
+	ResourceStarting = "starting"
+	// ResourceRunning: confirmed by a start or probe. It does not mean ready.
 	ResourceRunning = "running"
-	ResourceExited  = "exited"
-	ResourceGone    = "gone"
+	// ResourceUnknown: a probe failed, or a start got no usable answer. It is
+	// not an end: the instance may well run.
+	ResourceUnknown = "unknown"
+	// ResourceExited: confirmed to have ended. ResourceRecord.Last has the exit
+	// code, if there is one.
+	ResourceExited = "exited"
+	// ResourceGone: confirmed not to exist any more. How it ended is not known.
+	ResourceGone = "gone"
+	// ResourceStartFailed: proved not to have started within start_timeout.
+	// ResourceStartRefused is the Error of one try, not a status.
+	ResourceStartFailed = "start_failed"
+	// ResourceStopping: to be released, and not confirmed gone yet.
+	ResourceStopping = "stopping"
+	// ResourceReleased: confirmed gone, or never started. The attempt is over.
+	ResourceReleased = "released"
+)
 
+// The codes of ResourceRecord.Error and ResourceNote.Error. None is a status.
+const (
 	ResourceDriverError  = "driver_error"
-	ResourceStartRefused = "not_started"
+	ResourceStartRefused = "not_started" // proof that a start created nothing
 	// ResourceStartUnresolved: a start got no usable answer and no instance is
 	// found. It may still take effect, or have run and gone, so Loom starts
 	// nothing in its place.
 	ResourceStartUnresolved = "start_unresolved"
 	// ResourceStopFailed: an instance is not confirmed to be gone although it
-	// has been stopped for three stop_timeouts. Loom goes on stopping it.
+	// has been stopped for three stop_timeouts. Loom goes on stopping it. It
+	// is also the ResourceNote.What that tells the loop, and not a status.
 	ResourceStopFailed = "stop_failed"
 )
 
@@ -130,9 +162,9 @@ type ResourceNote struct {
 func (r ResourceRecord) public() ResourceRecord {
 	r.Error = safeResourceError(r.Error)
 	switch r.Status {
-	case "requested", "starting", ResourceRunning, "unknown", ResourceExited, ResourceGone, "start_failed", "stopping", "released":
+	case ResourceRequested, ResourceStarting, ResourceRunning, ResourceUnknown, ResourceExited, ResourceGone, ResourceStartFailed, ResourceStopping, ResourceReleased:
 	default:
-		r.Status = "unknown"
+		r.Status = ResourceUnknown
 	}
 	if r.Last != nil {
 		status := *r.Last

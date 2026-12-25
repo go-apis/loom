@@ -40,9 +40,9 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 	if len(a.ref) > 0 {
 		return c.workResource(ctx, a, c.loopWorker, c.resourceStopTimeout(a), false, c.stopResource)
 	}
-	if !a.uncertainStart && (a.status == resourceRequested || a.status == resourceStartFailed || a.status == ResourceGone) {
+	if !a.uncertainStart && (a.status == ResourceRequested || a.status == ResourceStartFailed || a.status == ResourceGone) {
 		return c.workResource(ctx, a, c.loopWorker, resourceCallTimeout, false, func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer {
-			return resourceAnswer{status: resourceReleased}
+			return resourceAnswer{status: ResourceReleased}
 		})
 	}
 	release, ok := c.takeResourceProbe(ctx, resourceCallTimeout)
@@ -55,7 +55,7 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 		h, found, err := c.findResource(ctx, d, key)
 		if err == nil && !found {
 			if late, ok := c.resourceLate.of(claim); ok && late == nil {
-				return resourceAnswer{status: resourceReleased}
+				return resourceAnswer{status: ResourceReleased}
 			} else if ok && verifyResourceHandle(key, *late) == nil {
 				h, found = *late, true
 			}
@@ -64,11 +64,11 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 		case err != nil && abandoned(ctx):
 			return unsettled(claim)
 		case err != nil:
-			return resourceAnswer{status: resourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: a.unresolvedWait(now)}
+			return resourceAnswer{status: ResourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: a.unresolvedWait(now)}
 		case !found:
-			return resourceAnswer{status: resourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: a.unresolvedWait(now)}
+			return resourceAnswer{status: ResourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: a.unresolvedWait(now)}
 		}
-		return resourceAnswer{status: resourceStopping, handle: &h}
+		return resourceAnswer{status: ResourceStopping, handle: &h}
 	})
 }
 
@@ -79,11 +79,11 @@ func (c *Client) stopResource(ctx context.Context, d ResourceDriver, claim resou
 	switch {
 	case err == nil:
 		c.resourceMisses.clear(claim.outside)
-		return resourceAnswer{status: resourceReleased}
+		return resourceAnswer{status: ResourceReleased}
 	case abandoned(ctx):
 		return unsettled(claim)
 	}
-	return resourceAnswer{status: resourceStopping, err: ResourceDriverError, retry: LoopBackoff(claim.stopTries)}
+	return resourceAnswer{status: ResourceStopping, err: ResourceDriverError, retry: LoopBackoff(claim.stopTries)}
 }
 
 // stopInstance is Stop, where a panic is one more failed stop.

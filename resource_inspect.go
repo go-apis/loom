@@ -127,7 +127,7 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 		in, this := a.instance, resource{a.instance, a.name}
 		mark := marks[in][a.name]
 		r := ResourceInspection{
-			ResourceRecord: a.record(held[this] && a.status == resourceRequested, mark.barred),
+			ResourceRecord: a.record(held[this] && a.status == ResourceRequested, mark.barred),
 			Scope:          a.key(c.reg.Service).Scope,
 			Incarnation:    a.incarnation.String(), Aggregate: in.aggregate, Namespace: in.namespace, InstanceID: in.id.String(),
 			ClaimEpoch: uint64(a.claimEpoch), BarrierGeneration: uint64(mark.generation),
@@ -137,10 +137,10 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 			r.Notes = append(r.Notes, n.public())
 		}
 		r.NextAction = a.nextAction(r.Queued || mark.barred || mark.generation != a.barrier, r.Deadline, now)
-		if at, ok := endings[in]; ok && a.status != resourceReleased {
+		if at, ok := endings[in]; ok && a.status != ResourceReleased {
 			r.EndingDeadline = &at
 		}
-		held[this] = held[this] || a.status != resourceReleased
+		held[this] = held[this] || a.status != ResourceReleased
 		out = append(out, r)
 	}
 	return out, nil
@@ -149,7 +149,7 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 // openResourceEndings reads the deadline of each ending under way, if any of
 // the attempts can belong to one.
 func (c *Client) openResourceEndings(ctx context.Context, attempts []resourceAttempt) (map[loopInstance]time.Time, error) {
-	if !slices.ContainsFunc(attempts, func(a resourceAttempt) bool { return a.desired == resourceRelease && a.status != resourceReleased }) {
+	if !slices.ContainsFunc(attempts, func(a resourceAttempt) bool { return a.desired == resourceRelease && a.status != ResourceReleased }) {
 		return nil, nil
 	}
 	rows, err := c.db.Query(ctx, `SELECT aggregate_type, namespace, aggregate_id, deadline FROM loom_resource_endings
@@ -172,7 +172,7 @@ func (c *Client) openResourceEndings(ctx context.Context, attempts []resourceAtt
 
 func (a resourceAttempt) nextAction(withheld bool, deadline *time.Time, now time.Time) string {
 	switch {
-	case a.status == resourceReleased:
+	case a.status == ResourceReleased:
 		return ""
 	case a.uncertainStart && deadline != nil && !now.Before(*deadline):
 		return ResourceActionResolve
@@ -180,13 +180,13 @@ func (a resourceAttempt) nextAction(withheld bool, deadline *time.Time, now time
 		return ResourceActionReconcile
 	case a.desired == resourceRelease:
 		return ResourceActionRelease
-	case a.status == resourceRequested && withheld:
+	case a.status == ResourceRequested && withheld:
 		return ResourceActionWait
-	case a.status == resourceRequested:
+	case a.status == ResourceRequested:
 		return ResourceActionStart
 	case a.status == ResourceRunning:
 		return ResourceActionObserve
-	case a.status == resourceStarting, a.status == resourceUnknown:
+	case a.status == ResourceStarting, a.status == ResourceUnknown:
 		return ResourceActionReconcile
 	}
 	return ResourceActionDecide
@@ -200,7 +200,7 @@ func (c *Client) resourceDeadline(a resourceAttempt) *time.Time {
 	if a.uncertainStart && from == nil {
 		from = &a.openedAt
 	}
-	if from == nil || !a.uncertainStart && a.status != resourceRequested {
+	if from == nil || !a.uncertainStart && a.status != ResourceRequested {
 		return nil
 	}
 	at := from.Add(c.resourceStartTimeout(a))

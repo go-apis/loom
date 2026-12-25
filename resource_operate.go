@@ -111,7 +111,7 @@ func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, act
 		}
 		canceled := false
 		for _, a := range attempts {
-			if a.status == resourceReleased {
+			if a.status == ResourceReleased {
 				continue
 			}
 			released, err := c.releaseResourceAttempt(ctx, tx, a)
@@ -161,7 +161,7 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 			return err
 		}
 		for _, a := range attempts {
-			if a.status != resourceReleased {
+			if a.status != ResourceReleased {
 				return errResourceHeld
 			}
 		}
@@ -292,9 +292,9 @@ func (c *Client) findUnresolved(ctx context.Context, r ResourceResolution) (a re
 // shares the time that ends then, even one whose claim was withdrawn.
 func (c *Client) checkUnresolved(a resourceAttempt, now time.Time) error {
 	switch {
-	case len(a.ref) > 0 && (a.status == ResourceRunning || a.status == resourceUnknown || a.status == resourceStopping):
+	case len(a.ref) > 0 && (a.status == ResourceRunning || a.status == ResourceUnknown || a.status == ResourceStopping):
 		return errResourceLive
-	case a.status == resourceReleased || !a.uncertainStart:
+	case a.status == ResourceReleased || !a.uncertainStart:
 		return errResourceSettled
 	case a.leaseUntil != nil && now.Before(*a.leaseUntil):
 		return errResourcePending
@@ -320,7 +320,7 @@ func (c *Client) resolveAttempt(ctx context.Context, tx Tx, a resourceAttempt) (
 	}
 	answer := resourceAnswer{status: ResourceGone}
 	if claim.desired == resourceRelease {
-		answer.status = resourceReleased
+		answer.status = ResourceReleased
 	}
 	accepted, what, err := c.recordResourceAnswer(ctx, tx, claim, answer)
 	if err == nil && !accepted {

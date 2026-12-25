@@ -269,21 +269,27 @@ start_timeout: 2m, stop_timeout: 30s }`. Do not start it from a look or an
 effect, and do not record your own "starting" and "started" events:
 
 ```go
-pod, held := loom.LookingAt(ctx).Resource(loomgen.LeaseResourcePod)
-if held && pod.Status == loom.ResourceExited {
+pod, _ := loom.LookingAt(ctx).Resource(loomgen.LeaseResourcePod)
+switch pod.Status {
+case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed:
 	loom.LookDone(ctx) // or loom.Restart(ctx, name, spec), if it may run again
 	return nil, nil
 }
 return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"})
 ```
 
+- Start from "A complete look" in the guide linked below, which is tested code:
+  read the record, handle `exited`, `gone` and `start_failed`, `Hold`, wait until
+  `running`, and `LookDone`. Compare with `loom.ResourceRunning` and the other
+  status constants, not with strings.
 - `Hold`, `Restart` and `Release` only record intent, committed with the
   look's commands. `Hold` on every look is right: it does nothing for an
   attempt that is not released, and never restarts an exited one.
 - `LookDone` releases everything and ends the loop once that is confirmed.
   Do not combine it with `Hold` or `Restart`.
 - `unknown` is not dead. Do not `Restart` because of it, and do not treat
-  `running` as ready.
+  `running` as ready. `Restart` is refused while an attempt is unresolved.
+  `Looking.Resource` returns the oldest attempt not released.
 - A spec names a trusted template. Never put a credential in it: use
   `loom.ResourceSecretRef` and `Config.ResourceSecretRefs`.
 - Nothing starts without `Config.ResourceDrivers`,
@@ -292,7 +298,8 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
   resolving and `Config.ResourceSweepCleanup` are the operator's decisions:
   propose the command, do not run it. Never edit `loom_resource*` tables.
 - Test the look with `loomtest.LoopScenario` (`Resources`, `ResourceNotes`,
-  `ResourceIntents`), and a whole client with `loomtest.NewFakeDriver`.
+  `ResourceIntents`), and a whole client with `loomtest.NewFakeDriver` and
+  `loomtest.TrustFreshResourceStore`, which is for tests only.
 
 Limits, driver guarantees and the runbook are in the
 [held resources guide](https://github.com/go-apis/loom/blob/main/docs/notes/held-resources.md).

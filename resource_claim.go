@@ -225,20 +225,20 @@ func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) 
 	note := &ResourceNote{What: a.status, Error: a.err}
 	valid := true
 	switch a.status {
-	case resourceRequested: // proof that nothing started
+	case ResourceRequested: // proof that nothing started
 		valid, note = len(a.ref) == 0 && !a.uncertainStart && a.desired == resourceHold, nil
 	case ResourceRunning:
 		valid, a.endedAt = len(a.ref) > 0 && !a.uncertainStart, nil
 		if note.What = "recovered"; a.startedAt == nil {
 			note.What, a.startedAt = "started", &now
 		}
-	case resourceStopping:
+	case ResourceStopping:
 		valid, note = a.desired == resourceRelease, nil
-	case resourceStarting: // unsettled, and to be looked into before the loop is told
+	case ResourceStarting: // unsettled, and to be looked into before the loop is told
 		valid, note = len(a.ref) == 0 && a.uncertainStart && a.desired == resourceHold, nil
-	case resourceUnknown:
-	case ResourceExited, ResourceGone, resourceStartFailed, resourceReleased:
-		valid = !a.uncertainStart && (a.status != resourceReleased || a.desired == resourceRelease)
+	case ResourceUnknown:
+	case ResourceExited, ResourceGone, ResourceStartFailed, ResourceReleased:
+		valid = !a.uncertainStart && (a.status != ResourceReleased || a.desired == resourceRelease)
 		if a.endedAt == nil {
 			a.endedAt = &now
 		}
@@ -318,8 +318,8 @@ func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resource
 	if err != nil {
 		return false, "", err
 	}
-	failed := next.status == resourceStopping && answer.retry > 0 && c.paceStop(&next, ending, now)
-	if next.status == resourceStopping && (failed || reported) {
+	failed := next.status == ResourceStopping && answer.retry > 0 && c.paceStop(&next, ending, now)
+	if next.status == ResourceStopping && (failed || reported) {
 		next.err = ResourceStopFailed
 	}
 	if ok, err := c.saveResourceAttempt(ctx, tx, next, true); err != nil {
@@ -346,7 +346,7 @@ func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resource
 		what = note.What
 	}
 	if ending.open() {
-		if next.status == resourceReleased {
+		if next.status == ResourceReleased {
 			if _, _, err := c.finishResourceEnding(ctx, tx, claim.instance, ending); err != nil {
 				return false, "", err
 			}
@@ -402,12 +402,12 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	if !launched {
 		// It may not start now, by a barrier or a newer intent. Give the
 		// claim up rather than let it run out.
-		answer = resourceAnswer{status: resourceRequested, err: claim.err}
+		answer = resourceAnswer{status: ResourceRequested, err: claim.err}
 		if claim.uncertainStart {
-			answer = resourceAnswer{status: resourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: LoopEvery}
+			answer = resourceAnswer{status: ResourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: LoopEvery}
 		}
 	} else if launch && work.Err() != nil && !before.uncertainStart {
-		answer = resourceAnswer{status: resourceRequested} // the call was never made
+		answer = resourceAnswer{status: ResourceRequested} // the call was never made
 	} else {
 		if launch && claim.startTries > 1 || claim.operation(launch) == resourceOpStop && claim.stopTries > 1 {
 			c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.retries }, a.driver, claim.operation(launch), "")
