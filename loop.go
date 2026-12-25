@@ -311,6 +311,15 @@ type Looking struct {
 	// Agents is the instance's agent requests as they stand: open, or
 	// settled by Mesh's outcome or by their deadline (agent.go).
 	Agents []AgentRecord
+	// Resources is the attempts at the instance's resources that are not
+	// yet released, a queued successor included, or the last released one of
+	// a name with none, ordered by name and attempt (resource_intent.go).
+	// After a restore it leaves out an attempt that a proven later one
+	// superseded, while its release is confirmed (TrustResources).
+	Resources []ResourceRecord
+	// ResourceNotes is what happened to them since the last successful
+	// look. A failed turn sees them again.
+	ResourceNotes []ResourceNote
 }
 
 // ExpiredWait is the expired wait of that name, if there is one.
@@ -359,6 +368,11 @@ type lookSaid struct {
 	agentDefs  []AgentDef
 	meshOn     bool
 	meshTenant string
+	// resources the look held, restarted or released (resource_intent.go)
+	resources lookResources
+	// ending is set when the look is done and its resources are not yet
+	// released (resource_release.go)
+	ending *resourceEnding
 	// plan is an immutable snapshot staged for the turn's settlement.
 	plan              *operationPlanDraft
 	operations        []operationRunDraft
@@ -373,6 +387,13 @@ type lookSaidKey struct{}
 // looking at it when no agent or approval waits or operation runs are
 // outstanding. A later event starts the looks again. Outside a look run
 // by the runtime it does nothing.
+//
+// LookDone also releases every resource the instance holds, the last opened
+// first. The loop is then not looked at until they are all released, and
+// ends with the last one. If a stop fails, or the releases take longer than
+// their stop_timeouts allow, it is looked at again with a stop_failed note:
+// another LookDone waits once more. LookDone cannot be combined with Hold or
+// Restart.
 func LookDone(ctx context.Context) {
 	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
 		s.done = true

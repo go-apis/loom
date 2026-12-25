@@ -222,6 +222,11 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 		c.reg.Service, aggregate, namespace, id, out, first, changed.Acting); err != nil {
 		return err
 	}
+	if create {
+		if err := c.noteEndingWait(ctx, tx, loopInstance{aggregate, namespace, id}); err != nil {
+			return err
+		}
+	}
 	if lookNow {
 		// its operators answered: look again now, from a clean count
 		if _, err := tx.Exec(ctx, `

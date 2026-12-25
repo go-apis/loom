@@ -104,13 +104,25 @@ Each started client reserves:
 
 - one pooled connection for LISTEN;
 - one more while holding the local-process/watchdog lease;
+- one more while leading the work on
+  [held resources](notes/held-resources.md#connections), only with
+  `Config.ResourceRunner` and remote drivers;
 - working connections for runner steps, instance beats, the relay,
   timers, HTTP requests and notifications.
 
+So a client keeps up to three connections for as long as it runs or leads.
+With `Config.ResourceRunner`, `Start` refuses a pool that is not larger than what
+that client may keep, and names the smallest `MaxConns` that works: 4 for one that
+can hold both leases, 3 for one that never contests the process lease. That is the
+least at which nothing hangs, not a recommended size: all work then takes turns on
+one connection. The check knows of one client. If several share a pool, add up what
+each keeps. A client without `ResourceRunner` is not checked: it keeps up to two,
+and needs at least 3.
+
 `StepConcurrency` limits projection/process steps only. It is not a
 reservation for HTTP traffic and does not limit all background loops.
-The default pool size of `max(NumCPU, 4)` is often too small, especially
-for multiple clients sharing one pool. Conversely, allocating a large
+The default pool size of `max(NumCPU, 4)` is often too small, above all for a
+client that keeps three of them, or for multiple clients sharing one pool. Conversely, allocating a large
 pool on every autoscaled API instance can exhaust Postgres. Budget both
 per-pool headroom and approximately `instance count × MaxConns` across
 all active revisions, plus other database users. Measure pool acquire

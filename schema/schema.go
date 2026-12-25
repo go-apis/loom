@@ -125,6 +125,8 @@ type Aggregate struct {
 	// @loop aggregate) are agent steps its look asks of Mesh: a job of
 	// the kind, waited on until the deadline.
 	Agents []*Agent `yaml:"agents,omitempty" json:"agents,omitempty"`
+	// Resources are the external resources declared by a @loop aggregate.
+	Resources []Resource `yaml:"resources,omitempty" json:"resources,omitempty"`
 	// SupervisedBy (`@supervised_by(Parent, field)` on a @loop aggregate)
 	// names the @loop aggregate whose look supervises this one's
 	// instances, and the state field holding the parent's id: a child
@@ -880,6 +882,7 @@ func (s *Schema) Sort() {
 			sort.Ints(c.Upcasts)
 		}
 		sort.Slice(a.Uploads, func(i, j int) bool { return a.Uploads[i].Name < a.Uploads[j].Name })
+		sort.Slice(a.Resources, func(i, j int) bool { return a.Resources[i].Name < a.Resources[j].Name })
 	}
 	sort.Slice(s.Schedules, func(i, j int) bool { return s.Schedules[i].Name < s.Schedules[j].Name })
 	sort.Slice(s.Settings, func(i, j int) bool { return s.Settings[i].Name < s.Settings[j].Name })
@@ -1080,9 +1083,17 @@ func (s *Schema) Validate() error {
 			}
 		}
 	}
+	if slices.ContainsFunc(s.Aggregates, func(a *Aggregate) bool { return len(a.Resources) > 0 }) {
+		if err := CheckResourceService(s.Service); err != nil {
+			fail("%v", err)
+		}
+	}
 	for _, a := range s.Aggregates {
 		if a.ArchiveDays < 0 || a.ArchiveDays > MaxArchiveDays {
 			fail("aggregate %s: @archive must be between 1d and %dd, got %dd", a.Name, MaxArchiveDays, a.ArchiveDays)
+		}
+		if err := a.validateResources(); err != nil {
+			fail("aggregate %s: %v", a.Name, err)
 		}
 		checkFieldAllow("aggregate", a.Name, a.State, true)
 		for _, c := range a.Commands {

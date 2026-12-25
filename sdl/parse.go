@@ -64,6 +64,7 @@ func ParseFiles(files []File) (*schema.Schema, error) {
 type parser struct {
 	toks       []token
 	pos        int
+	service    token        // the service's name, where it is first given
 	starts     map[int]bool // token indices where a file begins
 	out        *schema.Schema
 	events     map[string]*schema.Event
@@ -128,6 +129,7 @@ func (p *parser) schema() error {
 	if err := p.expect("service"); err != nil {
 		return err
 	}
+	p.service = p.peek()
 	name, err := p.ident()
 	if err != nil {
 		return err
@@ -495,7 +497,31 @@ func (p *parser) aggregate() error {
 					return p.errf(t, "aggregate %s: agent %s is declared twice", name, ag.Name)
 				}
 			}
+			for _, have := range agg.Resources {
+				if have.Name == ag.Name {
+					return p.errf(t, "aggregate %s: agent %s clashes with resource %s", name, ag.Name, have.Name)
+				}
+			}
 			agg.Agents = append(agg.Agents, ag)
+		case "resource":
+			if !agg.Loop {
+				return p.errf(t, "aggregate %s: a resource belongs to a @loop aggregate", name)
+			}
+			res, err := p.resource(name)
+			if err != nil {
+				return err
+			}
+			for _, have := range agg.Resources {
+				if have.Name == res.Name {
+					return p.errf(t, "aggregate %s: resource %s is declared twice", name, res.Name)
+				}
+			}
+			for _, have := range agg.Agents {
+				if have.Name == res.Name {
+					return p.errf(t, "aggregate %s: resource %s clashes with agent %s", name, res.Name, have.Name)
+				}
+			}
+			agg.Resources = append(agg.Resources, res)
 		default:
 			return p.errf(t, "unexpected %q in aggregate %s", t.text, name)
 		}
@@ -625,6 +651,69 @@ func (p *parser) agent(agg string) (*schema.Agent, error) {
 	return ag, nil
 }
 
+func (p *parser) resource(agg string) (schema.Resource, error) {
+	at := p.next() // resource
+	if err := schema.CheckResourceService(p.out.Service); err != nil {
+		return schema.Resource{}, p.errf(p.service, "%v", err)
+	}
+	name := p.next()
+	r := schema.Resource{
+		Name:         name.text,
+		StartTimeout: schema.DefaultResourceStartTimeout,
+		StopTimeout:  schema.DefaultResourceStopTimeout,
+	}
+	if name.kind != tIdent {
+		return r, p.errf(name, "aggregate %s: resource name %q must match %s", agg, name.text, schema.ResourceNamePattern)
+	}
+	if err := schema.CheckResourceName(name.text); err != nil {
+		return r, p.errf(name, "aggregate %s: %v", agg, err)
+	}
+	if err := p.expect("{"); err != nil {
+		return r, err
+	}
+	seen := map[string]bool{}
+	for !p.accept("}") {
+		key := p.peek()
+		if _, err := p.ident(); err != nil {
+			return r, err
+		}
+		if seen[key.text] {
+			return r, p.errf(key, "aggregate %s: resource %s: repeated key %q", agg, r.Name, key.text)
+		}
+		seen[key.text] = true
+		if err := p.expect(":"); err != nil {
+			return r, err
+		}
+		value := p.next()
+		switch key.text {
+		case "driver":
+			if value.kind != tString || value.text == "" {
+				return r, p.errf(value, "aggregate %s: resource %s: driver must be a non-empty string", agg, r.Name)
+			}
+			if err := schema.CheckResourceDriver(value.text); err != nil {
+				return r, p.errf(value, "aggregate %s: resource %s: %v", agg, r.Name, err)
+			}
+			r.Driver = value.text
+		case "start_timeout", "stop_timeout":
+			if _, err := schema.ParseResourceTimeout(value.text); value.kind != tNumber || err != nil {
+				return r, p.errf(value, "aggregate %s: resource %s: %s wants a positive duration (e.g. 30s, 5m, 1h, 1d), got %q", agg, r.Name, key.text, value.text)
+			}
+			if key.text == "start_timeout" {
+				r.StartTimeout = value.text
+			} else {
+				r.StopTimeout = value.text
+			}
+		default:
+			return r, p.errf(key, "aggregate %s: resource %s: unknown key %q", agg, r.Name, key.text)
+		}
+		p.accept(",")
+	}
+	if r.Driver == "" {
+		return r, p.errf(at, "aggregate %s: resource %s requires a driver", agg, r.Name)
+	}
+	return r, nil
+}
+
 // record parses state-of-record declarations: like an aggregate but with
 // no snapshot directive (the row is the source of truth).
 func (p *parser) record() error {
@@ -679,6 +768,8 @@ func (p *parser) record() error {
 				return err
 			}
 			rec.Uploads = append(rec.Uploads, up)
+		case "resource":
+			return p.errf(t, "record %s: a resource belongs to a @loop aggregate", name)
 		default:
 			return p.errf(t, "unexpected %q in record %s", t.text, name)
 		}

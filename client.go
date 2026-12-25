@@ -1,9 +1,12 @@
 package loom
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -211,6 +214,72 @@ type Config struct {
 	Mesh           Mesh
 	MeshTenant     string
 	MeshHookSecret []byte
+
+	// ResourceDrivers registers the drivers named by the schema's resources.
+	// Keep one registered for as long as the store holds attempts of it, also
+	// when no resource names it any more: they are probed, and released when
+	// their loop ends. A client with ResourceRunner refuses to start without it.
+	ResourceDrivers map[string]ResourceDriver
+	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
+	// in one installation. Required when the service declares resources, and
+	// for any driver to be called.
+	ResourceInstallationID uuid.UUID
+	// ResourceStateDir is the trusted, persistent host-local directory shared
+	// by every controller for this installation and service on this host.
+	// Required for local drivers. Use an absolute path and keep the directory
+	// and its lock files in place while any controller is using them.
+	// With SQLite, operator methods that change resources are refused while
+	// another process holds the lock (Client.ResourceControllerElsewhere).
+	ResourceStateDir string
+	// ResourceHostID is reserved for one host, is stable across its restarts,
+	// and must differ on every other host. Required with local drivers on
+	// PostgreSQL. It is compared with the provisioned service binding.
+	ResourceHostID string
+	// ResourceSecretRefs lists the secret aliases that this service permits in
+	// resource specs. Drivers resolve these aliases at launch.
+	ResourceSecretRefs []string
+	// ResourceRunner lets this client call the drivers: it starts what looks
+	// hold, reconciles starts whose outcome is unknown, observes what runs and
+	// stops what is released. Off by default. Without a client that sets it, a
+	// loop that holds a started resource cannot end. Nor can one whose start
+	// stays unknown, until an operator calls ResolveResource.
+	//
+	// It need not be set on every replica. On PostgreSQL with remote drivers
+	// the clients that set it elect one of themselves to do the work,
+	// apart from the process lease, and the newest Generation among them has
+	// it. Clients without it do not count, whatever they lead and however
+	// new they are. Set it on at least two for a hand-over. While nobody does
+	// the work, a client without it logs a warning (resource_unworked.go). One
+	// that lacks the driver of a held attempt offers the lead to the others now
+	// and then.
+	//
+	// The leader keeps a connection of DB for it. Start refuses a pool that is
+	// not larger than what this client may keep: at least 3, and 4 if it also
+	// has a process of local events, or OnDeadLetter, OnRunnerLag or
+	// OnEffectInDoubt.
+	//
+	// The runner also compares each driver's inventory with the store every
+	// LoopEvery, and reports instances no attempt accounts for: orphans.
+	ResourceRunner bool
+	// ResourceSweepCleanup lets the runner stop orphans. Off by default: they
+	// are only logged and audited. Enable it once the reports have been
+	// reviewed, on a store whose inventory TrustResources accepted, and turn
+	// it off before restoring the store. A restored store does not know that
+	// it was: without ResetResourceTrust, everything started since the backup
+	// looks orphaned.
+	ResourceSweepCleanup bool
+	// ResourceOrphanGrace is how long every sweep must find an instance
+	// orphaned before it may be stopped, and never less than two sweeps.
+	// Default 2*LoopEvery.
+	ResourceOrphanGrace time.Duration
+	// ResourceSweepMax is the most orphans, of all drivers together, that the
+	// runner still stops any of. Above it, it stops none and logs an error
+	// until an operator has dealt with them. Default 50.
+	ResourceSweepMax int
+	// ResourceFreshness is how old the last observation of a running resource
+	// may be when its loop is looked at. An older one is refreshed first.
+	// Default LoopSoon.
+	ResourceFreshness time.Duration
 }
 
 type Client struct {
@@ -245,11 +314,13 @@ type Client struct {
 	started         atomic.Bool                   // Start is called at most once successfully
 	loopFails       int                           // Config.LoopFailureLimit
 	loopWorker      string                        // identifies this client's workflow claims
+	clock           runnerClock                   // real time, except in this module's own tests (clock.go)
 	leader          leaderFlag                    // this instance holds the service's process lease (election.go)
 	gen             generation                    // Config.Generation, Config.Revision as the election orders them
 	release         int64                         // Config.Release, or LOOM_RELEASE
 	floors          floors                        // what is known of loom_event_floors (floor.go)
 	genOnce         sync.Once                     // the generation is resolved once, by whichever runner needs it first
+	resourceLeader  leaderFlag                    // this instance leads the service's resource work (election.go)
 	superseded      atomic.Bool                   // a newer generation is alive: this instance leaves the service's work to it (instances.go)
 	beaten          atomic.Pointer[chan struct{}] // closed after the instance's first beat; nil until Start
 	beatNudge       chan struct{}                 // another instance announced itself: beat now (instances.go)
@@ -304,6 +375,30 @@ type Client struct {
 	mesh       Mesh   // Config.Mesh
 	meshTenant string // Config.MeshTenant
 	meshSecret []byte // Config.MeshHookSecret
+
+	resourceDrivers        map[string]ResourceDriver // every registered one, declared in the registry or not
+	resourceInstallationID uuid.UUID
+	resourceStateDir       string
+	resourceHostID         string
+	resourceSecretRefs     map[string]struct{}
+	resourceRunner         bool                         // Config.ResourceRunner, with a driver to call
+	resourceRunnerAsked    bool                         // Config.ResourceRunner
+	resourcesStored        atomic.Pointer[uuid.UUID]    // the installation the store was found bound to (resource_undeclared.go)
+	resourcesLeft          atomic.Pointer[heldByDriver] // what the store held at Start
+	startResourcesLate     atomic.Pointer[func()]
+	resourceTables         atomic.Bool            // the store was seen to have the resource tables
+	resourcesBarred        bool                   // it runs without the lock its local driver needs (resource_late.go)
+	resourceSwept          atomic.Pointer[string] // outcome of this client's last sweep, over its terms as leader
+	resourceNudge          chan struct{}          // there may be due work: wake the resource runner
+	resourceFreshness      time.Duration
+	resourceProbe          chan struct{} // holds one value per probe under way
+	resourceMisses         resourceMisses
+	resourceHints          resourceHints
+	resourceRefreshes      sync.WaitGroup // probes made for looks
+	resourceLate           lateStarts
+	resourceSweepCleanup   bool
+	resourceOrphanGrace    time.Duration
+	resourceSweepMax       int
 }
 
 func New(cfg Config) (*Client, error) {
@@ -312,6 +407,20 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
+	}
+	resourceDrivers, err := registeredResourceDrivers(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ResourceOrphanGrace < 0 || cfg.ResourceSweepMax < 0 {
+		return nil, errors.New("loom: Config.ResourceOrphanGrace and Config.ResourceSweepMax cannot be negative")
+	}
+	var resourceSecretRefs map[string]struct{}
+	if len(resourceDrivers) != 0 {
+		resourceSecretRefs, err = resourceReferenceSet(cfg.ResourceSecretRefs)
+		if err != nil && slices.ContainsFunc(cfg.Registry.Aggregates, func(a *AggregateDef) bool { return len(a.Resources) > 0 }) {
+			return nil, err
+		}
 	}
 	for _, a := range cfg.Registry.Aggregates {
 		if a.ArchiveDays < 0 || a.ArchiveDays > int((1<<63-1)/(24*time.Hour)) {
@@ -439,6 +548,23 @@ func New(cfg Config) (*Client, error) {
 		maxPackedBytes:    maxBlock - archiveSealOverhead,
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 		sqlitePath:        cfg.SQLitePath,
+
+		resourceDrivers:        resourceDrivers,
+		resourceInstallationID: cfg.ResourceInstallationID,
+		resourceStateDir:       cfg.ResourceStateDir,
+		resourceHostID:         cfg.ResourceHostID,
+		resourceSecretRefs:     resourceSecretRefs,
+		resourceRunner:         cfg.ResourceRunner && len(resourceDrivers) != 0,
+		resourceRunnerAsked:    cfg.ResourceRunner,
+		resourceNudge:          make(chan struct{}, 1),
+		resourceFreshness:      cfg.ResourceFreshness,
+		resourceProbe:          make(chan struct{}, resourceProbes),
+		resourceSweepCleanup:   cfg.ResourceSweepCleanup,
+		resourceOrphanGrace:    cmp.Or(cfg.ResourceOrphanGrace, defaultResourceOrphanGrace),
+		resourceSweepMax:       cmp.Or(cfg.ResourceSweepMax, defaultResourceSweepMax),
+	}
+	if c.resourceFreshness <= 0 {
+		c.resourceFreshness = LoopSoon
 	}
 	if c.lagThreshold <= 0 {
 		c.lagThreshold = defaultRunnerLagThreshold
@@ -459,6 +585,7 @@ func New(cfg Config) (*Client, error) {
 		c.logLockWait = defaultLogLockWait
 	}
 	c.registerGauges()
+	c.registerResourceGauge()
 	if cfg.ArchiveStore != nil {
 		c.archiveCache.init(cfg.ArchiveCacheBytes, cfg.ArchiveCacheTTL)
 	}
@@ -467,6 +594,7 @@ func New(cfg Config) (*Client, error) {
 	if n, ok := cfg.Blobs.(UploadNotifier); ok {
 		n.NotifyUploads(c.FinalizeUpload)
 	}
+	c.warnUnusedResourceDrivers(cfg.ResourceDrivers)
 	return c, nil
 }
 

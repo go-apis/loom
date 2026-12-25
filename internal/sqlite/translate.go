@@ -66,10 +66,10 @@ var (
 	// always keep ascending.
 	reDollarParam = regexp.MustCompile(`\$(\d+)`)
 	// a lock this package takes to serialize writers has nothing to
-	// serialize against in a single SQLite process; FOR UPDATE / SKIP
-	// LOCKED likewise guards against a concurrent claimant that cannot
+	// serialize against in a single SQLite process; FOR UPDATE, FOR SHARE
+	// and SKIP LOCKED likewise guard against a concurrent claimant that cannot
 	// exist here.
-	reForUpdate    = regexp.MustCompile(`(?i)\s+FOR\s+UPDATE(\s+OF\s+\w+)?(\s+SKIP\s+LOCKED)?`)
+	reForUpdate    = regexp.MustCompile(`(?i)\s+FOR\s+(?:UPDATE|SHARE)(\s+OF\s+\w+)?(\s+SKIP\s+LOCKED)?`)
 	reConcurrently = regexp.MustCompile(`(?i)\bCONCURRENTLY\b`)
 	// pg_(try_)advisory_(xact_)(un)lock(hashtext(...)) all become the
 	// literal that a try-lock reports when it always succeeds: single

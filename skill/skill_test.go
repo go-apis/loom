@@ -31,10 +31,11 @@ var sectionsBefore = []string{
 	"## When a rebase or merge conflicts in loomgen",
 }
 
-// sectionsAdded are the new headings: a service's @loop aggregates and the
-// waits they keep.
+// sectionsAdded are the new headings: a service's @loop aggregates, the
+// waits they keep and the resources they hold.
 var sectionsAdded = []string{
 	"## `@loop` aggregates and waits",
+	"## A container or process a loop owns is a held resource",
 }
 
 func TestSkillKeepsItsSections(t *testing.T) {

@@ -20,6 +20,10 @@ var (
 var columnPattern = regexp.MustCompile(`^("[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*)\s+((?i:uuid text|jsonb text|double precision|bigint|int|integer|smallint|text|uuid|timestamptz|timestamp|boolean|jsonb|bytea|blob))( NOT NULL)?( GENERATED ALWAYS AS IDENTITY)?( PRIMARY KEY)?( AUTOINCREMENT)?( REFERENCES loom_events\(global_seq\) ON DELETE CASCADE)?(?: DEFAULT (now\(\)|\(now\(\)\)|'[^']*'|[0-9]+|false))?$`)
 var indexKeysPattern = regexp.MustCompile(`^\((?:"?[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)(?:,\s*"?[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)*\)$`)
 
+// resourceDueKey is the one index key that is an expression: when an attempt
+// is due. indexKeysPattern knows column names alone, so it is checked as one.
+const resourceDueKey = "(coalesce(retry_at, opened_at))"
+
 type migrationColumn struct {
 	typ, alt, defaultSQL    string
 	required, add, identity bool
@@ -192,6 +196,9 @@ func (m migrationModel) index(stmt, name, table string) error {
 		return fmt.Errorf("conflicting index declarations for %s", indexName)
 	}
 	keys, pred, _ := strings.Cut(a[5], " WHERE ")
+	if name == "" {
+		keys = strings.Replace(keys, resourceDueKey, "due", 1)
+	}
 	if !indexKeysPattern.MatchString(keys) || (pred != "" && (name != "" || strings.ContainsAny(pred, ";\""))) {
 		return fmt.Errorf("unsupported index definition for %s", indexName)
 	}
@@ -259,6 +266,7 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 	}
 	expected := idx.body
 	keys, pred, partial := strings.Cut(expected, " WHERE ")
+	keys = strings.Replace(keys, resourceDueKey, "due", 1)
 	// PostgreSQL omits explicit default sort/null order when deparsing.
 	parts := strings.Split(strings.Trim(keys, "()"), ",")
 	for i, part := range parts {
@@ -274,6 +282,9 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 				key += " NULLS " + pos
 			}
 		}
+		if key == "due" && idx.table == "loom_resources" {
+			key = "COALESCE(retry_at, opened_at)"
+		}
 		parts[i] = key
 	}
 	expected = "(" + strings.Join(parts, ", ") + ")"
@@ -283,6 +294,12 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 			pred = "(status = ANY (ARRAY['pending'::text, 'working'::text]))"
 		case "status <> 'done'":
 			pred = "(status <> 'done'::text)"
+		case "desired='hold' AND status='requested' AND NOT uncertain_start":
+			pred = "((desired = 'hold'::text) AND (status = 'requested'::text) AND (NOT uncertain_start))"
+		case "desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'))":
+			pred = "((desired = 'hold'::text) AND (uncertain_start OR (status = ANY (ARRAY['starting'::text, 'running'::text, 'unknown'::text]))))"
+		case "desired='release' AND status<>'released'":
+			pred = "((desired = 'release'::text) AND (status <> 'released'::text))"
 		default:
 			pred = "(" + pred + ")"
 		}

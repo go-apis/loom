@@ -185,17 +185,20 @@ func (in loopInput) settledVersion(changed, succeeded bool) int64 {
 
 // startLoopRunner looks at due instances until ctx ends, once the
 // instance knows where it stands among the generations.
-func (c *Client) startLoopRunner(ctx context.Context) {
+func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 	if !c.loops() {
-		return
+		return nil
 	}
-	go func() {
+	done := make(chan struct{})
+	c.clock.Go(ctx, func(ctx context.Context) {
+		defer close(done)
+		defer c.resourceRefreshes.Wait()
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.beatReady():
 		}
-		t := time.NewTicker(loopPoll)
+		t := c.clock.NewTicker(ctx, loopPoll)
 		defer t.Stop()
 		for {
 			// an instance a newer generation has superseded leaves the
@@ -216,10 +219,11 @@ func (c *Client) startLoopRunner(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
+			case <-t.C():
 			}
 		}
-	}()
+	})
+	return done
 }
 
 // dueLook is one claimed row.
@@ -422,7 +426,7 @@ func (l *dueLook) scanClaim(row ScanRow, prefix ...any) error {
 func (c *Client) look(ctx context.Context, l dueLook) error {
 	// Another runner can reclaim the tail of a slow batch before we
 	// reach it. Check ownership in the existing clock read.
-	entered := time.Now()
+	entered := c.clock.Now()
 	start, clockErr := c.lookClaimClock(ctx, l)
 	if errors.Is(clockErr, ErrNoRows) {
 		return nil
@@ -487,10 +491,23 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		_, err := c.looked(ctx, l, start, Looking{}, nil, l.fired, false, nil, nil, 0)
 		return err
 	}
+	// The store may hold resources of the instance that this build's schema no
+	// longer declares. Only a service that has any is asked.
+	resources := len(def.Resources) > 0
+	if resources || c.usesResources() {
+		held, known, err := c.holdEndingLook(ctx, l)
+		if busy := asHandoffBusy(err); busy != nil {
+			return c.deferHandoff(ctx, l, busy)
+		}
+		if err != nil || held {
+			return err
+		}
+		resources = resources || known
+	}
 	// Bound cooperative work to the remaining lease. Reserve the last
 	// fifth for recording failure on the parent context. Use the store's
 	// time difference to tolerate clock skew.
-	work, cancel := context.WithDeadline(ctx, entered.Add(l.leaseTo.Sub(start)*4/5))
+	work, cancel := c.clock.WithDeadline(ctx, entered.Add(l.leaseTo.Sub(start)*4/5))
 	defer cancel()
 	var (
 		parent *ChildRef // the instance's supervisor, when it declares one
@@ -563,6 +580,15 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return fail(err)
 		}
 	}
+	if resources {
+		// On the runner's context: the look's deadline is no failed probe.
+		if err := c.refreshLookResources(ctx, loopInstance{l.aggregate, l.namespace, l.id}); err != nil {
+			return fail(err)
+		}
+		if err := c.prepareLookResources(work, told, &turn.said.resources, def.Resources); err != nil {
+			return fail(err)
+		}
+	}
 	lctx := turn.Context(withReader(work, c))
 	var atomicAfter *lookedAs
 	var sent []string // the commands the look answered with, by type
@@ -598,8 +624,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			dctx := withOwnLook(work, loopInstance{l.aggregate, l.namespace, l.id})
 			dctx = WithMeta(dctx, Metadata{CausationID: "loop:" + l.aggregate + "/" + l.id.String()})
 			// Staged operation decisions and their commands share the fenced
-			// settlement, just like a supervised handoff.
-			if parent == nil && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
+			// settlement, just like a supervised handoff. So do resource
+			// intents and note acknowledgements.
+			if parent == nil && !resources && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
 				return c.Dispatch(dctx, cmds...)
 			}
 			if c.pool != nil {
@@ -681,6 +708,10 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	if len(def.Agents) > 0 {
 		c.offerAgents(ctx, l.aggregate, l.namespace, l.id)
 	}
+	// the look's intents are committed: a failed look has none
+	if lookErr == nil && (len(turn.said.resources.intents) > 0 || turn.said.done || turn.said.ending != nil) {
+		c.nudgeResources()
+	}
 	return lookErr
 }
 
@@ -740,6 +771,9 @@ func (c *Client) prepareLookRequests(ctx context.Context, tx Tx, l dueLook, star
 			if !opened {
 				said.waits = slices.DeleteFunc(said.waits, func(w Wait) bool { return w.Name == approvalWait(a.Name) })
 			}
+		}
+		if err := c.settleLookResources(ctx, tx, loopInstance{l.aggregate, l.namespace, l.id}, said); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -912,6 +946,10 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	if state.RetryAt != nil && next.Before(*state.RetryAt) {
 		next = *state.RetryAt
 	}
+	ending := lookErr == nil && said != nil && said.ending != nil
+	if ending {
+		next = said.ending.deadline // whatever comes before it is not looked at
+	}
 	failure, err := workflowFailureJSON(state.Failure)
 	if err != nil {
 		return after, err
@@ -951,7 +989,8 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 	eventInput := loopInput{version: eventVersion, pending: l.eventInput.pending}
 	outsideInput := loopInput{version: outsideVersion, pending: l.outsideInput.pending}
 	pendingEvent := eventInput.settledVersion(newEvent, succeeded)
-	pendingOutside := outsideInput.settledVersion(newOutside, succeeded)
+	// A wait that another writer changed is news to a loop that is ending.
+	pendingOutside := outsideInput.settledVersion(newOutside || ending && !sameWaits(prior.Waits, l.state.Waits), succeeded)
 	// A zero timestamp records that the row had no event. NULL means no
 	// upgraded settlement has established an observation for this row yet.
 	tag, err := tx.Exec(ctx, `

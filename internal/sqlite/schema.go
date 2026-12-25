@@ -381,6 +381,169 @@ CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	notified_at timestamp
 );
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS loom_resource_bindings (
+	service      text NOT NULL,
+	installation text NOT NULL,
+	host_id      text NOT NULL DEFAULT '',
+	incarnation  text NOT NULL,
+	trusted      boolean NOT NULL DEFAULT false,
+	revision     bigint NOT NULL DEFAULT 1,
+	bound_at     timestamp NOT NULL DEFAULT (now()),
+	trusted_at   timestamp,
+	PRIMARY KEY (service)
+);
+
+CREATE TABLE IF NOT EXISTS loom_resources (
+	installation    text NOT NULL,
+	incarnation     text NOT NULL,
+	service         text NOT NULL,
+	aggregate_type  text NOT NULL,
+	namespace       text NOT NULL,
+	aggregate_id    text NOT NULL,
+	name            text NOT NULL,
+	attempt         int NOT NULL,
+	seq             bigint NOT NULL,
+	driver          text NOT NULL,
+	outside         text NOT NULL,
+	owner_digest    text NOT NULL,
+	spec_digest     text NOT NULL,
+	spec            text NOT NULL,
+	desired         text NOT NULL,
+	status          text NOT NULL,
+	handle          text,
+	last            text,
+	error           text NOT NULL DEFAULT '',
+	start_tries     int NOT NULL DEFAULT 0,
+	stop_tries      int NOT NULL DEFAULT 0,
+	retry_at        timestamp,
+	first_start_at  timestamp,
+	first_stop_at   timestamp,
+	observed_at     timestamp,
+	observation_rev bigint NOT NULL DEFAULT 0,
+	uncertain_start boolean NOT NULL DEFAULT false,
+	claim_id        text,
+	claim_epoch     bigint NOT NULL DEFAULT 0,
+	claimed_by      text,
+	lease_until     timestamp,
+	opened_at       timestamp NOT NULL DEFAULT (now()),
+	started_at      timestamp,
+	ended_at        timestamp,
+	notes           text NOT NULL DEFAULT '[]',
+	barrier_generation bigint NOT NULL DEFAULT 0,
+	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);
+CREATE INDEX IF NOT EXISTS loom_resources_work ON loom_resources (service, status, retry_at);
+CREATE INDEX IF NOT EXISTS loom_resources_launch ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='hold' AND status='requested' AND NOT uncertain_start;
+CREATE INDEX IF NOT EXISTS loom_resources_observe ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'));
+CREATE INDEX IF NOT EXISTS loom_resources_release ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='release' AND status<>'released';
+CREATE INDEX IF NOT EXISTS loom_resources_owner ON loom_resources (installation, service, aggregate_type, namespace, aggregate_id, name, attempt);
+
+CREATE TABLE IF NOT EXISTS loom_resource_instances (
+	installation      text NOT NULL,
+	service           text NOT NULL,
+	aggregate_type    text NOT NULL,
+	namespace         text NOT NULL,
+	aggregate_id      text NOT NULL,
+	last_seq          bigint NOT NULL DEFAULT 0,
+	ending_generation bigint NOT NULL DEFAULT 0,
+	PRIMARY KEY (installation, service, aggregate_type, namespace, aggregate_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_resource_owners (
+	installation       text NOT NULL,
+	service            text NOT NULL,
+	aggregate_type     text NOT NULL,
+	namespace          text NOT NULL,
+	aggregate_id       text NOT NULL,
+	name               text NOT NULL,
+	last_attempt       int NOT NULL DEFAULT 0,
+	barred             boolean NOT NULL DEFAULT false,
+	barrier_generation bigint NOT NULL DEFAULT 0,
+	PRIMARY KEY (installation, service, aggregate_type, namespace, aggregate_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS loom_resource_endings (
+	installation   text NOT NULL,
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	generation     bigint NOT NULL,
+	started_at     timestamp NOT NULL,
+	deadline       timestamp NOT NULL,
+	escalated_at   timestamp,
+	completed_at   timestamp,
+	PRIMARY KEY (installation, service, aggregate_type, namespace, aggregate_id, generation)
+);
+
+CREATE TABLE IF NOT EXISTS loom_resource_cleanups (
+	installation text NOT NULL,
+	service      text NOT NULL,
+	driver       text NOT NULL,
+	outside      text NOT NULL,
+	backend_id   text NOT NULL,
+	purpose      text NOT NULL,
+	claim_id     text,
+	claim_epoch  bigint NOT NULL,
+	claimed_by   text NOT NULL,
+	lease_until  timestamp,
+	outcome      text NOT NULL DEFAULT '',
+	updated_at   timestamp NOT NULL,
+	PRIMARY KEY (installation, service, driver, outside, backend_id)
+);
+
+CREATE TABLE IF NOT EXISTS loom_resource_audit (
+	id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+	service            text NOT NULL,
+	installation       text NOT NULL,
+	incarnation        text,
+	action             text NOT NULL,
+	outcome            text NOT NULL,
+	actor              text NOT NULL,
+	reason             text NOT NULL,
+	evidence           text NOT NULL DEFAULT '',
+	aggregate_type     text NOT NULL DEFAULT '',
+	namespace          text NOT NULL DEFAULT '',
+	aggregate_id       text,
+	name               text NOT NULL DEFAULT '',
+	attempt            int NOT NULL DEFAULT 0,
+	claim_epoch        bigint NOT NULL DEFAULT 0,
+	barrier_generation bigint NOT NULL DEFAULT 0,
+	at                 timestamp NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loom_resource_audit_by_service ON loom_resource_audit (service, id);
+
+CREATE TABLE IF NOT EXISTS loom_resource_archive (
+	installation    text NOT NULL,
+	incarnation     text NOT NULL,
+	service         text NOT NULL,
+	aggregate_type  text NOT NULL,
+	namespace       text NOT NULL,
+	aggregate_id    text NOT NULL,
+	name            text NOT NULL,
+	attempt         int NOT NULL,
+	seq             bigint NOT NULL,
+	driver          text NOT NULL,
+	outside         text NOT NULL,
+	owner_digest    text NOT NULL,
+	spec_digest     text NOT NULL,
+	status          text NOT NULL,
+	last            text,
+	error           text NOT NULL,
+	start_tries     int NOT NULL,
+	stop_tries      int NOT NULL,
+	claim_epoch     bigint NOT NULL,
+	barrier_generation bigint NOT NULL,
+	notes           text NOT NULL,
+	opened_at       timestamp NOT NULL,
+	started_at      timestamp,
+	ended_at        timestamp,
+	archived_at     timestamp NOT NULL,
+	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_resource_archive_outside ON loom_resource_archive (installation, service, driver, outside);
 `
 
 const ListIndexDDL = `

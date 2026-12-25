@@ -223,6 +223,15 @@ var (
 		}
 		b.WriteString("\t\t},\n")
 	}
+	if o.agg != nil && len(o.agg.Resources) > 0 {
+		b.WriteString("\t\tResources: []loom.ResourceDef{\n")
+		for _, r := range o.agg.Resources {
+			start, stop, _ := r.Timeouts() // checked by schema validation
+			fmt.Fprintf(&b, "\t\t\t{Name: %s, Driver: %q, StartTimeout: %d, StopTimeout: %d},\n",
+				resourceConstant(o.name, r.Name), r.Driver, start, stop)
+		}
+		b.WriteString("\t\t},\n")
+	}
 	if o.agg != nil && o.agg.SupervisedBy != nil {
 		// the instance's supervisor: its aggregate, and the id the state holds
 		fmt.Fprintf(&b, "\t\tParent: &loom.ParentDef{Aggregate: %q, ID: func(s loom.AggregateState) any { return s.(*%s).%s }},\n",

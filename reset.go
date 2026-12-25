@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -20,6 +21,11 @@ import (
 // and every index survive — loom's own and a @table's declared ones
 // (TableDef.Indexes, built CONCURRENTLY by Migrate and slow to rebuild on
 // a large table) — and no re-migration is needed.
+//
+// It is refused while any service holds a resource that is not released.
+// The loom_resource_* tables survive it: the binding, attempt numbers and
+// barriers keep an outside name from being used twice, and the audit is
+// append-only.
 //
 // Scope: the WHOLE schema, every service sharing it — the log is one
 // table, so there is no per-service reset. Sequences are NOT restarted:
@@ -78,6 +84,15 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 	}
 	if len(tables) == 0 {
 		return nil, fmt.Errorf("no loom tables in the current schema")
+	}
+
+	if slices.Contains(tables, "loom_resources") {
+		if err := c.resetResources(ctx, tx); err != nil {
+			return nil, err
+		}
+		// Bindings, attempt numbers, barriers and the audit are not data to
+		// start over from: they keep identities from being used twice.
+		tables = slices.DeleteFunc(tables, func(t string) bool { return strings.HasPrefix(t, "loom_resource_") })
 	}
 
 	paging := slices.Contains(tables, "loom_page_scopes")

@@ -14,6 +14,176 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Storage for held resources ([spec](specs/loom-held-resources.md)):
+  `Client.Migrate` adds `loom_resources` and seven `loom_resource_*` tables on
+  PostgreSQL and SQLite. A service that declares resources must call
+  `BindResources` and then `TrustResources` before it can hold any, and
+  `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
+  one bound to another installation or host. Services without resources need
+  no change, and on a store that `Migrate` has not given these tables yet
+  `DeleteStream`, `PreviewDeleteStream` and `ArchiveEvents` work as before.
+- A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
+  `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
+  Intents and note acknowledgements commit with the look's commands or not at
+  all. By default intents are only recorded.
+  `loomtest.LoopScenario` takes resource records and notes and answers what
+  the look asked for (`ResourceIntents`).
+- `providers/proc`, a resource driver for processes on this host, on Linux
+  and macOS. It starts trusted templates in process groups of their own,
+  adopts them after a restart of the controller, and never repeats a start
+  whose outcome is not known ([README](providers/proc/README.md)).
+- `providers/podman`, a resource driver for containers and pods of a local
+  Podman service, over a configured Unix socket. It adopts and removes only what
+  its labels and immutable ID prove to be the resource, and never repeats a
+  start ([README](providers/podman/README.md)). A held pod whose main container was
+  renamed is `unknown`, not ended. If that container was removed after it had
+  started, the pod is `exited` without a reason.
+- `Config.ResourceRunner`, off by default, starts held resources after the
+  look commits. It retries a start the driver proves did not happen within
+  `start_timeout`, then reports `start_failed`. After a crash, timeout or lost
+  reply it looks for the instance first, and repeats the start only if the
+  driver is `ReplaySafe`. Otherwise the attempt stays `unknown` with the error
+  `start_unresolved`. `Client.Resources` gives operators each attempt's next
+  action and deadline.
+- Operator calls for held resources, for trusted callers only.
+  `Client.HeldResources` lists every attempt not yet released.
+  `ReleaseResource` stops one exact attempt, also while its loop is parked,
+  and bars new holds of that resource until `ReauthorizeResource` clears the
+  barrier with its current generation (`ResourceBarrier`) and a new grant.
+  `ResolveResource` settles a start that stays unknown, on evidence that it
+  ended and nothing is pending. It is refused if the driver finds an instance
+  or cannot answer. Refusals are audited too, in `loom_resource_audit`.
+- A restored store has forgotten every revocation and used grant since the backup.
+  Before `TrustResources`, repeat them from an exported audit: `ReleaseResource` on
+  a quarantined store also bars a resource whose attempt the backup does not
+  hold, and `Client.SettleResourceGrant` (`resources settle-grant`) records a
+  grant as used. The [guide](docs/notes/held-resources.md#audit-export) says how
+  to export the audit, and `reconcile --reset-trust` names the step.
+- `TrustResources` refuses a store that is trusted already (`refused_trusted`)
+  and points to the trust reset. It used to answer success without asking any
+  driver.
+- After a restore, an instance that evidence proves is no longer stopped because of
+  an earlier attempt of the same resource that the backup still shows as held.
+  `TrustResources` withdraws those attempts, reports them as `Superseded`
+  (`superseded` in the command), and a look is told of the adopted one alone. If
+  two attempts of one resource are both listed, or the store has a later attempt
+  than the evidence is for, it is refused (`refused_unaccounted`).
+- `resources reconcile` prints `bound`, `trusted` and `incarnation` also while a
+  driver refuses its inventory, and still fails. `reconcile --bind` names in
+  `next` what has to be repeated before `--trust` if an earlier store was lost.
+- No build abandons a resource it does not know. A loop ends only when the store
+  holds nothing of it, whatever the schema declares. An attempt whose resource is
+  no longer declared is probed and released through its registered driver. If the
+  driver is not registered, a client with `ResourceRunner` refuses to start and
+  names the drivers and their attempts. Others log it. The attempt becomes
+  `unknown` with the new error `driver_missing`, its next action is `driver`, and
+  what waits behind it shows `waits_for`. The [guide](docs/notes/held-resources.md#change-the-schema-a-driver-or-the-build)
+  says how to remove a resource, rename a driver key and roll back a build.
+- A held attempt that no loop will release is reported: a build renamed or removed
+  its aggregate, or its loop, or a client on a Loom without held resources ended the
+  loop. It is logged as an error, has the next action `operator_release` and is
+  counted in `loom.resource.loopless`. Loom never releases it by itself. Before the
+  first look that holds, every client on such a Loom must have stopped
+  ([guide](docs/notes/held-resources.md#the-first-rollout)).
+- A client that was started before its service had resources learns of them within a
+  minute, whatever its loops do, and from then on reports, probes and stops what is held like
+  one that knew at `Start`. It matters if a first rollout is taken back while the old
+  replicas go on. A service that never has resources pays one indexed query a minute
+  ([guide](docs/notes/held-resources.md#turn-it-on)).
+- `Start` of a client with `Config.ResourceRunner` refuses a PostgreSQL pool that is not
+  larger than the connections this client may keep, and names the smallest `MaxConns`
+  that works. It hung without a word before. Other clients start as before
+  ([connections](docs/notes/held-resources.md#connections)).
+- A leading resource runner that finds held attempts of a driver it does not register
+  gives up the lead for two polls, so that one with the driver can take it. If none
+  does, it leads again and offers it less and less often
+  ([add a driver key](docs/notes/held-resources.md#add-a-driver-key)).
+- Every driver in `Config.ResourceDrivers` is now in use, also one that no
+  resource names: `TrustResources` and the sweep ask for its inventory too.
+  `New` still warns of it. Remove a registration that serves nothing.
+- A runner tries for five seconds to record what a driver answered, and uses a kept
+  proof that nothing started when it reconciles a held attempt. A driver that
+  panics in `Find` counts as a failed lookup. After the store's clock steps back,
+  retries and abandoned claims wait no longer than about two minutes.
+- Operator calls trim white space around the actor, reason and evidence, so a
+  grant with a space added is still the same, used grant.
+- The JSON of a `ResourceInspection`, and so of `GET /resources` and
+  `resources list --json`, leaves out the installation ID, which operators confirm
+  from a separate record. `Scope.InstallationID` is still set in Go.
+- `cli/resources` is an operator command to link into a service's own binary,
+  as `cli/migrate` is. It lists held resources, releases, resolves and
+  reauthorizes one exactly confirmed target, and compares the drivers'
+  inventories with the store (`reconcile`), which only reports unless `--bind`,
+  `--trust` or `--reset-trust` is given. `loom resources list --url URL` reads
+  a running service. New for it: `Client.ListResources`,
+  `Client.InspectResourceInventory`, `ResourceRefusal` and `GET /resources`.
+- A [guide to held resources](docs/notes/held-resources.md) with setup, driver
+  guarantees, recovery states, measured limits, what is not proven yet, and an
+  operator runbook whose commands a test runs on SQLite.
+- `loom.ResourceRequested`, `ResourceStarting`, `ResourceUnknown`,
+  `ResourceStartFailed`, `ResourceStopping` and `ResourceReleased` name the
+  remaining statuses of a held resource. The values are unchanged.
+- `loomtest.TrustFreshResourceStore` binds and trusts the empty store of a test's
+  client, and `FakeDriver.PlantOrphan` plants an instance that a sweep recognizes
+  as an orphan.
+- On PostgreSQL the clients with `Config.ResourceRunner` elect the one that works
+  on held resources among themselves, under a lease and a connection apart from the
+  process lease. A replica without it can no longer keep resources from being
+  worked on by leading the processes, or by being of a newer generation. If
+  resource work is due and no client does it, a client without it warns once
+  ([which replicas need it](docs/notes/held-resources.md#which-replicas-need-resourcerunner)).
+- The end of a refused orphan sweep is recorded: the first complete sweep after
+  one that was refused or over the limit writes a `complete` row to
+  `loom_resource_audit`, also from a new controller. Each controller logs its
+  first complete sweep.
+- On SQLite, `release`, `resolve`, `reauthorize`, `settle-grant` and `reconcile` with `--bind`,
+  `--trust` or `--reset-trust`, and the `Client` methods under them, are refused
+  with `refused_controller_running` while another process holds the controller
+  lock in `Config.ResourceStateDir`. They hold it while they work. `list` and
+  `reconcile` alone say that a controller is running
+  (`Client.ResourceControllerElsewhere`).
+- A resource driver can name the object because of which it refuses its inventory,
+  by kind and immutable ID (`loom.ResourceInventoryRefused`). The sweep's warning
+  and `reconcile` show it. `providers/podman` does so.
+- The console's Resources tab shows each held attempt's status, waiting notes,
+  deadlines and next action. It is read only.
+- Resource driver calls are traced (`loom.resource.start`, `find`, `alive`,
+  `stop`, `list`, `watch`), and `loom.resource.*` metrics count retries,
+  transitions, stale claims, sweeps, orphans and held attempts. Labels are the
+  service, driver, operation and outcome only. None holds a spec, a backend
+  identity or a driver's error.
+- An aggregate's archive policy also moves its settled resource attempts to
+  `loom_resource_archive`, without spec or backend identity. A live loop keeps
+  what it holds, its last attempts and undelivered notes. `DeleteStream` and
+  `Reset` are refused while a resource is not released, and `DeleteStream`
+  also removes the loop of an aggregate that declares resources. Attempt
+  numbers, barriers and the audit survive both, so a recreated instance never
+  repeats an outside name.
+- With `Config.ResourceRunner`, the drivers' inventories are compared with the
+  store at startup and every `LoopEvery`. An instance that no attempt, or only
+  a released one, accounts for is logged and audited as an orphan.
+  `Config.ResourceSweepCleanup`, off by default, also stops it once every sweep
+  for `Config.ResourceOrphanGrace` (default two `LoopEvery`) suspected it.
+  With more than `Config.ResourceSweepMax` orphans (default 50), an incomplete
+  inventory, doubtful ownership, an untrusted store or a lost lead, nothing is
+  stopped. Disable cleanup before restoring a store, and call
+  `ResetResourceTrust` after it: until then, work started since the backup
+  looks orphaned.
+- With `Config.ResourceRunner`, released resources are stopped one at a time
+  per loop, the last opened first, and a restarted one starts again only after
+  the earlier attempt is confirmed gone. A start still under way blocks both:
+  its instance is stopped when it arrives. `LookDone` releases everything and
+  ends the loop with the last release. Until then the loop is not looked at.
+  After three `stop_timeout`s of failed stops the loop gets a `stop_failed`
+  note and a look, and the stop is retried every `LoopEvery`. The same happens
+  when an ending as a whole takes longer than its resources' stops may.
+- With `Config.ResourceRunner`, running resources are probed every `LoopEvery`,
+  also while their loop is parked, and before a look when the last observation
+  is older than `Config.ResourceFreshness` (default `LoopSoon`). A driver that
+  implements `ResourceWatcher` has a resource probed as soon as it hints at a
+  change. The loop gets a note and a look when its resource exits, is gone,
+  becomes `unknown` because a probe failed, or recovers. A failed probe keeps
+  the last confirmed state and never starts anything.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the
@@ -134,6 +304,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- An orphan whose stop hangs no longer keeps others from being stopped. The sweep
+  tries the least recently tried orphan first, and does not take the time of its
+  own stops for a gap in its watch.
+- An instance that appears after `ResolveResource` settled its attempt as gone is
+  reported as `conflicting`, with the status `gone`, and warned of once by each
+  controller. It was counted as matched. `Restart`, `Release`, `LookDone` and
+  `ReleaseResource` now look for such an instance and stop it before the attempt
+  is released. Before, a restart started the next one beside it.
+- A resource name of more than 128 characters is refused by the schema, the
+  generator and `New`. Loom did not recognize the instances of one, and refused
+  every sweep and trust of the service. A driver key or service name that is not
+  UTF-8 or contains a NUL is refused too.
 - `loomtest` clock-driven loops settle fake Mesh completions recorded before
   the deadline even when first observed at the deadline. Explicit looks use
   the supplied delivery time. No migration is required.

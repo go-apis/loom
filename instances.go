@@ -39,7 +39,9 @@ import (
 //     cannot decode, or react with old code.
 //
 // What an older instance still does: answer requests and keep series
-// partitions.
+// partitions. It also works on held resources until a newer one that has
+// Config.ResourceRunner takes that lead from it (election.go): a newer
+// instance without it would not do the work.
 //
 // With no generation none of this happens: every instance does all of
 // it, as it always did.
@@ -113,6 +115,13 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 				append(c.genAttrs(), "newer_generation", newest)...)
 		case was && !now:
 			c.log.InfoContext(ctx, "no newer generation is alive: this instance takes timers, batches and projections up again", c.genAttrs()...)
+			if !c.usesResources() {
+				// The newer build may have opened the service's first ones. If
+				// this fails, resourceQuestion asks again.
+				if _, err := c.findStoredResources(look, c.db, ""); err != nil && ctx.Err() == nil {
+					c.log.WarnContext(ctx, resourceQuestionFailed, "error", err)
+				}
+			}
 		}
 		if newest <= c.gen.n && (was || recovered) {
 			// A superseded or stale runner may be asleep on a long idle poll.
@@ -170,10 +179,14 @@ func (c *Client) beatReady() chan struct{} {
 
 func (c *Client) setBeatReady(ready chan struct{}) { c.beaten.Store(&ready) }
 
-func (c *Client) newest() bool {
+func (c *Client) newest() bool { return c.beatFresh() && !c.superseded.Load() }
+
+// beatFresh is newest without regard to other generations: the first beat is
+// in, and the last is recent enough to rely on.
+func (c *Client) beatFresh() bool {
 	ready := c.beatReady()
 	if ready == nil {
-		return !c.started.Load() && !c.superseded.Load()
+		return !c.started.Load()
 	}
 	select {
 	case <-ready:
@@ -189,7 +202,7 @@ func (c *Client) newest() bool {
 	if c.beatStale.Swap(false) && c.log != nil {
 		c.log.Info("generation check refreshed: background work may resume")
 	}
-	return !c.superseded.Load()
+	return true
 }
 
 func (c *Client) generationStale() bool {

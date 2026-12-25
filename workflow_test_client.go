@@ -17,6 +17,28 @@ import (
 
 func init() {
 	faultschedule.RegisterClaimantOpener(newWorkflowTestClient)
+	faultschedule.RegisterControllerOpener(newSimulatedClient)
+}
+
+// newSimulatedClient is New for a client that is started as usual, with its
+// runners and its store's times on the given clock.
+func newSimulatedClient(cfg Config, clock *faultschedule.Clock) (*Client, error) {
+	if clock == nil {
+		return nil, fmt.Errorf("loom: a simulated client requires a clock")
+	}
+	c, err := New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if s, ok := c.db.(*sqliteStorage); ok {
+		// Each new connection reads the whole schema again, under a lock that
+		// all SQLite files of a process share. Many controllers run at once
+		// here, and nearly all their time went to that.
+		s.db.SetMaxIdleConns(s.db.Stats().MaxOpenConnections)
+	}
+	c.db = &workflowTestStorage{workflowTestSQL{c.db, clock, c.pool == nil}, c.db}
+	c.clock = runnerClock{clock}
+	return c, nil
 }
 
 // newWorkflowTestClient opens the configured store for a manually polled

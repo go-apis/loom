@@ -63,6 +63,52 @@ import (
 //
 // With no generation nothing of this happens: the election is as it
 // always was.
+//
+// # Resource work has a lead of its own
+//
+// The process lease goes to any instance with a local process or a hook,
+// also one that does not call resource drivers. So the instances with
+// Config.ResourceRunner elect the one that works on the service's held
+// resources among themselves (electsResourceRunner): the same election,
+// take-over included, for another lock and on another channel. The two
+// leases may be on different instances, and one that has both holds two
+// connections. Only a service with remote resource drivers on PostgreSQL has
+// this election.
+//
+// The runners need not have the same drivers. One that leads and finds held
+// attempts of a driver it does not register gives this lead up for two polls, so
+// that another can take it (offerResourceLead). That is the only lease a
+// leader gives up without being asked.
+
+// lease is one of the elections a service holds.
+type lease struct {
+	name     string // in logs
+	lock     string // what the lock's key has before the service's name
+	channel  string // where a newer generation asks for it
+	flag     *leaderFlag
+	draining func() int64 // steps in flight that a yielding leader waits for
+	changed  func()       // called once this instance leads: it is new work
+}
+
+func (c *Client) processLead() lease {
+	return lease{
+		name: "process", lock: "loom_processes_", channel: leaseChannel, flag: &c.leader,
+		draining: c.procSteps.Load, changed: c.fan.wakeAll,
+	}
+}
+
+// resourceLead is the lead for resource work. Yielding it waits for no
+// driver call: a call's own claim keeps the next leader off its attempt or
+// orphan, and it may take minutes.
+func (c *Client) resourceLead() lease {
+	return lease{
+		name: "resource", lock: "loom_resources_", channel: resourceLeaseChannel, flag: &c.resourceLeader,
+		draining: func() int64 { return 0 }, changed: c.nudgeResources,
+	}
+}
+
+// key is what the lease's advisory lock is the hash of.
+func (l lease) key(service string) string { return l.lock + service }
 
 // Leading reports whether this instance holds the service's process
 // lease — the one whose local-event processes are reacting. Exposed for
@@ -76,6 +122,9 @@ func (c *Client) leading() bool { return c.Leading() }
 // the leader it asks to yield. The dot keeps it apart from the per-service
 // "loom_<service>" log channels.
 const leaseChannel = "loom.process_lease"
+
+// resourceLeaseChannel is the same for the lead of resource work.
+const resourceLeaseChannel = "loom.resource_lease"
 
 // handoverDrain bounds how long a yielding leader waits for the reaction
 // in flight before it releases the lease anyway, and so how long a newer
@@ -184,31 +233,28 @@ func (e *sqliteGenerationRefused) Error() string {
 // refuseMultiInstanceSQLite is Client.Start's check, before any runner
 // starts: see sqliteGenerationRefused.
 func (c *Client) refuseMultiInstanceSQLite() error {
-	if c.pool != nil {
+	if c.pool != nil || !c.gen.handover() {
 		return nil
 	}
-	if c.gen.n > 0 {
-		return &sqliteGenerationRefused{source: c.gen.source, n: c.gen.n}
-	}
-	if c.gen.lookup {
-		return &sqliteGenerationRefused{}
-	}
-	return nil
+	return &sqliteGenerationRefused{source: c.gen.source, n: c.gen.n}
 }
 
-// runElection keeps trying for the lease; while held, keeps the
+// runElection keeps trying for a lease; while held, keeps the
 // connection alive and watches for its loss — or, with a generation, for
-// a newer generation asking for it.
-func (c *Client) runElection(ctx context.Context, poll time.Duration) {
+// a newer generation asking for it. One that gave a lease up because it cannot
+// do all of its work (leaderFlag.aside) tries for it again as ever, but does not
+// ask an older generation for it for a while: that one may be able to.
+func (c *Client) runElection(ctx context.Context, l lease, poll time.Duration) {
 	c.resolveGeneration(ctx)
 	var to takeover
+	var leaves time.Time // until when an older generation may keep it
 	for ctx.Err() == nil {
-		held, yielded, err := c.lead(ctx, poll)
+		held, yielded, err := c.lead(ctx, l, poll)
 		if err != nil && ctx.Err() == nil {
-			c.log.WarnContext(ctx, "process election", "error", err)
+			c.log.WarnContext(ctx, l.name+" election", "error", err)
 		}
 		if held {
-			c.log.InfoContext(ctx, "process lease released")
+			c.log.InfoContext(ctx, l.name+" lease released")
 		}
 		wait := poll
 		switch {
@@ -217,19 +263,24 @@ func (c *Client) runElection(ctx context.Context, poll time.Duration) {
 			// its way. Should it be gone by then, this instance leads
 			// again until a newer one returns.
 			wait = 2 * poll
-		case !held && c.gen.n > 0:
-			fast, err := c.takeOver(ctx, &to, poll)
+			if l.flag.left.Load() {
+				leaves = c.clock.Now().Add(resourceReportEvery)
+			}
+		case !held && c.gen.n > 0 && !c.clock.Now().Before(leaves):
+			fast, err := c.takeOver(ctx, l, &to, poll)
 			if err != nil && ctx.Err() == nil {
-				c.log.WarnContext(ctx, "process lease take-over", "error", err)
+				c.log.WarnContext(ctx, l.name+" lease take-over", "error", err)
 			}
 			if fast {
 				wait = fastPoll(poll)
 			}
 		}
+		t := c.clock.NewTimer(ctx, wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
-		case <-time.After(wait):
+		case <-t.C():
 		}
 	}
 }
@@ -242,18 +293,21 @@ func fastPoll(poll time.Duration) time.Duration {
 // lead tries the lease once. A follower returns at once, holding nothing.
 // A leader keeps the connection until ctx ends, the connection fails, or
 // it yields to a newer generation, and reports held so the caller can log
-// the hand-back, and yielded when it gave the lease to a newer one.
-func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bool, err error) {
+// the hand-back, and yielded when it gave the lease to a newer one, or to
+// whoever wants it (leaderFlag.aside).
+func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, yielded bool, err error) {
 	conn, err := c.db.Acquire(ctx)
 	if err != nil {
 		return false, false, err
 	}
 	defer conn.Release()
 	var got bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('loom_processes_' || $1))`, c.reg.Service).Scan(&got); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, l.key(c.reg.Service)).Scan(&got); err != nil {
 		return false, false, err
 	}
 	if !got {
+		l.flag.left.Store(false)
+		l.flag.alone.Store(0)
 		return false, false, nil
 	}
 	if c.gen.n > 0 {
@@ -269,7 +323,7 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 		}()
 		_, err := conn.Exec(ctx, `SELECT set_config('application_name', $1, false)`, leaseName(c.gen, false))
 		if err == nil {
-			_, err = conn.Exec(ctx, "LISTEN "+pgIdent(leaseChannel))
+			_, err = conn.Exec(ctx, "LISTEN "+pgIdent(l.channel))
 		}
 		if err != nil {
 			// the session holds the lock: it must not go back to the pool
@@ -277,24 +331,39 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 			return false, false, err
 		}
 	}
-	c.leader.Store(true)
-	defer c.leader.Store(false)
+	if l.flag.left.Swap(false) {
+		l.flag.alone.Add(1)
+	}
+	l.flag.aside.Store(false)
+	l.flag.since.Store(c.clock.Now().UnixNano())
+	l.flag.term.Add(1)
+	l.flag.Store(true)
+	defer l.flag.Store(false)
 	defer func() {
 		// Even a canceled heartbeat can leave the session alive. Release
 		// its lock before returning it to the pool on every exit path.
 		release, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(release, `SELECT pg_advisory_unlock(hashtext('loom_processes_' || $1))`, c.reg.Service); err != nil {
+		if _, err := conn.Exec(release, `SELECT pg_advisory_unlock(hashtext($1))`, l.key(c.reg.Service)); err != nil {
 			if session := conn.Conn(); session != nil {
 				_ = session.Close(release)
 			}
 		}
 	}()
-	c.log.InfoContext(ctx, "process lease acquired", c.genAttrs()...)
+	if l.flag == &c.resourceLeader {
+		// Until this is known the sweep takes the lead for lost.
+		l.flag.pid.Store(0)
+		var pid int32
+		if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			return true, false, err
+		}
+		l.flag.pid.Store(pid)
+	}
+	c.log.InfoContext(ctx, l.name+" lease acquired", c.genAttrs()...)
 	// the runners may be asleep on their tick: the lease is new work
-	c.fan.wakeAll()
+	l.changed()
 
-	t := time.NewTicker(poll)
+	t := c.clock.NewTicker(ctx, poll)
 	defer t.Stop()
 	for {
 		if c.gen.n > 0 {
@@ -306,7 +375,7 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 				return true, false, nil
 			case err == nil:
 				if newer, ok := c.newerAsking(n.Payload); ok {
-					c.yield(ctx, conn.Conn(), newer)
+					c.yield(ctx, l, conn.Conn(), newer)
 					return true, true, nil
 				}
 				continue
@@ -317,8 +386,14 @@ func (c *Client) lead(ctx context.Context, poll time.Duration) (held, yielded bo
 			select {
 			case <-ctx.Done():
 				return true, false, nil
-			case <-t.C:
+			case <-t.C():
 			}
+		}
+		if l.flag.aside.Swap(false) {
+			c.log.InfoContext(ctx, l.name+" lease given up for a while: another may be able to do what this instance cannot", c.genAttrs()...)
+			l.flag.left.Store(true)
+			l.flag.Store(false)
+			return true, true, nil
 		}
 		// Check that the session still answers before continuing to lead.
 		if _, err := conn.Exec(ctx, `SELECT 1`); err != nil {
@@ -351,18 +426,18 @@ func (c *Client) newerAsking(payload string) (int64, bool) {
 // waits for the reaction in flight (each checkpoints per event) before
 // the caller releases the lease: the newer generation starts where this
 // one stopped, without the two reacting at once.
-func (c *Client) yield(ctx context.Context, conn *pgx.Conn, newer int64) {
-	c.log.InfoContext(ctx, "process lease yielding to a newer generation", append(c.genAttrs(), "newer", newer)...)
+func (c *Client) yield(ctx context.Context, l lease, conn *pgx.Conn, newer int64) {
+	c.log.InfoContext(ctx, l.name+" lease yielding to a newer generation", append(c.genAttrs(), "newer", newer)...)
 	// tell the follower it is heard, so it waits for the drain rather
 	// than ending this session
 	_, _ = conn.Exec(ctx, `SELECT set_config('application_name', $1, false)`, leaseName(c.gen, true))
-	c.leader.Store(false)
+	l.flag.Store(false)
 	deadline := time.Now().Add(handoverDrain)
-	for c.procSteps.Load() > 0 && time.Now().Before(deadline) && ctx.Err() == nil {
+	for l.draining() > 0 && time.Now().Before(deadline) && ctx.Err() == nil {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if n := c.procSteps.Load(); n > 0 {
-		c.log.WarnContext(ctx, "process lease yielded with reactions in flight", "steps", n, "drain", handoverDrain.String())
+	if n := l.draining(); n > 0 {
+		c.log.WarnContext(ctx, l.name+" lease yielded with reactions in flight", "steps", n, "drain", handoverDrain.String())
 	}
 }
 
@@ -373,7 +448,7 @@ func (c *Client) genAttrs() []any {
 	return []any{"generation", c.gen.n, "generation_source", c.gen.source, "revision", c.gen.revision}
 }
 
-// leaseHolder finds the session holding service's lease: loom takes it
+// leaseHolder finds the session holding a lease, by its key: loom takes it
 // with pg_try_advisory_lock(hashtext(...)), the int4 widened to a bigint
 // key, which pg_locks splits into classid (high half) and objid (low).
 const leaseHolder = `
@@ -381,8 +456,8 @@ const leaseHolder = `
 	FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
 	WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
 	  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-	  AND l.classid = ((hashtext('loom_processes_' || $1)::bigint >> 32) & 4294967295)::oid
-	  AND l.objid = (hashtext('loom_processes_' || $1)::bigint & 4294967295)::oid`
+	  AND l.classid = ((hashtext($1)::bigint >> 32) & 4294967295)::oid
+	  AND l.objid = (hashtext($1)::bigint & 4294967295)::oid`
 
 // takeover is a follower's progress taking the lease from one older
 // leader's session.
@@ -396,10 +471,10 @@ type takeover struct {
 // yield, and ends its session when it does not answer in time. fast is
 // true while the lease is about to come free, so the caller tries for it
 // again within fastPoll rather than a whole poll.
-func (c *Client) takeOver(ctx context.Context, to *takeover, poll time.Duration) (fast bool, err error) {
+func (c *Client) takeOver(ctx context.Context, l lease, to *takeover, poll time.Duration) (fast bool, err error) {
 	var pid int32
 	var app string
-	if err := c.db.QueryRow(ctx, leaseHolder, c.reg.Service).Scan(&pid, &app); err != nil {
+	if err := c.db.QueryRow(ctx, leaseHolder, l.key(c.reg.Service)).Scan(&pid, &app); err != nil {
 		*to = takeover{}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return true, nil // free: the next try takes it
@@ -414,11 +489,11 @@ func (c *Client) takeOver(ctx context.Context, to *takeover, poll time.Duration)
 	now := time.Now()
 	if to.pid != pid {
 		*to = takeover{pid: pid, since: now}
-		c.log.InfoContext(ctx, "process lease held by an older generation: asking it to yield",
+		c.log.InfoContext(ctx, l.name+" lease held by an older generation: asking it to yield",
 			append(c.genAttrs(), "from_generation", theirs.n, "from_legacy", theirs.legacy, "from_revision", theirs.revision)...)
 	}
 	if now.Sub(to.notified) >= poll {
-		if _, err := c.db.Exec(ctx, `SELECT pg_notify($1, $2)`, leaseChannel,
+		if _, err := c.db.Exec(ctx, `SELECT pg_notify($1, $2)`, l.channel,
 			askPayload(c.reg.Service, c.gen, theirs)); err != nil {
 			return true, err
 		}
@@ -435,12 +510,25 @@ func (c *Client) takeOver(ctx context.Context, to *takeover, poll time.Duration)
 	if err := c.db.QueryRow(ctx, `SELECT pg_terminate_backend($1)`, pid).Scan(&ended); err != nil {
 		return true, err
 	}
-	c.log.WarnContext(ctx, "process lease taken from an older generation that did not yield",
+	c.log.WarnContext(ctx, l.name+" lease taken from an older generation that did not yield",
 		append(c.genAttrs(), "from_generation", theirs.n, "from_legacy", theirs.legacy, "from_revision", theirs.revision,
 			"yielding", yielding, "ended", ended, "waited", now.Sub(to.since).String())...)
 	*to = takeover{}
 	return true, nil
 }
 
-// leaderFlag is the process lease as this instance sees it.
-type leaderFlag struct{ atomic.Bool }
+// leaderFlag is a lease as this instance sees it. term counts the
+// times it was acquired, and pid is the PostgreSQL session that acquired it
+// last, kept for the resource lease alone (resource_sweep.go).
+type leaderFlag struct {
+	atomic.Bool
+	term  atomic.Int64
+	pid   atomic.Int32
+	since atomic.Int64 // when it was last acquired, in Unix nanoseconds
+
+	// Only the resource lease is given up without being asked for
+	// (offerResourceLead).
+	aside atomic.Bool  // asks the leader to do so, at its next poll
+	left  atomic.Bool  // it did, and has not tried for the lease since
+	alone atomic.Int32 // how many times in a row nobody took it
+}

@@ -6,15 +6,22 @@ import (
 	"time"
 )
 
-// runCheckpointFlusher flushes every CheckpointEvery until ctx ends.
+// runCheckpointFlusher flushes every CheckpointEvery until ctx ends. It also
+// carries the question whether the service has resources by now
+// (resource_late.go), because every started client has this goroutine.
 func (c *Client) runCheckpointFlusher(ctx context.Context) {
 	t := time.NewTicker(c.checkpointEvery)
 	defer t.Stop()
 	failed := logLimiter{every: time.Minute}
+	resources := c.newResourceQuestion(ctx)
+	defer resources.stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-resources.due(ctx):
+			resources.ask(ctx)
+			continue
 		case <-t.C:
 		}
 		if err := c.flushCheckpoints(ctx); err != nil && ctx.Err() == nil {

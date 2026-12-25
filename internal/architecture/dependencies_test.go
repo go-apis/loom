@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -69,7 +70,7 @@ func TestArchitectureRuntime(t *testing.T) {
 func TestArchitectureIndependentPackages(t *testing.T) {
 	// These implementation packages do not own runtime state or use each
 	// other. Keep their imports limited to the standard library.
-	for _, name := range []string{"postgres", "sqlite", "retry", "telemetry"} {
+	for _, name := range []string{"postgres", "sqlite", "retry", "telemetry", "resourceid"} {
 		path := module + "/internal/" + name
 		deps := list(t, "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", path)
 		if len(deps) != 1 || deps[0] != path {
@@ -111,6 +112,30 @@ func TestWorkflowT01ClaimantOpenerBoundary(t *testing.T) {
 				}
 				return true
 			})
+		}
+	}
+}
+
+// Only tests may open a client on a simulated clock: no source of any package
+// that a service can import names the opener, or the field it sets.
+func TestSimulatedClockStaysInTests(t *testing.T) {
+	allowed := map[string]bool{
+		module + "/internal/faultschedule/claimant.go": true, // declares it
+		module + "/clock.go":                           true, // runnerClock, unexported
+		module + "/workflow_test_client.go":            true, // registers it
+	}
+	for _, path := range list(t, "-f", `{{range .GoFiles}}{{$.ImportPath}}/{{.}}{{"\n"}}{{end}}`, "./...") {
+		if allowed[path] {
+			continue
+		}
+		source, err := os.ReadFile(filepath.Join("../..", strings.TrimPrefix(path, module+"/")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"OpenController", "RegisterControllerOpener", "newSimulatedClient", "runnerClock{"} {
+			if strings.Contains(string(source), name) {
+				t.Errorf("%s uses %s outside the tests", path, name)
+			}
 		}
 	}
 }

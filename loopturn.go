@@ -66,7 +66,7 @@ func StartLook(s LoopState, fired []string, defs []DeadlineDef, agg AggregateSta
 
 // Context is ctx carrying what the look is told (LookingAt) and taking
 // what it says: LookDone, LookAgain, WaitFor, StopWaiting, AskApproval,
-// RestartChild, FreezeOperationPlan, AdvanceOperation, RecordOperationRepair
+// Hold, Restart, Release, RestartChild, FreezeOperationPlan, AdvanceOperation, RecordOperationRepair
 // and StageOperationReplacement.
 func (t *LookTurn) Context(ctx context.Context) context.Context {
 	return context.WithValue(WithLooking(ctx, t.Told), lookSaidKey{}, t.said)
@@ -77,7 +77,7 @@ func (t *LookTurn) Validate() error {
 	if t.said.done && (len(t.said.agents) > 0 || len(t.said.approvals) > 0) {
 		return fmt.Errorf("loom: a completed look cannot open an agent request or approval")
 	}
-	return nil
+	return t.said.resources.validate(t.said.done)
 }
 
 // settle notes how the look came out: a look that failed started and
@@ -170,6 +170,29 @@ func (t *LookTurn) Agents() []AgentAsked {
 	out := make([]AgentAsked, 0, len(t.said.agents))
 	for _, a := range t.said.agents {
 		out = append(out, AgentAsked{Def: a.def, Ask: a.ask})
+	}
+	return out
+}
+
+// Resources tells the look the resources its aggregate declares and what
+// their specs are validated against (Hold, Restart): the drivers by name and
+// the secret references the service allows (Config.ResourceSecretRefs).
+func (t *LookTurn) Resources(defs []ResourceDef, drivers map[string]ResourceDriver, secretRefs ...string) error {
+	refs, err := resourceReferenceSet(secretRefs)
+	if err != nil {
+		return err
+	}
+	r := &t.said.resources
+	r.defs, r.drivers, r.refs = defs, drivers, refs
+	return nil
+}
+
+// ResourceIntents is what the look said about its resources, once it ended;
+// none when it failed.
+func (t *LookTurn) ResourceIntents() []ResourceIntent {
+	out := make([]ResourceIntent, 0, len(t.said.resources.intents))
+	for _, i := range t.said.resources.intents {
+		out = append(out, i.ResourceIntent)
 	}
 	return out
 }

@@ -96,6 +96,50 @@ func TestArchitectureMap(t *testing.T) {
 	}
 }
 
+// The held resources guide and its driver READMEs send operators to files and
+// sections. Check that each link's file and heading exist.
+func TestHeldResourceLinks(t *testing.T) {
+	heading := regexp.MustCompile("(?m)^#+ (.+)$")
+	dropped := regexp.MustCompile(`[^a-z0-9 _-]`)
+	link := regexp.MustCompile(`\]\(([^)\s]+)\)`)
+	for _, doc := range []string{"docs/notes/held-resources.md", "providers/proc/README.md", "providers/podman/README.md"} {
+		path := filepath.Join("../..", doc)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range link.FindAllStringSubmatch(string(content), -1) {
+			if strings.Contains(m[1], "://") {
+				continue
+			}
+			file, anchor, _ := strings.Cut(m[1], "#")
+			target := path
+			if file != "" {
+				target = filepath.Join(filepath.Dir(path), file)
+			}
+			if _, err := os.Stat(target); err != nil {
+				t.Errorf("%s: %v", doc, err)
+				continue
+			}
+			if anchor == "" {
+				continue
+			}
+			text, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, h := range heading.FindAllStringSubmatch(string(text), -1) {
+				slug := strings.ReplaceAll(dropped.ReplaceAllString(strings.ToLower(h[1]), ""), " ", "-")
+				found = found || slug == anchor
+			}
+			if !found {
+				t.Errorf("%s: %s has no section %q", doc, target, anchor)
+			}
+		}
+	}
+}
+
 func TestArchitectureMapErrors(t *testing.T) {
 	dir := t.TempDir()
 	src := `package sample

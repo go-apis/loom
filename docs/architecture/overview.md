@@ -15,6 +15,8 @@ the symbol alongside its path when moving code.
 | Snapshot rendered bytes | [plan](../../gen/plan.go) | `Plan` |
 | Read-only changes, including missing stubs | [preview](../../gen/preview.go) | `Preview` |
 | Table SQL | [tables](../../gen/tables.go) | `tablesSQL` |
+| Resource declarations | [schema](../../schema/resource.go) | `Resource` |
+| Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
 | Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |
 
@@ -82,6 +84,31 @@ Do not carry a database transaction across a process reaction's dispatch.
 | PostgreSQL schema | [DDL](../../internal/postgres/schema.go) | `DDL` |
 | SQLite schema | [DDL](../../internal/sqlite/schema.go) | `DDL` |
 | SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |
+| Driver and watcher contracts, public records | [drivers](../../resource_driver.go) | `ResourceDriver` |
+| Spec limits, closed schemas and secret references | [specs](../../resource_spec.go) | `validateResourceSpec` |
+| Outside names and ownership digests | [identity](../../resource_identity.go) | `newResourceKey` |
+| Their format, shared with `loomtest` | [format](../../internal/resourceid/resourceid.go) | `Identity` |
+| Host lock and stored binding checks | [binding](../../resource_binding.go) | `lockLocalResources` |
+| Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
+| Resource claims, launches and fenced answers | [claims](../../resource_claim.go) | `workResource` |
+| Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
+| The lead for resource work, apart from the process lease | [election](../../election.go) | `resourceLead` |
+| Warning that no client does resource work | [unworked](../../resource_unworked.go) | `watchUnworkedResources` |
+| Attempts whose resource or driver a build does not know | [undeclared](../../resource_undeclared.go) | `findResourcesAtStart` |
+| Clients that learn of resources while they run, and the least pool | [late](../../resource_late.go) | `learnResources` |
+| Offering the resource lead when a driver is missing | [undeclared](../../resource_undeclared.go) | `offerResourceLead` |
+| Held attempts that no loop will release | [loopless](../../resource_loopless.go) | `checkLooplessResources` |
+| Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |
+| Stops, and the ending of a loop that holds resources | [release](../../resource_release.go) | `releaseResource` |
+| Orphan reports and cleanup | [sweep](../../resource_sweep.go) | `sweepResources` |
+| Operator view of attempts | [inspection](../../resource_inspect.go) | `Resources` |
+| A look's resource intents and note acknowledgements | [intents](../../resource_intent.go) | `settleLookResources` |
+| Operator release, reauthorization, resolution and used grants | [operations](../../resource_operate.go) | `ReleaseResource` |
+| Resource archive, and refusals to delete held work | [resource retention](../../resource_retention.go) | `archiveResources` |
+| Redacted resource list and inventory report | [report](../../resource_report.go) | `ListResources` |
+| Driver call traces and resource measurements | [measurements](../../resource_telemetry.go) | `beginResourceCall` |
+| Operator resources command | [command](../../cli/resources/run.go) | `Run` |
+| Resource binding and inventory trust | [trust](../../resource_trust.go) | `TrustResources` |
 | Retention preview | [policy](../../retention.go) | `PreviewArchive` |
 
 Keep dialect packages independent of `loom` and of one another. They supply
@@ -90,6 +117,70 @@ schema text and statement translation, not execution. The adapters in
 runtime-owned interfaces. Moving those behind the same boundary would
 introduce a reverse dependency. Migration planning and execution consume
 the same DDL constants; transaction lifetime and append ordering stay in Loom.
+
+[Held resources](../notes/held-resources.md) is the guide for services and
+operators, with the limits that were measured and the gates still open. Its
+runbook commands are run by `TestResourceRunbook` on SQLite, so change the two
+together. The local drivers are
+[process groups](../../providers/proc/README.md) and
+[Podman](../../providers/podman/README.md); the runtime imports neither.
+
+Resource storage and look settlement call no driver. Pass
+`trustedResourceBinding` in the same transaction before opening or claiming
+anything that starts or stops work. Make driver calls through `workResource`:
+it holds no transaction during the call, records a possible start before it,
+and refuses the answer of a claim that expired or was superseded.
+The resource runner is off unless `Config.ResourceRunner` is set. With remote
+drivers on PostgreSQL the clients that set it elect one of themselves
+(`leadsResources`). Never tie resource work to the process lease or to `newest`:
+a client without a runner may have either. It looks for
+an instance before it repeats an uncertain start, and repeats one only for a
+driver that is safe to replay.
+Attempts are released one at a time per loop instance, the last opened first
+(`resourceReleaseIs`, evaluated under the instance's row lock). Put an
+instance on record before stopping it, and stop only what is on record: a
+crash after the stop must still know what was stopped. An instance that is not
+found is not released while its start may still take effect.
+`LookDone` with something left to release opens an ending, which keeps the
+loop from being looked at. The transaction that records the last release
+removes the loop and tells its parent (`finishResourceEnding`). A failed stop
+or a passed deadline leaves the ending and lets the loop look again.
+Only a probe (`Alive`) under a claim establishes that an instance runs, exited
+or is gone. A watcher's hint, or the loss of a watcher, only makes attempts
+due. A failed probe records `unknown` and keeps the last confirmed state, and
+one canceled by a shutdown records nothing. Take a slot with
+`takeResourceProbe` before a call that probes.
+The sweep compares each driver's inventory with the store, reading the store
+last. It only reports unless `Config.ResourceSweepCleanup` is set. What it saw
+in earlier sweeps is kept in memory alone, so whatever breaks the watch starts
+the grace over (`reset`). Its own stops do not break it (`unbroken`), and the
+least recently tried orphan is next (`compareTurns`). Add a doubt as an error: an error stops nothing and
+resets, for every driver. Stop an orphan only through `clean`, whose cleanup
+claim excludes adoption and whose `confirm` repeats the checks. An attempt
+that is not listed is only probed. The outcome of a whole sweep is recorded when
+it changes. A complete one is recorded only if the last on record is not
+(`settle`). Decisions go to `loom_resource_audit` with
+the action `sweep`, without backend identities or error text.
+Run an operator's decision through `decideResources`, which audits a refusal
+as well, and go on with the authority that `checkResourceAuthority` answers: it
+trims the texts, and nothing else does. Give each refusal an error listed in `resourceRefusal`: any other
+error leaves no record. On SQLite take `lockResourceOperation` first: it keeps a
+controller in another process out until the decision is made. A decision only writes intent or settles an uncertain
+start through `recordResourceAnswer`, and never releases what has an instance
+on record. Delete attempts only by `moveResourcesToArchive`, and never delete
+from `loom_resource_owners`: its numbers and barriers keep a name from being
+used twice and a revoked resource revoked. A restored store has lost the
+barriers and used grants since its backup and cannot tell: `ReleaseResource`
+therefore takes an attempt it does not know, on a quarantined store only.
+Call a driver only through `startInstance`, `findResource`, `resourceAlive`,
+`stopInstance`, `listResources` and `followResources`: they trace and time the
+call. Label a resource metric with the driver, operation and outcome alone,
+each from a fixed list, and never put an error or a panic's value in a span,
+log or label. Only the kind and ID in a driver's `ResourceInventoryRefused` are
+shown, in the error of `resourceInventory`. Show a listed instance's name through `publicResourceName`.
+Test it on both stores with `ResourceStores` in
+[the shared fixture](../../internal/e2e/resources_fixture.go), which fails
+without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.
 
 Check both dialects when changing DDL or transaction semantics. PostgreSQL
 uses a pool; SQLite is a single-process store, not a distributed election

@@ -15,3 +15,18 @@ func RegisterClaimantOpener[Config, Client any](open ClaimantOpener[Config, Clie
 func OpenClaimant[Config, Client any](cfg Config, clock *Clock) (*Client, func(context.Context, int) (int, error), func() error, error) {
 	return claimantOpener.(ClaimantOpener[Config, Client])(cfg, clock)
 }
+
+// ControllerOpener is registered by loom at initialization, like
+// ClaimantOpener. The client it opens takes all the time its runners act on
+// from the clock, on either store. Nothing outside this module can reach it.
+type ControllerOpener[Config, Client any] func(Config, *Clock) (*Client, error)
+
+var controllerOpener any
+
+func RegisterControllerOpener[Config, Client any](open ControllerOpener[Config, Client]) {
+	controllerOpener = open
+}
+
+func OpenController[Config, Client any](cfg Config, clock *Clock) (*Client, error) {
+	return controllerOpener.(ControllerOpener[Config, Client])(cfg, clock)
+}

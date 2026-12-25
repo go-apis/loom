@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
-	"sync/atomic"
 	"time"
 )
 
@@ -23,13 +22,6 @@ type Schedule struct {
 }
 
 // Clock is shared by the schedule and its fixtures, including paused claimants.
-type Clock struct {
-	start  time.Time
-	offset atomic.Int64
-}
-
-func (c *Clock) Now() time.Time { return c.start.Add(time.Duration(c.offset.Load())) }
-
 func (s *Schedule) Clock() *Clock { return &s.clock }
 
 type phase uint8

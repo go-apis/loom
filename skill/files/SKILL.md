@@ -266,6 +266,56 @@ timer (rule `timer-policy`) and a tick that re-arms itself with
 `loom.After` (rule `self-rearming-timer`) — both replaced by a `@loop`
 aggregate with `WaitFor`. See docs/features.md in go-apis/loom.
 
+## A container or process a loop owns is a held resource
+
+Something outside the process that one `@loop` instance starts and must stop
+is declared in its aggregate, `resource pod { driver: "podman",
+start_timeout: 2m, stop_timeout: 30s }`. Do not start it from a look or an
+effect, and do not record your own "starting" and "started" events:
+
+```go
+pod, _ := loom.LookingAt(ctx).Resource(loomgen.LeaseResourcePod)
+switch pod.Status {
+case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed:
+	loom.LookDone(ctx) // or loom.Restart(ctx, name, spec), if it may run again
+	return nil, nil
+}
+return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"})
+```
+
+- Start from "A complete look" in the guide linked below, which is tested code:
+  read the record, handle `exited`, `gone` and `start_failed`, give up an attempt
+  that never proved to have run, `Hold`, wait until `running`, and `LookDone`. Compare with `loom.ResourceRunning` and the other
+  status constants, not with strings.
+- `Hold`, `Restart` and `Release` only record intent, committed with the
+  look's commands. `Hold` on every look is right: it does nothing for an
+  attempt that is not released, and never restarts an exited one.
+- `LookDone` releases everything and ends the loop once that is confirmed.
+  Do not combine it with `Hold` or `Restart`.
+- `unknown` is not dead. Do not `Restart` because of it. With a nil `StartedAt`
+  and the error `driver_error` it may never start: `Release` it after a limit
+  longer than `start_timeout`, and then run the job again only if it may run
+  twice. Do not treat `running` as ready. `Restart` is refused while an attempt
+  is unresolved. `Looking.Resource` returns the oldest attempt not released.
+- A spec names a trusted template. Never put a credential in it: use
+  `loom.ResourceSecretRef` and `Config.ResourceSecretRefs`.
+- Nothing starts without `Config.ResourceDrivers`,
+  `Config.ResourceInstallationID`, a running client with `Config.ResourceRunner`
+  (not every replica needs it) and a store that an
+  operator bound and trusted. Binding, trusting, resetting trust, releasing,
+  resolving, settling grants after a restore and `Config.ResourceSweepCleanup` are the operator's decisions:
+  propose the command, do not run it. Never edit `loom_resource*` tables.
+- Before you rename or remove an aggregate that holds resources, or its `@loop`,
+  remove a resource from the schema, rename a driver's key or drop a
+  registration, follow "Change the schema, a driver or the build" in the guide. A
+  driver stays registered until nothing it started is held.
+- Test the look with `loomtest.LoopScenario` (`Resources`, `ResourceNotes`,
+  `ResourceIntents`), and a whole client with `loomtest.NewFakeDriver` and
+  `loomtest.TrustFreshResourceStore`, which is for tests only.
+
+Limits, driver guarantees and the runbook are in the
+[held resources guide](https://github.com/go-apis/loom/blob/main/docs/notes/held-resources.md).
+
 ## Waiting for something is NotYet
 
 A reaction that has nothing to do yet returns `loom.NotYet("what it is
