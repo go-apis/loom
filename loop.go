@@ -314,6 +314,8 @@ type Looking struct {
 	// Resources is the attempts at the instance's resources that are not
 	// yet released, a queued successor included, or the last released one of
 	// a name with none, ordered by name and attempt (resource_intent.go).
+	// After a restore it leaves out an attempt that a proven later one
+	// superseded, while its release is confirmed (TrustResources).
 	Resources []ResourceRecord
 	// ResourceNotes is what happened to them since the last successful
 	// look. A failed turn sees them again.

@@ -62,6 +62,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `TrustResources` refuses a store that is trusted already (`refused_trusted`)
   and points to the trust reset. It used to answer success without asking any
   driver.
+- After a restore, an instance that evidence proves is no longer stopped because of
+  an earlier attempt of the same resource that the backup still shows as held.
+  `TrustResources` withdraws those attempts, reports them as `Superseded`
+  (`superseded` in the command), and a look is told of the adopted one alone. If
+  two attempts of one resource are both listed, or the store has a later attempt
+  than the evidence is for, it is refused (`refused_unaccounted`).
+- `resources reconcile` prints `bound`, `trusted` and `incarnation` also while a
+  driver refuses its inventory, and still fails. `reconcile --bind` names in
+  `next` what has to be repeated before `--trust` if an earlier store was lost.
 - No build abandons a resource it does not know. A loop ends only when the store
   holds nothing of it, whatever the schema declares. An attempt whose resource is
   no longer declared is probed and released through its registered driver. If the

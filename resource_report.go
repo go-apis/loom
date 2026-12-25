@@ -137,7 +137,8 @@ type ResourceInventory struct {
 // InspectResourceInventory lists what every driver has and reports how it
 // differs from the store. It changes neither, decides nothing and needs no
 // trusted binding. Work in progress can show up as a difference. Any
-// incomplete inventory is an error.
+// incomplete inventory is an error. With that one (refused_inventory) the
+// report has the binding all the same: Bound, Trusted and Incarnation.
 func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventory, error) {
 	report := ResourceInventory{Missing: []ResourceDifference{}, Orphaned: []ResourceDifference{}, Conflicting: []ResourceDifference{}}
 	if len(c.resourceDrivers) == 0 {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,9 +88,18 @@ type ResourceReconciliation struct {
 	// Missing attempts are unreleased, with no instance in the inventory.
 	// They stay unresolved: absence from a list is not proof of an end.
 	Missing []string
+	// Superseded attempts are unreleased and not in the inventory either, but a
+	// later attempt of the same resource was adopted. Loom starts one only after
+	// every earlier one was released, so these were. Their hold is withdrawn:
+	// the loop is not asked about them, and the driver still has to confirm
+	// their release.
+	Superseded []string
 	// Unaccounted instances keep the store quarantined. Nothing is adopted
 	// while there are any. One whose name Loom did not write is given as
 	// ResourceUnrecognized: such a name can be any text of the backend's.
+	// Two attempts of one resource that are both listed contradict each other,
+	// so both are given, and so is evidence of an attempt that the store has a
+	// later one of.
 	Unaccounted []string
 }
 
@@ -170,7 +180,9 @@ func (c *Client) ResourceBinding(ctx context.Context) (binding ResourceBinding, 
 
 // BindResources provisions the store for this client's installation and
 // host, once, after Migrate and before Start. The store starts quarantined:
-// follow with TrustResources. Binding again as before changes nothing, and
+// follow with TrustResources. If it stands in for a store that was bound before,
+// restored from an older backup or begun anew, first repeat what that one knew,
+// as after ResetResourceTrust. Binding again as before changes nothing, and
 // binding to another installation or host is refused.
 //
 // This and the other binding operations authorize nobody. Expose them only
@@ -216,7 +228,7 @@ func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (Res
 // opened later cannot repeat an identity the backup has forgotten, and
 // invalidates every outstanding claim. Existing attempts keep their identity.
 //
-// The backup has also forgotten every revocation and every used grant since it
+// A backup has also forgotten every revocation and every used grant since it
 // was made, and nothing in the store shows that. Before TrustResources repeat
 // them from a record kept elsewhere: ReleaseResource and SettleResourceGrant.
 func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
@@ -246,6 +258,11 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 // instances that match an attempt under their original identity, and records
 // attempts missing from a restored store when evidence proves them. Any
 // instance left over keeps the store quarantined and is reported.
+//
+// An adopted attempt proves that every earlier one of its resource was
+// released. Those that a restored store still shows as held are withdrawn, so
+// that their end is not taken for that of the resource
+// (ResourceReconciliation.Superseded).
 //
 // A store that is trusted already is refused, and no driver is asked: call
 // ResetResourceTrust first to have its inventory checked again.
@@ -517,13 +534,15 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 		claimed[key] = e
 	}
 	found := make(map[ResourceKey]bool, len(inventory))
+	var adopted []adoptedResource
 	for _, h := range inventory {
-		adopted, err := c.adoptResource(ctx, tx, h, claimed)
+		a, ok, err := c.adoptResource(ctx, tx, h, claimed)
 		if err != nil {
 			return none, err
 		}
-		if adopted {
+		if ok {
 			found[h.Key] = true
+			adopted = append(adopted, a)
 			report.Adopted = append(report.Adopted, h.Key.Name)
 		} else {
 			report.Unaccounted = append(report.Unaccounted, publicResourceName(h.Key))
@@ -535,6 +554,14 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 	if len(claimed) > 0 {
 		return none, errResourceEvidence
 	}
+	superseded, contradictory, err := c.supersedeResources(ctx, tx, adopted, found)
+	if err != nil {
+		return none, err
+	}
+	if len(contradictory) > 0 {
+		return ResourceReconciliation{Unaccounted: contradictory}, errResourceUnaccounted
+	}
+	report.Superseded = superseded
 	held, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND status<>'released' ORDER BY opened_at, seq`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return none, err
@@ -547,7 +574,7 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 		return none, missing.err(errResourceInventory)
 	}
 	for _, a := range held {
-		if !found[a.key(c.reg.Service)] {
+		if !found[a.key(c.reg.Service)] && !slices.Contains(superseded, a.outside) {
 			report.Missing = append(report.Missing, a.outside)
 		}
 		// Later attempts follow every one known to have existed.
@@ -558,47 +585,110 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 	return report, nil
 }
 
+// supersedeResources withdraws every earlier unreleased attempt of a resource
+// whose attempt N was adopted. Loom starts N only after each earlier one was
+// released, so the instance of N, verified, proves that they were, whatever a
+// restored store says. If the loop were still asked about them, it would find
+// them gone and end or restart the resource, which stops N as well.
+//
+// They are released like any other: by the driver's word, and an uncertain
+// start only once an operator resolves it. Until then a look is told of N
+// alone (prepareLookResources).
+//
+// That proof fails if an earlier attempt is listed too, and for evidence of an
+// attempt that the store has a later one of, or another of that number. Those
+// are answered as contradictory, and the caller undoes everything.
+func (c *Client) supersedeResources(ctx context.Context, tx Tx, adopted []adoptedResource, found map[ResourceKey]bool) (superseded, contradictory []string, err error) {
+	for _, a := range adopted {
+		if _, _, err := c.lockResourceInstance(ctx, tx, a.instance); err != nil {
+			return nil, nil, err
+		}
+		if _, err := c.lockResourceMark(ctx, tx, a.instance, a.name); err != nil {
+			return nil, nil, err
+		}
+		others, err := c.queryResourceAttempts(ctx, tx, resourceInstanceIs+` AND name=$6 AND outside<>$7 AND (status<>'released' OR attempt>=$8)
+			ORDER BY attempt, seq FOR UPDATE`, c.resourceInstanceArgs(a.instance, a.name, a.outside, a.attempt)...)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, o := range others {
+			switch {
+			case found[o.key(c.reg.Service)]: // which holds the other way round too
+				contradictory = append(contradictory, a.outside, o.outside)
+			case o.attempt < a.attempt:
+				if err := c.withdrawSuperseded(ctx, tx, o); err != nil {
+					return nil, nil, err
+				}
+				superseded = append(superseded, o.outside)
+			case a.byEvidence:
+				contradictory = append(contradictory, a.outside)
+			}
+		}
+	}
+	slices.Sort(contradictory)
+	return superseded, slices.Compact(contradictory), nil
+}
+
+// withdrawSuperseded also drops the notes that no look has heard. The loop
+// decided on them before it opened the successor, and would now decide on
+// them again.
+func (c *Client) withdrawSuperseded(ctx context.Context, tx Tx, a resourceAttempt) error {
+	if err := c.changeResourceNotes(ctx, tx, a, func([]ResourceNote) []ResourceNote { return []ResourceNote{} }); err != nil {
+		return err
+	}
+	_, err := c.releaseResourceAttempt(ctx, tx, a)
+	return err
+}
+
+// adoptedResource is an attempt whose instance was listed. byEvidence tells
+// that the store had no row of it.
+type adoptedResource struct {
+	resourceAttempt
+	byEvidence bool
+}
+
 // adoptResource accounts for one listed instance under its original key. It
-// removes the evidence it uses from claimed.
-func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, claimed map[ResourceKey]ResourceOwnership) (bool, error) {
+// removes the evidence it uses from claimed. ok is false if nothing accounts
+// for the instance.
+func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, claimed map[ResourceKey]ResourceOwnership) (a adoptedResource, ok bool, err error) {
 	rows, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND driver=$3 AND outside=$4 FOR UPDATE`,
 		c.resourceInstallation(), c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
 	if err != nil {
-		return false, err
+		return a, false, err
 	}
-	var a resourceAttempt
 	if len(rows) == 1 {
-		a = rows[0]
+		a.resourceAttempt = rows[0]
 	} else {
 		e, ok := claimed[h.Key]
 		if !ok {
-			return false, nil
+			return a, false, nil
 		}
 		in := loopInstance{e.Aggregate, e.Namespace, e.InstanceID}
 		mark, err := c.lockResourceMark(ctx, tx, in, e.Resource)
 		if err != nil || mark.barred { // its authority was revoked
-			return false, err
+			return a, false, err
 		}
 		if archived, err := c.resourceArchived(ctx, tx, h.Key); err != nil || archived {
-			return false, err
+			return a, false, err
 		}
-		a = resourceAttempt{
+		a.byEvidence = true
+		a.resourceAttempt = resourceAttempt{
 			installation: c.resourceInstallation(), incarnation: e.Incarnation, instance: in, name: e.Resource, attempt: e.Attempt,
 			driver: e.Driver, outside: h.Key.Name, ownerDigest: h.Key.OwnerDigest, specDigest: h.Key.SpecDigest, spec: e.Spec,
 			desired: resourceHold, status: ResourceUnknown, barrier: mark.generation,
 		}
 		if a.seq, err = c.nextResourceSeq(ctx, tx, in); err != nil {
-			return false, err
+			return a, false, err
 		}
-		if err := c.insertResourceAttempt(ctx, tx, a); err != nil {
-			return false, err
+		if err := c.insertResourceAttempt(ctx, tx, a.resourceAttempt); err != nil {
+			return a, false, err
 		}
 	}
 	delete(claimed, h.Key)
 	// Derive the key again: a row edited or half restored proves nothing.
 	key, err := newResourceKey(c.resourceScope(a.driver), a.incarnation, a.instance.aggregate, a.instance.namespace, a.instance.id, a.name, a.attempt, a.spec)
 	if err != nil || key != a.key(c.reg.Service) || a.status == ResourceReleased {
-		return false, nil
+		return a, false, nil
 	}
 	if len(a.ref) == 0 {
 		err = verifyResourceHandle(key, h)
@@ -606,18 +696,19 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 		err = verifyResourceInstance(ResourceHandle{Key: key, Ref: a.ref}, h)
 	}
 	if err != nil {
-		return false, nil
+		return a, false, nil
 	}
 	claim, ok, err := c.takeResourceInstance(ctx, tx, h, resourceAdopt, "trust", resourceAdoptLease)
 	if err != nil || !ok {
-		return false, err // !ok: a cleanup still has it
+		return a, false, err // !ok: a cleanup still has it
 	}
 	if len(a.ref) == 0 {
 		// Only a probe says it runs; the driver says it exists.
 		if _, err := tx.Exec(ctx, `UPDATE loom_resources SET handle=$9, status=$10, uncertain_start=false, observation_rev=observation_rev+1
-			WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, string(h.Ref), ResourceUnknown)...); err != nil {
-			return false, err
+			WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a.resourceAttempt, string(h.Ref), ResourceUnknown)...); err != nil {
+			return a, false, err
 		}
 	}
-	return c.settleResourceInstance(ctx, tx, claim, "adopted")
+	ok, err = c.settleResourceInstance(ctx, tx, claim, "adopted")
+	return a, ok, err
 }

@@ -146,4 +146,4 @@ that fails, one that panics and a test binary that is killed.
 | Platform | Evidence |
 | --- | --- |
 | Linux 6.18.33.1 (WSL2), amd64, Go 1.26.11 | Tests above passed, 2026-12-25 |
-| macOS 27.2.1, arm64, Go 1.26.11 | `TestResourceProcessLifecycle` and `TestSignalOfAnEndingGroup` passed on commit 1558402, 50 of 50 runs. **A run of the change after it is outstanding**: it keeps an ended leader with `waitid` and adds the other two tests. It was only compiled and vetted for macOS |
+| macOS 27.2.1, arm64 | All tests of the package passed on commit 74cfd06, 50 of 50 runs, half of them with `-race`, 2026-12-26. Run by the maintainer |

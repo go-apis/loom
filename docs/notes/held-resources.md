@@ -581,7 +581,8 @@ queries below from this file and runs every one of them, on **SQLite only** and
 with a backend in memory. The runbook was not run on PostgreSQL. The queries use
 no syntax of either store's own, but on PostgreSQL they are untested too. What a
 restore has to repeat before `--trust` is tested on both stores, by
-`TestRestoreReappliesRevocations` and `TestResourceCLIAfterARestore`. Blocks
+`TestRestoreReappliesRevocations` and `TestResourceCLIAfterARestore`, and what
+becomes of an attempt with a proven successor by `TestARestoreKeepsAProvenSuccessor`. Blocks
 of a backend's own commands (`podman`) are not run by the test. They were run by
 hand on Podman 4.9.3, on objects made for that.
 
@@ -604,7 +605,16 @@ Once for each new store, after `Client.Migrate` and before the service starts.
      --actor "$ACTOR" --reason "first binding" --evidence "$EVIDENCE"
    ```
 
-3. Trust it. This needs every driver's whole inventory, and is refused
+3. Only for a service that held resources before. If this store replaces one that was lost,
+   restored from a backup (also one from before its first binding) or begun without
+   any backup, **release everything that the exported audit shows as revoked since
+   that backup, or ever if there is none, and `settle-grant` every grant used
+   since**. The store cannot tell what it has forgotten.
+   Do it now, between `--bind` and `--trust`: nothing checks later whether it was
+   done. The commands are those of a restore,
+   [step 5](#backup-restore-and-trust-reset). Without the exported audit go through
+   [without a complete record](#without-a-complete-record).
+4. Trust it. This needs every driver's whole inventory, and is refused
    (`refused_unaccounted`) while an instance is listed that the store does not know.
 
    ```sh
@@ -617,7 +627,7 @@ Once for each new store, after `Client.Migrate` and before the service starts.
    is not the store you think, or it was restored. Go to
    [trust reset](#backup-restore-and-trust-reset).
 
-4. Start the service, and check what it holds.
+5. Start the service, and check what it holds.
 
    ```sh
    leasectl resources list
@@ -644,7 +654,9 @@ leasectl resources reconcile
 
 Work in progress can show up as a difference, so repeat it before you act.
 `refused_inventory` means that a driver could not list everything, or refused to:
-see [refused sweep](#refused-sweep).
+see [refused sweep](#refused-sweep). Nothing is compared then, but `bound`, `trusted`
+and `incarnation` are printed beside the refusal, for `--reset-trust` and
+`reauthorize`.
 
 Without the operator binary, list what a running service holds. `URL` is where
 its API is mounted, which must stay private:
@@ -708,11 +720,17 @@ it once more before you replace it.
 1. Stop every controller of the service. Set `ResourceSweepCleanup` to false.
 2. Restore the store. Run `Client.Migrate`. **Do not start the service.**
 3. Read the binding. It still says `"trusted": true`, from before the backup. Put
-   its `incarnation` in `BINDING`, and keep the report.
+   its `incarnation` in `BINDING`, and keep the report. While a driver refuses its
+   inventory this fails with `refused_inventory`, and still prints `bound`,
+   `trusted` and `incarnation`, which is all that step 4 needs.
 
    ```sh
    leasectl resources reconcile
    ```
+
+   `"bound": false` means that the backup is from before the first binding. There is
+   no trust to reset: do step 2 of the [first binding](#first-binding), and go on
+   with step 5 here. Do the same if there is no backup at all.
 
 4. Reset the trust. This quarantines the store and mints a new incarnation, so
    that later attempts cannot repeat an identity the backup has forgotten. Put
@@ -725,11 +743,28 @@ it once more before you replace it.
 
    Its `next` names the step that follows. **Do not skip it**: nothing checks later
    whether it was done.
-5. Repeat what the backup has forgotten, from the exported audit. Take every row
-   whose `at` is later than the start of the backup, and some from before it if you
-   are not sure. Repeating too much only withholds.
+5. Repeat what the backup has forgotten. If this store replaces one that was lost,
+   restored from a backup (also one from before its first binding) or begun without
+   any backup, **release everything that the exported audit shows as revoked since
+   that backup, or ever if there is none, and `settle-grant` every grant used
+   since**. The store cannot tell what it has forgotten.
 
-   For each `release`, revoke the resource again. `AGGREGATE`, `NAMESPACE`, `ID`,
+   Take every row of the export whose `at` is later than the start of the backup,
+   and some from before it if you are not sure. Repeating too much never allows
+   anything, but a repeated release can **cost a running instance**: one that was
+   started after a later `reauthorize`, and whose authority the audit proves, is
+   then not adopted and has to be ended.
+
+   **You may leave out a `release`** only if the exported audit has a later
+   `reauthorize` of the same resource: the same `aggregate_type`, `namespace`,
+   `aggregate_id` and `name`, further down in the same export. Still settle the
+   grant of that `reauthorize` as used, as below. A `release` that follows the last
+   `reauthorize` is always repeated. If in doubt, repeat the release. It is in doubt
+   if the export ends before the store was lost, since a later release may be
+   missing from it. If the backup itself has the resource barred, leaving out the
+   release does not help: the barrier stays, and the instance is not adopted.
+
+   For each other `release`, revoke the resource again. `AGGREGATE`, `NAMESPACE`, `ID`,
    `RESOURCE`, `INCARNATION` and `ATTEMPT` are the row's `aggregate_type`,
    `namespace`, `aggregate_id`, `name`, `incarnation` and `attempt`. On a quarantined
    store this works also if the backup has no such attempt, or none at all of that
@@ -740,7 +775,8 @@ it once more before you replace it.
      --incarnation "$INCARNATION" --attempt "$ATTEMPT" --actor "$ACTOR" --reason "revoked since the backup" --confirm "$ID/$RESOURCE"
    ```
 
-   For each `reauthorize` and `settle_grant`, record that its grant is used.
+   For each `reauthorize` and `settle_grant`, without exception, record that its
+   grant is used.
    `EVIDENCE` is the row's `evidence`:
 
    ```sh
@@ -758,8 +794,9 @@ it once more before you replace it.
    - `refused_stale_target`: the schema has no such resource, or the store has a
      later attempt of it, or this number under another incarnation. For a row from
      after the backup, release the attempt that `list` shows instead.
-   - A resource that was reauthorized since the backup is barred again as well. That
-     is meant: allow it with a **new** grant once the store is trusted
+   - A resource that was reauthorized since the backup is barred again as well, if
+     you repeated its release or the backup has it barred. That is meant: allow it
+     with a **new** grant once the store is trusted
      ([parked release](#parked-release), step 4).
    - If the record is missing, or ends before the store was lost, go through
      [without a complete record](#without-a-complete-record) before you go on.
@@ -791,6 +828,19 @@ it once more before you replace it.
      from your separate record. An instance of a resource that is barred is not
      adopted, whatever the proof.
    - **End it** with the backend's own tools, by its immutable ID.
+   - **Two attempts of one resource** are both listed, although you gave proof or the
+     store has them. Loom starts an attempt only after every earlier one was
+     released, so one of them should not be there, and it does not guess which. Find
+     out, and end that one. Evidence of an attempt is refused in the same way if the
+     store has a later one of that resource, or another of that number.
+
+   `superseded` lists the attempts that the backup still shows as held, although an
+   adopted later one proves that they were released. Their hold is withdrawn, so the
+   loop is told of the adopted one alone, and nothing is started in their place. The
+   driver still confirms the release of each. One whose start was uncertain in the
+   backup stays `unknown` until its deadline, and then says `next="resolve"`: go
+   through [manual resolution](#manual-resolution), where the adopted successor is
+   your evidence that it had ended. Until then a `Restart` of that resource is refused.
 
 7. Start the service. `adopted` instances keep their names and are not started
    again. `missing` attempts are looked for, not declared dead. A request
@@ -869,7 +919,7 @@ allow them again.
 
    | Shown | Do |
    | --- | --- |
-   | `next="reconcile"`, no `deadline` | A probe failed. Check the backend: its service, socket and permissions. `last` and `confirmed` say what was last known |
+   | `next="reconcile"`, no `deadline` | A probe failed. Check the backend: its service, socket and permissions. `last` and `confirmed` say what was last known. For `providers/proc` also see below |
    | `next="reconcile"` with a `deadline` | A start is unsettled. Repair the backend if it is down, and wait |
    | `next="resolve"` | Go on with [manual resolution](#manual-resolution) |
 
@@ -881,6 +931,18 @@ allow them again.
    ```
 
 To give the resource up instead, release it as in [Late start](#late-start).
+
+**A process of another PID namespace** (`providers/proc`) does not recover by
+itself. After the service's container was replaced, with `StateDir` on a volume, a
+PID says nothing any more, so every probe and stop fails until the host restarts.
+A release does not help either, and `resolve` is `refused_live`. First **prove that
+nothing of the attempt runs**, neither its process nor another of its group. That the
+container which ran it was removed is such a proof, but not if it shared the PID
+namespace of the host or of another container: then look for the processes there,
+and end them. Only then call `Driver.AbandonProcess(outsideName, proof)` in the
+service. The next probe answers `gone`, or the pending stop succeeds. The
+[README](../../providers/proc/README.md#settling-a-process-of-another-pid-namespace)
+has the steps, and how to tell that it is this case.
 
 ### Parked release
 
@@ -1222,6 +1284,14 @@ waiting.
    reservation with `Driver.Abandon`
    ([steps](../../providers/proc/README.md#resolving-an-unresolved-start)). Until
    then its `Find` fails, and the resolution is `refused_unverified`.
+
+   `Abandon` is for a start without a recorded process. If the driver has recorded one,
+   and it is of another PID namespace, that is refused, and so is this resolution
+   (`refused_live`): the call is `Driver.AbandonProcess`. First prove that nothing of
+   the attempt runs, neither its process nor another of its group
+   ([steps](../../providers/proc/README.md#settling-a-process-of-another-pid-namespace)).
+   The next probe or stop then settles the attempt. Go on with step 3 only if it
+   still says `next="resolve"`.
 3. Resolve it. Every lookup by Loom raises the epoch. On `refused_stale_target`
    read the attempt again and repeat.
 
@@ -1363,7 +1433,7 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Subject | Tests |
 | --- | --- |
 | Schema and generation | [`sdl/resource_test.go`](../../sdl/resource_test.go), [`cmd/loom/resources_test.go`](../../cmd/loom/resources_test.go) |
-| Binding, restore, trust | [`resource_trust_test.go`](../../resource_trust_test.go), [`resource_restore_test.go`](../../resource_restore_test.go), [`restore_test.go`](../../cli/resources/restore_test.go), [`resource_binding_test.go`](../../resource_binding_test.go) |
+| Binding, restore, trust | [`resource_trust_test.go`](../../resource_trust_test.go), [`resource_restore_test.go`](../../resource_restore_test.go), [`resource_superseded_test.go`](../../resource_superseded_test.go), [`restore_test.go`](../../cli/resources/restore_test.go), [`resource_binding_test.go`](../../resource_binding_test.go) |
 | Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resource_plan_test.go`](../../resource_plan_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
 | Release and endings | [`resource_release_test.go`](../../resource_release_test.go), [`resources_release_test.go`](../../internal/e2e/resources_release_test.go) |
 | Undeclared resources, missing drivers, lost answers, a store clock that steps back | [`resource_undeclared_test.go`](../../resource_undeclared_test.go), [`resources_undeclared_test.go`](../../internal/e2e/resources_undeclared_test.go) |
@@ -1410,7 +1480,7 @@ These are open until the release gate, R18 in the
 | Gate | Evidence so far | Outstanding |
 | --- | --- | --- |
 | Processes on Linux | `TestResourceProcessLifecycle` passed with real processes on one host (WSL2) | A run on the release candidate |
-| Processes on macOS | None. The code type-checks | A run on a Mac |
+| Processes on macOS | The package's tests passed on macOS 27.2.1, arm64, on commit 74cfd06 ([README](../../providers/proc/README.md#tests)) | A run on the release candidate |
 | Podman | `TestPodmanIntegration` passed once, on a disposable rootless Podman 4.9.3. Everything else used a fake server | A run on the release candidate. Podman 5 and rootful Podman were not run |
 | Mesh | **None.** Its spike has not been ported, so no saving in phases or time is claimed | The port on a Mesh branch, its ten scenarios, and a controller killed with `SIGKILL` and upgraded during a running job |
 | Scale | See [Limits](#limits) | 10,000 held attempts within one interval on SQLite, and on PostgreSQL with fsync on |

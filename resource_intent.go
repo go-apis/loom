@@ -43,6 +43,7 @@ type lookResources struct {
 	refs    map[string]struct{}
 	marks   map[string]resourceMark
 	lost    map[string]string // the unregistered driver of a held attempt, by resource
+	retired map[string]bool   // resources with a superseded attempt, not released yet
 
 	intents  []resourceIntent
 	conflict error
@@ -127,7 +128,7 @@ func sayResource(ctx context.Context, call, action, name string, spec any) error
 			if driver := r.lost[name]; action == resourceRestart && driver != "" {
 				return fmt.Errorf("loom: %s %s: %w", call, name, lostResourceDriver(driver))
 			}
-			if action == resourceRestart && (held.Queued || unresolvedResource(held.Status)) {
+			if action == resourceRestart && (held.Queued || r.retired[name] || unresolvedResource(held.Status)) {
 				return fmt.Errorf("loom: %s %s: %w", call, name, errResourceUnresolved)
 			}
 		}
@@ -197,6 +198,16 @@ func (a resourceAttempt) record(queued, blocked bool) ResourceRecord {
 	}.public()
 }
 
+// supersededIn reports that the attempt is only left to be released while a
+// later one already has its instance. Loom starts none before that release,
+// so this is so only after TrustResources adopted the later one. The look is
+// not told of the earlier attempt: it would take it for the current one.
+func (a resourceAttempt) supersededIn(later []resourceAttempt) bool {
+	return a.desired == resourceRelease && a.status != ResourceReleased && slices.ContainsFunc(later, func(b resourceAttempt) bool {
+		return b.name == a.name && b.attempt > a.attempt && b.status != ResourceReleased && len(b.ref) > 0
+	})
+}
+
 // prepareLookResources tells a look its resources and their notes, and notes
 // what it was told for settlement.
 func (c *Client) prepareLookResources(ctx context.Context, told *Looking, said *lookResources, defs []ResourceDef) error {
@@ -231,6 +242,13 @@ func (c *Client) prepareLookResources(ctx context.Context, told *Looking, said *
 				told.ResourceNotes = append(told.ResourceNotes, n.public())
 			}
 			said.given = append(said.given, given)
+		}
+		if a.supersededIn(attempts[i+1:]) {
+			if said.retired == nil {
+				said.retired = map[string]bool{}
+			}
+			said.retired[a.name] = true
+			continue
 		}
 		held := slices.ContainsFunc(attempts[:i], func(b resourceAttempt) bool { return b.name == a.name && b.status != ResourceReleased })
 		if a.status == ResourceReleased && (held || slices.ContainsFunc(attempts[i+1:], func(b resourceAttempt) bool { return b.name == a.name })) {

@@ -42,9 +42,12 @@ Take the installation and host from a record kept apart from the service, and th
 --bind needs no binding incarnation, and --reset-trust no evidence.
 
 After a restore: reconcile --reset-trust, then release everything revoked since the backup and settle-grant every
-grant used since, both from the exported audit, and only then reconcile --trust.
+grant used since, both from the exported audit, and only then reconcile --trust. With a backup from before the
+first binding, or without any backup, do the same between reconcile --bind and --trust.
 
-reconcile alone reports how the drivers' inventories differ from the store, and changes nothing.
+reconcile alone reports how the drivers' inventories differ from the store, and changes nothing. While a driver
+refuses its inventory it still prints bound, trusted and incarnation, and fails with refused_inventory.
+--trust lists as superseded the attempts that an adopted later one proves to have been released.
 On SQLite, while a controller in another process holds the lock in ResourceStateDir, list and reconcile
 alone say so, and the others are refused with refused_controller_running.
 Only list --url works without the application's client. The other commands belong in its operator binary.
@@ -333,8 +336,10 @@ func (c *command) settleGrant(ctx context.Context, args []string) error {
 	return c.print(applied{Action: "settle_grant", Outcome: "applied"})
 }
 
-// afterReset is what the store cannot know that it needs.
-const afterReset = "before --trust: if the store was restored, release everything that the exported audit shows as revoked since the backup, " +
+// beforeTrust is what the store cannot know that it needs. The guide says it in
+// the same words, for the first binding and for a restore.
+const beforeTrust = "before --trust: if this store replaces one that was lost, restored from a backup (also one from before its first binding) " +
+	"or begun without any backup, release everything that the exported audit shows as revoked since that backup, or ever if there is none, " +
 	"and settle-grant every grant used since. The store cannot tell what it has forgotten. " +
 	"See 'Backup restore and trust reset' in docs/notes/held-resources.md"
 
@@ -345,6 +350,7 @@ type reconciled struct {
 	Trusted     bool     `json:"trusted"`
 	Adopted     []string `json:"adopted,omitempty"`
 	Missing     []string `json:"missing,omitempty"`
+	Superseded  []string `json:"superseded,omitempty"` // proven released by a later attempt that was adopted
 	Unaccounted []string `json:"unaccounted,omitempty"`
 	Next        string   `json:"next,omitempty"` // what the operator has to do now
 }
@@ -371,6 +377,21 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 			return c.errorf("without --bind, --trust or --reset-trust it only reports, and takes no other flag")
 		}
 		report, err := c.client.InspectResourceInventory(ctx)
+		if refusal := loom.ResourceRefusal(err); refusal == "refused_inventory" {
+			// Nothing was compared, but --reset-trust and reauthorize need the
+			// incarnation, and no other command shows it.
+			unprinted := c.print(struct {
+				Outcome     string `json:"outcome"`
+				Bound       bool   `json:"bound"`
+				Trusted     bool   `json:"trusted"`
+				Incarnation string `json:"incarnation,omitempty"`
+				Controller  string `json:"controller,omitempty"`
+			}{refusal, report.Bound, report.Trusted, report.Incarnation, c.controller()})
+			if unprinted != nil {
+				return errors.Join(c.failed(err), unprinted)
+			}
+			return c.failed(err)
+		}
 		if err != nil {
 			return c.failed(err)
 		}
@@ -394,7 +415,7 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 	if *trust {
 		found, err := c.client.TrustResources(ctx, c.auth)
 		result := reconciled{Action: "trust", Outcome: "applied", Incarnation: c.auth.Incarnation.String(), Trusted: true,
-			Adopted: found.Adopted, Missing: found.Missing, Unaccounted: found.Unaccounted}
+			Adopted: found.Adopted, Missing: found.Missing, Superseded: found.Superseded, Unaccounted: found.Unaccounted}
 		if err != nil {
 			err = c.failed(err)
 			if len(found.Unaccounted) == 0 {
@@ -404,13 +425,17 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 		}
 		return errors.Join(err, c.print(result))
 	}
-	action, operate, next := "bind", c.client.BindResources, ""
+	action, operate := "bind", c.client.BindResources
 	if *reset {
-		action, operate, next = "reset_trust", c.client.ResetResourceTrust, afterReset
+		action, operate = "reset_trust", c.client.ResetResourceTrust
 	}
 	binding, err := operate(ctx, c.auth)
 	if err != nil {
 		return c.failed(err)
+	}
+	next := ""
+	if !binding.Trusted { // binding again leaves a trusted store as it is
+		next = beforeTrust
 	}
 	return c.print(reconciled{Action: action, Outcome: "applied", Incarnation: binding.Incarnation.String(), Trusted: binding.Trusted, Next: next})
 }

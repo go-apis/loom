@@ -200,7 +200,7 @@ func TestResourceBinding(t *testing.T) {
 		})
 
 		t.Run("restore", func(t *testing.T) {
-			running, lost := newResourceTestInstance(), newResourceTestInstance()
+			running, lost, moved := newResourceTestInstance(), newResourceTestInstance(), newResourceTestInstance()
 			old := openResource(t, c, running, "pod")
 			pending := openResource(t, c, running, "egress")
 			gone := openResource(t, c, lost, "pod")
@@ -209,11 +209,13 @@ func TestResourceBinding(t *testing.T) {
 				t.Fatal(ok, err)
 			}
 			execResource(t, c, `UPDATE loom_resources SET status='running', handle='{"id":"lost"}' WHERE outside=$1`, gone.outside)
+			first := openResource(t, c, moved, "pod")
+			execResource(t, c, `UPDATE loom_resources SET desired='release', status='released' WHERE outside=$1`, first.outside)
 			before := binding()
 			restore := resourceStoreSnapshot(t, c)
 
-			// After the backup: old started, and a second attempt followed the first.
-			newer := openResource(t, c, running, "pod")
+			// After the backup: old started, and a second attempt followed a released one.
+			newer := openResource(t, c, moved, "pod")
 			if newer.attempt != 2 {
 				t.Fatalf("newer %+v", newer)
 			}
@@ -258,7 +260,7 @@ func TestResourceBinding(t *testing.T) {
 			refuses(t, c, errResourceQuarantined)
 
 			proof := ResourceOwnership{
-				Driver: "fake", Aggregate: "Lease", Namespace: "ns", InstanceID: running.id,
+				Driver: "fake", Aggregate: "Lease", Namespace: "ns", InstanceID: moved.id,
 				Resource: "pod", Attempt: 2, Incarnation: before.Incarnation, Spec: newer.spec,
 			}
 			for name, change := range map[string]func(*ResourceOwnership){
@@ -302,8 +304,8 @@ func TestResourceBinding(t *testing.T) {
 			if got := reloadResource(t, c, pending); got.status != "requested" || !got.uncertainStart {
 				t.Errorf("missing request %+v", got)
 			}
-			next := openResource(t, c, running, "pod")
-			if next.attempt != 3 || next.incarnation != reset.Incarnation || next.outside == newer.outside || next.seq != 4 {
+			next := openResource(t, c, moved, "pod")
+			if next.attempt != 3 || next.incarnation != reset.Incarnation || next.outside == newer.outside || next.seq != 3 {
 				t.Fatalf("next attempt %+v", next)
 			}
 			// A counter restored to the same number still gives another identity.

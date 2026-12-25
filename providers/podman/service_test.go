@@ -268,8 +268,17 @@ func TestARefusedInventoryNamesTheObject(t *testing.T) {
 
 			var out bytes.Buffer
 			err := resources.Run(t.Context(), j.client(), []string{"reconcile"}, &out)
-			if err == nil || loom.ResourceRefusal(errors.Unwrap(err)) != "refused_inventory" || out.Len() != 0 {
+			if err == nil || loom.ResourceRefusal(errors.Unwrap(err)) != "refused_inventory" {
 				t.Fatalf("reconcile: %v\n%s", err, &out)
+			}
+			// Beside the refusal it prints the binding, and nothing else.
+			var shown map[string]any
+			if err := json.Unmarshal(out.Bytes(), &shown); err != nil {
+				t.Fatalf("%v\n%s", err, &out)
+			}
+			if _, err := uuid.Parse(fmt.Sprint(shown["incarnation"])); err != nil || len(shown) != 4 ||
+				shown["outcome"] != "refused_inventory" || shown["bound"] != true || shown["trusted"] != true {
+				t.Errorf("reconcile printed %s", &out)
 			}
 			check("reconcile", err.Error())
 

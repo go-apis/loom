@@ -398,12 +398,40 @@ func runbookFirstBinding(t *testing.T, steps []*runbookStep) {
 		t.Fatal("started on an unbound store")
 	}
 	p.do(1, `"bound": false`, `"listed": 0`)
-	p.binding(p.do(2, `"outcome": "applied"`, `"trusted": false`))
+	out := p.do(2, `"outcome": "applied"`, `"trusted": false`, "before --trust", "settle-grant")
+	p.binding(out)
+	wantForgottenInGuide(t, out)
 	p.do(3, `"outcome": "applied"`, `"trusted": true`)
 	p.start()
 	p.take()
 	p.becomes(1, loom.ResourceRunning)
 	p.do(4, `"pod" attempt=1 status="running" next="observe"`)
+}
+
+// wantForgottenInGuide checks that both ways to a trusted store say in the
+// command's own words what has to be repeated first.
+func wantForgottenInGuide(t *testing.T, out string) {
+	t.Helper()
+	var bound struct{ Next string }
+	if err := json.Unmarshal([]byte(out), &bound); err != nil {
+		t.Fatal(err)
+	}
+	words, _, ok := strings.Cut(strings.TrimPrefix(bound.Next, "before --trust: "), " See ")
+	if !ok || words == "" {
+		t.Fatalf("next is %q", bound.Next)
+	}
+	raw, err := os.ReadFile(guide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"First binding", "Backup restore and trust reset"} {
+		_, section, _ := strings.Cut(string(raw), "\n### "+name+"\n")
+		section, _, _ = strings.Cut(section, "\n### ")
+		plain := strings.Join(strings.Fields(strings.NewReplacer("`", "", "*", "").Replace(section)), " ")
+		if !strings.Contains(strings.ToLower(plain), strings.ToLower(words)) {
+			t.Errorf("%q in the guide does not say: %s", name, words)
+		}
+	}
 }
 
 func runbookInventory(t *testing.T, steps []*runbookStep) {
@@ -497,6 +525,7 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 	revoked := p.another() // since the backup, which shows it running
 	granted := p.another() // before it, and reauthorized since
 	p.revoke(1)
+	renewed := p.another() // since the backup revoked, reauthorized and restarted
 	backup := loomtest.SQLitePath(t) + ".backup"
 	db, err := sql.Open("sqlite", "file:"+p.config.SQLitePath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
@@ -521,6 +550,14 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 	}
 	p.take()
 	regranted := p.becomes(2, loom.ResourceRunning)
+	p.lease = renewed
+	superseded, _ := p.attempt(1)
+	p.revoke(1)
+	if err := p.reauthorize(1, "grant-2"); err != nil {
+		t.Fatal(err)
+	}
+	p.take()
+	proven := p.becomes(2, loom.ResourceRunning)
 	_, audit := p.rows(export)
 	audit = audit[len(before):]
 	stop()
@@ -538,9 +575,21 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 		t.Fatal("the reset kept the incarnation")
 	}
 
+	// Only a release with a later reauthorize of the same resource is left out,
+	// and the grant of that one is settled as used.
+	reauthorized := func(i int) bool {
+		return slices.ContainsFunc(audit[i+1:], func(later map[string]string) bool {
+			return later["action"] == "reauthorize" && !slices.ContainsFunc([]string{"aggregate_type", "namespace", "aggregate_id", "name"},
+				func(column string) bool { return later[column] != audit[i][column] })
+		})
+	}
 	var actions []string
-	for _, row := range audit {
+	for i, row := range audit {
 		p.apply(row)
+		if row["action"] == "release" && reauthorized(i) {
+			actions = append(actions, "left out")
+			continue
+		}
 		actions = append(actions, row["action"])
 		if row["action"] == "release" {
 			p.do(3, `"outcome": "applied"`)
@@ -549,12 +598,12 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 			p.do(4, `"outcome": "applied"`)
 		}
 	}
-	if !slices.Equal(actions, []string{"release", "release", "reauthorize"}) {
+	if !slices.Equal(actions, []string{"release", "release", "reauthorize", "left out", "reauthorize"}) {
 		t.Fatalf("exported %q", actions)
 	}
 	p.vars["EVIDENCE"] = "record-1"
 
-	if out := p.refuses(6, "refused_unaccounted"); !strings.Contains(out, since.Outside) || !strings.Contains(out, regranted.Outside) || strings.Contains(out, kept.Outside) {
+	if out := p.refuses(6, "refused_unaccounted"); !strings.Contains(out, since.Outside) || !strings.Contains(out, regranted.Outside) || !strings.Contains(out, proven.Outside) || strings.Contains(out, kept.Outside) {
 		t.Fatalf("unaccounted\n%s", out)
 	}
 	// The guide's Go: independent evidence of the attempts without a row.
@@ -569,16 +618,22 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 		}
 	}
 	// Proof does not bring back what is barred, so the operator ends that one.
-	report, err := p.client.TrustResources(t.Context(), p.authority(), proof(since), proof(regranted))
+	report, err := p.client.TrustResources(t.Context(), p.authority(), proof(since), proof(regranted), proof(proven))
 	if loom.ResourceRefusal(err) != "refused_unaccounted" || !slices.Equal(report.Unaccounted, []string{regranted.Outside}) {
 		t.Fatalf("%+v, %v", report, err)
 	}
 	p.end(regranted.Outside)
-	report, err = p.client.TrustResources(t.Context(), p.authority(), proof(since))
-	if err != nil || len(report.Adopted) != 2 || len(report.Missing) != 1 {
+	report, err = p.client.TrustResources(t.Context(), p.authority(), proof(since), proof(proven))
+	if err != nil || len(report.Adopted) != 3 || len(report.Missing) != 1 || !slices.Equal(report.Superseded, []string{superseded.Outside}) {
 		t.Fatalf("%+v, %v", report, err)
 	}
 	p.start()
+	// Its authority is proven, so it runs on, and its loop holds it.
+	p.lease = renewed
+	p.becomes(1, "released")
+	if r := p.becomes(2, loom.ResourceRunning); r.Outside != proven.Outside || r.Blocked {
+		t.Fatalf("the proven instance is %+v", r)
+	}
 	// No loop of the backup holds it, so an operator releases it.
 	p.lease = work
 	adopted := p.becomes(1, loom.ResourceRunning)
@@ -595,7 +650,7 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 	// What was revoked stays so, however often its loop asks for it.
 	p.lease = revoked
 	p.becomes(1, "released")
-	for _, lease := range []loom.CommandBase{revoked, opened, granted} {
+	for _, lease := range []loom.CommandBase{revoked, opened, granted, renewed} {
 		p.lease = lease
 		p.take()
 	}
@@ -613,8 +668,22 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 	if err := p.reauthorize(1, "grant-1"); loom.ResourceRefusal(err) != "refused_grant" {
 		t.Errorf("the grant was used again: %v", err)
 	}
-	if c, _ := p.counts(); c != 6 {
-		t.Errorf("%d created, want the 6 from before the restore", c)
+	p.lease = renewed
+	p.mu.Lock()
+	key := p.keys[proven.Outside]
+	p.mu.Unlock()
+	if r, _ := p.attempt(2); r.Status != loom.ResourceRunning || p.driver.Counts(key).Stops != 0 {
+		t.Errorf("the proven instance is %+v", r)
+	}
+	if _, more := p.attempt(3); more {
+		t.Error("the proven instance has a successor")
+	}
+	p.revoke(2) // with its instance gone, its grant is still used up
+	if err := p.reauthorize(1, "grant-2"); loom.ResourceRefusal(err) != "refused_grant" {
+		t.Errorf("the grant was used again: %v", err)
+	}
+	if c, _ := p.counts(); c != 8 {
+		t.Errorf("%d created, want the 8 from before the restore", c)
 	}
 }
 
