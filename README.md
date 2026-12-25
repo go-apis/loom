@@ -417,6 +417,8 @@ everything else — `Dispatch`, `Load`, the readers, the relay — queues
 behind what is left. `pgxpool` defaults to `max(NumCPU, 4)` connections,
 so two services sharing one pool on a four-core host park all four and
 deadlock. Size `MaxConns` for the services on the pool, not for the host.
+Only a client with `Config.ResourceRunner` checks this: its `Start` refuses a
+pool with no connection to spare beside those it may keep, up to three.
 
 A process reacts to what happens after it is deployed. On `Start`, a
 process with no checkpoint row is checkpointed at the log's head before

@@ -24,7 +24,8 @@ import (
 //   - neither lets its loop end.
 //
 // A service that never had resources pays for this with one question when it
-// starts and one at each LookDone, and with none per look or tick.
+// starts, one a minute after that (resource_late.go) and one at each LookDone,
+// and with none per look or tick.
 
 // resourceUnattended is how long nobody has probed a held attempt whose
 // driver is not registered before its loop is told that its state is unknown.
@@ -56,14 +57,21 @@ func (c *Client) resourceInstallation() uuid.UUID {
 // findStoredResources asks the store whether the service was ever bound to a
 // resource installation, and answers what it knows from then on. No attempt
 // can be opened without a binding, and nothing removes one. A store without
-// the tables holds nothing.
+// the tables holds nothing. Tables that were seen once are not asked for again.
 func (c *Client) findStoredResources(ctx context.Context, q querier, lock string) (found bool, err error) {
-	if kept, err := resourcesKept(ctx, q); err != nil || !kept {
-		return false, err
+	if !c.resourceTables.Load() {
+		if kept, err := resourcesKept(ctx, q); err != nil || !kept {
+			return false, err
+		}
+		c.resourceTables.Store(true)
 	}
 	b, err := c.readResourceBinding(ctx, q, lock)
-	if err != nil || b == nil {
+	if err != nil {
+		c.resourceTables.Store(false) // perhaps they are gone
 		return false, err
+	}
+	if b == nil {
+		return false, nil
 	}
 	if c.resourcesStored.CompareAndSwap(nil, &b.InstallationID) {
 		if start := c.startResourcesLate.Swap(nil); start != nil {
@@ -179,39 +187,18 @@ func (c *Client) reportUnregistered(ctx context.Context, missing heldByDriver) {
 
 // startResources runs what a client of a service with resources runs, until
 // ctx ends. The channel it answers closes once no driver call is left
-// running. It is nil if this client makes none.
-func (c *Client) startResources(ctx context.Context, poll time.Duration, stands bool, reported heldByDriver) <-chan struct{} {
+// running. It is nil if this client makes none. A client that is late, because
+// it learned of the resources only now, has reported nothing yet.
+func (c *Client) startResources(ctx context.Context, poll time.Duration, stands bool, reported heldByDriver, late bool) <-chan struct{} {
 	done := c.startResourceRunner(ctx)
 	if c.electsResourceRunner() {
 		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.resourceLead(), poll) })
 	}
-	if !c.resourceRunner && len(c.resourceDrivers) > 0 {
+	if !c.runsResources() && len(c.resourceDrivers) > 0 {
 		c.clock.Go(ctx, func(ctx context.Context) { c.watchUnworkedResources(ctx, stands) })
 	}
-	c.clock.Go(ctx, func(ctx context.Context) { c.watchUnregisteredResources(ctx, stands, reported) })
+	c.clock.Go(ctx, func(ctx context.Context) { c.watchUnregisteredResources(ctx, stands, reported, late) })
 	return done
-}
-
-// startResourcesOnce is startResources for a client whose service has no
-// resources as far as it knows. It runs if the client learns otherwise,
-// from a loop that ends or when a newer generation has gone.
-func (c *Client) startResourcesOnce(ctx context.Context, poll time.Duration, stands bool) {
-	start := func() {
-		if ctx.Err() != nil {
-			return
-		}
-		if c.resourceRunner && c.localResources() {
-			c.log.ErrorContext(ctx, "the store holds resources that another build opened since this client started: restart it, so that it can take the controller lock and work on them")
-			return
-		}
-		c.startResources(ctx, poll, stands, nil)
-	}
-	c.startResourcesLate.Store(&start)
-	if c.usesResources() { // found meanwhile
-		if start := c.startResourcesLate.Swap(nil); start != nil {
-			(*start)()
-		}
-	}
 }
 
 // watchUnregisteredResources looks every LoopEvery for attempts whose driver
@@ -220,20 +207,14 @@ func (c *Client) startResourcesOnce(ctx context.Context, poll time.Duration, sta
 // the loops told that nobody knows how such an attempt stands. The client
 // that leads the resource work does this, and where that is not this
 // client's business, the one that leads the processes. The same turn looks for
-// attempts that no loop will release (resource_loopless.go).
-func (c *Client) watchUnregisteredResources(ctx context.Context, elected bool, reported heldByDriver) {
-	t := c.clock.NewTicker(ctx, LoopEvery)
-	defer t.Stop()
+// attempts that no loop will release (resource_loopless.go). A client that is
+// late has its first turn as soon as it can have the lead.
+func (c *Client) watchUnregisteredResources(ctx context.Context, elected bool, reported heldByDriver, late bool) {
 	said := unregisteredReport{reported, c.clock.Now()}
 	var loopless looplessReport
-	for {
-		select {
-		case <-ctx.Done():
+	turn := func() {
+		if c.runsResources() && !c.leadsResources() || !c.runsResources() && (!c.newest() || elected && !c.leading()) {
 			return
-		case <-t.C():
-		}
-		if c.resourceRunner && !c.leadsResources() || !c.resourceRunner && (!c.newest() || elected && !c.leading()) {
-			continue
 		}
 		if err := c.checkUnregisteredResources(ctx, &said); err != nil && ctx.Err() == nil {
 			c.log.WarnContext(ctx, "looking for resources whose driver is not registered", "error", err)
@@ -241,6 +222,26 @@ func (c *Client) watchUnregisteredResources(ctx context.Context, elected bool, r
 		if err := c.checkLooplessResources(ctx, &loopless); err != nil && ctx.Err() == nil {
 			c.log.WarnContext(ctx, "looking for held resources without a loop", "error", err)
 		}
+	}
+	if late {
+		soon := c.clock.NewTimer(ctx, LoopSoon)
+		select {
+		case <-ctx.Done():
+			soon.Stop()
+			return
+		case <-soon.C():
+		}
+		turn()
+	}
+	t := c.clock.NewTicker(ctx, LoopEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C():
+		}
+		turn()
 	}
 }
 
@@ -271,7 +272,44 @@ func (c *Client) checkUnregisteredResources(ctx context.Context, said *unregiste
 		c.reportUnregistered(ctx, missing)
 		*said = unregisteredReport{missing, now}
 	}
+	c.offerResourceLead(len(missing) > 0, news)
 	return c.doubtUnattendedResources(ctx, missing)
+}
+
+// resourceTurn is how long a runner that lacks a driver leads before it lets
+// another try. Turns are looked at every LoopEvery, so one lasts between this
+// and that much more: less than it takes for what the other works on to count as
+// unattended (resourceUnattended).
+const resourceTurn = LoopEvery / 2
+
+// offerResourceLead has a leading runner that lacks the driver of an unreleased
+// attempt give up the lead for two polls, in which any other runner tries for
+// it. Runners do not know of each other's drivers, so it is an offer:
+//
+//   - if nobody takes it, this one leads again after those two polls. The next
+//     offer then comes after twice the time, up to resourceReportEvery, so its
+//     own drivers' work is hardly held up. A driver that is newly missing is a
+//     reason to offer at once;
+//   - if one takes it that has every driver, that one has no reason to offer it
+//     and keeps it. A newer generation does not ask for it back from an
+//     older one for resourceReportEvery (runElection);
+//   - if one takes it that lacks another driver, it does the same. Each of them
+//     leads for at least resourceTurn, and begins by probing all it can.
+//
+// The hand-over is the one there is when a leader's session ends, and as safe:
+// whoever works on an attempt has a claim on it.
+func (c *Client) offerResourceLead(missing, news bool) {
+	lead := &c.resourceLeader
+	if !c.electsResourceRunner() || !lead.Load() {
+		return
+	}
+	if !missing || news {
+		lead.alone.Store(0)
+	}
+	turn := min(resourceTurn<<min(lead.alone.Load(), 10), resourceReportEvery)
+	if missing && c.clock.Since(time.Unix(0, lead.since.Load())) >= turn {
+		lead.aside.Store(true)
+	}
 }
 
 // doubtUnattendedResources makes held attempts unknown that are on record as

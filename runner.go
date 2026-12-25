@@ -75,6 +75,16 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.checkStoredResourceBinding(ctx); err != nil {
 		return err
 	}
+	// the watchdog runs on the lease holder: a service watched for its
+	// dead letters or lag stands for the lease even with no local process
+	stands := c.watching() || slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
+		local, _ := c.splitSubscriptions(p)
+		return len(local) > 0
+	})
+	c.resourcesBarred = c.resourceRunner && !c.usesResources() && c.registersLocalDriver()
+	if err := c.refuseSmallPool(stands); err != nil {
+		return err
+	}
 	if err := c.refuseUnregisteredDrivers(ctx, held); err != nil {
 		return err
 	}
@@ -136,15 +146,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	c.startTimerRunner(ctx, poll)
 	c.startBatchRunner(ctx, poll)
 	loopDone := c.startLoopRunner(ctx)
-	// the watchdog runs on the lease holder: a service watched for its
-	// dead letters or lag stands for the lease even with no local process
-	stands := c.watching() || slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
-		local, _ := c.splitSubscriptions(p)
-		return len(local) > 0
-	})
 	var resourcesDone <-chan struct{}
 	if c.usesResources() {
-		resourcesDone = c.startResources(ctx, poll, stands, c.unregistered(held))
+		resourcesDone = c.startResources(ctx, poll, stands, c.unregistered(held), false)
 	} else {
 		c.startResourcesOnce(ctx, poll, stands)
 	}
@@ -190,7 +194,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	}
 	// the positions runners reach by passing events they do not
 	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
-	go c.runCheckpointFlusher(ctx)
+	c.clock.Go(ctx, c.runCheckpointFlusher)
 	if stands {
 		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.processLead(), poll) })
 	}

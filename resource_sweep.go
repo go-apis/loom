@@ -163,10 +163,21 @@ func (s *resourceSweep) reset() {
 // controller's turn at the service's resources, ends.
 func (c *Client) sweepResources(ctx context.Context) {
 	s := c.newResourceSweep()
+	// A refusal that this controller logged and recorded in an earlier term is
+	// no news in this one, unless another has recorded something else since.
+	// Runners that lack different drivers lead in turns.
+	if was := c.resourceSwept.Load(); was != nil && *was != sweepComplete {
+		if last, err := c.lastSweepOutcome(ctx, c.db); err == nil && last == *was {
+			s.outcome = last
+		}
+	}
 	t := c.clock.NewTicker(ctx, LoopEvery)
 	defer t.Stop()
 	for {
 		s.sweep(ctx)
+		if outcome := s.outcome; outcome != "" {
+			c.resourceSwept.Store(&outcome)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -192,6 +203,9 @@ func (s *resourceSweep) sweep(ctx context.Context) (r resourceSweepReport) {
 	if err != nil {
 		r.outcome = sweepRefusal(err)
 		s.reset()
+		if errors.Is(err, errResourceLeadership) && s.c.resourceLeader.left.Load() {
+			return r // it gave the lead up itself, which is no trouble to tell
+		}
 	}
 	if r.outcome == sweepInterrupted || ctx.Err() != nil {
 		return r

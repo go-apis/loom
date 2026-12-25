@@ -245,6 +245,16 @@ needs none of it. One whose schema no longer declares any may still hold some
 ([Change the schema, a driver or the build](#change-the-schema-a-driver-or-the-build)).
 Before a service holds its first resource, read [the first rollout](#the-first-rollout).
 
+**What it costs a service without resources:** a client whose schema declares none
+asks the store at `Start` whether it was ever bound, and then once a minute, in case
+a newer build binds it. That is one `SELECT` of one row by its primary key, in a table
+with one row for each service, or one look into the catalog if `Migrate` has not made the
+tables yet. It uses a pooled connection for that moment and no goroutine of its own.
+A query that fails is asked again a minute later, and logged at most every ten. Nothing
+is asked per look (but once at each `LookDone`) or per tick of any runner, and nothing
+is logged. Once a binding is found the question stops, and the client does what one
+that knew at `Start` does.
+
 | `loom.Config` field | Meaning | Default |
 | --- | --- | --- |
 | `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one. It warns of one no resource names, which only serves [what is still held](#change-the-schema-a-driver-or-the-build) | required with resources |
@@ -294,6 +304,20 @@ So do it in two deployments:
    `loom.resource.loopless` stays at 0. If one is, an older client was still there:
    stop it, and [release the attempt](#a-held-resource-without-a-loop).
 
+**If you take the first rollout back** to a build on this Loom that has no resources
+yet, what was held is not forgotten. The old replicas may just have gone on running:
+each finds the binding within a minute. Then one that has the driver and
+`ResourceRunner` probes and stops what is held. Without the driver, the one that
+leads the processes, or each if none does, logs the error
+`resources are held by drivers this client does not register`
+([what to do](#change-the-schema-a-driver-or-the-build)). There are two things that
+such a replica cannot do without a restart, and both are logged as an error:
+
+- With a **local** driver and `ResourceRunner` it does not have the controller lock,
+  which is taken only by `Start`. It calls no driver.
+- If its `ResourceInstallationID` or `ResourceHostID` is not the store's, it neither
+  works on what is held nor reports it. `Start` would have refused.
+
 Going back to such a Loom is a [rollback](#roll-back-a-build) that needs an empty list.
 
 ### Which replicas need `ResourceRunner`
@@ -314,10 +338,30 @@ run looks as usual.
 - **With SQLite or a local driver** there is one client. Set it there. Every client
   with a local driver takes the controller's lock, also one without
   `ResourceRunner`, and then a second one cannot start.
+- **Give every runner every driver.** One that lacks some offers the lead to the
+  others now and then ([add a driver key](#add-a-driver-key)), which is meant for
+  the length of a rollout.
 
 A runner logs `resource lease acquired` when it takes the lead. `Client.Leading`
-and the lease in `Client.Status` are about the processes only. The lease costs its
-leader one more pooled connection.
+and the lease in `Client.Status` are about the processes only.
+
+### Connections
+
+On PostgreSQL a client keeps these connections of its pool, and works with the rest:
+
+| Kept | When |
+| --- | --- |
+| One to `LISTEN` | always |
+| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt` |
+| One for the resource lease | while it leads the resource work. It can with `ResourceRunner` and no local driver in use |
+
+If a pool has no more than that, everything in the client waits for ever. So `Start`
+of a client with `ResourceRunner` refuses such a pool and names the smallest
+`MaxConns` that works: **4** for a runner that can hold both leases, **3** for one that
+can hold one of them. A runner whose service has no resources yet is counted as if it
+had. This is the least that works, not a good size, because all work then takes turns
+on one connection. The check knows of one client: if several share a pool, add up
+what each keeps. Other clients are not checked.
 
 **If no runner is there,** a client without `ResourceRunner` logs
 `resource work is due and no client does it` as a warning, one to two minutes
@@ -469,6 +513,33 @@ once when there are none any more. `next` is `operator_release`, and
 3. Otherwise release each attempt as in [Parked release](#parked-release), with the
    aggregate's **old** name, as the list shows it. Any build that registers the driver
    can do that. If `next` is `driver`, register it first.
+
+### Add a driver key
+
+During a rolling deployment the older runners do not have the new driver, and one of
+them may lead. It cannot work on attempts of the new key. When it finds some, which it
+looks for every minute, it gives up the lead for two polls of `Start` (ten seconds by
+default), and logs `resource lease given up for a while`. So the new driver's first
+attempts start within about two minutes:
+
+- A runner that has every driver takes the lead and keeps it. A newer generation that
+  lacks a driver does not ask an older one for the lead for ten minutes.
+- If nobody takes it, the same one leads again after the two polls. It offers the lead
+  again after one or two minutes, then after about twice as long each time, up to
+  ten minutes. Its own attempts wait for those two polls only, and calls under way go on.
+  A runner with the driver that comes later gets the lead at the next offer, or at once
+  if it has a newer generation.
+- Runners that lack different drivers take turns of half a minute to a minute and a half.
+  Each probes what it can at the beginning of its turn. That keeps two of them going,
+  and is no way to run a service: no orphan sweep is made meanwhile, since it needs every driver.
+
+To avoid all of this, register before you use:
+
+1. Register the driver under the new key on every client with `ResourceRunner`, and
+   leave the schema as it is. Deploy.
+2. Check that no runner of the older build is left. One that restarts after step 3
+   refuses to start.
+3. Declare the resource that uses the key, generate and deploy.
 
 ### Rename a driver key
 

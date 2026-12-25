@@ -116,9 +116,10 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 		case was && !now:
 			c.log.InfoContext(ctx, "no newer generation is alive: this instance takes timers, batches and projections up again", c.genAttrs()...)
 			if !c.usesResources() {
-				// The newer build may have opened the service's first ones.
+				// The newer build may have opened the service's first ones. If
+				// this fails, resourceQuestion asks again.
 				if _, err := c.findStoredResources(look, c.db, ""); err != nil && ctx.Err() == nil {
-					c.log.WarnContext(ctx, "resources a newer generation left were not looked for", "error", err)
+					c.log.WarnContext(ctx, resourceQuestionFailed, "error", err)
 				}
 			}
 		}

@@ -291,7 +291,7 @@ func (c *Client) followResources(ctx context.Context, driver string, w ResourceW
 // wakes the loop if it finds a change. An unknown resource is left to its
 // backoff.
 func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) error {
-	if !c.resourceRunner {
+	if !c.runsResources() {
 		return nil
 	}
 	stale, err := c.queryResourceAttempts(ctx, c.db, resourceInstanceIs+` AND desired='hold' AND status='running'

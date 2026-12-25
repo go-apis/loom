@@ -74,6 +74,11 @@ import (
 // leases may be on different instances, and one that has both holds two
 // connections. Only a service with remote resource drivers on PostgreSQL has
 // this election.
+//
+// The runners need not have the same drivers. One that leads and finds held
+// attempts of a driver it does not register gives this lead up for two polls, so
+// that another can take it (offerResourceLead). That is the only lease a
+// leader gives up without being asked.
 
 // lease is one of the elections a service holds.
 type lease struct {
@@ -236,10 +241,13 @@ func (c *Client) refuseMultiInstanceSQLite() error {
 
 // runElection keeps trying for a lease; while held, keeps the
 // connection alive and watches for its loss — or, with a generation, for
-// a newer generation asking for it.
+// a newer generation asking for it. One that gave a lease up because it cannot
+// do all of its work (leaderFlag.aside) tries for it again as ever, but does not
+// ask an older generation for it for a while: that one may be able to.
 func (c *Client) runElection(ctx context.Context, l lease, poll time.Duration) {
 	c.resolveGeneration(ctx)
 	var to takeover
+	var leaves time.Time // until when an older generation may keep it
 	for ctx.Err() == nil {
 		held, yielded, err := c.lead(ctx, l, poll)
 		if err != nil && ctx.Err() == nil {
@@ -255,7 +263,10 @@ func (c *Client) runElection(ctx context.Context, l lease, poll time.Duration) {
 			// its way. Should it be gone by then, this instance leads
 			// again until a newer one returns.
 			wait = 2 * poll
-		case !held && c.gen.n > 0:
+			if l.flag.left.Load() {
+				leaves = c.clock.Now().Add(resourceReportEvery)
+			}
+		case !held && c.gen.n > 0 && !c.clock.Now().Before(leaves):
 			fast, err := c.takeOver(ctx, l, &to, poll)
 			if err != nil && ctx.Err() == nil {
 				c.log.WarnContext(ctx, l.name+" lease take-over", "error", err)
@@ -282,7 +293,8 @@ func fastPoll(poll time.Duration) time.Duration {
 // lead tries the lease once. A follower returns at once, holding nothing.
 // A leader keeps the connection until ctx ends, the connection fails, or
 // it yields to a newer generation, and reports held so the caller can log
-// the hand-back, and yielded when it gave the lease to a newer one.
+// the hand-back, and yielded when it gave the lease to a newer one, or to
+// whoever wants it (leaderFlag.aside).
 func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, yielded bool, err error) {
 	conn, err := c.db.Acquire(ctx)
 	if err != nil {
@@ -294,6 +306,8 @@ func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, y
 		return false, false, err
 	}
 	if !got {
+		l.flag.left.Store(false)
+		l.flag.alone.Store(0)
 		return false, false, nil
 	}
 	if c.gen.n > 0 {
@@ -317,6 +331,11 @@ func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, y
 			return false, false, err
 		}
 	}
+	if l.flag.left.Swap(false) {
+		l.flag.alone.Add(1)
+	}
+	l.flag.aside.Store(false)
+	l.flag.since.Store(c.clock.Now().UnixNano())
 	l.flag.term.Add(1)
 	l.flag.Store(true)
 	defer l.flag.Store(false)
@@ -369,6 +388,12 @@ func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, y
 				return true, false, nil
 			case <-t.C():
 			}
+		}
+		if l.flag.aside.Swap(false) {
+			c.log.InfoContext(ctx, l.name+" lease given up for a while: another may be able to do what this instance cannot", c.genAttrs()...)
+			l.flag.left.Store(true)
+			l.flag.Store(false)
+			return true, true, nil
 		}
 		// Check that the session still answers before continuing to lead.
 		if _, err := conn.Exec(ctx, `SELECT 1`); err != nil {
@@ -497,6 +522,13 @@ func (c *Client) takeOver(ctx context.Context, l lease, to *takeover, poll time.
 // last, kept for the resource lease alone (resource_sweep.go).
 type leaderFlag struct {
 	atomic.Bool
-	term atomic.Int64
-	pid  atomic.Int32
+	term  atomic.Int64
+	pid   atomic.Int32
+	since atomic.Int64 // when it was last acquired, in Unix nanoseconds
+
+	// Only the resource lease is given up without being asked for
+	// (offerResourceLead).
+	aside atomic.Bool  // asks the leader to do so, at its next poll
+	left  atomic.Bool  // it did, and has not tried for the lease since
+	alone atomic.Int32 // how many times in a row nobody took it
 }

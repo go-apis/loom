@@ -249,7 +249,14 @@ type Config struct {
 	// apart from the process lease, and the newest Generation among them has
 	// it. Clients without it do not count, whatever they lead and however
 	// new they are. Set it on at least two for a hand-over. While nobody does
-	// the work, a client without it logs a warning (resource_unworked.go).
+	// the work, a client without it logs a warning (resource_unworked.go). One
+	// that lacks the driver of a held attempt offers the lead to the others now
+	// and then.
+	//
+	// The leader keeps a connection of DB for it. Start refuses a pool that is
+	// not larger than what this client may keep: at least 3, and 4 if it also
+	// has a process of local events, or OnDeadLetter, OnRunnerLag or
+	// OnEffectInDoubt.
 	//
 	// The runner also compares each driver's inventory with the store every
 	// LoopEvery, and reports instances no attempt accounts for: orphans.
@@ -379,7 +386,10 @@ type Client struct {
 	resourcesStored        atomic.Pointer[uuid.UUID]    // the installation the store was found bound to (resource_undeclared.go)
 	resourcesLeft          atomic.Pointer[heldByDriver] // what the store held at Start
 	startResourcesLate     atomic.Pointer[func()]
-	resourceNudge          chan struct{} // there may be due work: wake the resource runner
+	resourceTables         atomic.Bool            // the store was seen to have the resource tables
+	resourcesBarred        bool                   // it runs without the lock its local driver needs (resource_late.go)
+	resourceSwept          atomic.Pointer[string] // outcome of this client's last sweep, over its terms as leader
+	resourceNudge          chan struct{}          // there may be due work: wake the resource runner
 	resourceFreshness      time.Duration
 	resourceProbe          chan struct{} // holds one value per probe under way
 	resourceMisses         resourceMisses

@@ -85,6 +85,19 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   counted in `loom.resource.loopless`. Loom never releases it by itself. Before the
   first look that holds, every client on such a Loom must have stopped
   ([guide](docs/notes/held-resources.md#the-first-rollout)).
+- A client that was started before its service had resources learns of them within a
+  minute, whatever its loops do, and from then on reports, probes and stops what is held like
+  one that knew at `Start`. It matters if a first rollout is taken back while the old
+  replicas go on. A service that never has resources pays one indexed query a minute
+  ([guide](docs/notes/held-resources.md#turn-it-on)).
+- `Start` of a client with `Config.ResourceRunner` refuses a PostgreSQL pool that is not
+  larger than the connections this client may keep, and names the smallest `MaxConns`
+  that works. It hung without a word before. Other clients start as before
+  ([connections](docs/notes/held-resources.md#connections)).
+- A leading resource runner that finds held attempts of a driver it does not register
+  gives up the lead for two polls, so that one with the driver can take it. If none
+  does, it leads again and offers it less and less often
+  ([add a driver key](docs/notes/held-resources.md#add-a-driver-key)).
 - Every driver in `Config.ResourceDrivers` is now in use, also one that no
   resource names: `TrustResources` and the sweep ask for its inventory too.
   `New` still warns of it. Remove a registration that serves nothing.

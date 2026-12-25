@@ -51,7 +51,7 @@ func (c *Client) nudgeResources() {
 // drivers have one controller by their host lock, and SQLite one by
 // nature.
 func (c *Client) electsResourceRunner() bool {
-	return c.resourceRunner && c.usesResources() && c.pool != nil && !c.localResources()
+	return c.runsResources() && c.usesResources() && c.pool != nil && !c.localResources()
 }
 
 // leadsResources reports that this controller is the one to work on the
@@ -68,7 +68,7 @@ func (c *Client) leadsResources() bool {
 // startResourceRunner works on due attempts until ctx ends. The channel it
 // answers closes once no driver call is left running.
 func (c *Client) startResourceRunner(ctx context.Context) <-chan struct{} {
-	if !c.resourceRunner {
+	if !c.runsResources() {
 		return nil
 	}
 	done := make(chan struct{})
