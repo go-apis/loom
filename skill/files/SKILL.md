@@ -284,17 +284,19 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
 ```
 
 - Start from "A complete look" in the guide linked below, which is tested code:
-  read the record, handle `exited`, `gone` and `start_failed`, `Hold`, wait until
-  `running`, and `LookDone`. Compare with `loom.ResourceRunning` and the other
+  read the record, handle `exited`, `gone` and `start_failed`, give up an attempt
+  that never proved to have run, `Hold`, wait until `running`, and `LookDone`. Compare with `loom.ResourceRunning` and the other
   status constants, not with strings.
 - `Hold`, `Restart` and `Release` only record intent, committed with the
   look's commands. `Hold` on every look is right: it does nothing for an
   attempt that is not released, and never restarts an exited one.
 - `LookDone` releases everything and ends the loop once that is confirmed.
   Do not combine it with `Hold` or `Restart`.
-- `unknown` is not dead. Do not `Restart` because of it, and do not treat
-  `running` as ready. `Restart` is refused while an attempt is unresolved.
-  `Looking.Resource` returns the oldest attempt not released.
+- `unknown` is not dead. Do not `Restart` because of it. With a nil `StartedAt`
+  and the error `driver_error` it may never start: `Release` it after a limit
+  longer than `start_timeout`, and then run the job again only if it may run
+  twice. Do not treat `running` as ready. `Restart` is refused while an attempt
+  is unresolved. `Looking.Resource` returns the oldest attempt not released.
 - A spec names a trusted template. Never put a credential in it: use
   `loom.ResourceSecretRef` and `Config.ResourceSecretRefs`.
 - Nothing starts without `Config.ResourceDrivers`,

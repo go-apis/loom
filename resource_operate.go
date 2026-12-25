@@ -18,6 +18,10 @@ import (
 // it, whether or not the loop is parked. Applied and refused decisions are
 // both audited, in the transaction that decides.
 //
+// On SQLite each is refused while another process holds the controller lock
+// in Config.ResourceStateDir, and holds that lock until it is done
+// (ResourceControllerElsewhere). That refusal writes nothing, no audit either.
+//
 // Nothing here authorizes anybody. Expose it only to trusted operators and
 // supervisors.
 
@@ -92,6 +96,11 @@ func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, act
 	if err := c.checkResourceOperation(auth, target.ResourceOwner); err != nil {
 		return 0, err
 	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	record := target.audit("release", auth)
 	record.incarnation, record.attempt = target.Incarnation, target.Attempt
 	in := target.instance()
@@ -143,6 +152,11 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 	if err := c.checkResourceOperation(grant, owner); err != nil {
 		return 0, err
 	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	record := owner.audit("reauthorize", grant)
 	record.barrierGeneration = int64(generation)
 	_, err = c.decideResources(ctx, &record, func(tx Tx, b *ResourceBinding) error {
@@ -196,6 +210,11 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 	if err := c.checkResourceOperation(auth, r.ResourceOwner); err != nil {
 		return err
 	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	seen, looked, found, findErr := c.findUnresolved(ctx, r)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -239,7 +258,7 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 		})
 		return err
 	}
-	err := decide()
+	err = decide()
 	// The loop's end is told to its parent, whose row may be busy.
 	for began := time.Now(); asHandoffBusy(err) != nil && time.Since(began) < resourceClaimMargin; err = decide() {
 		select {

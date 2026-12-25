@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -190,6 +191,26 @@ func TestResourceRedaction(t *testing.T) {
 	for _, err := range []error{context.DeadlineExceeded, context.Canceled, privateErr} {
 		if got := resourceErrorCode(err); got != ResourceDriverError {
 			t.Fatalf("ambiguous failure classified as %q", got)
+		}
+	}
+}
+
+// Whatever a driver puts into it, a refused inventory shows only what can be
+// a kind and an ID.
+func TestResourceInventoryRefusedShowsOnlyIDs(t *testing.T) {
+	id := strings.Repeat("0a", 32)
+	refused := &ResourceInventoryRefused{Objects: []ResourceObject{
+		{"container", id}, {"pod", "my pod"}, {"Some Kind", id}, {"pod", "a\nb"}, {"pod", ""}, {"pod", strings.Repeat("a", 129)}, {"vm", "i-0abc"},
+	}}
+	if got, want := refusedResourceObjects(fmt.Errorf("private: %w", refused)), ": container "+id+", vm i-0abc"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	if got := refusedResourceObjects(&ResourceInventoryRefused{Objects: slices.Repeat([]ResourceObject{{"pod", id}}, 9)}); strings.Count(got, id) != maxRefusedObjects {
+		t.Error(got)
+	}
+	for _, err := range []error{nil, errors.New("private"), &ResourceInventoryRefused{}, (*ResourceInventoryRefused)(nil)} {
+		if got := refusedResourceObjects(err); got != "" {
+			t.Errorf("%v: %q", err, got)
 		}
 	}
 }

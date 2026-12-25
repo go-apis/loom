@@ -47,7 +47,9 @@ service, so give Loom a Podman service of its own where possible.
   confirmed to be removed. A lost reply is never such a proof.
 - **Only Podman's own "no such container" or "no such pod" is absence.** A socket
   that is not there, or another server's 404, is an error. An incomplete
-  inventory is one, too.
+  inventory is one, too. If an object's labels cannot be trusted, or two objects
+  claim one identity, the error names them by kind and ID
+  (`loom.ResourceInventoryRefused`), and by nothing else.
 - `Stop` sends `SIGTERM`, then after `StopGrace` `SIGKILL`, removes the container
   or pod, and succeeds only if an inspection says that it is gone.
 
@@ -61,7 +63,8 @@ service, so give Loom a Podman service of its own where possible.
 
 None is completed or started later. The last kind stays `unknown` until the loop
 or an operator releases it. That removes it by ID, and a late start then has no
-target.
+target. Have the look release it after a time limit: see
+[created and never started](../../docs/notes/held-resources.md#created-and-never-started).
 
 ## Limits
 

@@ -75,13 +75,23 @@ runtime with `loomtest.FakeDriver`. [Test it](#test-a-service-that-holds-resourc
 
 ### A complete look
 
-`Lease`, `MarkLeaseRunning`, `CloseLease` and `LeaseResourcePod` are what
-`loom generate` writes, without the `loomgen.` prefix. `TestHeldLeaseLook` in
+`Lease`, `MarkLeaseRunning`, `MarkLeaseUnproven`, `CloseLease` and
+`LeaseResourcePod` are what `loom generate` writes, without the `loomgen.` prefix. `TestHeldLeaseLook` in
 [`held_lease_test.go`](../../loomtest/held_lease_test.go) runs exactly this code
 for each case, and fails if the two differ.
 
 ```go
 var job = podman.Spec{Template: "job"}
+
+// unprovenLimit is how long an attempt may stay without proof that it ever
+// ran. It must exceed the start_timeout of the schema, here 2m.
+const unprovenLimit = 5 * time.Minute
+
+type Look struct {
+	// Repeatable says that the job may run twice, even if the first run did
+	// part of its work or all of it. Leave it false if you are not sure.
+	Repeatable bool
+}
 
 // LookLease runs one job in a pod, and closes the lease when it has ended.
 func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
@@ -100,25 +110,42 @@ func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
 
 	// 2. The attempt has ended. Decide, because Hold never starts it again.
 	pod, _ := told.Resource(LeaseResourcePod)
+	unproven := pod.StartedAt == nil && lease.Unproven == pod.Attempt // see 3
 	switch pod.Status {
-	case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed:
-		if mayRunAgain(pod) {
+	case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed, loom.ResourceReleased:
+		if pod.Status == loom.ResourceReleased && !unproven {
+			break // an operator took it away: 4 asks for it again
+		}
+		if l.mayRunAgain(pod) {
 			return nil, loom.Restart(ctx, LeaseResourcePod, job)
 		}
 		return []loom.Command{&CloseLease{CommandBase: this}}, nil // the next look is at 1
 	}
 
-	// 3. Say on every look that it is wanted. Only the first one opens it.
+	// 3. There is an instance, and no proof that it ever ran: it may have been
+	// created and never started. Give it up after a time, and decide at 2 once
+	// Loom confirms that it is gone. One that has run has a StartedAt, and is
+	// waited for.
+	if pod.Status == loom.ResourceUnknown && pod.Error == loom.ResourceDriverError && pod.StartedAt == nil {
+		if !unproven {
+			return []loom.Command{&MarkLeaseUnproven{CommandBase: this, Attempt: pod.Attempt, At: told.At}}, nil
+		}
+		if told.At.Sub(lease.UnprovenAt) >= unprovenLimit {
+			return nil, loom.Release(ctx, LeaseResourcePod)
+		}
+	}
+
+	// 4. Say on every look that it is wanted. Only the first one opens it.
 	if err := loom.Hold(ctx, LeaseResourcePod, job); err != nil {
 		return nil, err
 	}
 
-	// 4. Wait. Loom looks again when the pod's state changes.
+	// 5. Wait. Loom looks again when the pod's state changes.
 	if pod.Status != loom.ResourceRunning {
 		return nil, nil
 	}
 
-	// 5. It runs. Act on that once for each attempt.
+	// 6. It runs. Act on that once for each attempt.
 	if lease.Running != pod.Attempt {
 		return []loom.Command{&MarkLeaseRunning{CommandBase: this, Attempt: pod.Attempt}}, nil
 	}
@@ -127,7 +154,7 @@ func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
 
 // mayRunAgain is this job's own rule: three attempts, and none after one that
 // may have done its work.
-func mayRunAgain(pod loom.ResourceRecord) bool {
+func (l *Look) mayRunAgain(pod loom.ResourceRecord) bool {
 	if pod.Attempt >= 3 {
 		return false
 	}
@@ -136,6 +163,8 @@ func mayRunAgain(pod loom.ResourceRecord) bool {
 		return true // proved never to have run
 	case loom.ResourceExited:
 		return pod.Last != nil && pod.Last.ExitCode != nil && *pod.Last.ExitCode != 0
+	case loom.ResourceReleased:
+		return l.Repeatable // given up at 3, and it may have run after all
 	}
 	return false // gone: how it ended is not known
 }
@@ -151,6 +180,8 @@ Why in this order:
   ever. `Restart` only if the work may run again: `start_failed` proves that
   nothing ran, a nonzero exit code is the job's own word, and `gone` says nothing
   of how it ended.
+- **An attempt without proof that it ran is given up after a time.** See
+  [below](#created-and-never-started).
 - **Then `Hold`, on every look.** It opens the first attempt and changes nothing
   after that.
 - **Then wait until it runs.** `requested`, `starting`, `unknown` and `stopping`
@@ -167,6 +198,42 @@ has them all.
 
 While an operator bars the resource, `Hold` and `Restart` fail the look
 ([parked release](#parked-release)).
+
+#### Created and never started
+
+A controller that is killed between a container's create and its start leaves a
+container that nobody starts. `providers/podman` reports it as an error, never as
+an end, because a start that was already sent may still arrive. So the attempt
+stays `unknown`, for ever if nobody releases it. Step 3 does:
+
+1. The first look that sees it puts the time on record (`MarkLeaseUnproven`).
+2. After `unprovenLimit` the look calls `Release`. Loom removes that container by
+   its ID, so a start that arrives later has no target.
+3. Once the attempt is `released`, step 2 restarts the job if it may run again, or
+   closes the lease. If the backend does not confirm the removal, the look goes on
+   waiting, and starts nothing.
+
+**How the look knows.** All three must hold:
+
+| Field | Value | Otherwise |
+| --- | --- | --- |
+| `Status` | `unknown` | |
+| `StartedAt` | nil: it was never confirmed to run | The attempt **ran** and cannot be reached now. It may still run, so the look waits, however long it takes |
+| `Error` | `driver_error`: the driver answered with an error | With `start_unresolved` no instance is found. A release could not be confirmed either: that is for Loom, and then for an [operator](#manual-resolution) |
+
+**What it cannot know.** The record does not say that the container never ran.
+It is the same for a container that was started, if the controller died before it
+recorded that and no probe has succeeded since, or if the store was restored from
+a backup. A start can also arrive just before the removal. Releasing it is safe in
+each case, because it ends whatever is there. Running the job again is not. So
+the look treats a given-up attempt as one that **may have run**: it restarts only a
+job that may run twice (`Repeatable`), and otherwise ends.
+
+**The limit must exceed `start_timeout`.** Until that is over, the start may still
+be under way, and a new controller may still be waiting for the [dead one's
+claim](#stale-claim). A shorter limit would take back starts that are only slow.
+Loom looks at least every `LoopEvery` (a minute), so the limit is kept to about
+that.
 
 ## Turn it on
 
@@ -214,6 +281,28 @@ what a running service answers. The console's Resources tab is read only too.
 the operator binary, or call `resources.Run` inside the service. The same holds
 for `providers/proc`, whose state directory takes one controller.
 
+A service with a **local** driver holds a lock in `ResourceStateDir` while it runs.
+On SQLite the operator binary respects it, if its client has the same
+`ResourceStateDir`, installation and service:
+
+- `release`, `resolve`, `reauthorize` and `reconcile` with `--bind`, `--trust` or
+  `--reset-trust` are refused with `refused_controller_running` while another
+  process holds the lock. Nothing is written, and so nothing is audited.
+- Such an action holds the lock itself until it is done. A service that is started
+  in the middle fails to start, and has to be started again.
+- `list` and `reconcile` alone still work, and say that a controller is running:
+  `controller=running in another process` in the table, and
+  `"controller": "running"` as one more field of the JSON. It is `unknown` if the
+  lock could not be read. Another operator's action holds the lock too, and looks
+  the same.
+- Inside the service that holds the lock everything works.
+
+**Without a `ResourceStateDir` there is no lock to check, and nothing protects the
+store.** Nor is there one if no driver of the service is local: it takes no lock
+then, even with a `ResourceStateDir`. Make sure yourself that the service is
+stopped. On PostgreSQL an operator may work beside a running service, and none of
+this applies.
+
 ## What a driver must guarantee
 
 `loom.ResourceDriver` is implemented outside the core. Loom relies on this:
@@ -226,7 +315,7 @@ for `providers/proc`, whose state directory takes one controller.
 | `Find` | An exact owned match, authoritative absence, or an error. Another owner is an error |
 | `Alive` | `running`, `exited` or `gone` only when confirmed. A timeout is an error, not a death |
 | `Stop` | By immutable identity, repeatable. Nil only for confirmed removal or verified absence |
-| `List` | The whole scope or an error, never a part |
+| `List` | The whole scope or an error, never a part. If one object is the reason, the error can name it with a `*loom.ResourceInventoryRefused`: only its kind and the immutable ID the backend gave it, whose form the driver has checked |
 | `Local` | True if only this host can manage the instances |
 
 `loom.ResourceWatcher` is optional. Its events are hints: they cause a probe and
@@ -257,7 +346,7 @@ otherwise.
 | `requested` | Committed, not started. Also a start proved not to have happened, before its next try | `start`, or `wait` if queued or barred | Loom |
 | `starting` | A start may be under way | `reconcile` | Loom |
 | `running` | Confirmed by a start or probe | `observe` | Loom |
-| `unknown`, no deadline shown | A probe failed. The last confirmed state stands | `reconcile` | Loom probes again. [Repair the backend](#unknown-outcome) |
+| `unknown`, no deadline shown | A probe failed. The last confirmed state stands. If there is none, it may never have started | `reconcile` | Loom probes again. [Repair the backend](#unknown-outcome), or have the loop [give it up](#created-and-never-started) |
 | `unknown`, before its deadline | A start got no usable answer, and no instance is found | `reconcile` | Loom looks again |
 | `unknown`, past its deadline | The same, and the driver cannot tell | `resolve` | **An operator**: [manual resolution](#manual-resolution) |
 | `exited`, `gone` | Confirmed end | `decide` | The loop restarts or releases it |
@@ -336,8 +425,11 @@ Rules for all of it:
 
 - `list` and a bare `reconcile` change nothing. Run them first.
 - A refusal prints a code such as `refused_stale`, has changed nothing and is
-  audited. A command stopped earlier, by a missing flag, a wrong `--confirm` or
-  `refused_request`, is not on record. Read again before you repeat either.
+  audited. A command stopped earlier, by a missing flag, a wrong `--confirm`,
+  `refused_request` or `refused_controller_running`, is not on record. Read again
+  before you repeat either.
+- On SQLite stop the service before you change something, or run the command
+  inside it ([Turn it on](#turn-it-on)).
 - "The outcome is unknown" means just that. Read the state before repeating.
 - Never edit or delete rows of the `loom_resource*` tables.
 - Decisions write intent. A client with `ResourceRunner` has to run for anything
@@ -591,9 +683,26 @@ look, so a parked loop has to be resumed as well
 ### Stale claim
 
 A controller died during a driver call. Its claim keeps others out until it
-expires: a minute and a few seconds at most after the last renewal. Then the next
-controller looks for the instance and adopts it. No command clears a claim, and
-none is needed.
+expires. Then the next controller looks for the instance and adopts it. No command
+clears a claim, and none is needed.
+
+**How long that takes after a crash during a start.** The claim covers the time
+the start has left, plus a margin of **5 seconds**. It never covers more than **one
+minute** plus the margin at once: a longer start renews its claim about every 22
+seconds, while its controller lives. A new controller looks for due work every
+second. So it waits, from the crash:
+
+| `start_timeout` | At most |
+| --- | --- |
+| Not set: the default of `5m` | **65 s**, not 5 minutes |
+| `2m` | **65 s**, not 2 minutes |
+| `30s` | **35 s** |
+
+Add up to a second or two. It is the full time for a crash just after the start
+began, less if the last renewal is some time ago, and never later than
+`start_timeout` plus 5 seconds after the first try. Until then `list` shows
+`starting`, and that is no fault. `TestACrashDuringStartWaitsForItsClaim` checks
+these numbers.
 
 1. Find attempts that do not move on.
 
@@ -650,7 +759,8 @@ a wrong or restored store.
    immutable ID, until the count is within the limit. Or raise `ResourceSweepMax`
    to the number you reviewed, for this once. Every orphan then has to be
    suspected for the whole grace before it is stopped.
-5. Check what is left before you turn cleanup on again.
+5. Check what is left before you turn cleanup on again. The first sweep within
+   the limit also writes a `complete` row, as [below](#refused-sweep).
 
    ```sh
    leasectl resources reconcile
@@ -667,7 +777,7 @@ and started.
 | Outcome | Means | `reconcile` says |
 | --- | --- | --- |
 | `refused_ownership` | A driver lists an instance with incomplete metadata, or metadata that contradicts the store: another owner, spec or instance than its attempt's, or one listed twice | It lists it under `conflicting` |
-| `refused_inventory` | A driver refused to list. `providers/podman` does so for a container or pod of this installation whose labels it cannot trust. A backend that does not answer looks the same | `refused_inventory` as well, with the driver's name |
+| `refused_inventory` | A driver refused to list. `providers/podman` does so for a container or pod of this installation whose labels it cannot trust, and names it. A backend that does not answer is refused too, and names nothing | `refused_inventory` as well, with the driver's name and, if the driver gave them, the kind and ID of the object |
 
 A **trusted** store stays trusted. On a quarantined one `TrustResources`
 (`reconcile --trust`) is refused as well, with `refused_unaccounted` for the first
@@ -677,8 +787,15 @@ starts or stops.
 **Where it shows.** The metric `loom.resource.sweeps` counts **every** sweep, with
 its outcome in `loom.resource.outcome`. The warning `resource sweep refused` and
 the audit row are written only when the outcome **changes**, or a new controller
-takes over. One old row can therefore mean that sweeps are still refused. A sweep
-that is complete again writes no row.
+takes over. One old row can therefore mean that sweeps are still refused.
+
+The end shows without metrics. The first complete sweep after a refused one, or
+after one over the limit, writes **one** row with the outcome `complete`, whether
+the same controller or a new one makes it. So the last row about a whole sweep says
+how things stand. No row at all means that none was ever refused. The log has
+`resource sweep complete again` from the controller that saw the refusal, and
+`resource sweep complete` once from every controller that starts. Further complete
+sweeps write neither.
 
 Alert on the metric, if one of these lasts for more than a few sweeps:
 
@@ -693,15 +810,22 @@ Alert also if no sweep is counted for some minutes: then no controller sweeps. A
 single `refused_leadership`, `refused_stale` or `refused_claimed` is normal when
 the lead or an attempt changes hands.
 
-1. See since when, and whether cleanup is on (`reason`). The warning's `error` in
-   the controller's log names the driver.
+1. See since when, and whether cleanup is on (`reason`). This leaves out decisions
+   about single orphans, whose `reason` also names a driver.
 
    ```sql
-   SELECT at, outcome, reason, actor
+   SELECT at, outcome, reason, evidence, actor
    FROM loom_resource_audit
-   WHERE service = 'lease' AND action = 'sweep' AND evidence = ''
+   WHERE service = 'lease' AND action = 'sweep' AND reason IN ('cleanup', 'report_only')
    ORDER BY id DESC
    LIMIT 10
+   ```
+
+   The warning's `error` in the controller's log names the driver and, for
+   `refused_inventory`, the object's kind and ID if the driver gave them:
+
+   ```text
+   loom: the resource inventory is incomplete: driver "podman": driver_error: container 3f0c…
    ```
 
 2. Find the instance. This changes nothing.
@@ -713,11 +837,16 @@ the lead or an attempt changes hands.
    - With `conflicting`, `outside` is the attempt that it contradicts.
      `unrecognized` hides a name that Loom did not write, so look for it at that
      driver's backend.
-   - With `refused_inventory`, first check that the backend answers. If it does,
-     look there for an instance that breaks the driver's rules.
+   - With `refused_inventory`, the refusal names the object as the warning does:
+     its kind and full immutable ID, and never its name or labels, which can be
+     anybody's text. `providers/podman` names **one** object at a time, or **two**
+     if either may be the wrong one: two that claim one identity, or a container
+     and the pod it should not be in.
+   - If it names none, first check that the backend answers. If it does, look
+     there for an instance that breaks the driver's rules.
 
-   For Podman, list what the driver reads. Set `SOCKET` to the path in
-   `podman.Config.Socket`:
+   For Podman, set `SOCKET` to the path in `podman.Config.Socket`. If you have an
+   ID, go on to the inspection below. Otherwise list what the driver reads:
 
    ```console
    podman --url "unix://$SOCKET" ps --all --no-trunc \
@@ -728,8 +857,8 @@ the lead or an attempt changes hands.
      --format '{{.ID}} {{.Name}} {{.Status}} {{.Created}}'
    ```
 
-   Put a suspect's full ID in `CONTAINER`, and read its labels (for a pod,
-   `podman pod inspect` and `.Labels`):
+   Put the named or the suspect object's full ID in `CONTAINER`, and read its
+   labels (for a pod, `podman pod inspect` and `.Labels`):
 
    ```console
    podman --url "unix://$SOCKET" inspect --type container \
@@ -781,10 +910,22 @@ the lead or an attempt changes hands.
    leasectl resources reconcile
    ```
 
-6. Confirm that sweeps are complete again: within `LoopEvery` (a minute)
-   `loom.resource.sweeps` counts the outcome `complete`, and goes on doing so.
-   The controller logs `resource sweep complete again` once. Orphans are stopped
-   only after a whole new `ResourceOrphanGrace`, and only with
+6. Confirm that sweeps are complete again: within `LoopEvery` (a minute), or as
+   soon as the service has started if you restart it, the **first** row here is
+   `complete`.
+
+   ```sql
+   SELECT at, outcome, actor
+   FROM loom_resource_audit
+   WHERE service = 'lease' AND action = 'sweep' AND reason IN ('cleanup', 'report_only')
+   ORDER BY id DESC
+   LIMIT 1
+   ```
+
+   The controller's log says the same: `resource sweep complete again`, or
+   `resource sweep complete` after a restart. Either one is enough. If
+   the row stays as it was, no controller sweeps, or it is still refused.
+   Orphans are stopped only after a whole new `ResourceOrphanGrace`, and only with
    `ResourceSweepCleanup`.
 
 ### Manual resolution
@@ -829,6 +970,7 @@ waiting.
 | `refused_settled` | The start is not uncertain any more |
 | `refused_proof` | `--evidence`, `--terminated` or `--no-pending-launch` is missing |
 | `refused_quarantined` | The store is not trusted |
+| `refused_controller_running` | On SQLite, the service runs in another process. Stop it, or run this inside it |
 
 ## Test a service that holds resources
 
@@ -899,6 +1041,8 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Sweeps, their limit and refusals | [`resource_sweep_test.go`](../../resource_sweep_test.go), [`resources_sweep_test.go`](../../internal/e2e/resources_sweep_test.go) |
 | The complete look, and what `loomtest` offers | [`held_lease_test.go`](../../loomtest/held_lease_test.go), [`resource_store_test.go`](../../loomtest/resource_store_test.go) |
 | Operator decisions | [`resource_operate_test.go`](../../resource_operate_test.go), [`cli/resources`](../../cli/resources/run_test.go) |
+| An operator beside a running service | [`operator_test.go`](../../cli/resources/operator_test.go) |
+| What Podman's refusals and unstarted containers look like to Loom | [`service_test.go`](../../providers/podman/service_test.go) |
 | Replayable fault schedules | [`resource_faults_test.go`](../../resource_faults_test.go) |
 | Redaction | [`resources_redaction_test.go`](../../internal/e2e/resources_redaction_test.go) |
 

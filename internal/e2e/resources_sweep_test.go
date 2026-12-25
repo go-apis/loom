@@ -138,7 +138,7 @@ func TestAMalformedInstanceStopsTheSweep(t *testing.T) {
 		of := func(outcome string) sweepAudit {
 			return sweepAudit{outcome: outcome, reason: "cleanup driver=fake", evidence: orphan.Key.Name}
 		}
-		if got, want := h.sweepAudits(t), []sweepAudit{refused, of("quarantined"), of("stopping"), of("removed")}; !slices.Equal(got, want) {
+		if got, want := h.sweepAudits(t), []sweepAudit{refused, {outcome: "complete", reason: "cleanup"}, of("quarantined"), of("stopping"), of("removed")}; !slices.Equal(got, want) {
 			t.Fatalf("audited\ngot  %+v\nwant %+v", got, want)
 		}
 		if n := h.backend.Counts(orphan.Key).Stops; n != 1 {
@@ -151,6 +151,94 @@ func TestAMalformedInstanceStopsTheSweep(t *testing.T) {
 		if p := h.pod(t, c); p.Status != loom.ResourceRunning {
 			t.Fatalf("the owned pod: %+v", p)
 		}
+	})
+}
+
+// The end of a refusal can be told from the log and from the audit alone,
+// whether or not the controller that saw it is still there. Where nothing was
+// refused, nothing is put on record.
+func TestTheFirstCompleteSweepIsReported(t *testing.T) {
+	const first, again = `level=INFO msg="resource sweep complete" `, `level=INFO msg="resource sweep complete again" `
+	refused := sweepAudit{outcome: "refused_ownership", reason: "report_only"}
+	complete := sweepAudit{outcome: "complete", reason: "report_only"}
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		h := newHeldLease(t, store.Own(t), time.Minute, false)
+		h.again = 5 * loom.LoopSoon // hundreds of looks in a LoopEvery show no more
+		h.patience = 2 * loom.LoopEvery
+		logs := &lockedBuffer{}
+		h.logs = logs
+		logged := func(what string, firsts, agains int) {
+			t.Helper()
+			if f, a := strings.Count(logs.String(), first), strings.Count(logs.String(), again); f != firsts || a != agains {
+				t.Fatalf("%s: %d first complete sweeps and %d again, want %d and %d", what, f, a, firsts, agains)
+			}
+		}
+		audited := func(what string, want ...sweepAudit) {
+			t.Helper()
+			if got := h.sweepAudits(t); !slices.Equal(got, want) {
+				t.Fatalf("%s: audited\ngot  %+v\nwant %+v", what, got, want)
+			}
+		}
+		plant := func() string {
+			t.Helper()
+			foreign, err := h.backend.Plant("somebody-elses")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return foreign.Key.Name
+		}
+		restart := func(stop func()) func() {
+			t.Helper()
+			stop()
+			return h.start(t, h.client(t, true))
+		}
+
+		_, stop := h.open(t, true)
+		h.sees(t, loom.ResourceRunning)
+		h.pass(t, 3*loom.LoopEvery)
+		logged("a new store", 1, 0)
+		audited("a new store")
+		stop = restart(stop)
+		h.pass(t, 2*loom.LoopEvery)
+		logged("a healthy restart", 2, 0)
+		audited("a healthy restart")
+
+		// The controller that saw the refusal also sees its end.
+		foreign := plant()
+		h.pass(t, 2*loom.LoopEvery)
+		audited("a refusal", refused)
+		h.backend.Lose(foreign)
+		h.pass(t, 3*loom.LoopEvery)
+		logged("the same controller", 2, 1)
+		audited("the same controller", refused, complete)
+
+		// Here it does not live to see it.
+		foreign = plant()
+		h.pass(t, 2*loom.LoopEvery)
+		stop()
+		h.backend.Lose(foreign)
+		stop = restart(stop)
+		h.pass(t, 3*loom.LoopEvery)
+		logged("a new controller", 3, 1)
+		audited("a new controller", refused, complete, refused, complete)
+		stop = restart(stop)
+		h.pass(t, 2*loom.LoopEvery)
+		logged("a restart after it", 4, 1)
+		audited("a restart after it", refused, complete, refused, complete)
+
+		// What is decided about one orphan does not count as an outcome.
+		orphan, err := h.backend.PlantOrphan("pod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.pass(t, 4*loom.LoopEvery)
+		restart(stop)
+		h.pass(t, loom.LoopSoon)
+		logged("an orphan", 5, 1)
+		of := func(outcome string) sweepAudit {
+			return sweepAudit{outcome: outcome, reason: "report_only driver=fake", evidence: orphan.Key.Name}
+		}
+		audited("an orphan", refused, complete, refused, complete, of("quarantined"), of("would_stop"))
 	})
 }
 

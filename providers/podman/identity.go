@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -112,6 +113,21 @@ func claimed(o object) (key loom.ResourceKey, part string, err error) {
 		return loom.ResourceKey{}, "", errForeign
 	}
 	return key, part, nil
+}
+
+// inDoubt has a refusal name the objects it is about, by nothing but their
+// kind and ID.
+func inDoubt(err error, objects ...object) error {
+	var refused loom.ResourceInventoryRefused
+	for _, o := range objects {
+		if id := o.identity(); objectID.MatchString(id.ID) {
+			refused.Objects = append(refused.Objects, loom.ResourceObject{Kind: id.Kind, ID: id.ID})
+		}
+	}
+	if len(refused.Objects) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, &refused)
 }
 
 // verify checks that an object is the given part of the resource.

@@ -188,19 +188,20 @@ func (d *Driver) locate(ctx context.Context, key loom.ResourceKey) (top object, 
 }
 
 // List returns every container and pod of the scope, in any state. Anything
-// of the installation whose labels cannot be trusted makes it fail.
+// of the installation whose labels cannot be trusted makes it fail, with a
+// *loom.ResourceInventoryRefused that names it by kind and ID.
 func (d *Driver) List(ctx context.Context, scope loom.ResourceScope) ([]loom.ResourceHandle, error) {
 	objects, err := d.api.list(ctx, labelInstallation, scope.InstallationID)
 	if err != nil {
 		return nil, err
 	}
 	var handles []loom.ResourceHandle
-	seen := map[loom.ResourceKey]string{} // the ID
+	seen := map[loom.ResourceKey]object{}
 	add := func(o object, key loom.ResourceKey) error {
-		if _, twice := seen[key]; twice {
-			return errAmbiguous
+		if other, twice := seen[key]; twice {
+			return inDoubt(errAmbiguous, other, o) // either may be the copy
 		}
-		seen[key] = o.id
+		seen[key] = o
 		h, err := handle(o, key)
 		handles = append(handles, h)
 		return err
@@ -214,7 +215,7 @@ func (d *Driver) List(ctx context.Context, scope loom.ResourceScope) ([]loom.Res
 		}
 		key, part, err := claimed(o)
 		if err != nil {
-			return nil, err
+			return nil, inDoubt(err, o)
 		}
 		if part == partContainer || part == partPod {
 			if err := add(o, key); err != nil {
@@ -222,7 +223,7 @@ func (d *Driver) List(ctx context.Context, scope loom.ResourceScope) ([]loom.Res
 			}
 			continue
 		}
-		if seen[key] == o.pod {
+		if seen[key].id == o.pod {
 			continue
 		}
 		// Its pod was created after the pods were listed, or is gone by now.
@@ -230,10 +231,12 @@ func (d *Driver) List(ctx context.Context, scope loom.ResourceScope) ([]loom.Res
 		if err == nil && found {
 			if err = verify(pod, key, partPod); err == nil {
 				err = add(pod, key)
+			} else {
+				err = inDoubt(err, o, pod)
 			}
 		} else if err == nil {
 			if _, found, err = d.api.inspect(ctx, containers, o.id); found {
-				err = errAmbiguous
+				err = inDoubt(errAmbiguous, o)
 			}
 		}
 		if err != nil {

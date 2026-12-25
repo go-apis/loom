@@ -675,6 +675,53 @@ func TestACrashDuringStartDoesNotStartTwice(t *testing.T) {
 	})
 }
 
+// How long a new controller waits for the claim of one that died during a
+// start. The guide's "Stale claim" gives these numbers.
+func TestACrashDuringStartWaitsForItsClaim(t *testing.T) {
+	const margin = 5 * time.Second
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for name, tc := range map[string]struct {
+			timeout     time.Duration // start_timeout
+			into        time.Duration // how far into the start the controller dies
+			least, most time.Duration // from then until the claim runs out
+		}{
+			"default":                     {0, 0, time.Minute + margin, time.Minute + margin},
+			"two minutes":                 {2 * time.Minute, 0, time.Minute + margin, time.Minute + margin},
+			"two minutes, half way":       {2 * time.Minute, time.Minute, 40 * time.Second, time.Minute + margin},
+			"two minutes, near their end": {2 * time.Minute, 115 * time.Second, 0, 5*time.Second + margin},
+			"half a minute":               {30 * time.Second, 0, 30*time.Second + margin, 30*time.Second + margin},
+		} {
+			t.Run(name, func(t *testing.T) {
+				h := newHeldLease(t, apart(t, store), tc.timeout, false)
+				h.patience = 3 * time.Minute
+				blocked := make(chan *loomtest.FakeStartBarrier, 1)
+				h.backend.start = func(ctx context.Context, _ int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+					b := h.backend.AfterCreate(key, true)
+					blocked <- b
+					defer h.backend.blocks(ctx, false)()
+					return h.backend.FakeDriver.Start(ctx, key, spec)
+				}
+				_, kill := h.open(t, true)
+				barrier := await(t, h, "the start", blocked)
+				defer barrier.Release()
+				<-barrier.Reached
+				if tc.into > 0 {
+					h.pass(t, tc.into)
+				}
+				kill()
+				died := h.now()
+				c := h.client(t, true)
+				h.start(t, c)
+				h.until(t, "the takeover", func() bool { return h.pod(t, c).Status == loom.ResourceRunning })
+				if took := h.now().Sub(died); took < tc.least-loom.LoopSoon || took > tc.most+2*loom.LoopSoon {
+					t.Fatalf("taken over after %s, want %s to %s", took, tc.least, tc.most)
+				}
+				h.backend.want(t, 1, 1)
+			})
+		}
+	})
+}
+
 func TestANewControllerAdoptsLiveResources(t *testing.T) {
 	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		store = store.Own(t)

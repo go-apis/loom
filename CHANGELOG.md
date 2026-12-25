@@ -66,6 +66,19 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `loomtest.TrustFreshResourceStore` binds and trusts the empty store of a test's
   client, and `FakeDriver.PlantOrphan` plants an instance that a sweep recognizes
   as an orphan.
+- The end of a refused orphan sweep is recorded: the first complete sweep after
+  one that was refused or over the limit writes a `complete` row to
+  `loom_resource_audit`, also from a new controller. Each controller logs its
+  first complete sweep.
+- On SQLite, `release`, `resolve`, `reauthorize` and `reconcile` with `--bind`,
+  `--trust` or `--reset-trust`, and the `Client` methods under them, are refused
+  with `refused_controller_running` while another process holds the controller
+  lock in `Config.ResourceStateDir`. They hold it while they work. `list` and
+  `reconcile` alone say that a controller is running
+  (`Client.ResourceControllerElsewhere`).
+- A resource driver can name the object because of which it refuses its inventory,
+  by kind and immutable ID (`loom.ResourceInventoryRefused`). The sweep's warning
+  and `reconcile` show it. `providers/podman` does so.
 - The console's Resources tab shows each held attempt's status, waiting notes,
   deadlines and next action. It is read only.
 - Resource driver calls are traced (`loom.resource.start`, `find`, `alive`,

@@ -477,7 +477,8 @@ func runbookRestore(t *testing.T, steps []*runbookStep) {
 }
 
 func runbookLateStart(t *testing.T, steps []*runbookStep) {
-	p := newProcedure(t, steps, startWithin(10*time.Second)).bound()
+	// The deadline is not to pass during the test, however slow the machine.
+	p := newProcedure(t, steps, startWithin(10*time.Minute)).bound()
 	p.defers = true
 	p.start()
 	p.take()
@@ -558,7 +559,7 @@ func runbookParked(t *testing.T, steps []*runbookStep) {
 }
 
 func runbookStaleClaim(t *testing.T, steps []*runbookStep) {
-	p := newProcedure(t, steps, startWithin(3*time.Second)).bound()
+	p := newProcedure(t, steps, startWithin(15*time.Second)).bound()
 	reached, resume := make(chan struct{}, 1), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
@@ -618,7 +619,7 @@ func runbookRefusedSweep(t *testing.T, steps []*runbookStep) {
 		}
 		// As providers/podman does for labels it cannot trust.
 		p.driver.PartialInventory(outcome == "refused_inventory")
-		p.start()
+		stop := p.start()
 		p.take()
 		pod := p.becomes(1, loom.ResourceRunning) // what is held goes on
 		p.until("the refusal", func() bool { return strings.Contains(p.do(1), "outcome="+outcome) })
@@ -635,6 +636,16 @@ func runbookRefusedSweep(t *testing.T, steps []*runbookStep) {
 		}
 		p.driver.PartialInventory(false)
 		p.do(4, `"conflicting": []`, `"listed": 2`, `"matched": 1`, orphan.Key.Name)
+		// A sweep is due within LoopEvery, or as a new controller starts. That
+		// one never saw the refusal, and the audit alone has to tell its end.
+		p.do(5, "outcome="+outcome)
+		stop()
+		p.open()
+		p.start()
+		p.until("the end of the refusal", func() bool { return strings.Contains(p.do(5), "outcome=complete") })
+		if rows := strings.Count(p.do(1), "\n"); rows != 2 {
+			t.Fatalf("%d outcomes on record, want the refusal and its end\n%s", rows, p.do(1))
+		}
 		if n := p.driver.Counts(orphan.Key); n.Stops != 0 {
 			t.Fatalf("stopped by a refused sweep: %+v", n)
 		}
@@ -643,7 +654,7 @@ func runbookRefusedSweep(t *testing.T, steps []*runbookStep) {
 }
 
 func runbookResolution(t *testing.T, steps []*runbookStep) {
-	p := newProcedure(t, steps).bound()
+	p := newProcedure(t, steps, startWithin(15*time.Second)).bound()
 	p.driver.lost.Store(true)
 	p.start()
 	p.take()

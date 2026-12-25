@@ -555,7 +555,7 @@ func TestResourceSweepQuarantine(t *testing.T) {
 				h.advance(LoopEvery)
 			}
 			h.kept(live)
-			h.wantAudit("", "refused_quarantined cleanup")
+			h.wantAudit("", "refused_quarantined cleanup", "complete cleanup")
 		})
 
 		t.Run("trust reset and restored between sweeps", func(t *testing.T) {
@@ -982,6 +982,74 @@ func TestResourceSweepQuarantine(t *testing.T) {
 				h.run("refused_leadership", 0)
 				h.kept(fake, other)
 			})
+		})
+	})
+}
+
+// What the last whole sweep on record said is what counts, whoever wrote it
+// and whatever was decided about single orphans since.
+func TestTheEndOfARefusedSweepIsRecorded(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		ctx := t.Context()
+		refuse := func([]ResourceHandle) ([]ResourceHandle, error) { return nil, errors.New(sweepSecret) }
+
+		t.Run("before decisions about orphans", func(t *testing.T) {
+			// A version without a record of the end left these behind.
+			h := newSweeps(t, store)
+			h.fake.onList = refuse
+			h.run("refused_inventory", 0)
+			h.fake.onList = nil
+			orphan := &resourceOrphan{id: resourceInstanceID{driver: "fake", outside: "loom-pod-x"}}
+			if err := h.sweep.tell(ctx, orphan, sweepQuarantined); err != nil {
+				t.Fatal(err)
+			}
+			h.restart()
+			h.run("", 0)
+			h.run("", 0)
+			h.wantAudit("", "refused_inventory cleanup", "complete cleanup")
+		})
+		t.Run("a refusal of one orphan", func(t *testing.T) {
+			h := newSweeps(t, store)
+			orphan := &resourceOrphan{id: resourceInstanceID{driver: "fake", outside: "loom-pod-x"}}
+			if err := h.sweep.tell(ctx, orphan, "refused_claimed"); err != nil {
+				t.Fatal(err)
+			}
+			h.run("", 0)
+			h.wantAudit("")
+		})
+		t.Run("after the limit, in another mode", func(t *testing.T) {
+			h := newSweeps(t, store, func(cfg *Config) { cfg.ResourceSweepMax = 1 })
+			first, _ := h.fake.plant(h.key("fake")), h.fake.plant(h.key("fake"))
+			h.run(sweepOverLimit, 0)
+			if err := h.fake.Stop(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			reports := h.connect(func(cfg *Config) { cfg.ResourceSweepCleanup = false }).newResourceSweep()
+			for range 2 {
+				if r := reports.sweep(ctx); r.outcome != "" {
+					t.Fatalf("%+v", r)
+				}
+			}
+			h.wantAudit("orphans=2 limit=1", "over_limit cleanup")
+			h.wantAudit("", "complete report_only")
+		})
+		t.Run("a record that fails", func(t *testing.T) {
+			h := newSweeps(t, store)
+			h.run("", 0)
+			whole := h.db
+			// The refusal lands, and its controller does not know.
+			h.db = &fenceStore{Storage: whole, commit: func(sql string) commitFault {
+				if strings.Contains(sql, "INSERT INTO loom_resource_audit") {
+					return commitUnacked
+				}
+				return commitKept
+			}}
+			h.fake.onList = refuse
+			h.run("refused_inventory", 0)
+			h.db, h.fake.onList = whole, nil
+			h.run("", 0)
+			h.run("", 0)
+			h.wantAudit("", "refused_inventory cleanup", "complete cleanup")
 		})
 	})
 }

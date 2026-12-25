@@ -147,11 +147,14 @@ in earlier sweeps is kept in memory alone, so whatever breaks the watch starts
 the grace over (`reset`). Add a doubt as an error: an error stops nothing and
 resets, for every driver. Stop an orphan only through `clean`, whose cleanup
 claim excludes adoption and whose `confirm` repeats the checks. An attempt
-that is not listed is only probed. Decisions go to `loom_resource_audit` with
+that is not listed is only probed. The outcome of a whole sweep is recorded when
+it changes. A complete one is recorded only if the last on record is not
+(`settle`). Decisions go to `loom_resource_audit` with
 the action `sweep`, without backend identities or error text.
 Run an operator's decision through `decideResources`, which audits a refusal
 as well. Give each refusal an error listed in `resourceRefusal`: any other
-error leaves no record. A decision only writes intent or settles an uncertain
+error leaves no record. On SQLite take `lockResourceOperation` first: it keeps a
+controller in another process out until the decision is made. A decision only writes intent or settles an uncertain
 start through `recordResourceAnswer`, and never releases what has an instance
 on record. Delete attempts only by `moveResourcesToArchive`, and never delete
 from `loom_resource_owners`: its numbers and barriers keep a name from being
@@ -160,7 +163,8 @@ Call a driver only through `startInstance`, `findResource`, `resourceAlive`,
 `stopInstance`, `listResources` and `followResources`: they trace and time the
 call. Label a resource metric with the driver, operation and outcome alone,
 each from a fixed list, and never put an error or a panic's value in a span,
-log or label. Show a listed instance's name through `publicResourceName`.
+log or label. Only the kind and ID in a driver's `ResourceInventoryRefused` are
+shown, in the error of `resourceInventory`. Show a listed instance's name through `publicResourceName`.
 Test it on both stores with `ResourceStores` in
 [the shared fixture](../../internal/e2e/resources_fixture.go), which fails
 without a live PostgreSQL server unless `LOOM_TEST_STORE=sqlite`.

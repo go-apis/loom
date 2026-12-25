@@ -2,11 +2,8 @@
 
 package loom
 
-import (
-	"errors"
-	"os"
-)
+import "os"
 
-func tryResourceFileLock(*os.File) error {
-	return errors.New("loom: local resource controller locks are unavailable on this platform")
-}
+func tryResourceFileLock(*os.File) error { return errResourceLockUnsupported }
+
+func tryResourceFileShare(*os.File) error { return errResourceLockUnsupported }

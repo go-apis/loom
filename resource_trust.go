@@ -175,6 +175,11 @@ func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (Res
 		// The host cannot be added to the binding later.
 		return ResourceBinding{}, resourceRequestError("loom: local resource drivers on PostgreSQL require Config.ResourceHostID")
 	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return ResourceBinding{}, err
+	}
+	defer unlock()
 	return c.administerResources(ctx, "bind", auth, func(tx Tx, b *ResourceBinding) error {
 		if err := c.confirmResourceAuthority(auth); err != nil {
 			return err
@@ -205,6 +210,11 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 	if err := c.checkResourceAuthority(auth, false); err != nil {
 		return ResourceBinding{}, err
 	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return ResourceBinding{}, err
+	}
+	defer unlock()
 	return c.administerResources(ctx, "reset_trust", auth, func(tx Tx, b *ResourceBinding) error {
 		if err := c.confirmResourceBinding(auth, b); err != nil {
 			return err
@@ -227,6 +237,11 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 	if err := c.checkResourceAuthority(auth, true); err != nil {
 		return report, err
 	}
+	unlock, err := c.lockResourceOperation(ctx)
+	if err != nil {
+		return report, err
+	}
+	defer unlock()
 	read, err := c.readResourceBinding(ctx, c.db, "")
 	if err != nil {
 		return report, err
@@ -364,8 +379,8 @@ func (e resourceRequestError) Error() string { return string(e) }
 const errNoResources = resourceRequestError("loom: this service declares no resources")
 
 // ResourceRefusal is the code under which a decision about resources was
-// refused, as the audit has it, or "refused_request" for one that was not put
-// on record. The text of such an error is safe to show. It is empty for any
+// refused, as the audit has it. "refused_request" and, on SQLite beside a
+// running controller, "refused_controller_running" are not put on record. The text of such an error is safe to show. It is empty for any
 // other error: that one can hold a store's text, and leaves open whether the
 // decision was applied.
 func ResourceRefusal(err error) string {
@@ -400,6 +415,7 @@ func resourceRefusal(err error) string {
 		{errResourceSettled, "refused_settled"},
 		{errResourcePending, "refused_pending"},
 		{errResourceUnverified, "refused_unverified"},
+		{errResourceControllerElsewhere, "refused_controller_running"}, // never audited
 	} {
 		if errors.Is(err, refusal.err) {
 			return refusal.code
@@ -421,7 +437,8 @@ func (c *Client) distrustResourceAttempts(ctx context.Context, tx Tx) error {
 }
 
 // resourceInventory lists every declared driver. Its errors name the driver
-// and carry a safe code, not the backend's text.
+// and carry a safe code, and the objects that a ResourceInventoryRefused
+// names, not the backend's text.
 func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error) {
 	ctx, cancel := c.clock.WithTimeout(ctx, resourceInventoryTimeout)
 	defer cancel()
@@ -433,7 +450,7 @@ func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error
 			err = ctx.Err()
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: driver %q: %s", errResourceInventory, name, resourceErrorCode(err))
+			return nil, fmt.Errorf("%w: driver %q: %s%s", errResourceInventory, name, resourceErrorCode(err), refusedResourceObjects(err))
 		}
 		for _, h := range handles {
 			if h.Key.Scope != scope {

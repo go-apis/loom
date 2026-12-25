@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,6 +30,7 @@ type ResourceDriver interface {
 	// absence of this immutable instance.
 	Stop(ctx context.Context, h ResourceHandle) error
 	// List must report an error if any part of the scope's inventory is missing.
+	// If one object is the reason, a *ResourceInventoryRefused can name it.
 	List(ctx context.Context, scope ResourceScope) ([]ResourceHandle, error)
 	// Local reports that management is tied to a single host.
 	Local() bool
@@ -121,6 +124,53 @@ type ResourceStatus struct {
 type ResourceNotStarted struct{}
 
 func (*ResourceNotStarted) Error() string { return ResourceStartRefused }
+
+// ResourceObject is a backend object as an operator can look it up there.
+type ResourceObject struct {
+	// Kind is the driver's own word for its kind, such as "container".
+	Kind string
+	// ID is the immutable identity the backend gave it. It is never a name, a
+	// label or any other text that somebody chose.
+	ID string
+}
+
+// ResourceInventoryRefused, in the error of a List, names the objects because
+// of which a driver refuses its whole inventory, usually one. They are shown
+// to operators in the sweep's warning and the refusal of a reconciliation,
+// where the rest of a driver's error never is. A driver must have checked the
+// form of each ID. One that names nothing returns any other error.
+type ResourceInventoryRefused struct{ Objects []ResourceObject }
+
+func (e *ResourceInventoryRefused) Error() string {
+	return "the inventory is refused" + refusedResourceObjects(e)
+}
+
+// What refusedResourceObjects shows, whatever a driver passes on.
+var (
+	resourceObjectKind = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	resourceObjectID   = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z:_-]{0,127}$`)
+)
+
+const maxRefusedObjects = 4
+
+// refusedResourceObjects is ": kind ID, kind ID" of the objects an error
+// names, or empty. What cannot be a kind or an ID is left out.
+func refusedResourceObjects(err error) string {
+	refused, ok := errors.AsType[*ResourceInventoryRefused](err)
+	if !ok || refused == nil {
+		return ""
+	}
+	var named []string
+	for _, o := range refused.Objects {
+		if len(named) < maxRefusedObjects && resourceObjectKind.MatchString(o.Kind) && resourceObjectID.MatchString(o.ID) {
+			named = append(named, o.Kind+" "+o.ID)
+		}
+	}
+	if len(named) == 0 {
+		return ""
+	}
+	return ": " + strings.Join(named, ", ")
+}
 
 func resourceErrorCode(err error) string {
 	if err == nil {

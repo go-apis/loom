@@ -23,14 +23,18 @@ import (
 const LeaseResourcePod = "pod"
 
 type Lease struct {
-	Running int
-	Closed  bool
+	Running    int
+	Unproven   int
+	UnprovenAt time.Time
+	Closed     bool
 }
 
 func (l *Lease) Fold(_ string, event any) error {
 	switch e := event.(type) {
 	case *leaseRunning:
 		l.Running = e.Attempt
+	case *leaseUnproven:
+		l.Unproven, l.UnprovenAt = e.Attempt, e.At
 	case *leaseClosed:
 		l.Closed = true
 	}
@@ -42,21 +46,42 @@ type MarkLeaseRunning struct {
 	Attempt int
 }
 
+type MarkLeaseUnproven struct {
+	loom.CommandBase
+	Attempt int
+	At      time.Time
+}
+
 type CloseLease struct{ loom.CommandBase }
 
 type leaseRunning struct{ Attempt int }
 
+type leaseUnproven struct {
+	Attempt int
+	At      time.Time
+}
+
 type leaseClosed struct{}
 
-func (*MarkLeaseRunning) LoomCommand() string { return "MarkLeaseRunning" }
-func (*CloseLease) LoomCommand() string       { return "CloseLease" }
-func (*leaseRunning) LoomEvent() string       { return "LeaseRunning" }
-func (*leaseClosed) LoomEvent() string        { return "LeaseClosed" }
-
-type Look struct{}
+func (*MarkLeaseRunning) LoomCommand() string  { return "MarkLeaseRunning" }
+func (*MarkLeaseUnproven) LoomCommand() string { return "MarkLeaseUnproven" }
+func (*CloseLease) LoomCommand() string        { return "CloseLease" }
+func (*leaseRunning) LoomEvent() string        { return "LeaseRunning" }
+func (*leaseUnproven) LoomEvent() string       { return "LeaseUnproven" }
+func (*leaseClosed) LoomEvent() string         { return "LeaseClosed" }
 
 // guide:begin
 var job = podman.Spec{Template: "job"}
+
+// unprovenLimit is how long an attempt may stay without proof that it ever
+// ran. It must exceed the start_timeout of the schema, here 2m.
+const unprovenLimit = 5 * time.Minute
+
+type Look struct {
+	// Repeatable says that the job may run twice, even if the first run did
+	// part of its work or all of it. Leave it false if you are not sure.
+	Repeatable bool
+}
 
 // LookLease runs one job in a pod, and closes the lease when it has ended.
 func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
@@ -75,25 +100,42 @@ func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
 
 	// 2. The attempt has ended. Decide, because Hold never starts it again.
 	pod, _ := told.Resource(LeaseResourcePod)
+	unproven := pod.StartedAt == nil && lease.Unproven == pod.Attempt // see 3
 	switch pod.Status {
-	case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed:
-		if mayRunAgain(pod) {
+	case loom.ResourceExited, loom.ResourceGone, loom.ResourceStartFailed, loom.ResourceReleased:
+		if pod.Status == loom.ResourceReleased && !unproven {
+			break // an operator took it away: 4 asks for it again
+		}
+		if l.mayRunAgain(pod) {
 			return nil, loom.Restart(ctx, LeaseResourcePod, job)
 		}
 		return []loom.Command{&CloseLease{CommandBase: this}}, nil // the next look is at 1
 	}
 
-	// 3. Say on every look that it is wanted. Only the first one opens it.
+	// 3. There is an instance, and no proof that it ever ran: it may have been
+	// created and never started. Give it up after a time, and decide at 2 once
+	// Loom confirms that it is gone. One that has run has a StartedAt, and is
+	// waited for.
+	if pod.Status == loom.ResourceUnknown && pod.Error == loom.ResourceDriverError && pod.StartedAt == nil {
+		if !unproven {
+			return []loom.Command{&MarkLeaseUnproven{CommandBase: this, Attempt: pod.Attempt, At: told.At}}, nil
+		}
+		if told.At.Sub(lease.UnprovenAt) >= unprovenLimit {
+			return nil, loom.Release(ctx, LeaseResourcePod)
+		}
+	}
+
+	// 4. Say on every look that it is wanted. Only the first one opens it.
 	if err := loom.Hold(ctx, LeaseResourcePod, job); err != nil {
 		return nil, err
 	}
 
-	// 4. Wait. Loom looks again when the pod's state changes.
+	// 5. Wait. Loom looks again when the pod's state changes.
 	if pod.Status != loom.ResourceRunning {
 		return nil, nil
 	}
 
-	// 5. It runs. Act on that once for each attempt.
+	// 6. It runs. Act on that once for each attempt.
 	if lease.Running != pod.Attempt {
 		return []loom.Command{&MarkLeaseRunning{CommandBase: this, Attempt: pod.Attempt}}, nil
 	}
@@ -102,7 +144,7 @@ func (l *Look) LookLease(ctx context.Context) ([]loom.Command, error) {
 
 // mayRunAgain is this job's own rule: three attempts, and none after one that
 // may have done its work.
-func mayRunAgain(pod loom.ResourceRecord) bool {
+func (l *Look) mayRunAgain(pod loom.ResourceRecord) bool {
 	if pod.Attempt >= 3 {
 		return false
 	}
@@ -111,6 +153,8 @@ func mayRunAgain(pod loom.ResourceRecord) bool {
 		return true // proved never to have run
 	case loom.ResourceExited:
 		return pod.Last != nil && pod.Last.ExitCode != nil && *pod.Last.ExitCode != 0
+	case loom.ResourceReleased:
+		return l.Repeatable // given up at 3, and it may have run after all
 	}
 	return false // gone: how it ended is not known
 }
@@ -122,15 +166,22 @@ func leaseRegistry(look func(context.Context) ([]loom.Command, error), driver st
 		Service: "lease",
 		Events: []*loom.EventDef{
 			{Name: "LeaseRunning", SchemaVersion: 1, New: func() any { return &leaseRunning{} }},
+			{Name: "LeaseUnproven", SchemaVersion: 1, New: func() any { return &leaseUnproven{} }},
 			{Name: "LeaseClosed", SchemaVersion: 1, New: func() any { return &leaseClosed{} }},
 		},
 		Aggregates: []*loom.AggregateDef{{
 			Name: "Lease", NewState: func() loom.AggregateState { return &Lease{} }, Look: look,
-			Resources: []loom.ResourceDef{{Name: LeaseResourcePod, Driver: driver, StartTimeout: time.Minute, StopTimeout: time.Second}},
+			Resources: []loom.ResourceDef{{Name: LeaseResourcePod, Driver: driver, StartTimeout: 2 * time.Minute, StopTimeout: 30 * time.Second}},
 			Commands: []*loom.CommandDef{{
 				Name: "MarkLeaseRunning", New: func() loom.Command { return &MarkLeaseRunning{} }, Emits: []string{"LeaseRunning"},
 				Handle: func(_ context.Context, _ loom.AggregateState, cmd loom.Command) ([]any, error) {
 					return []any{&leaseRunning{Attempt: cmd.(*MarkLeaseRunning).Attempt}}, nil
+				},
+			}, {
+				Name: "MarkLeaseUnproven", New: func() loom.Command { return &MarkLeaseUnproven{} }, Emits: []string{"LeaseUnproven"},
+				Handle: func(_ context.Context, _ loom.AggregateState, cmd loom.Command) ([]any, error) {
+					c := cmd.(*MarkLeaseUnproven)
+					return []any{&leaseUnproven{Attempt: c.Attempt, At: c.At}}, nil
 				},
 			}, {
 				Name: "CloseLease", New: func() loom.Command { return &CloseLease{} }, Emits: []string{"LeaseClosed"},
@@ -186,7 +237,8 @@ func TestHeldLeaseLook(t *testing.T) {
 		got := s.ResourceIntents()
 		switch {
 		case action == "" && len(got) == 0:
-		case len(got) == 1 && got[0].Name == LeaseResourcePod && got[0].Action == action && string(got[0].Spec) == `{"template":"job"}`:
+		case len(got) == 1 && got[0].Name == LeaseResourcePod && got[0].Action == action &&
+			(action == "release" || string(got[0].Spec) == `{"template":"job"}`):
 		default:
 			t.Fatalf("intents %+v, want %q", got, action)
 		}
@@ -265,6 +317,73 @@ func TestHeldLeaseLook(t *testing.T) {
 		s.Resources(pod(1, loom.ResourceReleased)).Look(noon.Add(time.Minute))
 		if wants(t, s, ""); !s.Done() {
 			t.Fatal("LookDone did not end the loop")
+		}
+	})
+
+	// Created and never started, as far as anybody can tell.
+	unproven := func(attempt int) loom.ResourceRecord {
+		r := pod(attempt, loom.ResourceUnknown)
+		r.Error = loom.ResourceDriverError
+		return r
+	}
+	t.Run("an attempt without proof that it ran", func(t *testing.T) {
+		if start := leaseRegistry(look, "podman").Aggregates[0].Resources[0].StartTimeout; unprovenLimit <= start {
+			t.Fatalf("the limit of %s does not exceed the start timeout of %s", unprovenLimit, start)
+		}
+		for name, tc := range map[string]struct {
+			repeatable bool
+			attempt    int
+			action     string // once it is released
+			cmds       []loom.Command
+		}{
+			"may run twice":                   {true, 1, "restart", nil},
+			"may run twice, for the last try": {true, 3, "", []loom.Command{closing}},
+			"may not run twice":               {false, 1, "", []loom.Command{closing}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s := scenario(t, (&Look{Repeatable: tc.repeatable}).LookLease, Lease{}, unproven(tc.attempt)).Look(noon)
+				wants(t, s, "", &MarkLeaseUnproven{CommandBase: this, Attempt: tc.attempt, At: noon})
+				for at := time.Minute; at < unprovenLimit; at += time.Minute {
+					wants(t, s.Look(noon.Add(at)), "hold")
+				}
+				wants(t, s.Look(noon.Add(unprovenLimit)), "release")
+				// Nothing follows until the release is confirmed.
+				wants(t, s.Look(noon.Add(unprovenLimit+time.Minute)), "release")
+				wants(t, s.Resources(pod(tc.attempt, loom.ResourceStopping)).Look(noon.Add(unprovenLimit+2*time.Minute)), "hold")
+				wants(t, s.Resources(pod(tc.attempt, loom.ResourceReleased)).Look(noon.Add(unprovenLimit+3*time.Minute)), tc.action, tc.cmds...)
+				if s.Done() {
+					t.Fatal("ended the loop")
+				}
+			})
+		}
+	})
+
+	t.Run("an attempt that is not given up", func(t *testing.T) {
+		began := noon.Add(-time.Hour)
+		ran := unproven(1)
+		ran.StartedAt = &began
+		unresolved := unproven(1) // no instance is found: a release could not be confirmed either
+		unresolved.Error = loom.ResourceStartUnresolved
+		taken := pod(1, loom.ResourceReleased)
+		taken.StartedAt = &began
+		late := pod(1, loom.ResourceRunning)
+		late.StartedAt = &noon
+		for name, tc := range map[string]struct {
+			record loom.ResourceRecord
+			cmds   []loom.Command
+		}{
+			"ran, and cannot be reached":          {ran, nil},
+			"no instance is found":                {unresolved, nil},
+			"started late":                        {late, []loom.Command{running}},
+			"ran, and an operator took it away":   {taken, nil},
+			"never ran, and it is another's turn": {pod(2, loom.ResourceReleased), nil},
+		} {
+			t.Run(name, func(t *testing.T) {
+				for _, lease := range []Lease{{}, {Unproven: 1, UnprovenAt: began}} {
+					look := (&Look{Repeatable: true}).LookLease
+					wants(t, scenario(t, look, lease, tc.record).Look(noon), "hold", tc.cmds...)
+				}
+			})
 		}
 	})
 

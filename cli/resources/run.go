@@ -39,6 +39,8 @@ Take the installation and host from a record kept apart from the service, and th
 --bind needs no binding incarnation, and --reset-trust no evidence.
 
 reconcile alone reports how the drivers' inventories differ from the store, and changes nothing.
+On SQLite, while a controller in another process holds the lock in ResourceStateDir, list and reconcile
+alone say so, and the others are refused with refused_controller_running.
 Only list --url works without the application's client. The other commands belong in its operator binary.
 `
 
@@ -319,7 +321,10 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 		if err != nil {
 			return c.failed(err)
 		}
-		return c.print(report)
+		return c.print(struct {
+			loom.ResourceInventory
+			Controller string `json:"controller,omitempty"`
+		}{report, c.controller()})
 	}
 	if modes > 1 {
 		return c.errorf("takes one of --bind, --trust and --reset-trust")
@@ -358,7 +363,24 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 
 type listed struct {
 	loom.ResourceList
-	Barrier *barrier `json:"barrier,omitempty"`
+	Barrier    *barrier `json:"barrier,omitempty"`
+	Controller string   `json:"controller,omitempty"`
+}
+
+// controller is "running" while another process holds the controller lock of a
+// SQLite store, "unknown" if that cannot be told, and empty if nobody does or
+// there is no lock to ask.
+func (c *command) controller() string {
+	if c.client == nil {
+		return ""
+	}
+	switch running, err := c.client.ResourceControllerElsewhere(); {
+	case err != nil:
+		return "unknown"
+	case running:
+		return "running"
+	}
+	return ""
 }
 
 type barrier struct {
@@ -406,6 +428,7 @@ func (c *command) list(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	list.Controller = c.controller()
 	if *asJSON {
 		return c.print(list)
 	}
@@ -471,6 +494,12 @@ func (c *command) fetch(ctx context.Context, endpoint string, f loom.ResourceFil
 func (c *command) table(list listed) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "service=%q resources=%d of %d\n", list.Service, len(list.Items), list.Total)
+	switch list.Controller {
+	case "running":
+		b.WriteString("controller=running in another process: nothing can be changed from here\n")
+	case "unknown":
+		b.WriteString("controller=unknown: its lock could not be read\n")
+	}
 	at := func(name string, t *time.Time) {
 		if t != nil {
 			fmt.Fprintf(&b, " %s=%s", name, t.UTC().Format(time.RFC3339))

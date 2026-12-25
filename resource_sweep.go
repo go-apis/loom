@@ -60,6 +60,13 @@ const (
 	sweepFailed      = "sweep_failed" // the store did not answer
 )
 
+// What a sweep may do. It is the whole reason of a record about the sweep as
+// a whole, and the beginning of one about a single orphan.
+const (
+	sweepCleanup    = "cleanup"
+	sweepReportOnly = "report_only"
+)
+
 func sweepRefusal(err error) string {
 	switch {
 	case errors.Is(err, errResourceQuarantined):
@@ -114,7 +121,7 @@ type resourceSweep struct {
 
 	// what was recorded last, so that a decision is recorded once
 	told    map[resourceInstanceID]string
-	outcome string
+	outcome string // of the last whole sweep, or empty if that is not settled
 }
 
 type resourceSweepReport struct {
@@ -180,21 +187,61 @@ func (s *resourceSweep) sweep(ctx context.Context) (r resourceSweepReport) {
 			"limit", s.c.resourceSweepMax, "by_driver", s.byDriver())
 	case r.outcome != "" && r.outcome != s.outcome:
 		log.WarnContext(ctx, "resource sweep refused: nothing more is stopped, and every suspect's grace starts over", "decision", r.outcome, "error", err)
-	case r.outcome == "" && s.outcome != "":
+	case r.outcome == "" && s.outcome == "": // the first: what an earlier controller refused is over
+		log.InfoContext(ctx, "resource sweep complete")
+	case r.outcome == "" && s.outcome != sweepComplete:
 		log.InfoContext(ctx, "resource sweep complete again", "was", s.outcome)
 	}
-	if r.outcome != "" && r.outcome != s.outcome {
-		evidence := ""
-		if r.outcome == sweepOverLimit {
-			evidence = fmt.Sprintf("orphans=%d limit=%d", r.orphans, s.c.resourceSweepMax)
-		}
-		if err := s.record(ctx, r.outcome, evidence); err != nil {
-			log.ErrorContext(ctx, "resource sweep decision not recorded", "decision", r.outcome, "error", err)
-			return r // to be recorded by the next
-		}
+	outcome := cmp.Or(r.outcome, sweepComplete)
+	if outcome == s.outcome {
+		return r
 	}
-	s.outcome = r.outcome
+	if err := s.settle(ctx, outcome, r.orphans); err != nil {
+		log.ErrorContext(ctx, "resource sweep decision not recorded", "decision", outcome, "error", err)
+		// To be recorded by the next. The commit may have landed, so a
+		// complete one after it must not rely on what was on record before.
+		if outcome != sweepComplete {
+			s.outcome = ""
+		}
+		return r
+	}
+	s.outcome = outcome
 	return r
+}
+
+// settle puts a new outcome of the whole sweep on record. A complete one is
+// only news if the last on record is another.
+func (s *resourceSweep) settle(ctx context.Context, outcome string, orphans int) error {
+	c := s.c
+	record := resourceAudit{action: "sweep", outcome: outcome, actor: s.actor(), reason: s.mode()}
+	if outcome == sweepOverLimit {
+		record.evidence = fmt.Sprintf("orphans=%d limit=%d", orphans, c.resourceSweepMax)
+	}
+	return c.inTx(ctx, func(tx Tx) error {
+		if outcome == sweepComplete {
+			// The lock keeps two controllers from both recording it.
+			if _, err := c.readResourceBinding(ctx, tx, " FOR UPDATE"); err != nil {
+				return err
+			}
+			if last, err := c.lastSweepOutcome(ctx, tx); err != nil || last == "" || last == sweepComplete {
+				return err
+			}
+		}
+		return c.auditResource(ctx, tx, record)
+	})
+}
+
+// lastSweepOutcome is the last outcome on record of a whole sweep of the
+// service, or empty. The reason of a decision about one orphan also names its
+// driver (audit), which tells the two apart.
+func (c *Client) lastSweepOutcome(ctx context.Context, q querier) (outcome string, err error) {
+	err = q.QueryRow(ctx, `SELECT outcome FROM loom_resource_audit
+		WHERE service=$1 AND action='sweep' AND reason IN ($2, $3) ORDER BY id DESC LIMIT 1`,
+		c.reg.Service, sweepCleanup, sweepReportOnly).Scan(&outcome)
+	if errors.Is(err, ErrNoRows) {
+		return "", nil
+	}
+	return outcome, err
 }
 
 func (s *resourceSweep) byDriver() map[string]int {
@@ -586,13 +633,6 @@ func (s *resourceSweep) log(ctx context.Context, o *resourceOrphan, decision str
 		"driver", o.id.driver, "outside", o.id.outside, "since", o.since, "sweeps", o.sweeps, "released", o.owner != nil)
 }
 
-// record audits a decision about the sweep as a whole.
-func (s *resourceSweep) record(ctx context.Context, decision, evidence string) error {
-	return s.c.inTx(ctx, func(tx Tx) error {
-		return s.c.auditResource(ctx, tx, resourceAudit{action: "sweep", outcome: decision, actor: s.actor(), reason: s.mode(), evidence: evidence})
-	})
-}
-
 // audit describes a decision about one instance. It names the instance by
 // its outside name, never by the backend's identity.
 func (s *resourceSweep) audit(o *resourceOrphan, decision string, epoch int64) resourceAudit {
@@ -610,9 +650,9 @@ func (s *resourceSweep) actor() string { return "controller " + s.c.loopWorker }
 
 func (s *resourceSweep) mode() string {
 	if s.c.resourceSweepCleanup {
-		return "cleanup"
+		return sweepCleanup
 	}
-	return "report_only"
+	return sweepReportOnly
 }
 
 func (c *Client) inTx(ctx context.Context, f func(Tx) error) error {

@@ -223,6 +223,8 @@ type Config struct {
 	// by every controller for this installation and service on this host.
 	// Required for local drivers. Use an absolute path and keep the directory
 	// and its lock files in place while any controller is using them.
+	// With SQLite, operator methods that change resources are refused while
+	// another process holds the lock (Client.ResourceControllerElsewhere).
 	ResourceStateDir string
 	// ResourceHostID is reserved for one host, is stable across its restarts,
 	// and must differ on every other host. Required with local drivers on

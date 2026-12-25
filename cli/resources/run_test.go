@@ -70,17 +70,27 @@ type service struct {
 
 func newService(t *testing.T, store e2e.ResourceStore, configure ...func(*loom.Config)) *service {
 	t.Helper()
-	s := &service{t: t, store: store, installation: uuid.New(), lease: loom.CommandBase{Namespace: "ns", AggregateID: uuid.New()}}
+	return newServiceOf(t, store, uuid.New(), uuid.New(), configure...)
+}
+
+// newServiceOf is newService for an installation and a lease that another
+// process knows too.
+func newServiceOf(t *testing.T, store e2e.ResourceStore, installation, lease uuid.UUID, configure ...func(*loom.Config)) *service {
+	t.Helper()
+	s := &service{t: t, store: store, installation: installation, lease: loom.CommandBase{Namespace: "ns", AggregateID: lease}}
 	s.driver = &driver{FakeDriver: loomtest.NewFakeDriver(loomtest.FakeDriverConfig{
 		Scope: loom.ResourceScope{InstallationID: s.installation.String(), Service: "lease", Driver: "fake"},
 	})}
 	s.holds.Store(true)
+	// The time for a start or a stop includes the store's own writes, which a
+	// busy machine can make slow. A test that needs one to run out shortens it.
+	const ample = time.Minute
 	registry := &loom.Registry{
 		Service: "lease",
 		Events:  []*loom.EventDef{{Name: "LeaseTaken", SchemaVersion: 1, New: func() any { return &taken{} }}},
 		Aggregates: []*loom.AggregateDef{{
 			Name: "Lease", NewState: func() loom.AggregateState { return &state{} },
-			Resources: []loom.ResourceDef{{Name: "pod", Driver: "fake", StartTimeout: 2 * time.Second, StopTimeout: time.Second}},
+			Resources: []loom.ResourceDef{{Name: "pod", Driver: "fake", StartTimeout: ample, StopTimeout: ample}},
 			Look: func(ctx context.Context) ([]loom.Command, error) {
 				loom.LookAgain(ctx, 200*time.Millisecond)
 				if !s.holds.Load() {
@@ -167,9 +177,10 @@ func (s *service) attempt(n int) (r loom.ResourceInspection, ok bool) {
 	return r, false
 }
 
+// until allows for work that is tried again only after LoopEvery, a minute.
 func (s *service) until(what string, ok func() bool) {
 	s.t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * loom.LoopEvery); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			s.t.Fatalf("timed out waiting for %s", what)
 		}
@@ -229,7 +240,7 @@ func without(args []string, flag string, n int) []string {
 
 func TestResourceCLI(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		s := newService(t, store)
+		s := newService(t, store, startWithin(15*time.Second))
 		ctx := t.Context()
 		id := s.lease.AggregateID.String()
 
