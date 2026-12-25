@@ -15,10 +15,12 @@ import (
 // How an attempt is released, and how a loop that said LookDone ends (spec
 // §6.5). An instance's attempts to release are worked on one at a time, the
 // last opened first: resourceDueIs has only that one due. Work on it is one
-// of three things, each under a claim of its own:
+// of four things, each under a claim of its own:
 //
-//   - nothing can have started, or an operator resolved that nothing is left
-//     of it: it is released without a driver call;
+//   - nothing can have started: it is released without a driver call;
+//   - an operator resolved that nothing is left of it: the driver is asked once
+//     more. It is released if nothing is found. An instance that appeared after
+//     all is put on record and stopped, before a successor can start;
 //   - its start is not settled: the instance is looked for, and put on record
 //     before anything stops it, so that a crash after the stop still knows
 //     what was stopped. Finding nothing proves nothing, and it stays
@@ -40,7 +42,7 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 	if len(a.ref) > 0 {
 		return c.workResource(ctx, a, c.loopWorker, c.resourceStopTimeout(a), false, c.stopResource)
 	}
-	if !a.uncertainStart && (a.status == ResourceRequested || a.status == ResourceStartFailed || a.status == ResourceGone) {
+	if !a.uncertainStart && (a.status == ResourceRequested || a.status == ResourceStartFailed) {
 		return c.workResource(ctx, a, c.loopWorker, resourceCallTimeout, false, func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer {
 			return resourceAnswer{status: ResourceReleased}
 		})
@@ -63,6 +65,10 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 		switch {
 		case err != nil && abandoned(ctx):
 			return unsettled(claim)
+		case err != nil && !claim.uncertainStart: // resolved as gone, and it stays that
+			return resourceAnswer{status: claim.status, err: resourceErrorCode(err), retry: a.unresolvedWait(now)}
+		case !found && !claim.uncertainStart:
+			return resourceAnswer{status: ResourceReleased}
 		case err != nil:
 			return resourceAnswer{status: ResourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: a.unresolvedWait(now)}
 		case !found:

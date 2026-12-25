@@ -1083,6 +1083,11 @@ func (s *Schema) Validate() error {
 			}
 		}
 	}
+	if slices.ContainsFunc(s.Aggregates, func(a *Aggregate) bool { return len(a.Resources) > 0 }) {
+		if err := CheckResourceService(s.Service); err != nil {
+			fail("%v", err)
+		}
+	}
 	for _, a := range s.Aggregates {
 		if a.ArchiveDays < 0 || a.ArchiveDays > MaxArchiveDays {
 			fail("aggregate %s: @archive must be between 1d and %dd, got %dd", a.Name, MaxArchiveDays, a.ArchiveDays)

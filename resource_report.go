@@ -129,7 +129,9 @@ type ResourceInventory struct {
 	// Orphaned instances have no attempt, or one that is released.
 	Orphaned []ResourceDifference `json:"orphaned"`
 	// Conflicting instances name no complete owner, or another owner, spec or
-	// instance than their attempt has on record.
+	// instance than their attempt has on record. So is one whose attempt an
+	// operator resolved as gone: its difference has the status "gone", and it
+	// alone does not keep the sweep from stopping orphans.
 	Conflicting []ResourceDifference `json:"conflicting"`
 }
 
@@ -177,6 +179,7 @@ func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventor
 		if !conflict && !released && len(owner.ref) > 0 {
 			conflict = verifyResourceInstance(ResourceHandle{Key: owner.key, Ref: owner.ref}, h) != nil
 		}
+		conflict = conflict || owner != nil && owner.resolvedGone()
 		listed[name], backends[backend] = true, true
 		switch {
 		case conflict:

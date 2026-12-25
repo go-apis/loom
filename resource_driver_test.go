@@ -214,3 +214,42 @@ func TestResourceInventoryRefusedShowsOnlyIDs(t *testing.T) {
 		}
 	}
 }
+
+// The schema refuses these, but a registry can be written by hand.
+func TestResourceRegistryNames(t *testing.T) {
+	open := func(service, name, driver string) error {
+		c, err := New(Config{
+			SQLitePath: filepath.Join(t.TempDir(), "loom.db"), Logger: slog.New(slog.DiscardHandler),
+			Registry:               &Registry{Service: service, Aggregates: []*AggregateDef{{Name: "Lease", Resources: []ResourceDef{{Name: name, Driver: driver}}}}},
+			ResourceInstallationID: uuid.New(), ResourceDrivers: map[string]ResourceDriver{driver: &resourceTestDriver{}},
+		})
+		if err == nil {
+			_ = c.db.(*sqliteStorage).db.Close()
+		}
+		return err
+	}
+	for _, tc := range []struct{ service, name, driver, want string }{
+		{"lease", "Pod_2", "proc", ""},
+		{"lease", strings.Repeat("a", 128), "proc", ""},
+		{"lease", strings.Repeat("a", 129), "proc", "longer than 128 characters"},
+		{"lease", "", "proc", "must be ASCII letters"},
+		{"lease", "pod-2", "proc", "must be ASCII letters"},
+		{"lease", "pod", "pro\xff", "must be UTF-8 text without NUL"},
+		{"lease", "pod", "pro\x00c", "must be UTF-8 text without NUL"},
+		{"lea\xffse", "pod", "proc", "a service name of UTF-8 text without NUL"},
+		{"", "pod", "proc", "a service name of UTF-8 text without NUL"},
+	} {
+		err := open(tc.service, tc.name, tc.driver)
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("service %q, resource %q, driver %q: %v, want %q", tc.service, tc.name, tc.driver, err, tc.want)
+		}
+		if tc.service != "lease" || tc.driver != "proc" {
+			continue
+		}
+		// What is accepted is recognized again, and nothing else is.
+		key, err := newResourceKey(ResourceScope{Service: tc.service, Driver: tc.driver}, uuid.New(), "Lease", "ns", uuid.New(), tc.name, 1, json.RawMessage(`{}`))
+		if err != nil || completeResourceKey(key) != (tc.want == "") {
+			t.Errorf("resource %q: its own instance is recognized=%v, %v", tc.name, completeResourceKey(key), err)
+		}
+	}
+}

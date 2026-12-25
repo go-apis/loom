@@ -28,6 +28,10 @@ import (
 //   - each is checked again under a claim that also excludes its adoption,
 //     and stopped by the backend identity that was observed.
 //
+// A stop can hang for its whole timeout, and only so many are tried on one
+// inventory. The least recently tried orphan is therefore first, and the time
+// the sweep spends on stops is not taken for one in which nobody watched.
+//
 // An attempt whose instance is not listed is only looked into: a list proves
 // nothing gone.
 
@@ -37,6 +41,9 @@ const (
 	// resourceSweepGap is the longest time between two sweeps that still
 	// counts as watching without a break.
 	resourceSweepGap = 3 * LoopEvery
+	// resourceCleanOverhead is what clean may take beside the stop itself: the
+	// wait for a probe slot, the last look, and recording the decision.
+	resourceCleanOverhead = 2*resourceCallTimeout + resourceClaimMargin
 )
 
 var (
@@ -95,7 +102,7 @@ type resourceOwnerRow struct {
 	key       ResourceKey
 	status    string
 	ref       json.RawMessage
-	uncertain bool
+	uncertain bool // its start may still take effect
 	instance  loopInstance
 	name      string
 	attempt   int
@@ -117,28 +124,38 @@ type resourceSweep struct {
 	term     int64 // the leadership it began under
 	revision int64 // of the binding it was observed under
 	ended    time.Time
+	stopping time.Duration // spent on stops since ended, by this controller's clock
 	orphans  map[resourceInstanceID]*resourceOrphan
+
+	// When each was last tried, counted in tries. It only sets the order, so
+	// it outlasts a grace that starts over. It is lost with the process, which
+	// costs the others one more turn.
+	tried map[resourceInstanceID]int
+	tries int
 
 	// what was recorded last, so that a decision is recorded once
 	told    map[resourceInstanceID]string
 	outcome string // of the last whole sweep, or empty if that is not settled
+	// the conflicting instances a warning was given of
+	warned map[resourceInstanceID]bool
 }
 
 type resourceSweepReport struct {
 	outcome                           string // empty for a complete sweep within the limit
 	listed, missing, orphans, matured int
 	removed                           int
+	conflicting                       int // instances of attempts resolved as gone
 }
 
 func (c *Client) newResourceSweep() *resourceSweep {
-	s := &resourceSweep{c: c, told: map[resourceInstanceID]string{}}
+	s := &resourceSweep{c: c, told: map[resourceInstanceID]string{}, tried: map[resourceInstanceID]int{}, warned: map[resourceInstanceID]bool{}}
 	s.reset()
 	return s
 }
 
 // reset forgets every observation: each suspect waits its whole grace again.
 func (s *resourceSweep) reset() {
-	s.term, s.revision, s.ended = s.c.leader.term.Load(), 0, time.Time{}
+	s.term, s.revision, s.ended, s.stopping = s.c.leader.term.Load(), 0, time.Time{}, 0
 	s.orphans = map[resourceInstanceID]*resourceOrphan{}
 }
 
@@ -180,7 +197,7 @@ func (s *resourceSweep) sweep(ctx context.Context) (r resourceSweepReport) {
 		return r
 	}
 	s.c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.sweeps }, "", "", cmp.Or(r.outcome, sweepComplete))
-	log := s.c.log.With("cleanup", s.c.resourceSweepCleanup, "listed", r.listed, "missing", r.missing, "orphans", r.orphans, "eligible", r.matured, "removed", r.removed)
+	log := s.c.log.With("cleanup", s.c.resourceSweepCleanup, "listed", r.listed, "missing", r.missing, "conflicting", r.conflicting, "orphans", r.orphans, "eligible", r.matured, "removed", r.removed)
 	switch {
 	case r.outcome == sweepOverLimit: // on every sweep: it waits for a person
 		log.ErrorContext(ctx, "resource sweep suspects more orphans than its limit: it stops none of them until an operator reviews them",
@@ -292,8 +309,9 @@ func (s *resourceSweep) observe(ctx context.Context, r *resourceSweepReport) err
 		return err
 	}
 	c.lookForMissingResources(inventory, owners, r)
+	r.conflicting = s.warnOfConflicts(ctx, inventory, owners)
 
-	if gap := began.Sub(s.ended); s.revision != before.revision || gap < 0 || gap > resourceSweepGap {
+	if s.revision != before.revision || !s.unbroken(began) {
 		s.reset()
 	}
 	for id, o := range suspects {
@@ -307,10 +325,46 @@ func (s *resourceSweep) observe(ctx context.Context, r *resourceSweepReport) err
 			r.matured++
 		}
 	}
-	s.revision, s.ended, s.orphans = before.revision, ended, suspects
+	s.revision, s.ended, s.stopping, s.orphans = before.revision, ended, 0, suspects
 	maps.DeleteFunc(s.told, func(id resourceInstanceID, _ string) bool { return suspects[id] == nil })
+	maps.DeleteFunc(s.tried, func(id resourceInstanceID, _ int) bool { return suspects[id] == nil })
 	r.orphans = len(suspects)
 	return nil
+}
+
+// unbroken reports that the suspects were watched from the last observation
+// to one that begins now, by the store's clock. The sweep's own stops are left
+// out: they are not longer than clean allows them to be, by another clock. So
+// a controller that stood still, or a store's clock that was changed, shows
+// also if it happened during a stop.
+func (s *resourceSweep) unbroken(now time.Time) bool {
+	gap := now.Sub(s.ended)
+	idle := gap - s.stopping
+	return gap >= 0 && idle >= -resourceClaimMargin && idle <= resourceSweepGap // the two clocks differ a little
+}
+
+// warnOfConflicts warns once of each instance whose attempt an operator
+// resolved as gone, and answers how many there are. None of them is stopped:
+// its attempt is not released, so its loop or an operator decides.
+func (s *resourceSweep) warnOfConflicts(ctx context.Context, inventory []ResourceHandle, owners map[[2]string]*resourceOwnerRow) int {
+	found := map[resourceInstanceID]bool{}
+	for _, h := range inventory {
+		owner := owners[[2]string{h.Key.Scope.Driver, h.Key.Name}]
+		if owner == nil || !owner.resolvedGone() {
+			continue
+		}
+		ref, err := canonicalResourceRef(h.Ref)
+		if err != nil { // suspectOrphans has refused it
+			continue
+		}
+		id := resourceInstanceID{h.Key.Scope.Driver, h.Key.Name, resourceBackendID(ref)}
+		if found[id] = true; !s.warned[id] {
+			s.c.log.WarnContext(ctx, "resource instance exists although its attempt was resolved as gone: it is not stopped until its loop or an operator releases the attempt",
+				"driver", id.driver, "outside", id.outside, "resource", owner.name, "attempt", owner.attempt)
+		}
+	}
+	s.warned = found
+	return len(found)
 }
 
 // owners reads the service's attempts by driver and outside name, in one
@@ -399,6 +453,12 @@ func (c *Client) suspectOrphans(inventory []ResourceHandle, owners map[[2]string
 	return suspects, nil
 }
 
+// resolvedGone reports that an operator resolved the attempt's uncertain start
+// as gone. An end that a driver confirmed has its instance on record.
+func (o *resourceOwnerRow) resolvedGone() bool {
+	return o.status == ResourceGone && !o.uncertain && len(o.ref) == 0
+}
+
 // expected reports that the attempt should have an instance.
 func (o *resourceOwnerRow) expected() bool {
 	switch o.status {
@@ -436,7 +496,7 @@ func (s *resourceSweep) decide(ctx context.Context, r *resourceSweepReport, bega
 		r.outcome = sweepOverLimit
 		return nil
 	}
-	for _, id := range slices.SortedFunc(maps.Keys(s.orphans), resourceInstanceID.compare) {
+	for _, id := range slices.SortedFunc(maps.Keys(s.orphans), s.compareTurns) {
 		o := s.orphans[id]
 		switch {
 		case !o.matured:
@@ -456,7 +516,11 @@ func (s *resourceSweep) decide(ctx context.Context, r *resourceSweepReport, bega
 		case c.clock.Since(began) > LoopEvery:
 			return nil // the inventory is old: the next sweep goes on
 		}
+		s.tries++
+		s.tried[id] = s.tries
+		tried := c.clock.Now()
 		decision, err := s.clean(ctx, o)
+		s.stopping += min(c.clock.Since(tried), c.orphanStopTimeout(id.driver)+resourceCleanOverhead)
 		if err != nil {
 			return err
 		}
@@ -470,11 +534,18 @@ func (s *resourceSweep) decide(ctx context.Context, r *resourceSweepReport, bega
 	return nil
 }
 
+// compareTurns puts the least recently tried orphan first. Of those never
+// tried it is the one suspected for longest: one that comes and goes, and is
+// forgotten in between, does not get ahead of the others.
+func (s *resourceSweep) compareTurns(a, b resourceInstanceID) int {
+	return cmp.Or(cmp.Compare(s.tried[a], s.tried[b]), s.orphans[a].since.Compare(s.orphans[b].since), a.compare(b))
+}
+
 // clean stops one orphan under a cleanup claim. An error means that the
 // ground for stopping any of them is gone. The decision is on record.
 func (s *resourceSweep) clean(ctx context.Context, o *resourceOrphan) (decision string, err error) {
 	c := s.c
-	claim, ok, err := c.claimResourceCleanup(ctx, o.handle, c.loopWorker, 2*resourceCallTimeout+resourceClaimMargin)
+	claim, ok, err := c.claimResourceCleanup(ctx, o.handle, c.loopWorker, resourceCleanOverhead)
 	if err == nil && !ok {
 		err = errResourceClaimed
 	}

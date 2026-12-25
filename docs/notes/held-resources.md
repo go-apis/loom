@@ -37,8 +37,11 @@ aggregate Lease @loop {
 | `start_timeout` | The time all tries of one start share | `5m` |
 | `stop_timeout` | The time of one stop. After three of them the loop is told `stop_failed` | `1m` |
 
-Names match `[a-z][a-z0-9_]*`. The parser refuses, with file and line, a
-resource outside a `@loop` aggregate, a repeated name, a clash with an agent, a
+Names match `[a-z][a-z0-9_]*` and have at most 128 characters, because the name
+is part of each instance's outside name. The parser, the generator and `loom.New`
+all refuse a longer one. They also refuse a driver key, or the name of a service
+with resources, that is not UTF-8 or contains a NUL: an instance's labels could
+not hold it. The parser also refuses, with file and line, a resource outside a `@loop` aggregate, a repeated name, a clash with an agent, a
 missing driver, an unknown or repeated key and a timeout that is not positive.
 `loom generate` writes `AggregateDef.Resources` (`loom.ResourceDef`) and a
 constant for each name, such as `LeaseResourcePod`. Events and upcasts do not
@@ -366,7 +369,11 @@ otherwise.
   barriers survive both.
 - **Orphans** are instances no attempt accounts for. They are compared at startup
   and every `LoopEvery`, and reported. A stop needs `ResourceSweepCleanup`, a
-  trusted store, the lead, complete inventories and the whole grace.
+  trusted store, the lead, complete inventories and the whole grace. A stop that
+  hangs lasts one `stop_timeout`. The least recently tried orphan is always next,
+  so one that hangs is tried again but does not keep the others waiting. The time
+  such stops take does not count as a gap in the sweeps. Any other gap of more
+  than three `LoopEvery` starts every grace over, and so does a restart.
 
 `Error` on records and notes is one of `not_started`, `start_unresolved`,
 `stop_failed` and `driver_error`. A driver's own text is never shown.
@@ -493,7 +500,7 @@ leasectl resources reconcile
 | `matched` | Instances whose attempt is on record |
 | `missing` | Attempts that should have an instance, and none is listed. That proves no end: Loom probes them |
 | `orphaned` | Instances with no attempt, or a released one |
-| `conflicting` | Incomplete metadata, or another owner, spec or instance than on record. `unrecognized` hides a name Loom did not write |
+| `conflicting` | Incomplete metadata, or another owner, spec or instance than on record. `unrecognized` hides a name Loom did not write. With `"status": "gone"`, the instance of an attempt that was [resolved as gone](#instance-after-a-resolution) |
 
 Work in progress can show up as a difference, so repeat it before you act.
 `refused_inventory` means that a driver could not list everything, or refused to:
@@ -776,7 +783,7 @@ and started.
 
 | Outcome | Means | `reconcile` says |
 | --- | --- | --- |
-| `refused_ownership` | A driver lists an instance with incomplete metadata, or metadata that contradicts the store: another owner, spec or instance than its attempt's, or one listed twice | It lists it under `conflicting` |
+| `refused_ownership` | A driver lists an instance with incomplete metadata, or metadata that contradicts the store: another owner, spec or instance than its attempt's, or one listed twice | It lists it under `conflicting`. One [with `"status": "gone"`](#instance-after-a-resolution) is not the reason |
 | `refused_inventory` | A driver refused to list. `providers/podman` does so for a container or pod of this installation whose labels it cannot trust, and names it. A backend that does not answer is refused too, and names nothing | `refused_inventory` as well, with the driver's name and, if the driver gave them, the kind and ID of the object |
 
 A **trusted** store stays trusted. On a quarantined one `TrustResources`
@@ -834,7 +841,8 @@ the lead or an attempt changes hands.
    leasectl resources reconcile
    ```
 
-   - With `conflicting`, `outside` is the attempt that it contradicts.
+   - With `conflicting`, `outside` is the attempt that it contradicts. Leave out
+     what has `"status": "gone"`: that refuses no sweep.
      `unrecognized` hides a name that Loom did not write, so look for it at that
      driver's backend.
    - With `refused_inventory`, the refusal names the object as the warning does:
@@ -1000,6 +1008,58 @@ waiting.
 | `refused_proof` | `--evidence`, `--terminated` or `--no-pending-launch` is missing |
 | `refused_quarantined` | The store is not trusted |
 | `refused_controller_running` | On SQLite, the service runs in another process. Stop it, or run this inside it |
+
+### Instance after a resolution
+
+An attempt was resolved as gone, and then its instance appears after all: the
+resolution was wrong. `reconcile` lists it under `conflicting` with
+`"status": "gone"`. Each controller warns once of it: `resource instance exists
+although its attempt was resolved as gone`, with its `outside` name. Loom does
+**not** stop it by itself, and other orphans are still stopped.
+
+1. Find it. The entry has everything that names the attempt but its incarnation,
+   which `list` shows.
+
+   ```sh
+   leasectl resources reconcile
+   ```
+
+2. If it is not wanted, release the attempt. Loom looks for the instance again and
+   stops it, and only then is the attempt released.
+
+   ```sh
+   leasectl resources release --aggregate "$AGGREGATE" --namespace "$NAMESPACE" --id "$ID" --resource "$RESOURCE" \
+     --incarnation "$INCARNATION" --attempt "$ATTEMPT" --actor "$ACTOR" --reason "resolved by mistake" --confirm "$OUTSIDE"
+   ```
+
+3. Check that it is gone.
+
+   ```sh
+   leasectl resources reconcile
+   ```
+
+4. The release bars the resource. Let the loop hold it again, with evidence of a
+   new grant and the `barrier_generation` that step 2 printed.
+
+   ```sh
+   leasectl resources reauthorize --aggregate "$AGGREGATE" --namespace "$NAMESPACE" --id "$ID" --resource "$RESOURCE" \
+     --generation "$GENERATION" --installation "$INSTALLATION" --host "$HOST_ID" --binding-incarnation "$BINDING" \
+     --actor "$ACTOR" --reason "granted again" --evidence "$EVIDENCE" --confirm "$ID/$RESOURCE"
+   ```
+
+- **The loop may be faster.** Its `Restart`, `Release` and `LookDone` also stop the
+  instance first, and set no barrier. A successor starts only once the driver has
+  confirmed the stop. While the driver cannot be asked, the attempt stays
+  `stopping` and nothing starts in its place.
+- **If the work is wanted**, do not release it. A
+  [trust reset](#backup-restore-and-trust-reset) and `reconcile --trust` adopt the
+  instance under its old name. Until then no
+  resource of the service starts or stops. It is too late once the loop has
+  restarted or released the attempt.
+- **An attempt that was to be released** when it was resolved is `released`, not
+  `gone`. Its instance is an ordinary orphan, and is reported and swept as one.
+- Find out why the evidence was wrong before you resolve another attempt with
+  the same kind of proof.
 
 ## Test a service that holds resources
 

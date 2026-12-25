@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom/gen"
+	"github.com/go-apis/loom/schema"
 	"github.com/go-apis/loom/sdl"
 )
 
@@ -40,5 +41,27 @@ enum LeaseResource { pod }`, "LeaseResourcePod"},
 				}
 			}
 		})
+	}
+}
+
+// A schema need not come from the parser.
+func TestTheSchemaRefusesBadResources(t *testing.T) {
+	for _, tc := range []struct{ service, name, driver, want string }{
+		{"worker", strings.Repeat("a", 128), "proc", ""},
+		{"worker", strings.Repeat("a", 129), "proc", "longer than 128 characters"},
+		{"worker", "pod", "pro\xff", "driver must be UTF-8 text without NUL"},
+		{"lea\xffse", "pod", "proc", "resources require a service name of UTF-8 text without NUL"},
+		{"lea\x00se", "pod", "proc", "resources require a service name of UTF-8 text without NUL"},
+	} {
+		s, err := sdl.Parse("service worker\naggregate Lease @loop { state { status: string } }")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Service = tc.service
+		s.Aggregates[0].Resources = []schema.Resource{{Name: tc.name, Driver: tc.driver}}
+		_, err = gen.Render(s, gen.Config{Dir: t.TempDir(), Package: "worker", Module: "example.com/worker"})
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("service %q, resource %q of driver %q: %v, want %q", tc.service, tc.name, tc.driver, err, tc.want)
+		}
 	}
 }

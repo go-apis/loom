@@ -200,7 +200,9 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 // cannot tell whether it took or will take effect, on the operator's proof
 // that it did not or that its instance has ended. An attempt to release is
 // then released, which can end its loop. One still held becomes gone, and
-// its loop decides what follows: nothing is started in its place.
+// its loop decides what follows: nothing is started in its place. Should its
+// instance appear after all, InspectResourceInventory reports it as
+// conflicting, and releasing or restarting the attempt stops it first.
 //
 // It is refused before the start's deadline or during a driver call, for an
 // attempt with an instance on record, and unless the driver answers now that

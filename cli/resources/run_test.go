@@ -31,10 +31,12 @@ type driver struct {
 	*loomtest.FakeDriver
 	lost  atomic.Bool
 	lists atomic.Int64
+	asked atomic.Pointer[loom.ResourceKey] // by the last start that was lost
 }
 
 func (d *driver) Start(ctx context.Context, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
 	if d.lost.Load() {
+		d.asked.Store(&key)
 		return loom.ResourceHandle{}, errors.New(backendText + ": lost reply")
 	}
 	return d.FakeDriver.Start(ctx, key, spec)
@@ -429,6 +431,62 @@ func TestResourceCLI(t *testing.T) {
 			if err := resources.Run(ctx, nil, args, io.Discard); err == nil || !strings.Contains(err.Error(), "application's client") {
 				t.Errorf("%s without a client: %v", args[0], err)
 			}
+		}
+	})
+}
+
+// The command shows an instance whose attempt was resolved as gone, and its
+// release stops that instance.
+func TestAnInstanceAfterResolveIsReported(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := newService(t, store, startWithin(time.Second))
+		ctx := t.Context()
+		auth := loom.ResourceAuthority{InstallationID: s.installation, HostID: "host-1", Actor: "operator", Reason: "test", Evidence: "record-1"}
+		b, err := s.client.BindResources(ctx, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth.Incarnation = b.Incarnation
+		if _, err := s.client.TrustResources(ctx, auth); err != nil {
+			t.Fatal(err)
+		}
+		s.driver.lost.Store(true)
+		if err := s.client.Start(ctx, 200*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.client.Dispatch(ctx, &take{s.lease}); err != nil {
+			t.Fatal(err)
+		}
+		var pod loom.ResourceInspection
+		var target []string
+		s.until("the resolution", func() bool {
+			if pod, _ = s.attempt(1); pod.NextAction != loom.ResourceActionResolve {
+				return false
+			}
+			target = []string{"--aggregate", "Lease", "--namespace", "ns", "--id", s.lease.AggregateID.String(), "--resource", "pod",
+				"--incarnation", pod.Incarnation, "--attempt", "1", "--confirm", pod.Outside, "--actor", "operator", "--reason", "test"}
+			_, err := s.run(append([]string{"resolve", "--epoch", fmt.Sprint(pod.ClaimEpoch), "--terminated", "--no-pending-launch", "--evidence", "case-1",
+				"--installation", s.installation.String(), "--host", "host-1", "--binding-incarnation", b.Incarnation.String()}, target...)...)
+			return err == nil
+		})
+		key := *s.driver.asked.Load()
+		if _, err := s.driver.PlantKey(key); err != nil {
+			t.Fatal(err)
+		}
+		var report loom.ResourceInventory
+		s.must(&report, "reconcile")
+		want := loom.ResourceDifference{Driver: "fake", Outside: pod.Outside, Aggregate: "Lease", Namespace: "ns",
+			InstanceID: s.lease.AggregateID.String(), Resource: "pod", Attempt: 1, Status: loom.ResourceGone}
+		if report.Listed != 1 || report.Matched != 0 || len(report.Orphaned) != 0 || !slices.Equal(report.Conflicting, []loom.ResourceDifference{want}) {
+			t.Fatalf("reported %+v", report)
+		}
+		if n := s.driver.Counts(key); n.Stops != 0 {
+			t.Fatalf("a report stopped it: %+v", n)
+		}
+		s.must(nil, append([]string{"release"}, target...)...)
+		s.until("the release", func() bool { r, _ := s.attempt(1); return r.Status == loom.ResourceReleased })
+		if s.must(&report, "reconcile"); report.Listed != 0 || len(report.Conflicting) != 0 || s.driver.Counts(key).Stops != 1 {
+			t.Fatalf("reported %+v after %+v", report, s.driver.Counts(key))
 		}
 	})
 }

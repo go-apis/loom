@@ -40,6 +40,29 @@ aggregate Node @loop {
 			}
 		}
 	})
+	t.Run("a name at the limit", func(t *testing.T) {
+		name := strings.Repeat("a", 128)
+		s, err := sdl.Parse("service worker\naggregate Lease @loop {\nstate { status: string }\nresource " + name + " { driver: \"proc\" }\n}")
+		if err != nil || s.Aggregates[0].Resources[0].Name != name {
+			t.Fatalf("%+v, %v", s, err)
+		}
+	})
+	t.Run("a service name that is not UTF-8", func(t *testing.T) {
+		parse := func(resource string) error {
+			_, err := sdl.ParseFiles([]sdl.File{
+				{Path: "service.loom", Src: "\nservice lea\xffse"},
+				{Path: "loops/lease.loom", Src: "aggregate Lease @loop {\nstate { status: string }\n" + resource + "\n}"},
+			})
+			return err
+		}
+		if err := parse(`resource pod { driver: "proc" }`); err == nil || !strings.HasPrefix(err.Error(), "service.loom:2: ") ||
+			!strings.Contains(err.Error(), "resources require a service name of UTF-8 text without NUL") {
+			t.Fatal(err)
+		}
+		if err := parse(""); err != nil {
+			t.Fatalf("a service without resources: %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		name, owner, declarations, want string
 		line                            int
@@ -64,6 +87,9 @@ aggregate Node @loop {
 		{"uppercase name", "aggregate Lease @loop", `resource Pod { driver: "proc" }`, "must match [a-z][a-z0-9_]*", 3},
 		{"leading underscore", "aggregate Lease @loop", `resource _pod { driver: "proc" }`, "must match [a-z][a-z0-9_]*", 3},
 		{"leading digit", "aggregate Lease @loop", `resource 1pod { driver: "proc" }`, "must match [a-z][a-z0-9_]*", 3},
+		{"a name above the limit", "aggregate Lease @loop", "resource " + strings.Repeat("a", 129) + ` { driver: "proc" }`, "longer than 128 characters", 3},
+		{"a driver that is not UTF-8", "aggregate Lease @loop", "resource pod { driver: \"pro\xff\" }", "driver must be UTF-8 text without NUL", 3},
+		{"a driver with a NUL", "aggregate Lease @loop", "resource pod { driver: \"pro\x00c\" }", "driver must be UTF-8 text without NUL", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := sdl.ParseFiles([]sdl.File{

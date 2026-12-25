@@ -570,7 +570,7 @@ func testResolveResource(t *testing.T, store e2e.ResourceStore) {
 		h.notes("pod/1 unknown", "pod/1 gone")
 		h.says(restartPod("next"))
 		h.work()
-		h.want("pod/1 release released, pod/2 hold running", "start pod/2")
+		h.want("pod/1 release released, pod/2 hold running", "find pod/1, start pod/2")
 	})
 	t.Run("a trust reset does not undo it", func(t *testing.T) {
 		h := newReleases(t, store)

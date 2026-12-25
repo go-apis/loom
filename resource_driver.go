@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/resourceid"
 )
 
 // ResourceDriver manages a loop's external resources. Driver I/O must be
@@ -261,6 +263,17 @@ func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 	var used map[string]ResourceDriver
 	for _, aggregate := range cfg.Registry.Aggregates {
 		for _, resource := range aggregate.Resources {
+			// The schema refuses these too, but a registry can be written by
+			// hand. Loom would not recognize the instances it starts.
+			if len(resource.Name) > resourceid.MaxResourceName {
+				return nil, fmt.Errorf("loom: %s resource name %q is longer than %d characters", aggregate.Name, resource.Name, resourceid.MaxResourceName)
+			}
+			if !resourceid.ValidResourceName(resource.Name) {
+				return nil, fmt.Errorf("loom: %s resource name %q must be ASCII letters, digits and underscores", aggregate.Name, resource.Name)
+			}
+			if !resourceid.ValidLabel(resource.Driver) && resource.Driver != "" {
+				return nil, fmt.Errorf("loom: %s resource %s: driver %q must be UTF-8 text without NUL", aggregate.Name, resource.Name, resource.Driver)
+			}
 			driver := cfg.ResourceDrivers[resource.Driver]
 			if resource.Driver == "" || nilResourceDriver(driver) {
 				return nil, fmt.Errorf("loom: %s resource %s requires a registered driver %q", aggregate.Name, resource.Name, resource.Driver)
@@ -270,6 +283,9 @@ func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 			}
 			used[resource.Driver] = driver
 		}
+	}
+	if len(used) != 0 && !resourceid.ValidLabel(cfg.Registry.Service) {
+		return nil, fmt.Errorf("loom: resources require a service name of UTF-8 text without NUL, not %q", cfg.Registry.Service)
 	}
 	if len(used) != 0 && cfg.ResourceInstallationID == uuid.Nil {
 		return nil, errors.New("loom: resources require a nonzero Config.ResourceInstallationID")

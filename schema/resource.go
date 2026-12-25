@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/resourceid"
 )
 
 // Resource describes an external resource owned by a @loop aggregate.
@@ -24,8 +26,27 @@ const (
 
 var resourceName = regexp.MustCompile("^" + ResourceNamePattern + "$")
 
-func ValidResourceName(name string) bool {
-	return resourceName.MatchString(name)
+// CheckResourceName refuses what cannot name a resource. The name becomes
+// part of the outside name of every instance, which limits its length too.
+func CheckResourceName(name string) error {
+	if !resourceName.MatchString(name) {
+		return fmt.Errorf("resource name %q must match %s", name, ResourceNamePattern)
+	}
+	if !resourceid.ValidResourceName(name) {
+		return fmt.Errorf("resource name %q is longer than %d characters", name, resourceid.MaxResourceName)
+	}
+	return nil
+}
+
+func ValidResourceName(name string) bool { return CheckResourceName(name) == nil }
+
+// CheckResourceDriver refuses a driver's key that an instance's labels cannot
+// hold.
+func CheckResourceDriver(driver string) error {
+	if !resourceid.ValidLabel(driver) {
+		return fmt.Errorf("driver must be UTF-8 text without NUL, and not empty")
+	}
+	return nil
 }
 
 // ParseResourceTimeout accepts positive durations, including the day suffix
@@ -56,6 +77,15 @@ func (r Resource) Timeouts() (start, stop time.Duration, err error) {
 	return start, stop, nil
 }
 
+// CheckResourceService refuses the name of a service with resources that an
+// instance's labels cannot hold.
+func CheckResourceService(service string) error {
+	if !resourceid.ValidLabel(service) {
+		return fmt.Errorf("resources require a service name of UTF-8 text without NUL, not %q", service)
+	}
+	return nil
+}
+
 func (a *Aggregate) validateResources() error {
 	if len(a.Resources) == 0 {
 		return nil
@@ -65,14 +95,17 @@ func (a *Aggregate) validateResources() error {
 	}
 	seen := make(map[string]bool, len(a.Resources))
 	for _, r := range a.Resources {
-		if !ValidResourceName(r.Name) {
-			return fmt.Errorf("resource name %q must match %s", r.Name, ResourceNamePattern)
+		if err := CheckResourceName(r.Name); err != nil {
+			return err
 		}
 		if seen[r.Name] {
 			return fmt.Errorf("resource %s is declared twice", r.Name)
 		}
 		if r.Driver == "" {
 			return fmt.Errorf("resource %s requires a driver", r.Name)
+		}
+		if err := CheckResourceDriver(r.Driver); err != nil {
+			return fmt.Errorf("resource %s: %w", r.Name, err)
 		}
 		if _, _, err := r.Timeouts(); err != nil {
 			return err

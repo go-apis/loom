@@ -10,12 +10,32 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	version byte = 1
 	prefix       = "loom-"
 )
+
+// MaxResourceName is the longest name of a resource, in bytes. It is the one
+// definition of the limit: an instance under a longer name would be started,
+// and then not be recognized as Loom's.
+const MaxResourceName = 128
+
+// ValidResourceName reports that a resource's name can be part of an outside
+// name. The schema language allows less: lowercase, with a letter first.
+func ValidResourceName(name string) bool {
+	return name != "" && len(name) <= MaxResourceName &&
+		strings.Trim(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == ""
+}
+
+// ValidLabel reports that a service or driver name comes back unchanged from
+// the labels and records in which drivers keep an instance's scope. JSON
+// replaces what is not UTF-8, and then the instance belongs to another scope.
+func ValidLabel(text string) bool {
+	return text != "" && utf8.ValidString(text) && !strings.ContainsRune(text, 0)
+}
 
 // Digest encodes the version followed by the domain and individual
 // components, each framed with an unsigned 64-bit big-endian byte length.
@@ -61,6 +81,5 @@ func Complete(name, owner, spec string) bool {
 		return false
 	}
 	resource, ok = strings.CutSuffix(resource, "-"+owner)
-	return ok && resource != "" && len(resource) <= 128 &&
-		strings.Trim(resource, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == ""
+	return ok && ValidResourceName(resource)
 }

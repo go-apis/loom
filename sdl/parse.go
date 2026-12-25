@@ -64,6 +64,7 @@ func ParseFiles(files []File) (*schema.Schema, error) {
 type parser struct {
 	toks       []token
 	pos        int
+	service    token        // the service's name, where it is first given
 	starts     map[int]bool // token indices where a file begins
 	out        *schema.Schema
 	events     map[string]*schema.Event
@@ -128,6 +129,7 @@ func (p *parser) schema() error {
 	if err := p.expect("service"); err != nil {
 		return err
 	}
+	p.service = p.peek()
 	name, err := p.ident()
 	if err != nil {
 		return err
@@ -651,14 +653,20 @@ func (p *parser) agent(agg string) (*schema.Agent, error) {
 
 func (p *parser) resource(agg string) (schema.Resource, error) {
 	at := p.next() // resource
+	if err := schema.CheckResourceService(p.out.Service); err != nil {
+		return schema.Resource{}, p.errf(p.service, "%v", err)
+	}
 	name := p.next()
 	r := schema.Resource{
 		Name:         name.text,
 		StartTimeout: schema.DefaultResourceStartTimeout,
 		StopTimeout:  schema.DefaultResourceStopTimeout,
 	}
-	if name.kind != tIdent || !schema.ValidResourceName(name.text) {
+	if name.kind != tIdent {
 		return r, p.errf(name, "aggregate %s: resource name %q must match %s", agg, name.text, schema.ResourceNamePattern)
+	}
+	if err := schema.CheckResourceName(name.text); err != nil {
+		return r, p.errf(name, "aggregate %s: %v", agg, err)
 	}
 	if err := p.expect("{"); err != nil {
 		return r, err
@@ -681,6 +689,9 @@ func (p *parser) resource(agg string) (schema.Resource, error) {
 		case "driver":
 			if value.kind != tString || value.text == "" {
 				return r, p.errf(value, "aggregate %s: resource %s: driver must be a non-empty string", agg, r.Name)
+			}
+			if err := schema.CheckResourceDriver(value.text); err != nil {
+				return r, p.errf(value, "aggregate %s: resource %s: %v", agg, r.Name, err)
 			}
 			r.Driver = value.text
 		case "start_timeout", "stop_timeout":

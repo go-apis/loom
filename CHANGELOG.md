@@ -238,6 +238,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- An orphan whose stop hangs no longer keeps others from being stopped. The sweep
+  tries the least recently tried orphan first, and does not take the time of its
+  own stops for a gap in its watch.
+- An instance that appears after `ResolveResource` settled its attempt as gone is
+  reported as `conflicting`, with the status `gone`, and warned of once by each
+  controller. It was counted as matched. `Restart`, `Release`, `LookDone` and
+  `ReleaseResource` now look for such an instance and stop it before the attempt
+  is released. Before, a restart started the next one beside it.
+- A resource name of more than 128 characters is refused by the schema, the
+  generator and `New`. Loom did not recognize the instances of one, and refused
+  every sweep and trust of the service. A driver key or service name that is not
+  UTF-8 or contains a NUL is refused too.
 - `loomtest` clock-driven loops settle fake Mesh completions recorded before
   the deadline even when first observed at the deadline. Explicit looks use
   the supplied delivery time. No migration is required.

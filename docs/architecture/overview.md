@@ -144,7 +144,8 @@ one canceled by a shutdown records nothing. Take a slot with
 The sweep compares each driver's inventory with the store, reading the store
 last. It only reports unless `Config.ResourceSweepCleanup` is set. What it saw
 in earlier sweeps is kept in memory alone, so whatever breaks the watch starts
-the grace over (`reset`). Add a doubt as an error: an error stops nothing and
+the grace over (`reset`). Its own stops do not break it (`unbroken`), and the
+least recently tried orphan is next (`compareTurns`). Add a doubt as an error: an error stops nothing and
 resets, for every driver. Stop an orphan only through `clean`, whose cleanup
 claim excludes adoption and whose `confirm` repeats the checks. An attempt
 that is not listed is only probed. The outcome of a whole sweep is recorded when

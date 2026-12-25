@@ -351,6 +351,7 @@ func TestResourceRunbook(t *testing.T) {
 		"Over-limit sweep":               runbookOverLimit,
 		"Refused sweep":                  runbookRefusedSweep,
 		"Manual resolution":              runbookResolution,
+		"Instance after a resolution":    runbookAfterResolution,
 	}
 	runbook := readRunbook(t)
 	for name := range procedures {
@@ -651,6 +652,39 @@ func runbookRefusedSweep(t *testing.T, steps []*runbookStep) {
 		}
 		p.wantCounts(1, 0)
 	}
+}
+
+func runbookAfterResolution(t *testing.T, steps []*runbookStep) {
+	p := newProcedure(t, steps, startWithin(time.Second)).bound()
+	p.driver.lost.Store(true)
+	p.start()
+	p.take()
+	p.until("the resolution", func() bool {
+		r, _ := p.attempt(1)
+		if r.NextAction != loom.ResourceActionResolve {
+			return false
+		}
+		p.name(r)
+		target := loom.ResourceTarget{ResourceOwner: loom.ResourceOwner{Aggregate: "Lease", Namespace: "ns", InstanceID: p.lease.AggregateID, Resource: "pod"},
+			Incarnation: uuid.MustParse(r.Incarnation), Attempt: 1}
+		return p.client.ResolveResource(t.Context(), loom.ResourceResolution{ResourceTarget: target, ClaimEpoch: r.ClaimEpoch, Terminated: true, NoPendingLaunch: true}, p.authority()) == nil
+	})
+	gone := p.becomes(1, loom.ResourceGone)
+	key := *p.driver.asked.Load()
+	if _, err := p.driver.PlantKey(key); err != nil {
+		t.Fatal(err)
+	}
+	p.driver.lost.Store(false)
+	p.do(1, `"matched": 0`, `"conflicting": [`, `"outside": "`+gone.Outside+`"`, `"status": "gone"`)
+	p.do(2, `"barrier_generation": 1`)
+	p.becomes(1, "released")
+	p.do(3, `"listed": 0`, `"conflicting": []`)
+	if n := p.driver.Counts(key); n.Stops != 1 {
+		t.Fatalf("%+v", n)
+	}
+	p.vars["GENERATION"], p.vars["EVIDENCE"] = "1", "grant-1"
+	p.do(4, `"barrier_generation": 2`)
+	p.becomes(2, loom.ResourceRunning)
 }
 
 func runbookResolution(t *testing.T, steps []*runbookStep) {
