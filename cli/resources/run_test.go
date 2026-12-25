@@ -507,11 +507,21 @@ func TestResourceCLIListsWhatABuildDoesNotKnow(t *testing.T) {
 		s.until("the pod to run", func() bool { r, _ := s.attempt(1); return r.Status == loom.ResourceRunning })
 		stop()
 
-		s.config.Registry.Aggregates[0].Resources = nil
+		// Without its loop the list points to the release that ends it.
+		lease := s.config.Registry.Aggregates[0]
+		lease.Name = "Rental"
+		s.open()
+		if out := s.must(nil, "list"); !strings.Contains(out, "resources=1 of 1") || !strings.Contains(out, `next="operator_release" driver="fake"`) || !strings.Contains(out, `aggregate="Lease"`) {
+			t.Fatalf("listed\n%s", out)
+		}
+		lease.Name = "Lease"
+
+		lease.Resources = nil
 		s.open() // its driver is still registered
 		if out := s.must(nil, "list", "--driver", "fake"); !strings.Contains(out, "resources=1 of 1") || !strings.Contains(out, `next="observe"`) {
 			t.Fatalf("listed\n%s", out)
 		}
+		drivers := s.config.ResourceDrivers
 		s.config.ResourceDrivers, s.config.ResourceInstallationID = nil, uuid.Nil
 		s.open()
 		for _, args := range [][]string{{"list"}, {"list", "--driver", "fake"}} {
@@ -522,5 +532,20 @@ func TestResourceCLIListsWhatABuildDoesNotKnow(t *testing.T) {
 		if out := s.must(nil, "list", "--driver", "other"); !strings.Contains(out, "resources=0 of 0") {
 			t.Fatalf("listed\n%s", out)
 		}
+
+		// The operator's release ends it, with a build that has the driver and
+		// not the loop.
+		s.config.ResourceDrivers, s.config.ResourceInstallationID = drivers, s.installation
+		lease.Name = "Rental"
+		s.open()
+		pod, _ := s.attempt(1)
+		s.must(nil, "release", "--aggregate", "Lease", "--namespace", "ns", "--id", s.lease.AggregateID.String(), "--resource", "pod",
+			"--incarnation", pod.Incarnation, "--attempt", "1", "--confirm", pod.Outside, "--actor", "operator", "--reason", "its loop is gone")
+		again, stopAgain := context.WithCancel(t.Context())
+		defer stopAgain()
+		if err := s.client.Start(again, 200*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		s.until("the release", func() bool { r, _ := s.attempt(1); return r.Status == loom.ResourceReleased })
 	})
 }

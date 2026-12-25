@@ -107,6 +107,8 @@ func TestResourceLaunchClaims(t *testing.T) {
 
 		t.Run("an unresolved start shows its action and deadline", func(t *testing.T) {
 			f := newFence(t, store)
+			// Its registry has the loop, or an operator would have to release it.
+			f.reg.Aggregates[0].Look = func(context.Context) ([]Command, error) { return nil, nil }
 			f.begin(t, f.claim(t, f.Client))
 			f.expire(t)
 			for _, c := range []struct{ ago, action string }{{"60", ResourceActionReconcile}, {"301", ResourceActionResolve}} {

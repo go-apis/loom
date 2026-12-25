@@ -41,6 +41,9 @@ AUTHORITY is --installation UUID [--host ID] --binding-incarnation UUID --actor 
 Take the installation and host from a record kept apart from the service, and the binding incarnation from reconcile.
 --bind needs no binding incarnation, and --reset-trust no evidence.
 
+next="operator_release" in list means that no loop will release the attempt: its loop has ended, or this build has
+none of that aggregate. Release it, unless another build still has the loop.
+
 After a restore: reconcile --reset-trust, then release everything revoked since the backup and settle-grant every
 grant used since, both from the exported audit, and only then reconcile --trust. With a backup from before the
 first binding, or without any backup, do the same between reconcile --bind and --trust.

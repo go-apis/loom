@@ -243,6 +243,7 @@ that.
 Nothing here runs unless it is configured. A service that never had resources
 needs none of it. One whose schema no longer declares any may still hold some
 ([Change the schema, a driver or the build](#change-the-schema-a-driver-or-the-build)).
+Before a service holds its first resource, read [the first rollout](#the-first-rollout).
 
 | `loom.Config` field | Meaning | Default |
 | --- | --- | --- |
@@ -263,6 +264,37 @@ is bound to another installation or host. A store that is bound and not trusted
 starts **quarantined**: loops run, and no resource starts or stops. A client with
 `ResourceRunner` also refuses a store that holds attempts of a driver it does not
 have.
+
+### The first rollout
+
+**Every client on a Loom without held resources must have stopped before the first
+look that holds anything.** Such a client looks at the same loops. If it is the one
+that makes a look, and the look says `LookDone`, it deletes the loop's row and tells
+the parent that the child is done. It does not know that anything is held, so
+nothing is released, and what runs has no loop any more. Neither safeguard helps:
+
+- **The controller lock** in `ResourceStateDir` is taken only by a Loom that knows
+  of it, and only with a local driver. An older client neither takes it nor
+  checks it, so both run side by side.
+- **Generations** make an older build leave the looks to a newer one, but only from
+  its next beat, up to five seconds later. A look that it has claimed by then goes
+  on. When no newer instance is alive, after a crash or if traffic is
+  moved back, the older one looks again. Without generations, as with a local
+  driver or on SQLite, every client makes looks.
+
+So do it in two deployments:
+
+1. Deploy the new Loom, with the drivers and a schema that declares the resources,
+   but with looks that hold nothing yet. `Client.Migrate`, bind and trust.
+2. Check that no client of the older build is left, on any host: no old revision that
+   still has a traffic tag, no idle instance, no worker or operator job. Ask the
+   platform that runs them. `Client.Status` lists only instances with a generation.
+3. Deploy the looks that `Hold`.
+4. Check that no attempt is listed with `next="operator_release"`, and that
+   `loom.resource.loopless` stays at 0. If one is, an older client was still there:
+   stop it, and [release the attempt](#a-held-resource-without-a-loop).
+
+Going back to such a Loom is a [rollback](#roll-back-a-build) that needs an empty list.
 
 ### Which replicas need `ResourceRunner`
 
@@ -343,8 +375,10 @@ this applies.
 ## Change the schema, a driver or the build
 
 The store decides what a loop holds, and not the schema. An attempt keeps the
-name, the driver key and the spec it was opened with until it is released, and no
-loop ends before that. So a build may meet attempts it does not know:
+aggregate, the name, the driver key and the spec it was opened with until it is
+released, and no loop ends before that. So a build may meet attempts it does not
+know. If what it lacks is the **loop**, see
+[below](#rename-or-remove-an-aggregate-or-its-loop). Otherwise:
 
 | The attempt's resource | Its driver | What happens |
 | --- | --- | --- |
@@ -388,6 +422,54 @@ driver.
    and that `resources reconcile` reports no `orphaned` instance of it. Only then
    remove its registration. The sweep looks only at registered drivers.
 
+### Rename or remove an aggregate, or its loop
+
+An attempt belongs to the loop of the aggregate it was opened under, by name. A build
+that renames or removes that aggregate, or takes `@loop` off it, has no loop that
+could release the attempt. It is still probed and goes on running, **for ever**, and
+Loom does not release it by itself, because another build may still have the loop.
+A new name does not take over what the old one holds.
+
+1. **Check first** what the aggregate holds. Set `AGGREGATE` to its present name:
+
+   ```sh
+   leasectl resources list --json --limit 10000 |
+     jq --arg a "$AGGREGATE" '[.items[] | select(.aggregate == $a)] | length'
+   ```
+
+   If `total` in that JSON is above 10000, the list is cut: go by namespace, with
+   `--namespace`. If the answer is `0` and no look can hold anything until step 4, go
+   to step 4.
+2. Deploy looks that end: `LookDone`, or `Release` for each resource if the loop is to
+   go on until then. The aggregate keeps its name and its loop. For a new name add the
+   new aggregate beside it, and have only that one `Hold`.
+3. Repeat the check until it says `0`. One in a parked loop stays:
+   [release it](#parked-release) as an operator.
+4. Rename or remove the aggregate or its loop, generate and deploy.
+5. When the last older client has stopped, repeat the check with the **old** name. An
+   older one may have opened something in the meantime.
+
+### A held resource without a loop
+
+This is what is left if that was not done, or if a client on a
+[Loom without held resources](#the-first-rollout) ended the loop. The client that
+leads the resource work, or the processes, looks for it every minute. It logs the
+error `resources are held and no loop will release them`, with at most ten of the
+attempts by name, at once for a new one and otherwise every ten minutes, and says
+once when there are none any more. `next` is `operator_release`, and
+`loom.resource.loopless` counts them.
+
+1. See why, in the log. `its loop has ended` means that the loop has no row: no build
+   looks at it, unless a new event for the instance starts it again. `this build has
+   no loop of ...` is said of this build only. **Another build may still have the
+   loop**, during a rollout for instance, and then releases the attempt itself. Make
+   sure that none runs any more, or wait until the rollout is over.
+2. To have the loop decide, deploy a build that has it under the old name. That
+   helps only if the loop still has its row.
+3. Otherwise release each attempt as in [Parked release](#parked-release), with the
+   aggregate's **old** name, as the list shows it. Any build that registers the driver
+   can do that. If `next` is `driver`, register it first.
+
 ### Rename a driver key
 
 The key is part of every instance's identity, so a held instance cannot move to
@@ -410,12 +492,17 @@ another one. Both keys have to be registered for a while.
 1. Find out what the older build has: the keys in its `ResourceDrivers`, and
    whether its version of Loom knows of undeclared resources. One from before
    `next` could be `driver` does not. **It ends loops that hold resources its schema
-   does not declare, and leaves the instances running.**
+   does not declare, and leaves the instances running.** One without held resources
+   at all does so with every loop that holds something, so for it the whole list has
+   to be empty, and [each of its clients](#the-first-rollout) counts. Find out as well which
+   aggregates the older build has a loop for.
 2. List each driver key that the older build does not register, and for such an old
-   Loom also each resource that its schema does not declare.
+   Loom also each resource that its schema does not declare. List too what is held
+   by an [aggregate it has no loop for](#rename-or-remove-an-aggregate-or-its-loop).
 3. If the list is empty, roll back.
 4. If it is not, there are two ways. Best add the registration to the older build,
-   which needs no change of its schema. That is not enough for such an old Loom.
+   which needs no change of its schema. That is not enough for such an old Loom, nor
+   for a loop that the older build lacks.
    Otherwise release what is listed, while the **newer** build still runs: deploy
    looks that `Release` it, or [release each attempt](#parked-release) as an
    operator, which also bars new holds. Then check the list again.
@@ -478,6 +565,7 @@ otherwise.
 | `stopping` | To be released | `release` | Loom |
 | `stopping`, error `stop_failed` | Not confirmed gone after three `stop_timeout`s | `release` | Loom retries every minute. The loop is told. **Repair the backend** |
 | any but `released`, its driver not registered | Nobody can say. What ran is `unknown` after about three minutes, error `driver_missing` | `driver` | **An operator**: [register it](#change-the-schema-a-driver-or-the-build) |
+| held, in any status, and no loop will release it | Its loop has ended, or this build has none of that aggregate. It runs on | `operator_release` | **An operator**: [release it](#a-held-resource-without-a-loop), unless another build still has the loop |
 | `released` | Confirmed gone, or never started | none | nobody |
 
 - **A crash of the controller** loses nothing committed. The next controller
@@ -513,6 +601,7 @@ outcome only:
 | Metric | Watch for |
 | --- | --- |
 | `loom.resource.held` | Attempts by driver and status. `unknown` that stays needs a person |
+| `loom.resource.loopless` | Anything above 0 for longer than a rollout takes: attempts by driver that [no loop will release](#a-held-resource-without-a-loop). Each client counts by its own registry, so during a rollout one build can count what another still has a loop for |
 | `loom.resource.transitions` | `stop_failed`, `unknown`, `start_failed` |
 | `loom.resource.sweeps` | Any outcome but `complete` that lasts, above all `over_limit`, `refused_ownership` and `refused_inventory` ([refused sweep](#refused-sweep)) |
 | `loom.resource.orphans` | Decisions about suspected orphans |
@@ -846,8 +935,8 @@ it once more before you replace it.
    again. `missing` attempts are looked for, not declared dead. A request
    that the backup shows as not started is looked for before any start. If there is
    no instance and the driver is not `ReplaySafe`, it ends up as `resolve`.
-8. An adopted instance whose loop is not in the backup has nobody to release it.
-   Do it for them:
+8. An adopted instance whose loop is not in the backup has nobody to release it. The
+   list shows it with `next="operator_release"`. Do it for them:
 
    ```sh
    leasectl resources release --aggregate "$AGGREGATE" --namespace "$NAMESPACE" --id "$ID" --resource "$RESOURCE" \
@@ -1437,6 +1526,7 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resource_plan_test.go`](../../resource_plan_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
 | Release and endings | [`resource_release_test.go`](../../resource_release_test.go), [`resources_release_test.go`](../../internal/e2e/resources_release_test.go) |
 | Undeclared resources, missing drivers, lost answers, a store clock that steps back | [`resource_undeclared_test.go`](../../resource_undeclared_test.go), [`resources_undeclared_test.go`](../../internal/e2e/resources_undeclared_test.go) |
+| Held resources without a loop | [`resource_loopless_test.go`](../../resource_loopless_test.go), [`resources_loopless_test.go`](../../internal/e2e/resources_loopless_test.go) |
 | Observation, parking | [`resources_watch_test.go`](../../internal/e2e/resources_watch_test.go) |
 | Sweeps, their limit and refusals | [`resource_sweep_test.go`](../../resource_sweep_test.go), [`resources_sweep_test.go`](../../internal/e2e/resources_sweep_test.go) |
 | The complete look, and what `loomtest` offers | [`held_lease_test.go`](../../loomtest/held_lease_test.go), [`resource_store_test.go`](../../loomtest/resource_store_test.go) |

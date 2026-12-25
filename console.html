@@ -968,6 +968,7 @@ const resourceActions = {
   release: ["Loom stops it", ""],
   wait: ["waits for an earlier attempt or a barrier", ""],
   driver: ["an operator must register its driver", "bad"],
+  operator_release: ["an operator must release it: no loop will, unless another build still has it", "bad"],
 };
 const until = (t) => {
   const s = (new Date(t).getTime() - Date.now()) / 1000;

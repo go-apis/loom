@@ -19,6 +19,10 @@ const (
 	ResourceActionRelease   = "release"   // it is to be stopped and released
 	ResourceActionWait      = "wait"      // queued behind an earlier attempt, or barred
 	ResourceActionDriver    = "driver"    // nobody can work on it here: an operator must register its driver
+	// ResourceActionOperatorRelease is for a held attempt that no loop will
+	// release: its loop has ended, or this build has none of that aggregate. An
+	// operator must, with ReleaseResource, unless another build still has the loop.
+	ResourceActionOperatorRelease = "operator_release"
 )
 
 // ResourceInspection is an operator's view of one attempt. It holds neither
@@ -145,6 +149,12 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 	if err != nil {
 		return nil, err
 	}
+	// Read after the attempts, and in one statement of its own, so that a loop
+	// which ended in between does not leave its attempts looking abandoned.
+	loopless, err := c.looplessAmong(ctx, attempts)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]ResourceInspection, 0, len(attempts))
 	type resource struct {
 		in   loopInstance
@@ -171,8 +181,11 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 			r.Notes = append(r.Notes, n.public())
 		}
 		r.NextAction = a.nextAction(r.Queued || mark.barred || mark.generation != a.barrier, r.Deadline, now)
-		if r.NextAction != "" && c.resourceDrivers[a.driver] == nil {
-			r.NextAction = ResourceActionDriver
+		switch {
+		case r.NextAction != "" && c.resourceDrivers[a.driver] == nil:
+			r.NextAction = ResourceActionDriver // without it no release can be confirmed either
+		case a.desired == resourceHold && a.status != ResourceReleased && loopless[a.outside]:
+			r.NextAction = ResourceActionOperatorRelease
 		}
 		if first := releasing[in]; a.desired == resourceRelease && a.status != ResourceReleased && a.seq < first.seq {
 			r.WaitsFor = first.outside
@@ -184,6 +197,28 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// looplessAmong answers the outside names of the held attempts that no loop
+// will release, if any of these can be one. They are of one instance or of all.
+func (c *Client) looplessAmong(ctx context.Context, attempts []resourceAttempt) (map[string]bool, error) {
+	i := slices.IndexFunc(attempts, func(a resourceAttempt) bool { return a.desired == resourceHold && a.status != ResourceReleased })
+	if i < 0 {
+		return nil, nil
+	}
+	only := &attempts[i].instance
+	if slices.ContainsFunc(attempts, func(a resourceAttempt) bool { return a.instance != *only }) {
+		only = nil
+	}
+	all, err := c.looplessResources(ctx, only)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool, len(all))
+	for _, r := range all {
+		names[r.outside] = true
+	}
+	return names, nil
 }
 
 // openResourceEndings reads the deadline of each ending under way, if any of

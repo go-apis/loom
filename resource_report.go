@@ -63,7 +63,7 @@ func (c *Client) ListResources(ctx context.Context, f ResourceFilter) (ResourceL
 
 func (r ResourceInspection) urgency() int {
 	switch {
-	case r.NextAction == ResourceActionResolve, r.NextAction == ResourceActionDriver:
+	case r.NextAction == ResourceActionResolve, r.NextAction == ResourceActionDriver, r.NextAction == ResourceActionOperatorRelease:
 		return 0
 	case r.Error == ResourceStopFailed:
 		return 1

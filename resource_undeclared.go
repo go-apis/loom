@@ -101,8 +101,13 @@ func (c *Client) holdsResources(ctx context.Context, tx Tx, in loopInstance) (he
 type heldByDriver map[string]int
 
 func (c *Client) resourcesHeldByDriver(ctx context.Context, q querier) (heldByDriver, error) {
-	rows, err := q.Query(ctx, `SELECT driver, count(*) FROM loom_resources WHERE installation=$1 AND service=$2 AND status<>'released' GROUP BY driver`,
+	return c.countByDriver(ctx, q, `SELECT driver, count(*) FROM loom_resources WHERE installation=$1 AND service=$2 AND status<>'released' GROUP BY driver`,
 		c.resourceInstallation(), c.reg.Service)
+}
+
+// countByDriver reads rows of a driver and a number.
+func (c *Client) countByDriver(ctx context.Context, q querier, query string, args ...any) (heldByDriver, error) {
+	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -214,11 +219,13 @@ func (c *Client) startResourcesOnce(ctx context.Context, poll time.Duration, sta
 // ones at once, and all of them again every resourceReportEvery. It also has
 // the loops told that nobody knows how such an attempt stands. The client
 // that leads the resource work does this, and where that is not this
-// client's business, the one that leads the processes.
+// client's business, the one that leads the processes. The same turn looks for
+// attempts that no loop will release (resource_loopless.go).
 func (c *Client) watchUnregisteredResources(ctx context.Context, elected bool, reported heldByDriver) {
 	t := c.clock.NewTicker(ctx, LoopEvery)
 	defer t.Stop()
 	said := unregisteredReport{reported, c.clock.Now()}
+	var loopless looplessReport
 	for {
 		select {
 		case <-ctx.Done():
@@ -230,6 +237,9 @@ func (c *Client) watchUnregisteredResources(ctx context.Context, elected bool, r
 		}
 		if err := c.checkUnregisteredResources(ctx, &said); err != nil && ctx.Err() == nil {
 			c.log.WarnContext(ctx, "looking for resources whose driver is not registered", "error", err)
+		}
+		if err := c.checkLooplessResources(ctx, &loopless); err != nil && ctx.Err() == nil {
+			c.log.WarnContext(ctx, "looking for held resources without a loop", "error", err)
 		}
 	}
 }

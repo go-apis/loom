@@ -79,6 +79,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `unknown` with the new error `driver_missing`, its next action is `driver`, and
   what waits behind it shows `waits_for`. The [guide](docs/notes/held-resources.md#change-the-schema-a-driver-or-the-build)
   says how to remove a resource, rename a driver key and roll back a build.
+- A held attempt that no loop will release is reported: a build renamed or removed
+  its aggregate, or its loop, or a client on a Loom without held resources ended the
+  loop. It is logged as an error, has the next action `operator_release` and is
+  counted in `loom.resource.loopless`. Loom never releases it by itself. Before the
+  first look that holds, every client on such a Loom must have stopped
+  ([guide](docs/notes/held-resources.md#the-first-rollout)).
 - Every driver in `Config.ResourceDrivers` is now in use, also one that no
   resource names: `TrustResources` and the sweep ask for its inventory too.
   `New` still warns of it. Remove a registration that serves nothing.

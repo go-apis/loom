@@ -166,10 +166,12 @@ var resourceStatuses = [...]string{ResourceRequested, ResourceStarting, Resource
 // public status, zeros included for the drivers this client has. A driver it
 // does not have counts as well: nobody else may be there to count it. A
 // service without resources is not asked, though its client may still find
-// that the store holds some.
+// that the store holds some. Those that no loop will release are counted again,
+// apart, so that an alert can be set on them.
 func (c *Client) registerResourceGauge() {
 	m := otel.Meter(otelScope)
 	held, _ := m.Int64ObservableGauge("loom.resource.held", metric.WithDescription("resource attempts not released, by driver and status"))
+	loopless, _ := m.Int64ObservableGauge("loom.resource.loopless", metric.WithDescription("held resource attempts that no loop will release, by driver: their loop has ended, or this build has none of that aggregate"))
 	_, _ = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		if !c.usesResources() {
 			return nil
@@ -190,8 +192,18 @@ func (c *Client) registerResourceGauge() {
 				o.ObserveInt64(held, n, metric.WithAttributes(append(resourceLabels(of[0], "", of[1]), c.tel.service)...))
 			}
 		}
+		without, err := c.looplessCounts(ctx)
+		if err != nil {
+			return nil
+		}
+		for driver := range c.resourceDrivers {
+			without[driver] += 0 // zeros included
+		}
+		for driver, n := range without {
+			o.ObserveInt64(loopless, int64(n), metric.WithAttributes(append(resourceLabels(driver, "", ""), c.tel.service)...))
+		}
 		return nil
-	}, held)
+	}, held, loopless)
 }
 
 func (c *Client) heldResourceCounts(ctx context.Context) (map[[2]string]int64, error) {
