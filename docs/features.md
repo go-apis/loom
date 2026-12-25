@@ -196,8 +196,9 @@ sweeper that removes orphans by a name prefix.
 
 It is opt-in, and an operator has to bind and trust the store first. An uncertain
 start can need a person. It does not provide readiness, start order, lifetimes or
-handover between loops. At 10,000 held attempts neither store finished a round of
-probes within `LoopEvery`, and the real-driver and Mesh gates are open. See
+handover between loops. At 10,000 held attempts a round of probes took 8 to 11 s
+on PostgreSQL. On SQLite it took 87 s, longer than `LoopEvery`. The real-driver
+and Mesh gates are open. See
 [held resources](notes/held-resources.md) for the setup, driver guarantees,
 limits and runbook.
 

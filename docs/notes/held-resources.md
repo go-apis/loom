@@ -219,13 +219,14 @@ outcome only:
 - At most eight probes run at once per controller, each for five seconds.
   Launches and releases have eight workers each. One loop's resources are
   stopped one after another.
-- **At 10,000 held attempts neither store keeps up.** A probe round is due every
-  60 s (`LoopEvery`). On PostgreSQL one round took **99.6 s**. On SQLite a round
-  **did not finish in 100 s**. At 1,000 a round took 1.4 s and 9.6 s. Nothing
-  between 1,000 and 10,000 was measured, so do not plan for more than was.
-- Two indexes brought the PostgreSQL round to 8.3 s in a trial. They are
-  **proposed and not shipped**, and were not tried on SQLite. See
-  [the measurements](../measurements/held-resources.md#why-10000-attempts-take-so-long).
+- **At 10,000 held attempts SQLite does not keep up.** A probe round is due every
+  60 s (`LoopEvery`) and took **87 s**. Each attempt needs two commits, one after
+  another, and each waits for the disk, so this depends on the disk. At 1,000 a
+  round took 9 to 10 s. Nothing in between was measured.
+- **On PostgreSQL a round of 10,000 took 8 to 11 s**, and one of 1,000 took 0.8 to 0.9 s,
+  on one machine with fsync off and no network in between. More than 10,000 was not
+  measured, nor a round spread over the minute. See
+  [the measurements](../measurements/held-resources.md#findings-since-the-due-query-is-indexed--2026-12-25).
 - Those figures use a driver that answers from memory at once. A real backend is
   slower. No real launch, probe or stop was timed.
 - Releasing a resource does not revoke credentials the instance already has.
@@ -632,7 +633,7 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | --- | --- |
 | Schema and generation | [`sdl/resource_test.go`](../../sdl/resource_test.go), [`cmd/loom/resources_test.go`](../../cmd/loom/resources_test.go) |
 | Binding, restore, trust | [`resource_trust_test.go`](../../resource_trust_test.go), [`resource_binding_test.go`](../../resource_binding_test.go) |
-| Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
+| Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resource_plan_test.go`](../../resource_plan_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
 | Release and endings | [`resource_release_test.go`](../../resource_release_test.go), [`resources_release_test.go`](../../internal/e2e/resources_release_test.go) |
 | Observation, parking | [`resources_watch_test.go`](../../internal/e2e/resources_watch_test.go) |
 | Sweeps and their limit | [`resource_sweep_test.go`](../../resource_sweep_test.go) |
@@ -677,7 +678,7 @@ These are open until the release gate, R18 in the
 | Processes on macOS | None. The code type-checks | A run on a Mac |
 | Podman | `TestPodmanIntegration` passed once, on a disposable rootless Podman 4.9.3. Everything else used a fake server | A run on the release candidate. Podman 5 and rootful Podman were not run |
 | Mesh | **None.** Its spike has not been ported, so no saving in phases or time is claimed | The port on a Mesh branch, its ten scenarios, and a controller killed with `SIGKILL` and upgraded during a running job |
-| Scale | See [Limits](#limits) | 10,000 held attempts within one interval, on either store |
+| Scale | See [Limits](#limits) | 10,000 held attempts within one interval on SQLite, and on PostgreSQL with fsync on |
 | Runbook on PostgreSQL | None | A run |
 | Both full test suites | Not claimed here | A run of each on the release candidate |
 

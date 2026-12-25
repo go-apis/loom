@@ -1,6 +1,11 @@
 package loom
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/go-apis/loom/internal/postgres"
+)
 
 func TestRoadmapMigrationPostgresIndexDefinitions(t *testing.T) {
 	// PostgreSQL expands IN to ANY and elides explicit default null ordering.
@@ -25,6 +30,38 @@ func TestRoadmapMigrationPostgresIndexDefinitions(t *testing.T) {
 		if indexMatches(idx, live, false) {
 			t.Fatalf("accepted incompatible index: %s", ddl)
 		}
+	}
+}
+
+func TestMigrationResourceDueIndexes(t *testing.T) {
+	// The keys of the due queries' indexes hold an expression, which no
+	// registered index may.
+	pg := newMigrationModel()
+	if err := pg.readDDL(postgres.DDL); err != nil {
+		t.Fatal(err)
+	}
+	const keys = "CREATE INDEX x ON public.loom_resources USING btree (installation, service, COALESCE(retry_at, opened_at), seq) WHERE "
+	const release = keys + "((desired = 'release'::text) AND (status <> 'released'::text))"
+	for name, ddl := range map[string]string{
+		"loom_resources_launch":  keys + "((desired = 'hold'::text) AND (status = 'requested'::text) AND (NOT uncertain_start))",
+		"loom_resources_observe": keys + "((desired = 'hold'::text) AND (uncertain_start OR (status = ANY (ARRAY['starting'::text, 'running'::text, 'unknown'::text]))))",
+		"loom_resources_release": release,
+	} {
+		if !indexMatches(pg.indexes[name], catalogObject{definition: ddl}, false) {
+			t.Errorf("%s needs review: %s", name, ddl)
+		}
+	}
+	for _, ddl := range []string{
+		strings.Replace(release, "COALESCE(retry_at, opened_at)", "retry_at", 1),
+		strings.Replace(release, "COALESCE(retry_at, opened_at)", "COALESCE(opened_at, retry_at)", 1),
+		strings.Replace(release, " AND (status <> 'released'::text)", "", 1),
+	} {
+		if indexMatches(pg.indexes["loom_resources_release"], catalogObject{definition: ddl}, false) {
+			t.Errorf("accepted a different index: %s", ddl)
+		}
+	}
+	if err := pg.index("CREATE INDEX IF NOT EXISTS mine ON loom_resources (service, "+resourceDueKey+")", "mine", "loom_resources"); err == nil {
+		t.Error("accepted a registered index on an expression")
 	}
 }
 

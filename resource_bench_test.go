@@ -43,8 +43,8 @@ var (
 	benchInventory = flag.Int("resource.inventory", 1000, "inventory entries: 100, then tenfold up to this (at most 100000)")
 	benchClaimants = flag.Int("resource.claimants", 8, "concurrent claimants: 2, then fourfold up to this (at most 128)")
 	benchWindow    = flag.Duration("resource.window", time.Second, "how long one idle operation watches a controller; from 1m on, exits found by polling are measured too")
-	benchExplain   = flag.Bool("resource.explain", false, "print PostgreSQL's plans for the runner's due queries, with every attempt due")
-	benchTrial     = flag.Bool("resource.trial-indexes", false, "add the indexes that held-resources.md proposes, which the schema does not have")
+	benchExplain   = flag.Bool("resource.explain", false, "print the plans of the runner's due queries, with every attempt due")
+	benchNoDue     = flag.Bool("resource.without-due-indexes", false, "drop the indexes of the due queries from the throwaway store, to compare")
 	benchPatience  = flag.Duration("resource.patience", 9*time.Minute, "how long one operation may take before it fails")
 )
 
@@ -173,19 +173,45 @@ func benchHeld(b *testing.B, sizes []int, bench func(*testing.B, *resourceBench)
 	})
 }
 
-func newResourceBench(b *testing.B, store e2e.ResourceStore, n int) *resourceBench {
+// newResourceBenchStore has no attempts yet.
+func newResourceBenchStore(b testing.TB, store e2e.ResourceStore) *resourceBench {
 	b.Helper()
 	h := &resourceBench{store: store, backend: &benchBackend{
 		live: map[string]ResourceHandle{}, exited: map[string]bool{}, events: make(chan ResourceHandle),
 	}}
 	h.Client = h.open(b, h.backend.unwatched())
 	provisionResources(b, h.Client)
-	h.seed(b, n)
 	return h
 }
 
+func newResourceBench(b testing.TB, store e2e.ResourceStore, n int) *resourceBench {
+	b.Helper()
+	h := newResourceBenchStore(b, store)
+	if *benchNoDue {
+		h.dropDueIndexes(b)
+	}
+	h.seed(b, n)
+	execResource(b, h.Client, `ANALYZE`) // not left to when autovacuum gets there
+	if *benchExplain {
+		h.explain(b, resourceHold)
+		h.explain(b, resourceRelease)
+		h.reset(b)
+	}
+	return h
+}
+
+// dueResourceIndexes are the indexes of resourceLanes, in their order.
+var dueResourceIndexes = [len(resourceLanes)]string{"loom_resources_launch", "loom_resources_observe", "loom_resources_release"}
+
+func (h *resourceBench) dropDueIndexes(b testing.TB) {
+	b.Helper()
+	for _, name := range dueResourceIndexes {
+		execResource(b, h.Client, `DROP INDEX `+name)
+	}
+}
+
 // open is another controller of the store.
-func (h *resourceBench) open(b *testing.B, driver ResourceDriver, change ...func(*Config)) *Client {
+func (h *resourceBench) open(b testing.TB, driver ResourceDriver, change ...func(*Config)) *Client {
 	b.Helper()
 	cfg := resourceTestConfig(h.store, driver)
 	cfg.Logger = slog.New(slog.DiscardHandler)
@@ -206,7 +232,7 @@ func withoutResources(cfg *Config) {
 // seed writes the rows that n committed holds and starts leave. They are not
 // due for an hour. No loop is due either, so looks take no part in a case
 // that does not make its own.
-func (h *resourceBench) seed(b *testing.B, n int) {
+func (h *resourceBench) seed(b testing.TB, n int) {
 	b.Helper()
 	ctx := b.Context()
 	binding, ok, err := h.ResourceBinding(ctx)
@@ -252,50 +278,21 @@ func (h *resourceBench) seed(b *testing.B, n int) {
 		}
 	}
 	h.reset(b)
-	if *benchTrial {
-		const due = ` ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE status<>'released'`
-		execResource(b, h.Client, `CREATE INDEX trial_due`+due)
-		execResource(b, h.Client, `CREATE INDEX trial_release`+due+` AND desired='release'`)
-	}
-	execResource(b, h.Client, `ANALYZE`) // not left to when autovacuum gets there
-	if *benchExplain && h.pool != nil {
-		h.explain(b, resourceHold)
-		h.explain(b, resourceRelease)
-		h.reset(b)
-	}
 }
 
-// explain prints the plan of each lane's due query, as dueResourceAttempts asks
-// it, while every attempt is due to be observed or to be released.
-func (h *resourceBench) explain(b *testing.B, desired string) {
+// explain prints the plan of each lane's due query, while every attempt is due
+// to be observed or to be released.
+func (h *resourceBench) explain(b testing.TB, desired string) {
 	b.Helper()
 	execResource(b, h.Client, `UPDATE loom_resources SET retry_at=NULL, desired=$1`, desired)
 	execResource(b, h.Client, `ANALYZE loom_resources`)
 	for lane, only := range resourceLanes {
-		rows, err := h.db.Query(b.Context(), `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT `+resourceAttemptColumns+` FROM loom_resources
-			WHERE installation=$1 AND service=$2 AND `+resourceDueIs+` AND (`+only+`) AND driver IN ($4) ORDER BY coalesce(retry_at, opened_at), seq LIMIT $3`,
-			h.resourceInstallationID, h.reg.Service, resourceWorkers, "fake")
-		if err != nil {
-			b.Fatal(err)
-		}
-		plan := ""
-		for rows.Next() {
-			var line string
-			if err := rows.Scan(&line); err != nil {
-				b.Fatal(err)
-			}
-			plan += "\n" + line
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			b.Fatal(err)
-		}
-		fmt.Printf("plan n=%d, all to %s, lane %d:%s\n", len(h.attempts), desired, lane, plan)
+		fmt.Printf("plan n=%d, all to %s, lane %d:\n%s\n", len(h.attempts), desired, lane, dueResourcePlan(b, h.Client, "BUFFERS, COSTS OFF", false, only))
 	}
 }
 
 // reset has every seeded attempt run again, observed now.
-func (h *resourceBench) reset(b *testing.B) {
+func (h *resourceBench) reset(b testing.TB) {
 	b.Helper()
 	h.backend.mu.Lock()
 	clear(h.backend.exited)
@@ -343,11 +340,25 @@ func (h *resourceBench) until(b *testing.B, count string, args ...any) {
 	}
 }
 
-// settled waits until a controller has nothing left to do.
-func (h *resourceBench) settled(b *testing.B, c *Client) {
+// settled waits until a controller that began at from has nothing left to do.
+// Its takeover has to be over first: that makes every attempt due in one
+// update, and until this commits the store looks as if nothing were.
+//
+// A controller that needs longer than LoopEvery for a round is never without
+// work. For it the takeover is enough.
+func (h *resourceBench) settled(b *testing.B, c *Client, from time.Time) {
 	b.Helper()
+	began := time.Now()
+	h.until(b, `SELECT count(*) FROM loom_resources WHERE observed_at <= $1`, from)
 	for quiet, last := 0, h.backend.calls(); quiet < 5; {
-		h.until(b, `SELECT count(*) FROM loom_resources WHERE claim_id IS NOT NULL OR retry_at IS NULL AND status IN ('running', 'stopping')`)
+		asked := time.Now()
+		if countResource(b, h.Client, `SELECT count(*) FROM loom_resources WHERE claim_id IS NOT NULL OR retry_at IS NULL AND status IN ('running', 'stopping')`) != 0 {
+			if time.Since(began) > LoopEvery {
+				return
+			}
+			time.Sleep(max(time.Millisecond, 9*time.Since(asked)))
+			continue
+		}
 		time.Sleep(20 * time.Millisecond)
 		if now := h.backend.calls(); now != last || c.resourceHints.pending() {
 			quiet, last = 0, now
@@ -721,35 +732,220 @@ func BenchmarkResourceInventory(b *testing.B) {
 
 // BenchmarkResourceRelease has a running controller stop n instances, both
 // of each loop in reverse order. An operation ends with the last release.
+// The planner's statistics are from before anything was to be released.
+// PostgreSQL may renew them in the middle (stop), not at all (stale) or as soon
+// as all are to be released (analyzed). SQLite renews them only when told to.
 func BenchmarkResourceRelease(b *testing.B) {
 	benchHeld(b, attemptSizes(b), func(b *testing.B, h *resourceBench) {
 		n := int64(len(h.attempts))
-		b.Run("stop", func(b *testing.B) {
-			c := h.open(b, h.backend.unwatched())
-			stop := control(b, c)
-			h.settled(b, c)
+		for _, name := range []string{"stop", "stale", "analyzed"} {
+			if name == "stale" && h.pool == nil {
+				continue // as stop
+			}
+			b.Run(name, func(b *testing.B) {
+				h.reset(b)
+				execResource(b, h.Client, `ANALYZE`)
+				if name != "stop" && h.pool != nil {
+					execResource(b, h.Client, `ALTER TABLE loom_resources SET (autovacuum_enabled=false)`)
+					defer execResource(b, h.Client, `ALTER TABLE loom_resources RESET (autovacuum_enabled)`)
+				}
+				c := h.open(b, h.backend.unwatched())
+				from := h.clock(b)
+				stop := control(b, c)
+				h.settled(b, c, from)
+				m := newMeter(b, h.backend)
+				for i := range b.N {
+					h.reset(b)
+					if i > 0 {
+						execResource(b, h.Client, `ANALYZE`)
+					}
+					from := h.clock(b)
+					m.start()
+					// As releaseResourceAttempt leaves them.
+					execResource(b, h.Client, `UPDATE loom_resources SET desired='release', retry_at=NULL`)
+					if name == "analyzed" {
+						execResource(b, h.Client, `ANALYZE loom_resources`)
+					}
+					c.nudgeResources()
+					h.until(b, `SELECT count(*) FROM loom_resources WHERE status<>'released'`)
+					m.stop()
+					m.add(h.since(b, from, "ended_at", `status='released'`)...)
+					if bad := countResource(b, h.Client, `SELECT count(*) FROM loom_resources pod JOIN loom_resources egress ON pod.aggregate_id=egress.aggregate_id
+						WHERE pod.name='pod' AND egress.name='egress' AND pod.first_stop_at < egress.ended_at`); bad != 0 {
+						b.Fatalf("%d loops released out of order", bad)
+					}
+				}
+				m.want(benchStop, n, n)
+				m.report(int(n))
+				stop()
+			})
+		}
+		h.reset(b)
+	})
+}
+
+// BenchmarkResourceWrite is one write to an attempt, with n held in the store
+// and nothing else going on: a claim, its renewal, the recorded answer of a
+// probe, the intent to release, and the recorded answer of a stop. On
+// PostgreSQL it reports how many of the updates were heap-only.
+func BenchmarkResourceWrite(b *testing.B) {
+	benchHeld(b, attemptSizes(b), func(b *testing.B, h *resourceBench) {
+		claim := func(b *testing.B, a resourceAttempt) resourceAttempt {
+			b.Helper()
+			claimed, ok, err := h.claimResourceAttempt(b.Context(), a, "bench", time.Hour)
+			if err != nil || !ok {
+				b.Fatal(ok, err)
+			}
+			return claimed
+		}
+		release := func(b *testing.B, a resourceAttempt) {
+			b.Helper()
+			if err := inResourceTx(b, h.Client, func(tx Tx) error {
+				_, err := h.releaseResourceAttempt(b.Context(), tx, a)
+				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		answer := func(b *testing.B, a resourceAttempt, r resourceAnswer) {
+			b.Helper()
+			if ok, err := h.completeResourceClaim(b.Context(), a, r); err != nil || !ok {
+				b.Fatal(ok, err)
+			}
+		}
+		for _, bc := range []struct {
+			name    string
+			prepare func(*testing.B, resourceAttempt) resourceAttempt // not measured
+			write   func(*testing.B, resourceAttempt)
+		}{
+			{"claim", nil, func(b *testing.B, a resourceAttempt) { claim(b, a) }},
+			{"renew", claim, func(b *testing.B, a resourceAttempt) {
+				if tag, err := h.extendResourceLease(b.Context(), a, 2*time.Hour); err != nil || tag.RowsAffected() != 1 {
+					b.Fatal(tag, err)
+				}
+			}},
+			{"observe", claim, func(b *testing.B, a resourceAttempt) {
+				answer(b, a, resourceAnswer{status: ResourceRunning, last: &ResourceStatus{State: ResourceRunning}, retry: LoopEvery})
+			}},
+			{"intent", nil, release},
+			{"release", func(b *testing.B, a resourceAttempt) resourceAttempt {
+				release(b, a)
+				return claim(b, reloadResource(b, h.Client, a))
+			}, func(b *testing.B, a resourceAttempt) { answer(b, a, resourceAnswer{status: resourceReleased}) }},
+		} {
+			b.Run(bc.name, func(b *testing.B) {
+				m := newMeter(b, h.backend)
+				var updated, hot int
+				for left := b.N; left > 0; {
+					h.reset(b)
+					execResource(b, h.Client, `UPDATE loom_resources SET retry_at=NULL`)
+					execResource(b, h.Client, `VACUUM`) // so that a page has room for another version
+					batch := make([]resourceAttempt, min(left, len(h.attempts)/2))
+					for i := range batch {
+						// One of each loop, as two are not stopped at once.
+						batch[i] = reloadResource(b, h.Client, h.attempts[2*i+1])
+						if bc.prepare != nil {
+							batch[i] = bc.prepare(b, batch[i])
+						}
+					}
+					u, hu := h.updates(b)
+					for _, a := range batch {
+						m.start()
+						bc.write(b, a)
+						m.add(m.stop())
+					}
+					u2, hu2 := h.updates(b)
+					updated, hot, left = updated+u2-u, hot+hu2-hu, left-len(batch)
+				}
+				m.report(1)
+				if h.pool != nil {
+					b.ReportMetric(float64(updated)/float64(b.N), "updates/op")
+					b.ReportMetric(100*float64(hot)/float64(updated), "hot-%")
+				}
+			})
+		}
+		// One operation claims and observes every attempt once, one by one. The
+		// sizes are of all indexes of the table and of those of the due queries,
+		// as built from scratch and after the last operation.
+		b.Run("sizes", func(b *testing.B) {
+			h.reset(b)
+			rebuild := `VACUUM`
+			if h.pool != nil {
+				rebuild = `VACUUM FULL loom_resources`
+			}
+			execResource(b, h.Client, rebuild)
+			all, due := h.indexBytes(b)
 			m := newMeter(b, h.backend)
 			for range b.N {
-				h.reset(b)
-				from := h.clock(b)
-				m.start()
-				// As releaseResourceAttempt leaves them.
-				execResource(b, h.Client, `UPDATE loom_resources SET desired='release', retry_at=NULL`)
-				c.nudgeResources()
-				h.until(b, `SELECT count(*) FROM loom_resources WHERE status<>'released'`)
-				m.stop()
-				m.add(h.since(b, from, "ended_at", `status='released'`)...)
-				if bad := countResource(b, h.Client, `SELECT count(*) FROM loom_resources pod JOIN loom_resources egress ON pod.aggregate_id=egress.aggregate_id
-					WHERE pod.name='pod' AND egress.name='egress' AND pod.first_stop_at < egress.ended_at`); bad != 0 {
-					b.Fatalf("%d loops released out of order", bad)
+				execResource(b, h.Client, `UPDATE loom_resources SET retry_at=NULL`)
+				for _, a := range h.attempts {
+					a = reloadResource(b, h.Client, a)
+					m.start()
+					a = claim(b, a)
+					answer(b, a, resourceAnswer{status: ResourceRunning, last: &ResourceStatus{State: ResourceRunning}, retry: LoopEvery})
+					m.stop()
 				}
 			}
-			m.want(benchStop, n, n)
-			m.report(int(n))
-			stop()
+			m.report(len(h.attempts))
+			b.ReportMetric(float64(all)/1024, "built-index-KB")
+			b.ReportMetric(float64(due)/1024, "built-due-KB")
+			all, due = h.indexBytes(b)
+			b.ReportMetric(float64(all)/1024, "used-index-KB")
+			b.ReportMetric(float64(due)/1024, "used-due-KB")
 		})
 		h.reset(b)
 	})
+}
+
+// updates counts the updates of loom_resources so far, and the heap-only ones,
+// on PostgreSQL. Each connection keeps its own count until it is told to
+// report it.
+func (h *resourceBench) updates(b *testing.B) (all, hot int) {
+	b.Helper()
+	if h.pool == nil {
+		return 0, 0
+	}
+	for _, conn := range h.pool.AcquireAllIdle(b.Context()) {
+		_, err := conn.Exec(b.Context(), `SELECT pg_stat_force_next_flush()`)
+		conn.Release()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := h.db.QueryRow(b.Context(), `SELECT n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname='loom_resources'`).Scan(&all, &hot); err != nil {
+		b.Fatal(err)
+	}
+	return all, hot
+}
+
+// indexBytes is the size of all indexes of loom_resources, and of those of the
+// due queries.
+func (h *resourceBench) indexBytes(b *testing.B) (all, due int) {
+	b.Helper()
+	sizes := `SELECT indexrelname, pg_relation_size(indexrelid) FROM pg_stat_user_indexes WHERE relname='loom_resources'`
+	if h.pool == nil {
+		sizes = `SELECT m.name, sum(s.pgsize) FROM sqlite_master m JOIN dbstat s ON s.name=m.name WHERE m.type='index' AND m.tbl_name='loom_resources' GROUP BY m.name`
+	}
+	rows, err := h.db.Query(b.Context(), sizes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var n int
+		if err := rows.Scan(&name, &n); err != nil {
+			b.Fatal(err)
+		}
+		all += n
+		if slices.Contains(dueResourceIndexes[:], name) {
+			due += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		b.Fatal(err)
+	}
+	return all, due
 }
 
 // exits has some instances exit, and measures how long each takes to be on
@@ -805,19 +1001,23 @@ func BenchmarkResourcePoll(b *testing.B) {
 		b.Run("round", func(b *testing.B) {
 			h.reset(b)
 			c := h.open(b, h.backend.unwatched())
+			from := h.clock(b)
 			stop := control(b, c)
 			m := newMeter(b, h.backend)
+			most := n
 			for range b.N {
-				h.settled(b, c)
+				h.settled(b, c, from)
 				from := h.clock(b)
 				m.start()
 				execResource(b, h.Client, `UPDATE loom_resources SET retry_at=NULL`)
 				c.nudgeResources()
 				h.until(b, `SELECT count(*) FROM loom_resources WHERE observed_at <= $1`, from)
-				m.stop()
+				if m.stop() > LoopEvery {
+					most = 2 * n // the first are due again before the last are probed
+				}
 				m.add(h.since(b, from, "observed_at", `status='running'`)...)
 			}
-			m.want(benchAlive, n, n)
+			m.want(benchAlive, n, most)
 			m.report(int(n))
 			stop()
 		})
@@ -825,11 +1025,13 @@ func BenchmarkResourcePoll(b *testing.B) {
 			return // finding every exit takes a LoopEvery
 		}
 		b.Run("exit=all", func(b *testing.B) {
+			h.reset(b)
 			c := h.open(b, h.backend.unwatched())
+			from := h.clock(b)
 			stop := control(b, c)
 			m := newMeter(b, h.backend)
 			for range b.N {
-				h.settled(b, c)
+				h.settled(b, c, from)
 				h.reset(b)
 				// The next probes are spread evenly, as over time they are.
 				if err := inResourceTx(b, h.Client, func(tx Tx) error {
@@ -866,10 +1068,11 @@ func BenchmarkResourceWatch(b *testing.B) {
 			b.Run(name, func(b *testing.B) {
 				h.reset(b)
 				c := h.open(b, h.backend)
+				from := h.clock(b)
 				stop := control(b, c)
 				m := newMeter(b, h.backend)
 				for i := range b.N {
-					h.settled(b, c)
+					h.settled(b, c, from)
 					h.reset(b)
 					from := i * each % n
 					h.exits(b, m, true, h.attempts[from:from+each])
@@ -900,8 +1103,7 @@ func BenchmarkResourceIdle(b *testing.B) {
 			for h.backend.lists.Load() == lists {
 				time.Sleep(10 * time.Millisecond)
 			}
-			h.until(b, `SELECT count(*) FROM loom_resources WHERE observed_at <= $1`, from)
-			h.settled(b, c)
+			h.settled(b, c, from)
 		} else {
 			time.Sleep(time.Second)
 		}

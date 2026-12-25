@@ -34,27 +34,32 @@ var errResourceAnswer = errors.New("loom: a resource answer contradicts its atte
 // resourceLaunchIs holds for an attempt that may be started: every earlier
 // attempt of its name is released, and the barrier is clear and of the
 // generation the hold was decided on. Attempt numbers repeat only across
-// incarnations.
+// incarnations. The barrier is a scalar subquery, by its primary key: PostgreSQL
+// would answer an EXISTS from a hash of all owners, built for each query.
 const resourceLaunchIs = `NOT EXISTS (SELECT 1 FROM loom_resources earlier
 		WHERE earlier.installation=loom_resources.installation AND earlier.service=loom_resources.service
 		AND earlier.aggregate_type=loom_resources.aggregate_type AND earlier.namespace=loom_resources.namespace
 		AND earlier.aggregate_id=loom_resources.aggregate_id AND earlier.name=loom_resources.name
 		AND earlier.attempt<=loom_resources.attempt AND earlier.outside<>loom_resources.outside AND earlier.status<>'released')
-	AND EXISTS (SELECT 1 FROM loom_resource_owners mark
+	AND coalesce((SELECT NOT mark.barred AND mark.barrier_generation=loom_resources.barrier_generation FROM loom_resource_owners mark
 		WHERE mark.installation=loom_resources.installation AND mark.service=loom_resources.service
 		AND mark.aggregate_type=loom_resources.aggregate_type AND mark.namespace=loom_resources.namespace
-		AND mark.aggregate_id=loom_resources.aggregate_id AND mark.name=loom_resources.name
-		AND NOT mark.barred AND mark.barrier_generation=loom_resources.barrier_generation)`
+		AND mark.aggregate_id=loom_resources.aggregate_id AND mark.name=loom_resources.name), false)`
 
 // resourceReleaseIs holds for an attempt whose turn it is to be released: no
 // later opened one of its instance is still to be released, nor is any other
 // being worked on. claimResourceAttempt evaluates it under the instance's
 // lock, so two of them are never claimed at once.
+//
+// other.desired is wrapped so that the subquery cannot use the index
+// loom_resources_release, only the owner's. With statistics from before a mass
+// release PostgreSQL takes that index for empty, and would read all of it for
+// each candidate.
 const resourceReleaseIs = `NOT EXISTS (SELECT 1 FROM loom_resources other
 		WHERE other.installation=loom_resources.installation AND other.service=loom_resources.service
 		AND other.aggregate_type=loom_resources.aggregate_type AND other.namespace=loom_resources.namespace
 		AND other.aggregate_id=loom_resources.aggregate_id AND other.outside<>loom_resources.outside
-		AND other.desired='release' AND other.status<>'released'
+		AND coalesce(other.desired, '')='release' AND other.status<>'released'
 		AND (other.seq>loom_resources.seq OR other.lease_until > clock_timestamp()))`
 
 // resourceDueIs holds for an attempt with work to claim now. A held attempt
@@ -460,9 +465,7 @@ func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelF
 			case <-t.C():
 			}
 			lease := min(c.clock.Until(end), resourceLease) + resourceClaimMargin
-			tag, err := c.db.Exec(work, `UPDATE loom_resources SET lease_until=clock_timestamp() + $12 * interval '1 microsecond'
-				WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND desired=$11 AND lease_until > clock_timestamp()`,
-				c.resourceAttemptArgs(claim, claim.claimID, claim.claimEpoch, claim.desired, lease.Microseconds())...)
+			tag, err := c.extendResourceLease(work, claim, lease)
 			if err == nil && tag.RowsAffected() == 0 {
 				cancel()
 				return
@@ -471,4 +474,12 @@ func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelF
 		}
 	})
 	return func() { close(stop); wg.Wait() }
+}
+
+// extendResourceLease has a claim run out only after lease from now, if it is
+// still the one on record. If it is not, no row is affected.
+func (c *Client) extendResourceLease(ctx context.Context, claim resourceAttempt, lease time.Duration) (CommandTag, error) {
+	return c.db.Exec(ctx, `UPDATE loom_resources SET lease_until=clock_timestamp() + $12 * interval '1 microsecond'
+		WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND desired=$11 AND lease_until > clock_timestamp()`,
+		c.resourceAttemptArgs(claim, claim.claimID, claim.claimEpoch, claim.desired, lease.Microseconds())...)
 }

@@ -435,6 +435,9 @@ CREATE TABLE IF NOT EXISTS loom_resources (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);
 CREATE INDEX IF NOT EXISTS loom_resources_work ON loom_resources (service, status, retry_at);
+CREATE INDEX IF NOT EXISTS loom_resources_launch ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='hold' AND status='requested' AND NOT uncertain_start;
+CREATE INDEX IF NOT EXISTS loom_resources_observe ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'));
+CREATE INDEX IF NOT EXISTS loom_resources_release ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='release' AND status<>'released';
 CREATE INDEX IF NOT EXISTS loom_resources_owner ON loom_resources (installation, service, aggregate_type, namespace, aggregate_id, name, attempt);
 
 CREATE TABLE IF NOT EXISTS loom_resource_instances (
