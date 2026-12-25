@@ -20,7 +20,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `BindResources` and then `TrustResources` before it can hold any, and
   `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
   one bound to another installation or host. Services without resources need
-  no change.
+  no change, and on a store that `Migrate` has not given these tables yet
+  `DeleteStream`, `PreviewDeleteStream` and `ArchiveEvents` work as before.
 - A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
   `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
   Intents and note acknowledgements commit with the look's commands or not at
@@ -34,7 +35,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `providers/podman`, a resource driver for containers and pods of a local
   Podman service, over a configured Unix socket. It adopts and removes only what
   its labels and immutable ID prove to be the resource, and never repeats a
-  start ([README](providers/podman/README.md)).
+  start ([README](providers/podman/README.md)). A held pod whose main container was
+  renamed is `unknown`, not ended. If that container was removed after it had
+  started, the pod is `exited` without a reason.
 - `Config.ResourceRunner`, off by default, starts held resources after the
   look commits. It retries a start the driver proves did not happen within
   `start_timeout`, then reports `start_failed`. After a crash, timeout or lost

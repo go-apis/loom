@@ -57,11 +57,16 @@ service, so give Loom a Podman service of its own where possible.
 
 | What is found | What `Alive` says |
 | --- | --- |
-| A pod without its main container, which is created last | `exited`, `failed`: its launch ended before it could ask for a start |
+| A pod without its main container, which is created last, and nothing in it ever started | `exited`, `failed`: its launch ended before it could ask for a start |
+| A pod without its main container, and something in it has started | `exited` without a reason: the main container was removed by hand, and how it ended is not known |
+| A pod whose main container was renamed, or with a member that cannot be read or does not say what it is | An error, so the resource is `unknown`: the job may well run |
 | Created, and Podman recorded that the start was refused | `exited`, `failed` |
 | Created, nothing else known | An error, so the resource is `unknown`: its start is lost or still pending |
 
-None is completed or started later. The last kind stays `unknown` until the loop
+None is completed or started later. A renamed main container also makes `Find`
+and `List` fail, and `List` names it by its ID, until it has its name again,
+`<pod>-main`. `Stop` needs no name: a release removes the whole pod by its ID,
+the renamed container with it. The last kind stays `unknown` until the loop
 or an operator releases it. That removes it by ID, and a late start then has no
 target. Have the look release it after a time limit: see
 [created and never started](../../docs/notes/held-resources.md#created-and-never-started).

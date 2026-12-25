@@ -47,6 +47,9 @@ func (c *Client) archiveResources(ctx context.Context, aggregate string, cutoff 
 	if c.resourceInstallationID == uuid.Nil {
 		return nil
 	}
+	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+		return err
+	}
 	for {
 		n := 0
 		err := c.inTx(ctx, func(tx Tx) error {
@@ -98,8 +101,11 @@ func (c *Client) resourceArchived(ctx context.Context, tx Tx, key ResourceKey) (
 // anything or is ending, whatever installation or schema it was opened under.
 // Otherwise it archives the attempts. It runs first in the deletion's
 // transaction: the instance's lock keeps a look from opening another attempt
-// until that commits.
+// until that commits. A store without the tables has nothing to refuse for.
 func (c *Client) deleteStreamResources(ctx context.Context, tx Tx, namespace string, id uuid.UUID) error {
+	if kept, err := resourcesKept(ctx, tx); err != nil || !kept {
+		return err
+	}
 	for _, a := range c.reg.Aggregates {
 		if len(a.Resources) == 0 {
 			continue

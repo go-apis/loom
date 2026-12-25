@@ -284,8 +284,31 @@ func (d *Driver) status(ctx context.Context, id identity, key loom.ResourceKey) 
 	if starting {
 		return none, errStarting
 	}
-	// The pod is partial. Its launch ended before it could ask for a start,
-	// which it does only when every container exists.
+	return d.withoutMain(ctx, o)
+}
+
+// withoutMain says how a pod stands that has no container of the main one's
+// name. Names can be changed, so it has to be proven that no member is the
+// main container: every one is read, and tells by its labels what it is.
+func (d *Driver) withoutMain(ctx context.Context, pod object) (loom.ResourceStatus, error) {
+	launched := false
+	for _, p := range pod.parts {
+		c, found, err := d.api.inspect(ctx, containers, p.Id)
+		if err != nil {
+			return loom.ResourceStatus{}, fmt.Errorf("%w: %w", errForeign, err)
+		}
+		if !found || c.pod != pod.id || !c.infra && mayBeMain(c) {
+			return loom.ResourceStatus{}, errForeign
+		}
+		launched = launched || !c.state.StartedAt.IsZero()
+	}
+	if launched {
+		// A launch asks for a start only when every container exists. So there
+		// was a main container, and somebody removed it. How it ended is not
+		// known.
+		return loom.ResourceStatus{State: loom.ResourceExited}, nil
+	}
+	// The pod is partial: its launch ended before it could ask for a start.
 	return loom.ResourceStatus{State: loom.ResourceExited, Reason: loom.ResourceReasonFailed}, nil
 }
 

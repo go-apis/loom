@@ -431,7 +431,7 @@ func (h *heldLease) open(t *testing.T, runner bool) (*loom.Client, context.Cance
 func (h *heldLease) provision(t *testing.T, c *loom.Client) {
 	t.Helper()
 	ctx := t.Context()
-	if _, _, err := c.ResourceBinding(ctx); err != nil { // not migrated yet
+	if _, bound, err := c.ResourceBinding(ctx); err != nil || !bound { // perhaps not migrated yet
 		if err := c.Migrate(ctx); err != nil {
 			t.Fatal(err)
 		}

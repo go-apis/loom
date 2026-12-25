@@ -77,6 +77,9 @@ type ResourceBarrier struct {
 
 // ResourceBarrier reads a resource's barrier. It outlives the attempts.
 func (c *Client) ResourceBarrier(ctx context.Context, owner ResourceOwner) (ResourceBarrier, error) {
+	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+		return ResourceBarrier{}, err
+	}
 	m, err := c.readResourceMark(ctx, c.db, owner.instance(), owner.Resource)
 	return ResourceBarrier{Barred: m.barred, Generation: uint64(m.generation), LastAttempt: m.lastAttempt}, err
 }

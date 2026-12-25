@@ -74,6 +74,16 @@ func newFakePodman() *fakePodman {
 			f.end(id, 137)
 			w.WriteHeader(204)
 		})
+		one("POST /rename", func(w http.ResponseWriter, r *http.Request, id string, o *fakeObject) {
+			name := r.URL.Query().Get("name")
+			if kind != containers || name == "" || f.lookup(kind, name) != "" {
+				reply(w, 409, map[string]any{"cause": "that name is already in use", "response": 409})
+				return
+			}
+			o.spec.Name = name
+			f.event(id, "rename")
+			w.WriteHeader(204)
+		})
 		one("DELETE ", func(w http.ResponseWriter, r *http.Request, id string, _ *fakeObject) {
 			for _, c := range f.within(id) {
 				f.end(c, 0)

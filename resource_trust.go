@@ -155,8 +155,12 @@ func (c *Client) trustedResourceBinding(ctx context.Context, tx Tx) (*ResourceBi
 	return b, nil
 }
 
-// ResourceBinding reads the stored binding. ok is false if there is none.
+// ResourceBinding reads the stored binding. ok is false if there is none, also
+// on a store that Migrate has not given the resource tables yet.
 func (c *Client) ResourceBinding(ctx context.Context) (binding ResourceBinding, ok bool, err error) {
+	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+		return ResourceBinding{}, false, err
+	}
 	b, err := c.readResourceBinding(ctx, c.db, "")
 	if err != nil || b == nil {
 		return ResourceBinding{}, false, err

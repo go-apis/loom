@@ -61,6 +61,9 @@ func (r ResourceInspection) MarshalJSON() ([]byte, error) {
 // Resources reads every retained attempt of one instance, by name and
 // attempt. It authorizes nobody: expose it only to trusted operators.
 func (c *Client) Resources(ctx context.Context, aggregate, namespace string, id uuid.UUID) ([]ResourceInspection, error) {
+	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+		return nil, err
+	}
 	in := loopInstance{aggregate, namespace, id}
 	marks, err := c.resourceMarks(ctx, in)
 	if err != nil {
@@ -77,6 +80,9 @@ func (c *Client) Resources(ctx context.Context, aggregate, namespace string, id 
 // all the service's instances, or of every driver if driver is empty. Like
 // Resources it authorizes nobody.
 func (c *Client) HeldResources(ctx context.Context, driver string) ([]ResourceInspection, error) {
+	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+		return nil, err
+	}
 	marks, err := c.heldResourceMarks(ctx)
 	if err != nil {
 		return nil, err

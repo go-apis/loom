@@ -1051,7 +1051,10 @@ the lead or an attempt changes hands.
 
    Before you call something a copy, see that the original is there: another
    object of the same kind, with another ID, that has the expected name. If there
-   is none, this may be the original under a new name. Do not remove it.
+   is none, this may be the original under a new name. Do not remove it. Its
+   attempt is `unknown` meanwhile, since Loom cannot tell that the job ended. Give
+   it the expected name again with `podman rename`, by its full ID, and go to
+   step 5.
 
    If you cannot tell, leave it. All that waits is the removal of orphans, and an
    uncertain start of an attempt that has a copy.

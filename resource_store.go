@@ -30,6 +30,17 @@ var (
 	errResourceEnding = errors.New("loom: the loop is ending and opens no resource")
 )
 
+// resourcesKept reports whether the store has the resource tables. A build may
+// serve before Migrate has run on its store, and a store without them holds
+// nothing. Ask this, and not whether the registry declares resources, where a
+// service without any gets to a statement on them: attempts opened under an
+// earlier schema still count. If only some of the tables are missing, the
+// statement's own error says so.
+func resourcesKept(ctx context.Context, q querier) (kept bool, err error) {
+	err = q.QueryRow(ctx, `SELECT to_regclass('loom_resources') IS NOT NULL`).Scan(&kept)
+	return kept, err
+}
+
 // resourceAttempt is one loom_resources row. ref is the handle's private
 // backend identity: the rest of the handle is the attempt's own key.
 type resourceAttempt struct {

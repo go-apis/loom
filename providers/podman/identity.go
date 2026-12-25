@@ -138,6 +138,18 @@ func verify(o object, key loom.ResourceKey, part string) error {
 	return nil
 }
 
+// mayBeMain reports that a container in a pod claims to be a main container,
+// whatever its name, or bears labels of ours and does not say what else it is.
+// One without any was added by somebody else.
+func mayBeMain(o object) bool {
+	for label := range o.labels {
+		if strings.HasPrefix(label, labelPrefix) {
+			return !sidecar.MatchString(o.labels[labelPart])
+		}
+	}
+	return false
+}
+
 // handle names an object that is a resource itself.
 func handle(o object, key loom.ResourceKey) (loom.ResourceHandle, error) {
 	ref, err := json.Marshal(o.identity())
