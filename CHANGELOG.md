@@ -12,6 +12,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ## [Unreleased]
 
+### Withdrawn
+
+- `v0.222.0` is retracted in `go.mod`. It was tagged by mistake on an old design
+  commit, and has neither held resources nor the changes of `v0.220.0`. Use
+  `v0.223.0` or later. `v0.221.0` is not affected.
+
 ### Added
 
 - Storage for held resources ([spec](specs/loom-held-resources.md)):
@@ -20,7 +26,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `BindResources` and then `TrustResources` before it can hold any, and
   `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
   one bound to another installation or host. Services without resources need
-  no change, and on a store that `Migrate` has not given these tables yet
+  no change in their code. On PostgreSQL, a serving role that is not the one
+  that migrates needs the same rights on these tables as on Loom's others, also
+  in a service without resources: grant them right after `Migrate`, or `Start`
+  fails with `permission denied`. On a store that `Migrate` has not given these tables yet
   `DeleteStream`, `PreviewDeleteStream` and `ArchiveEvents` work as before.
 - A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
   `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
