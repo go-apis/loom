@@ -75,8 +75,13 @@ target. Have the look release it after a time limit: see
 - A container that exits with a code from 129 to 192 is reported as `killed`.
 - Labels copied to another container of the same installation and service, by
   `podman container clone` or from an image made with `podman commit`, make
-  inventories fail until it is removed. Then no orphan of any driver is stopped:
+  inventories fail until it is removed. Until then no orphan of any driver is
+  stopped. A clone of a pod's container is in the same pod by default. Remove only
+  the copy, never the pod:
   see [refused sweep](../../docs/notes/held-resources.md#refused-sweep).
+- Podman's remote client cannot clone a container, so a clone comes from the
+  local `podman` command on that host. A container run from an image made with
+  `podman commit` can come from either.
 - Changing a template does not change what is held already.
 - Watching needs a Podman events backend other than `none`. Events are hints and
   carry no `Ref`. Without them Loom's probes find an exit.

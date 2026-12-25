@@ -629,7 +629,11 @@ func (s *resourceSweep) tell(ctx context.Context, o *resourceOrphan, decision st
 
 func (s *resourceSweep) log(ctx context.Context, o *resourceOrphan, decision string) {
 	s.c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.orphans }, o.id.driver, "", decision)
-	s.c.log.WarnContext(ctx, "resource orphan suspected", "decision", decision, "cleanup", s.c.resourceSweepCleanup,
+	text := "resource orphan suspected"
+	if decision == sweepRemoved {
+		text = "resource orphan removed: its driver confirmed that it is gone"
+	}
+	s.c.log.WarnContext(ctx, text, "decision", decision, "cleanup", s.c.resourceSweepCleanup,
 		"driver", o.id.driver, "outside", o.id.outside, "since", o.since, "sweeps", o.sweeps, "released", o.owner != nil)
 }
 

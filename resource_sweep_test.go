@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -325,6 +327,18 @@ func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 			}
 			h.wantAudit(unrecorded.Key.Name, "quarantined cleanup driver=fake", "stopping cleanup driver=fake", "removed cleanup driver=fake")
 			h.wantAudit(released.Key.Name, "quarantined cleanup driver=fake pod/1", "stopping cleanup driver=fake pod/1", "removed cleanup driver=fake pod/1")
+			logged := map[string]int{} // by level, text and decision
+			for line := range strings.Lines(h.logs.String()) {
+				if m := regexp.MustCompile(`(level=\w+ msg="resource orphan [^"]*") .*(decision=\w+)`).FindStringSubmatch(line); m != nil {
+					logged[m[1]+" "+m[2]]++
+				}
+			}
+			if want := map[string]int{
+				`level=WARN msg="resource orphan suspected" decision=quarantined`:                                 3,
+				`level=WARN msg="resource orphan removed: its driver confirmed that it is gone" decision=removed`: 3,
+			}; !maps.Equal(logged, want) {
+				t.Errorf("logged %v, want %v", logged, want)
+			}
 			if n := countResource(t, h.Client, `SELECT count(*) FROM loom_resource_cleanups WHERE service=$1 AND purpose='cleanup' AND outcome='removed' AND claim_id IS NULL`, h.reg.Service); n != 3 {
 				t.Fatalf("%d settled claims", n)
 			}

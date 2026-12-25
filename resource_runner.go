@@ -187,10 +187,14 @@ func (c *Client) workDueResource(ctx context.Context, a resourceAttempt, work fu
 			"tries", now.stopTries, "since", now.firstStopAt)
 	}
 	if err == nil && now.status == ResourceUnknown && a.status != ResourceUnknown {
-		if now.uncertainStart {
+		switch {
+		case now.uncertainStart:
 			log.WarnContext(ctx, "resource is unknown: it is looked for until the deadline, and after it an operator must resolve it",
 				"error", safeResourceError(now.err), "deadline", c.resourceDeadline(now))
-		} else {
+		case now.observedAt == nil:
+			log.WarnContext(ctx, "resource is unknown: no state of it was ever confirmed, so it may never have started, and it is probed again until its loop or an operator releases it",
+				"error", safeResourceError(now.err))
+		default:
 			log.WarnContext(ctx, "resource is unknown: its last confirmed state stands, and it is probed again",
 				"error", safeResourceError(now.err), "confirmed", now.observedAt)
 		}

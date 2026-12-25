@@ -845,8 +845,9 @@ the lead or an attempt changes hands.
    - If it names none, first check that the backend answers. If it does, look
      there for an instance that breaks the driver's rules.
 
-   For Podman, set `SOCKET` to the path in `podman.Config.Socket`. If you have an
-   ID, go on to the inspection below. Otherwise list what the driver reads:
+   For Podman, set `SOCKET` to the path in `podman.Config.Socket`. List what
+   the driver reads, also if you have an ID already: step 3 needs the pod that a
+   container is in, its state, and the names beside it.
 
    ```console
    podman --url "unix://$SOCKET" ps --all --no-trunc \
@@ -871,23 +872,42 @@ the lead or an attempt changes hands.
    and its **own** name is the `name` label, with `-main` or `-sidecar-N` added
    inside a pod. Ignore `infra=true`. A copy made with `podman container clone`,
    or run from an image made with `podman commit`, has all the labels under
-   another name.
+   another name. A clone is made by the local `podman` command on that host, because
+   Podman's remote client cannot clone a container.
 
-3. Check whose it is. Compare the backend's name and the `name` label with
-   `outside` here:
+3. Check whose it is. Find the held attempts, those that are not `released`, and
+   their `outside`:
 
    ```sh
    leasectl resources list --json
    ```
 
+   First work out the **expected name**, the one Loom gave the original:
+
+   | The object's `part` label | Expected name |
+   | --- | --- |
+   | `pod` or `container` | Its `name` label, as it is |
+   | `main` or `sidecar-N`: a container inside a pod | Its `name` label with `-main` or `-sidecar-N` added, as `part` says |
+
+   So `loom-pod-3f0c…-main` in the pod `loom-pod-3f0c…` is a genuine member, though
+   its name is not its `name` label. `loom-pod-3f0c…-main-clone` is a copy of it. Then
+   compare the object's own name. The **held pod** is the one whose own name is the
+   `outside` of a held attempt.
+
    | The instance | Is |
    | --- | --- |
-   | Its own name is the `outside` of an attempt, and its labels agree | That attempt's. **Do not remove it.** Release the attempt if it has to go ([parked release](#parked-release)) |
-   | Its own name is such an `outside`, and its labels are missing or differ | Not proven to be anybody's. Loom does not touch it. Ask who made it |
-   | Its `name` label is such an `outside`, its own name is not | A copy. Ask who made it. The original stays. Until the copy is gone, an uncertain start of that attempt cannot be settled either |
-   | Neither | Of no attempt held now. Ask who made it, by image, labels and time of creation. If the store was restored or replaced, remove nothing: go to [backup restore and trust reset](#backup-restore-and-trust-reset) |
+   | Its `name` label is the `outside` of a held attempt, its own name is the expected one, and its other labels agree | That attempt's: the held container or pod, or, inside the held pod, a **genuine member**. **Do not remove it**, and do not stop it by itself. If it has to go, release the attempt ([parked release](#parked-release)), which removes the whole pod |
+   | Its own name is such an expected name, and its labels are missing or differ | Not proven to be anybody's. Loom does not touch it. Leave it, and ask who made it |
+   | Its `name` label is the `outside` of a held attempt, its own name is **not** the expected one | A **copy**, inside the held pod or outside. `podman container clone` puts it into the pod of its original by default. Ask who made it, and go on to step 4 with this container alone. The original, the pod and the attempt stay. Until the copy is gone, an uncertain start of that attempt cannot be settled either |
+   | It is inside a held pod, and neither a genuine member nor a copy | Somebody added it. Without Loom's labels it refuses no sweep, and Loom ignores it. Ask who made it. If it has to go, remove that container alone, as in step 4. It is removed with the pod when the attempt is released, so its owner should move it |
+   | None of these | Of no attempt held now. Ask who made it, by image, labels and time of creation. If the store was restored or replaced, remove nothing: go to [backup restore and trust reset](#backup-restore-and-trust-reset) |
 
-   If you cannot tell, leave it. All that waits is the removal of orphans.
+   Before you call something a copy, see that the original is there: another
+   object of the same kind, with another ID, that has the expected name. If there
+   is none, this may be the original under a new name. Do not remove it.
+
+   If you cannot tell, leave it. All that waits is the removal of orphans, and an
+   uncertain start of an attempt that has a copy.
 
 4. Clear it. Keep the output of the inspection as evidence. Stop and remove it
    by the **full immutable ID** that you inspected, never by a name or a label:
@@ -899,8 +919,17 @@ the lead or an attempt changes hands.
    podman --url "unix://$SOCKET" rm "$CONTAINER"
    ```
 
-   For a pod, use `podman pod stop` and `podman pod rm`. A container inside a
-   held pod belongs to that attempt: release the attempt instead.
+   **For a copy, this one container is all you remove**, also inside a held pod.
+   Never release the attempt or stop the pod because of a copy: that ends a
+   healthy job. The original runs on, and Loom goes on probing it.
+
+   **Then check the job's output.** A copy has the mounts of its original. If it ever
+   ran, it may have written to them, beside the job or after it, and Loom cannot
+   see that. Only one whose state was still `created` has not run. Tell the job's
+   owner before the output is used.
+
+   For a pod that is no held attempt's, use `podman pod stop` and `podman pod rm`.
+   They end every container in it, so never use them on a held pod.
 
 5. Confirm that nothing is in doubt any more. `conflicting` is empty, and the
    command is not refused. There can be more than one, so repeat from step 2

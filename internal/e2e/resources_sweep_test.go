@@ -23,6 +23,8 @@ func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 				h := newHeldLease(t, apart(t, store), time.Minute, false)
 				h.cleanup, h.grace, h.patience = cleanup, time.Millisecond, 2*loom.LoopEvery
 				h.again = 5 * loom.LoopSoon // hundreds of looks in a LoopEvery show no more
+				logs := &lockedBuffer{}
+				h.logs = logs
 				c, stop := h.open(t, true)
 				h.sees(t, loom.ResourceRunning)
 				first := h.backend.key(t)
@@ -84,6 +86,27 @@ func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 				}
 				if all := h.attempts(t, c); len(all) != 2 || all[1].Status != loom.ResourceRunning {
 					t.Fatalf("attempts %+v", all)
+				}
+				// The log calls only what is still there a suspect.
+				for _, orphan := range []string{unrecorded.Key.Name, first.Name} {
+					suspected, removed := 0, 0
+					for line := range strings.Lines(logs.String()) {
+						if !strings.Contains(line, `msg="resource orphan `) || !strings.Contains(line, "outside="+orphan+" ") {
+							continue
+						}
+						done := strings.Contains(line, `level=WARN msg="resource orphan removed: its driver confirmed that it is gone" `)
+						if done {
+							removed++
+						} else {
+							suspected++
+						}
+						if !done && !strings.Contains(line, `level=WARN msg="resource orphan suspected" `) || done != strings.Contains(line, "decision=removed ") {
+							t.Errorf("logged %s", line)
+						}
+					}
+					if removed != stops || !cleanup && suspected == 0 {
+						t.Errorf("%s: logged as suspected %d times and as removed %d times, want %d removals\n%s", orphan, suspected, removed, stops, logs)
+					}
 				}
 			})
 		}

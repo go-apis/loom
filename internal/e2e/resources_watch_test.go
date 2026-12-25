@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -207,6 +208,89 @@ func TestResourceObservationLoss(t *testing.T) {
 			wantExit(t, h.sees(t, loom.ResourceExited), 8)
 			h.heard(t, "started", "exited")
 			h.backend.want(t, 1, 1)
+		})
+	})
+}
+
+// The warning of an attempt whose probe failed says whether there is a
+// confirmed state to stand on.
+func TestUnknownResourceWarning(t *testing.T) {
+	const (
+		stands = `level=WARN msg="resource is unknown: its last confirmed state stands, and it is probed again" `
+		never  = `level=WARN msg="resource is unknown: no state of it was ever confirmed, so it may never have started, and it is probed again until its loop or an operator releases it" `
+	)
+	// warned wants this one warning of an unknown resource, and answers it.
+	warned := func(t *testing.T, logs *lockedBuffer, want string) (warning string) {
+		t.Helper()
+		for line := range strings.Lines(logs.String()) {
+			if strings.Contains(line, "resource is unknown") {
+				if warning != "" || !strings.Contains(line, want) || !strings.Contains(line, "error=driver_error") {
+					t.Fatalf("warned %swant one %s", line, want)
+				}
+				warning = line
+			}
+		}
+		if warning == "" {
+			t.Fatalf("no warning:\n%s", logs)
+		}
+		return warning
+	}
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		t.Run("a confirmed state", func(t *testing.T) {
+			h := newHeldLease(t, apart(t, store), time.Minute, false)
+			logs := &lockedBuffer{}
+			h.watched, h.logs = true, logs
+			c, _ := h.open(t, true)
+			pod := h.sees(t, loom.ResourceRunning)
+			h.quiet(t)
+			h.backend.Wedge(pod.Outside)
+			h.backend.DisconnectWatchers() // has everything probed
+			h.sees(t, loom.ResourceUnknown)
+			if p := h.pod(t, c); p.LastConfirmedAt == nil {
+				t.Fatalf("nothing was confirmed: %+v", p)
+			}
+			if line := warned(t, logs, stands); !strings.Contains(line, " confirmed=2") { // a time
+				t.Fatalf("does not say when: %s", line)
+			}
+		})
+
+		t.Run("none", func(t *testing.T) {
+			h := newHeldLease(t, apart(t, store), 2*time.Second, false)
+			logs := &lockedBuffer{}
+			h.logs = logs
+			// The first controller dies once the instance is created, and the
+			// next one finds it and cannot learn its state.
+			blocked := make(chan *loomtest.FakeStartBarrier, 1)
+			h.backend.start = func(ctx context.Context, _ int, key loom.ResourceKey, spec json.RawMessage) (loom.ResourceHandle, error) {
+				b := h.backend.AfterCreate(key, true)
+				blocked <- b
+				defer h.backend.blocks(ctx, false)()
+				return h.backend.FakeDriver.Start(ctx, key, spec)
+			}
+			_, kill := h.open(t, true)
+			barrier := await(t, h, "the start", blocked)
+			defer barrier.Release()
+			<-barrier.Reached
+			kill()
+			outside := h.backend.key(t).Name
+			h.backend.Wedge(outside)
+			c := h.client(t, true)
+			h.start(t, c)
+			h.sees(t, loom.ResourceUnknown)
+			if p := h.pod(t, c); p.LastConfirmedAt != nil || p.StartedAt != nil || p.Deadline != nil {
+				t.Fatalf("something was confirmed: %+v", p)
+			}
+			// It is probed again, and warned of once, until its loop releases it.
+			before := h.backend.probes()
+			h.until(t, "more probes", func() bool { return h.backend.probes() > before+2 })
+			if line := warned(t, logs, never); strings.Contains(line, "confirmed=") {
+				t.Fatalf("names a confirmation: %s", line)
+			}
+			h.say(func(ctx context.Context) error { return loom.Release(ctx, "pod") })
+			h.until(t, "the release to be tried", func() bool { return strings.Contains(h.backend.log(), "stop") })
+			h.backend.Unwedge(outside)
+			h.until(t, "the release", func() bool { return h.pod(t, c).Status == loom.ResourceReleased })
+			warned(t, logs, never)
 		})
 	})
 }

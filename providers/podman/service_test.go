@@ -155,6 +155,20 @@ func (j *jobs) until(what string, ok func() bool) {
 	}
 }
 
+// refused waits for the sweep's warning, and answers it.
+func (j *jobs) refused() (warning string) {
+	j.Helper()
+	j.until("the sweep's warning", func() bool {
+		for line := range strings.Lines(j.logs.String()) {
+			if strings.Contains(line, `msg="resource sweep refused`) {
+				warning = line
+			}
+		}
+		return warning != ""
+	})
+	return warning
+}
+
 func (j *jobs) told() loom.ResourceRecord {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -260,21 +274,118 @@ func TestARefusedInventoryNamesTheObject(t *testing.T) {
 			check("reconcile", err.Error())
 
 			j.start()
-			var warning string
-			j.until("the sweep's warning", func() bool {
-				for line := range strings.Lines(j.logs.String()) {
-					if strings.Contains(line, `msg="resource sweep refused`) {
-						warning = line
-					}
-				}
-				return warning != ""
-			})
+			warning := j.refused()
 			if !strings.Contains(warning, "level=WARN") || !strings.Contains(warning, "decision=refused_inventory") {
 				t.Errorf("warned %s", warning)
 			}
 			check("the sweep", warning)
 		})
 	}
+
+	// podman container clone puts the copy of a pod's container into the same
+	// pod, with all its labels and "-clone" added to its name. The guide's
+	// "Refused sweep" has it removed, and nothing else.
+	t.Run("a clone inside a held pod", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t, startFake(t))
+		driver := l.driver()
+		j := newJobs(l, driver)
+		j.says(func(ctx context.Context) error { return loom.Hold(ctx, "pod", Spec{Template: "pod"}) })
+		first, stop := j.start()
+		if err := first.Dispatch(t.Context(), &takeJob{j.job}); err != nil {
+			t.Fatal(err)
+		}
+		held := j.becomes(1, loom.ResourceRunning)
+
+		handles, err := driver.List(t.Context(), l.scope)
+		if err != nil || len(handles) != 1 || handles[0].Key.Name != held.Outside {
+			t.Fatalf("List = %v, %v", handles, err)
+		}
+		pod := handles[0]
+		id, err := parseHandle(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		main, found, err := l.raw.inspect(t.Context(), containers, nameFor(pod.Key, partMain))
+		if err != nil || !found {
+			t.Fatalf("the main container: %v, %v", found, err)
+		}
+		// lives holds before, during and after: the same pod with the same
+		// main container is there, and runs.
+		lives := func(when string) {
+			t.Helper()
+			if status, err := driver.Alive(t.Context(), pod); err != nil || status.State != loom.ResourceRunning {
+				t.Errorf("%s: Alive = %+v, %v", when, status, err)
+			}
+			l.mustExist(id, "")
+			l.mustExist(main.identity(), "running")
+			if now, found, err := l.raw.inspect(t.Context(), containers, main.name); err != nil || !found || now.id != main.id || now.pod != id.ID {
+				t.Errorf("%s: the main container is %+v, %v, %v", when, now, found, err)
+			}
+			if now := j.told(); now.Attempt != 1 || now.Status != loom.ResourceRunning {
+				t.Errorf("%s: told %+v", when, now)
+			}
+		}
+		reconcile := func() (string, error) {
+			var out bytes.Buffer
+			err := resources.Run(t.Context(), j.client(), []string{"reconcile"}, &out)
+			return out.String(), err
+		}
+		lives("before")
+
+		spec := Container{Image: testImage, Entrypoint: []string{"/helper"}, Command: []string{"wait"}}.specFor(pod.Key, partMain, "x")
+		spec.Name, spec.Labels, spec.Pod = main.name+"-clone", main.labels, main.pod
+		clone, err := l.raw.create(t.Context(), containers, spec)
+		if err == nil {
+			err = l.raw.start(t.Context(), containers, clone)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := func(where, text string) {
+			t.Helper()
+			if ids := objectIDs(text); !slices.Equal(ids, []string{clone}) || !strings.Contains(text, partContainer+" "+clone) {
+				t.Errorf("%s names %v, want only container %s: %s", where, ids, clone, text)
+			}
+		}
+		_, err = driver.List(t.Context(), l.scope)
+		if refused, ok := errors.AsType[*loom.ResourceInventoryRefused](err); !ok || !slices.Equal(refused.Objects, []loom.ResourceObject{{Kind: partContainer, ID: clone}}) {
+			t.Errorf("List: %v", err)
+		}
+		if _, err := reconcile(); err == nil || loom.ResourceRefusal(errors.Unwrap(err)) != "refused_inventory" {
+			t.Errorf("reconcile: %v", err)
+		} else {
+			names("reconcile", err.Error())
+		}
+		stop() // a new controller sweeps at once
+		_, stop = j.start()
+		names("the sweep", j.refused())
+		lives("beside the clone")
+		// It is found by its ID. A lookup by its key, which only an unsettled
+		// start needs, is refused until the copy is gone.
+		if _, found, err := driver.Find(t.Context(), pod.Key); found || !errors.Is(err, errForeign) {
+			t.Errorf("Find beside the clone = %v, %v", found, err)
+		}
+
+		// As the guide says: that container, by its ID.
+		if err := l.raw.remove(t.Context(), containers, clone, 0); err != nil {
+			t.Fatal(err)
+		}
+		l.wantList(driver, l.scope, pod)
+		l.wantFound(driver, pod)
+		if out, err := reconcile(); err != nil || !strings.Contains(out, `"listed": 1`) || !strings.Contains(out, `"matched": 1`) {
+			t.Errorf("reconcile: %v\n%s", err, out)
+		}
+		complete := func() int { return strings.Count(j.logs.String(), `msg="resource sweep complete`) }
+		before := complete()
+		stop()
+		j.start()
+		j.until("a complete sweep", func() bool { return complete() > before })
+		lives("without the clone")
+		if n := l.count("^(DELETE|POST /pods/[0-9a-f]+/stop)"); n != 0 {
+			t.Errorf("Loom removed or stopped something, %d times", n)
+		}
+	})
 
 	t.Run("only a checked ID leaves the driver", func(t *testing.T) {
 		for _, id := range []string{"", secret, strings.Repeat("a", 63), strings.Repeat("A", 64), strings.Repeat("a", 64) + "\n"} {
