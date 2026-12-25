@@ -181,7 +181,7 @@ func asAny[T any](in []T) []any {
 	return out
 }
 
-func checkDispatches(reactor, event string, allowed []string, cmds []loom.Command) error {
+func checkDispatches(reactor, event string, allowed []string, cmds loom.Commands) error {
 	for _, cmd := range cmds {
 		ok := false
 		for _, a := range allowed {
@@ -242,7 +242,7 @@ func (g *generator) look() string {
 	b.WriteString("import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n)\n\n")
 	b.WriteString("// Look drives the recurring look each @loop aggregate declares: loom\n// calls the aggregate's method on an interval and waits between calls —\n// the wait is built in — until it has commands to dispatch.\ntype Look interface {\n")
 	for _, a := range g.loopingAggregates() {
-		fmt.Fprintf(&b, "\t%s(ctx context.Context) ([]loom.Command, error)\n", lookMethod(a))
+		fmt.Fprintf(&b, "\t%s(ctx context.Context) (loom.Commands, error)\n", lookMethod(a))
 	}
 	b.WriteString("}\n")
 	for _, a := range g.loopingAggregates() {

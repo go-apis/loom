@@ -27,6 +27,26 @@ type DomainEvent interface {
 	LoomEvent() string
 }
 
+// Events is the ordered list of event payloads returned by a command handler.
+// The alias keeps handlers returning []DomainEvent source-compatible.
+type Events = []DomainEvent
+
+// Emit returns events and a nil error. It does not append or publish them.
+// For no events use NoChange() or Emit(), not Emit(nil).
+func Emit(events ...DomainEvent) (Events, error) { return events, nil }
+
+// NoChange returns no events and a nil error when an aggregate command
+// needs no state change. It does not undo mutations made by a record handler.
+func NoChange() (Events, error) { return nil, nil }
+
+// Commands is the ordered list of commands returned by a reaction or loop.
+// The alias keeps handlers returning []Command source-compatible.
+type Commands = []Command
+
+// Issue returns commands and a nil error. It does not dispatch them.
+// For no commands use Issue() or return nil, nil, not Issue(nil).
+func Issue(commands ...Command) (Commands, error) { return commands, nil }
+
 type CommandBase struct {
 	AggregateID uuid.UUID `json:"aggregate_id"`
 	Namespace   string    `json:"namespace"`

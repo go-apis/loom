@@ -17,7 +17,7 @@ var (
 )
 
 type CoolAnvilReactions interface {
-	OnAnvilStruck(ctx context.Context, evt *loom.Event, data *AnvilStruck) ([]loom.Command, error)
+	OnAnvilStruck(ctx context.Context, evt *loom.Event, data *AnvilStruck) (loom.Commands, error)
 }
 
 // CoolAnvil binds h as the process coolAnvil's reactions, and answers impl so that bindings chain.
@@ -44,7 +44,7 @@ func init() {
 					{Event: "AnvilStruck", Dispatches: []string{"RecordAnvilCool"}},
 				},
 				Retry: &loom.RetryPolicy{Max: 4, Min: 100000000, MaxBackoff: 200000000}, // @retry(4, 100ms..200ms)
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *AnvilStruck:
 						cmds, err := reactions.OnAnvilStruck(ctx, evt, data)

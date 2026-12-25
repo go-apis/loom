@@ -60,8 +60,8 @@ func (s *Anvil) Fold(eventType string, data any) error {
 }
 
 type AnvilHandlers interface {
-	RecordAnvilCool(ctx context.Context, state *Anvil, cmd *RecordAnvilCool) ([]loom.DomainEvent, error)
-	StrikeAnvil(ctx context.Context, state *Anvil, cmd *StrikeAnvil) ([]loom.DomainEvent, error)
+	RecordAnvilCool(ctx context.Context, state *Anvil, cmd *RecordAnvilCool) (loom.Events, error)
+	StrikeAnvil(ctx context.Context, state *Anvil, cmd *StrikeAnvil) (loom.Events, error)
 }
 
 func aggregateDefAnvil(h AnvilHandlers) *loom.AggregateDef {

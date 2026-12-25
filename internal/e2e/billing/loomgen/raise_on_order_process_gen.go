@@ -17,7 +17,7 @@ var (
 )
 
 type RaiseOnOrderReactions interface {
-	OnOrderPlaced(ctx context.Context, evt *loom.Event, data *OrderPlaced) ([]loom.Command, error)
+	OnOrderPlaced(ctx context.Context, evt *loom.Event, data *OrderPlaced) (loom.Commands, error)
 }
 
 // RaiseOnOrder binds h as the process raiseOnOrder's reactions, and answers impl so that bindings chain.
@@ -43,7 +43,7 @@ func init() {
 				Subs: []loom.SubscriptionDef{
 					{Event: "OrderPlaced", Dispatches: []string{"RaiseInvoice"}},
 				},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *OrderPlaced:
 						cmds, err := reactions.OnOrderPlaced(ctx, evt, data)

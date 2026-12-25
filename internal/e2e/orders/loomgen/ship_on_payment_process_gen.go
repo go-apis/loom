@@ -17,7 +17,7 @@ var (
 )
 
 type ShipOnPaymentReactions interface {
-	OnInvoicePaid(ctx context.Context, evt *loom.Event, data *InvoicePaid) ([]loom.Command, error)
+	OnInvoicePaid(ctx context.Context, evt *loom.Event, data *InvoicePaid) (loom.Commands, error)
 }
 
 // ShipOnPayment binds h as the process shipOnPayment's reactions, and answers impl so that bindings chain.
@@ -43,7 +43,7 @@ func init() {
 				Subs: []loom.SubscriptionDef{
 					{Event: "InvoicePaid", Dispatches: []string{"ShipOrder"}},
 				},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *InvoicePaid:
 						cmds, err := reactions.OnInvoicePaid(ctx, evt, data)

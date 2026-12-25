@@ -60,7 +60,7 @@ func (s *Payee) Fold(eventType string, data any) error {
 }
 
 type PayeeHandlers interface {
-	RegisterPayee(ctx context.Context, state *Payee, cmd *RegisterPayee) ([]loom.DomainEvent, error)
+	RegisterPayee(ctx context.Context, state *Payee, cmd *RegisterPayee) (loom.Events, error)
 }
 
 func aggregateDefPayee(h PayeeHandlers) *loom.AggregateDef {

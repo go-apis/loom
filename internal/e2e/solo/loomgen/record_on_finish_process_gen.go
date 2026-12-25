@@ -17,7 +17,7 @@ var (
 )
 
 type RecordOnFinishReactions interface {
-	OnJobFinished(ctx context.Context, evt *loom.Event, data *JobFinished) ([]loom.Command, error)
+	OnJobFinished(ctx context.Context, evt *loom.Event, data *JobFinished) (loom.Commands, error)
 }
 
 // RecordOnFinish binds h as the process recordOnFinish's reactions, and answers impl so that bindings chain.
@@ -45,7 +45,7 @@ func init() {
 				},
 				Effects: []string{"record_finish"},
 				Retry:   &loom.RetryPolicy{Max: 10, Min: 50000000, MaxBackoff: 100000000}, // @retry(10, 50ms..100ms)
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *JobFinished:
 						cmds, err := reactions.OnJobFinished(ctx, evt, data)

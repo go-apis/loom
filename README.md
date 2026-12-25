@@ -113,6 +113,26 @@ dependencies, and there's no client to plumb into the registry. Reads are
 the only injected capability: dispatching from inside a handler would nest
 units of work, so reactions return commands instead.
 
+Aggregate and record handlers return `(loom.Events, error)`. Return one or
+more event payloads in order with `loom.Emit`:
+
+```go
+func (h *Cart) AddItem(ctx context.Context, state *loomgen.Cart, cmd *loomgen.AddItem) (loom.Events, error) {
+    if cmd.Items == 0 {
+        return loom.NoChange()
+    }
+    return loom.Emit(&loomgen.ItemAdded{Items: state.Items + cmd.Items})
+}
+```
+
+`loom.NoChange()` is shorthand for `nil, nil`, not a rollback of record
+mutations. Policies, processes and loops return `(loom.Commands, error)`;
+use `return loom.Issue(first, second)` for follow-up commands. These helpers
+only build return values. Loom still checks the schema contracts before
+appending events or dispatching commands. `Events` and `Commands` are aliases
+for `[]loom.DomainEvent` and `[]loom.Command`, so existing handlers need no
+edits. Upgrade the runtime together with the generator before regenerating.
+
 Closed value sets are `enum` declarations, referenced like named types:
 
 ```
@@ -717,7 +737,7 @@ the channel does not exist, the payment has not settled. Return
 `loom.NotYet` and the process's `@retry` looks again later:
 
 ```go
-func (h *AwaitDeploy) OnDeployRequested(ctx context.Context, evt *loom.Event, d *DeployRequested) ([]loom.Command, error) {
+func (h *AwaitDeploy) OnDeployRequested(ctx context.Context, evt *loom.Event, d *DeployRequested) (loom.Commands, error) {
     run, err := h.Runs.Get(ctx, d.RunID)   // a read: call it directly
     if err != nil {
         return nil, err                    // a failure: the usual retries
@@ -725,7 +745,7 @@ func (h *AwaitDeploy) OnDeployRequested(ctx context.Context, evt *loom.Event, d 
     if !run.Finished {
         return nil, loom.NotYet("the deploy is still rolling out")
     }
-    return []loom.Command{&RecordDeployOutcome{...}}, nil
+    return loom.Issue(&RecordDeployOutcome{...})
 }
 ```
 
@@ -1189,7 +1209,7 @@ aggregate Order @loop {
 ```
 
 ```go
-func (l *Look) LookOrder(ctx context.Context) ([]loom.Command, error) {
+func (l *Look) LookOrder(ctx context.Context) (loom.Commands, error) {
     told := loom.LookingAt(ctx)           // which order, and why it was called
     state, _, _ := loom.Load(ctx, "Order", told.Namespace, told.ID)
     order := state.(*loomgen.Order)
@@ -1198,7 +1218,7 @@ func (l *Look) LookOrder(ctx context.Context) ([]loom.Command, error) {
         loom.LookDone(ctx)                // nothing left to look after
         return nil, nil
     case order.Paid:
-        return []loom.Command{&loomgen.ShipOrder{...}}, nil
+        return loom.Issue(&loomgen.ShipOrder{...})
     }
     return nil, nil                       // nothing to do yet
 }

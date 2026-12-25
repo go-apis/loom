@@ -84,10 +84,10 @@ aggregate Item @loop { … }
 ```
 
 ```go
-func (l *Look) LookItem(ctx context.Context) ([]loom.Command, error) {
+func (l *Look) LookItem(ctx context.Context) (loom.Commands, error) {
 	told := loom.LookingAt(ctx)
 	if _, late := told.ExpiredWait("hold"); late {
-		return []loom.Command{&loomgen.ReleaseItem{…}}, nil
+		return loom.Issue(&loomgen.ReleaseItem{…})
 	}
 	state, _, err := loom.Load(ctx, "Item", told.Namespace, told.ID)
 	if err != nil {
@@ -118,7 +118,7 @@ Makes unnecessary: watchdogs that sweep for stalled or stuck children and
 nudge their parents; parents polling their children's state.
 
 ```go
-func (l *Look) LookGoal(ctx context.Context) ([]loom.Command, error) {
+func (l *Look) LookGoal(ctx context.Context) (loom.Commands, error) {
 	for _, ch := range loom.LookingAt(ctx).Children {
 		if ch.Parked {
 			loom.RestartChild(ctx, ch.ChildRef) // or cancel it, or ask a person
@@ -160,7 +160,7 @@ a hook handler with HMAC checks and seq dedupe, a table of jobs in
 flight, and a sweeper for agents that never answered.
 
 ```go
-func (l *Look) LookItem(ctx context.Context) ([]loom.Command, error) {
+func (l *Look) LookItem(ctx context.Context) (loom.Commands, error) {
 	told := loom.LookingAt(ctx)
 	triage, asked := told.Agent(loomgen.ItemTriageAgent)
 	switch {
@@ -171,7 +171,7 @@ func (l *Look) LookItem(ctx context.Context) ([]loom.Command, error) {
 		if err := triage.Result(&v); err != nil {
 			return nil, err
 		}
-		return []loom.Command{&loomgen.Triage{Verdict: v.Label /* ... */}}, nil
+		return loom.Issue(&loomgen.Triage{Verdict: v.Label /* ... */})
 	}
 	return nil, nil // failed or expired: decide what happens instead
 }

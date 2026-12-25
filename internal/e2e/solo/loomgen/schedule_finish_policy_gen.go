@@ -17,7 +17,7 @@ var (
 )
 
 type ScheduleFinishReactions interface {
-	OnJobStarted(ctx context.Context, evt *loom.Event, data *JobStarted) ([]loom.Command, error)
+	OnJobStarted(ctx context.Context, evt *loom.Event, data *JobStarted) (loom.Commands, error)
 }
 
 // ScheduleFinish binds h as the policy scheduleFinish's reactions, and answers impl so that bindings chain.
@@ -43,7 +43,7 @@ func init() {
 				Subs: []loom.SubscriptionDef{
 					{Event: "JobStarted", Dispatches: []string{"FinishJob"}},
 				},
-				React: func(ctx context.Context, evt *loom.Event) ([]loom.Command, error) {
+				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
 					case *JobStarted:
 						cmds, err := reactions.OnJobStarted(ctx, evt, data)

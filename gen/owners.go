@@ -161,7 +161,7 @@ var (
 
 	fmt.Fprintf(&b, "type %sHandlers interface {\n", o.name)
 	for _, c := range o.commands() {
-		fmt.Fprintf(&b, "\t%s(ctx context.Context, state *%s, cmd *%s) ([]loom.DomainEvent, error)\n", c.Name, o.name, c.Name)
+		fmt.Fprintf(&b, "\t%s(ctx context.Context, state *%s, cmd *%s) (loom.Events, error)\n", c.Name, o.name, c.Name)
 	}
 	b.WriteString("}\n\n")
 

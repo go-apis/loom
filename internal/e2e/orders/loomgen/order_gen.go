@@ -146,11 +146,11 @@ func (s *Order) Fold(eventType string, data any) error {
 }
 
 type OrderHandlers interface {
-	AttachContract(ctx context.Context, state *Order, cmd *AttachContract) ([]loom.DomainEvent, error)
-	CancelOrder(ctx context.Context, state *Order, cmd *CancelOrder) ([]loom.DomainEvent, error)
-	PlaceOrder(ctx context.Context, state *Order, cmd *PlaceOrder) ([]loom.DomainEvent, error)
-	RequestContract(ctx context.Context, state *Order, cmd *RequestContract) ([]loom.DomainEvent, error)
-	ShipOrder(ctx context.Context, state *Order, cmd *ShipOrder) ([]loom.DomainEvent, error)
+	AttachContract(ctx context.Context, state *Order, cmd *AttachContract) (loom.Events, error)
+	CancelOrder(ctx context.Context, state *Order, cmd *CancelOrder) (loom.Events, error)
+	PlaceOrder(ctx context.Context, state *Order, cmd *PlaceOrder) (loom.Events, error)
+	RequestContract(ctx context.Context, state *Order, cmd *RequestContract) (loom.Events, error)
+	ShipOrder(ctx context.Context, state *Order, cmd *ShipOrder) (loom.Events, error)
 }
 
 func aggregateDefOrder(h OrderHandlers) *loom.AggregateDef {

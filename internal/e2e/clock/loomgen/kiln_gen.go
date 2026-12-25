@@ -76,9 +76,9 @@ func (s *Kiln) Fold(eventType string, data any) error {
 }
 
 type KilnHandlers interface {
-	LightKiln(ctx context.Context, state *Kiln, cmd *LightKiln) ([]loom.DomainEvent, error)
-	RecordKilnFired(ctx context.Context, state *Kiln, cmd *RecordKilnFired) ([]loom.DomainEvent, error)
-	StokeKiln(ctx context.Context, state *Kiln, cmd *StokeKiln) ([]loom.DomainEvent, error)
+	LightKiln(ctx context.Context, state *Kiln, cmd *LightKiln) (loom.Events, error)
+	RecordKilnFired(ctx context.Context, state *Kiln, cmd *RecordKilnFired) (loom.Events, error)
+	StokeKiln(ctx context.Context, state *Kiln, cmd *StokeKiln) (loom.Events, error)
 }
 
 func aggregateDefKiln(h KilnHandlers) *loom.AggregateDef {
