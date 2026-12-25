@@ -163,14 +163,17 @@ var resourceStatuses = [...]string{ResourceRequested, ResourceStarting, Resource
 	ResourceExited, ResourceGone, ResourceStartFailed, ResourceStopping}
 
 // registerResourceGauge reports the attempts not released, by driver and
-// public status, zeros included.
+// public status, zeros included for the drivers this client has. A driver it
+// does not have counts as well: nobody else may be there to count it. A
+// service without resources is not asked, though its client may still find
+// that the store holds some.
 func (c *Client) registerResourceGauge() {
-	if len(c.resourceDrivers) == 0 {
-		return
-	}
 	m := otel.Meter(otelScope)
 	held, _ := m.Int64ObservableGauge("loom.resource.held", metric.WithDescription("resource attempts not released, by driver and status"))
 	_, _ = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		if !c.usesResources() {
+			return nil
+		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		counts, err := c.heldResourceCounts(ctx)
@@ -182,13 +185,18 @@ func (c *Client) registerResourceGauge() {
 				o.ObserveInt64(held, counts[[2]string{driver, status}], metric.WithAttributes(append(resourceLabels(driver, "", status), c.tel.service)...))
 			}
 		}
+		for of, n := range counts {
+			if c.resourceDrivers[of[0]] == nil {
+				o.ObserveInt64(held, n, metric.WithAttributes(append(resourceLabels(of[0], "", of[1]), c.tel.service)...))
+			}
+		}
 		return nil
 	}, held)
 }
 
 func (c *Client) heldResourceCounts(ctx context.Context) (map[[2]string]int64, error) {
 	rows, err := c.db.Query(ctx, `SELECT driver, status, desired, count(*) FROM loom_resources
-		WHERE installation=$1 AND service=$2 AND status<>'released' GROUP BY driver, status, desired`, c.resourceInstallationID, c.reg.Service)
+		WHERE installation=$1 AND service=$2 AND status<>'released' GROUP BY driver, status, desired`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return nil, err
 	}

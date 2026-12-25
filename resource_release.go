@@ -137,9 +137,9 @@ func (c *Client) resourceStopTimeout(a resourceAttempt) time.Duration {
 }
 
 // lateStarts keeps what a start established when its claim had been
-// superseded and could no longer say so. A release that finds no instance
-// may use it, under a claim of its own. It is lost with the process, which
-// leaves the start unresolved.
+// superseded or its recording failed. A release or a reconciliation that
+// finds no instance may use it, under a claim of its own. It is lost with the
+// process, which leaves the start unresolved.
 type lateStarts struct {
 	mu     sync.Mutex
 	starts map[string]lateStart // by outside name
@@ -147,6 +147,7 @@ type lateStarts struct {
 
 type lateStart struct {
 	tries  int
+	first  *time.Time      // of those tries: a restored store may count the same number again
 	handle *ResourceHandle // nil if nothing started
 	at     time.Time
 }
@@ -163,7 +164,7 @@ func (l *lateStarts) add(claim resourceAttempt, handle *ResourceHandle) {
 	if l.starts == nil {
 		l.starts = map[string]lateStart{}
 	}
-	l.starts[claim.outside] = lateStart{claim.startTries, handle, now}
+	l.starts[claim.outside] = lateStart{claim.startTries, claim.firstStartAt, handle, now}
 }
 
 func (l *lateStarts) drop(outside string) {
@@ -178,7 +179,8 @@ func (l *lateStarts) of(claim resourceAttempt) (handle *ResourceHandle, ok bool)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s, ok := l.starts[claim.outside]
-	return s.handle, ok && s.tries == claim.startTries
+	same := s.first == nil && claim.firstStartAt == nil || s.first != nil && claim.firstStartAt != nil && s.first.Equal(*claim.firstStartAt)
+	return s.handle, ok && s.tries == claim.startTries && same
 }
 
 // --- the ending ---
@@ -268,17 +270,23 @@ func (c *Client) operationRunsLeft(ctx context.Context, q querier, self ChildRef
 // holdEndingLook keeps a claimed look from being made while its loop is
 // ending. The claim is given up until the ending's deadline, whatever woke
 // the loop, and past the deadline the ending is left and the look made. It
-// also finishes an ending that has nothing left to release.
-func (c *Client) holdEndingLook(ctx context.Context, l dueLook) (held bool, err error) {
+// also finishes an ending that has nothing left to release. known reports that
+// the instance ever had a resource, whatever its schema declares now.
+func (c *Client) holdEndingLook(ctx context.Context, l dueLook) (held, known bool, err error) {
 	in := loopInstance{l.aggregate, l.namespace, l.id}
 	var generation int64
 	err = c.db.QueryRow(ctx, `SELECT ending_generation FROM loom_resource_instances WHERE `+resourceInstanceIs, c.resourceInstanceArgs(in)...).Scan(&generation)
-	if errors.Is(err, ErrNoRows) || err == nil && generation == 0 {
-		return false, nil
+	if errors.Is(err, ErrNoRows) {
+		return false, false, nil
 	}
-	if err != nil {
-		return false, err
+	if err != nil || generation == 0 {
+		return false, err == nil, err
 	}
+	held, err = c.holdOpenEnding(ctx, l, in, generation)
+	return held, true, err
+}
+
+func (c *Client) holdOpenEnding(ctx context.Context, l dueLook, in loopInstance, generation int64) (held bool, err error) {
 	// The ending may have finished since the claim, and the loop with it.
 	claimed := func() (held bool, err error) {
 		if _, err = c.lookClaimClock(ctx, l); errors.Is(err, ErrNoRows) {
@@ -405,7 +413,7 @@ func (c *Client) finishResourceEnding(ctx context.Context, tx Tx, in loopInstanc
 // noteEndingWait has an ending loop looked at after its last release because
 // of a wait started from outside, which leaves no other mark on its row.
 func (c *Client) noteEndingWait(ctx context.Context, tx Tx, in loopInstance) error {
-	if len(c.resourceDrivers) == 0 {
+	if !c.usesResources() {
 		return nil
 	}
 	_, err := tx.Exec(ctx, `UPDATE loom_loop_due SET outside_version=coalesce(outside_version, 1) + 1

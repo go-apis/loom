@@ -73,8 +73,8 @@ func TestResourceDriver(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.db.(*sqliteStorage).db.Close() })
-	if len(c.resourceDrivers) != 2 || c.resourceDrivers["pod"] != used || !strings.Contains(log.String(), "level=WARN") || !strings.Contains(log.String(), "driver=unused") {
-		t.Fatalf("used drivers %v, log %q", c.resourceDrivers, log.String())
+	if len(c.resourceDrivers) != 3 || c.resourceDrivers["unused"] == nil || c.resourceDrivers["pod"] != used || !strings.Contains(log.String(), "level=WARN") || !strings.Contains(log.String(), "driver=unused") {
+		t.Fatalf("drivers %v, log %q", c.resourceDrivers, log.String())
 	}
 	delete(cfg.ResourceDrivers, "pod")
 	cfg.ResourceSecretRefs[0] = "changed"

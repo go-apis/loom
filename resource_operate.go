@@ -358,7 +358,7 @@ func (c *Client) findUnresolved(ctx context.Context, r ResourceResolution) (a re
 		return a, false, false, errResourceUnverified
 	}
 	defer release()
-	_, found, err = c.findOrphan(ctx, driver, a.key(c.reg.Service))
+	_, found, err = c.findResource(ctx, driver, a.key(c.reg.Service))
 	return a, true, err == nil && found, err
 }
 

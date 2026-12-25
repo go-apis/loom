@@ -51,7 +51,7 @@ func (c *Client) nudgeResources() {
 // drivers have one controller by their host lock, and SQLite one by
 // nature.
 func (c *Client) electsResourceRunner() bool {
-	return c.resourceRunner && c.pool != nil && !c.localResources()
+	return c.resourceRunner && c.usesResources() && c.pool != nil && !c.localResources()
 }
 
 // leadsResources reports that this controller is the one to work on the
@@ -105,8 +105,9 @@ func (c *Client) runResources(ctx context.Context) {
 	}()
 	var watchers sync.WaitGroup
 	defer watchers.Wait()
-	var unwatch func() // set while this controller observes
-	var term int64     // the leadership under which it does
+	var unwatch func()    // set while this controller observes
+	var term int64        // the leadership under which it does
+	var bounded time.Time // when boundResourceTimes last ran in this term
 	defer func() {
 		if unwatch != nil {
 			unwatch()
@@ -124,6 +125,14 @@ func (c *Client) runResources(ctx context.Context) {
 		if leads {
 			if unwatch == nil {
 				unwatch, term = c.observeResources(ctx, &watchers), now
+				bounded = time.Time{}
+			}
+			if at := c.clock.Now(); at.Sub(bounded) >= LoopEvery {
+				if err := c.boundResourceTimes(ctx); err == nil {
+					bounded = at
+				} else if ctx.Err() == nil {
+					c.log.ErrorContext(ctx, "resource times left by a store clock that stepped back were not corrected", "error", err)
+				}
 			}
 			if err := c.dispatchResources(ctx, busy[:], worked); err != nil && ctx.Err() == nil {
 				c.log.ErrorContext(ctx, "resource runner failed", "error", err)
@@ -273,7 +282,21 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 	}
 	wait := a.unresolvedWait(now)
 	accepted, err = c.workResource(ctx, a, c.loopWorker, 2*resourceCallTimeout, false, func(ctx context.Context, d ResourceDriver, claim resourceAttempt) resourceAnswer {
-		h, found, err := c.findResource(ctx, d, claim.key(c.reg.Service))
+		key := claim.key(c.reg.Service)
+		h, found, err := c.findResource(ctx, d, key)
+		if err == nil && !found {
+			// What this process knows of exactly this try may not have
+			// reached the store.
+			if late, ok := c.resourceLate.of(claim); ok && late == nil {
+				left := c.resourceStartTimeout(claim)
+				if claim.firstStartAt != nil {
+					left -= now.Sub(*claim.firstStartAt)
+				}
+				return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: max(min(LoopBackoff(claim.startTries), left), time.Millisecond)}
+			} else if ok && verifyResourceHandle(key, *late) == nil {
+				h, found = *late, true
+			}
+		}
 		switch {
 		case err != nil && abandoned(ctx):
 			return unsettled(claim)
@@ -340,10 +363,17 @@ func (c *Client) startInstance(ctx context.Context, d ResourceDriver, key Resour
 	return h, err
 }
 
-// findResource is Find, bounded, with the match verified.
+// findResource is Find, bounded, with the match verified. A panic is one more
+// failed lookup.
 func (c *Client) findResource(ctx context.Context, d ResourceDriver, key ResourceKey) (h ResourceHandle, found bool, err error) {
 	ctx, cancel := c.clock.WithTimeout(ctx, resourceCallTimeout)
 	defer cancel()
+	defer func() {
+		if r := recover(); r != nil { // the value may hold backend text
+			c.log.ErrorContext(ctx, "resource driver panicked", "outside", key.Name, "driver", key.Scope.Driver, "type", fmt.Sprintf("%T", r))
+			h, found, err = ResourceHandle{}, false, errors.New("loom: resource lookup panicked")
+		}
+	}()
 	ctx, call := c.beginResourceCall(ctx, key.Scope.Driver, resourceOpFind, key.Name)
 	defer call.end(resourceCallPanicked)
 	h, found, err = d.Find(ctx, key)

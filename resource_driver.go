@@ -105,6 +105,9 @@ const (
 	// has been stopped for three stop_timeouts. Loom goes on stopping it. It
 	// is also the ResourceNote.What that tells the loop, and not a status.
 	ResourceStopFailed = "stop_failed"
+	// ResourceDriverMissing: no client that runs registers the attempt's driver,
+	// so nobody can tell how it stands.
+	ResourceDriverMissing = "driver_missing"
 )
 
 // Driver-supplied reasons must use one of these codes.
@@ -252,13 +255,17 @@ func (n ResourceNote) public() ResourceNote {
 // The fixed code set keeps public diagnostics well below 1 KiB.
 func safeResourceError(code string) string {
 	switch code {
-	case "", ResourceStartRefused, ResourceStartUnresolved, ResourceStopFailed, ResourceDriverError:
+	case "", ResourceStartRefused, ResourceStartUnresolved, ResourceStopFailed, ResourceDriverError, ResourceDriverMissing:
 		return code
 	default:
 		return ResourceDriverError
 	}
 }
 
+// registeredResourceDrivers checks that every declared driver is registered,
+// and answers those and the others that are: the store may hold attempts of a
+// resource that the schema no longer declares. Those others can do nothing
+// without an installation.
 func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 	var used map[string]ResourceDriver
 	for _, aggregate := range cfg.Registry.Aggregates {
@@ -290,7 +297,28 @@ func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 	if len(used) != 0 && cfg.ResourceInstallationID == uuid.Nil {
 		return nil, errors.New("loom: resources require a nonzero Config.ResourceInstallationID")
 	}
+	if cfg.ResourceInstallationID != uuid.Nil && resourceid.ValidLabel(cfg.Registry.Service) {
+		for name, driver := range cfg.ResourceDrivers {
+			if name == "" || !resourceid.ValidLabel(name) || nilResourceDriver(driver) {
+				continue
+			}
+			if used == nil {
+				used = make(map[string]ResourceDriver)
+			}
+			used[name] = driver
+		}
+	}
 	return used, nil
+}
+
+// declaresResourceDriver reports that a resource in the schema names it.
+func (c *Client) declaresResourceDriver(name string) bool {
+	for _, aggregate := range c.reg.Aggregates {
+		if slices.ContainsFunc(aggregate.Resources, func(d ResourceDef) bool { return d.Driver == name }) {
+			return true
+		}
+	}
+	return false
 }
 
 func nilResourceDriver(driver ResourceDriver) bool {
@@ -308,12 +336,12 @@ func nilResourceDriver(driver ResourceDriver) bool {
 func (c *Client) warnUnusedResourceDrivers(registrations map[string]ResourceDriver) {
 	var unused []string
 	for name := range registrations {
-		if _, ok := c.resourceDrivers[name]; !ok {
+		if !c.declaresResourceDriver(name) {
 			unused = append(unused, name)
 		}
 	}
 	slices.Sort(unused)
 	for _, name := range unused {
-		c.log.Warn("unused resource driver", "driver", name)
+		c.log.Warn("unused resource driver: no resource in the schema names it, and it only serves attempts still held from an earlier schema", "driver", name)
 	}
 }

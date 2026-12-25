@@ -115,6 +115,12 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 				append(c.genAttrs(), "newer_generation", newest)...)
 		case was && !now:
 			c.log.InfoContext(ctx, "no newer generation is alive: this instance takes timers, batches and projections up again", c.genAttrs()...)
+			if !c.usesResources() {
+				// The newer build may have opened the service's first ones.
+				if _, err := c.findStoredResources(look, c.db, ""); err != nil && ctx.Err() == nil {
+					c.log.WarnContext(ctx, "resources a newer generation left were not looked for", "error", err)
+				}
+			}
 		}
 		if newest <= c.gen.n && (was || recovered) {
 			// A superseded or stale runner may be asleep on a long idle poll.

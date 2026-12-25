@@ -37,9 +37,9 @@ type ResourceList struct {
 	Total   int                  `json:"total"` // how many match, shown or not
 }
 
-// ListResources reads the service's attempts not yet released. It is empty
-// for a service that declares no resources. Like Resources it authorizes
-// nobody.
+// ListResources reads the service's attempts not yet released, also those that
+// this build neither declares nor has a driver for. Like Resources it
+// authorizes nobody.
 func (c *Client) ListResources(ctx context.Context, f ResourceFilter) (ResourceList, error) {
 	list := ResourceList{Service: c.reg.Service, Items: []ResourceInspection{}}
 	if f.Status != "" && !slices.Contains(resourceStatuses[:], f.Status) {
@@ -47,9 +47,6 @@ func (c *Client) ListResources(ctx context.Context, f ResourceFilter) (ResourceL
 	}
 	if f.Limit < 0 || f.Limit > maxResourceListLimit {
 		return list, resourceRequestError("loom: the limit must be from 1 to " + strconv.Itoa(maxResourceListLimit))
-	}
-	if len(c.resourceDrivers) == 0 { // its store may not have the tables
-		return list, nil
 	}
 	held, err := c.HeldResources(ctx, f.Driver)
 	if err != nil {
@@ -66,7 +63,7 @@ func (c *Client) ListResources(ctx context.Context, f ResourceFilter) (ResourceL
 
 func (r ResourceInspection) urgency() int {
 	switch {
-	case r.NextAction == ResourceActionResolve:
+	case r.NextAction == ResourceActionResolve, r.NextAction == ResourceActionDriver:
 		return 0
 	case r.Error == ResourceStopFailed:
 		return 1

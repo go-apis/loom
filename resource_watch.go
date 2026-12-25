@@ -160,7 +160,7 @@ func (c *Client) hastenResources(ctx context.Context, driver, outside string) (l
 		idle = held + ` AND status IN ('starting', 'running', 'unknown') AND retry_at > clock_timestamp()
 			AND (lease_until IS NULL OR lease_until <= clock_timestamp())`
 	)
-	args := []any{c.resourceInstallationID, c.reg.Service, driver, outside}
+	args := []any{c.resourceInstallation(), c.reg.Service, driver, outside}
 	// Read the claims first. One made after this read probes after the hint.
 	working, err := c.resourceNames(ctx, held+` AND status<>'released' AND lease_until > clock_timestamp()`, args...)
 	if err != nil {

@@ -967,6 +967,7 @@ const resourceActions = {
   decide: ["its loop restarts or releases it", "warn"],
   release: ["Loom stops it", ""],
   wait: ["waits for an earlier attempt or a barrier", ""],
+  driver: ["an operator must register its driver", "bad"],
 };
 const until = (t) => {
   const s = (new Date(t).getTime() - Date.now()) / 1000;
@@ -976,7 +977,7 @@ const until = (t) => {
 function resourceRow(r) {
   const [action, urgent] = resourceActions[r.next_action] || [r.next_action, ""];
   const color = {running: "ok", unknown: "bad", gone: "bad", start_failed: "bad", exited: "fx", stopping: "fx"}[r.status] || "";
-  const flags = [r.ending_deadline && "loop ending", r.queued && "queued", r.blocked && "barred"].filter(Boolean);
+  const flags = [r.ending_deadline && "loop ending", r.queued && "queued", r.blocked && "barred", r.waits_for && "waits for " + r.waits_for.slice(0, 24) + "…"].filter(Boolean);
   const exit = (code) => code == null ? "" : " · exit code " + code;
   const last = r.last ? r.last.state + exit(r.last.exit_code) + (r.last.reason ? " · " + r.last.reason : "") : "";
   const times = [

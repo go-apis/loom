@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -215,9 +216,13 @@ type Config struct {
 	MeshHookSecret []byte
 
 	// ResourceDrivers registers the drivers named by the schema's resources.
+	// Keep one registered for as long as the store holds attempts of it, also
+	// when no resource names it any more: they are probed, and released when
+	// their loop ends. A client with ResourceRunner refuses to start without it.
 	ResourceDrivers map[string]ResourceDriver
 	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
-	// in one installation. Required when the service declares resources.
+	// in one installation. Required when the service declares resources, and
+	// for any driver to be called.
 	ResourceInstallationID uuid.UUID
 	// ResourceStateDir is the trusted, persistent host-local directory shared
 	// by every controller for this installation and service on this host.
@@ -364,12 +369,16 @@ type Client struct {
 	meshTenant string // Config.MeshTenant
 	meshSecret []byte // Config.MeshHookSecret
 
-	resourceDrivers        map[string]ResourceDriver // only drivers declared in the registry
+	resourceDrivers        map[string]ResourceDriver // every registered one, declared in the registry or not
 	resourceInstallationID uuid.UUID
 	resourceStateDir       string
 	resourceHostID         string
 	resourceSecretRefs     map[string]struct{}
-	resourceRunner         bool
+	resourceRunner         bool                         // Config.ResourceRunner, with a driver to call
+	resourceRunnerAsked    bool                         // Config.ResourceRunner
+	resourcesStored        atomic.Pointer[uuid.UUID]    // the installation the store was found bound to (resource_undeclared.go)
+	resourcesLeft          atomic.Pointer[heldByDriver] // what the store held at Start
+	startResourcesLate     atomic.Pointer[func()]
 	resourceNudge          chan struct{} // there may be due work: wake the resource runner
 	resourceFreshness      time.Duration
 	resourceProbe          chan struct{} // holds one value per probe under way
@@ -399,7 +408,7 @@ func New(cfg Config) (*Client, error) {
 	var resourceSecretRefs map[string]struct{}
 	if len(resourceDrivers) != 0 {
 		resourceSecretRefs, err = resourceReferenceSet(cfg.ResourceSecretRefs)
-		if err != nil {
+		if err != nil && slices.ContainsFunc(cfg.Registry.Aggregates, func(a *AggregateDef) bool { return len(a.Resources) > 0 }) {
 			return nil, err
 		}
 	}
@@ -536,6 +545,7 @@ func New(cfg Config) (*Client, error) {
 		resourceHostID:         cfg.ResourceHostID,
 		resourceSecretRefs:     resourceSecretRefs,
 		resourceRunner:         cfg.ResourceRunner && len(resourceDrivers) != 0,
+		resourceRunnerAsked:    cfg.ResourceRunner,
 		resourceNudge:          make(chan struct{}, 1),
 		resourceFreshness:      cfg.ResourceFreshness,
 		resourceProbe:          make(chan struct{}, resourceProbes),

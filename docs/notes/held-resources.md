@@ -240,12 +240,13 @@ that.
 
 ## Turn it on
 
-Nothing here runs unless it is configured. A service whose schema declares no
-resource needs none of it.
+Nothing here runs unless it is configured. A service that never had resources
+needs none of it. One whose schema no longer declares any may still hold some
+([Change the schema, a driver or the build](#change-the-schema-a-driver-or-the-build)).
 
 | `loom.Config` field | Meaning | Default |
 | --- | --- | --- |
-| `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one and warns of an unused one | required with resources |
+| `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one. It warns of one no resource names, which only serves [what is still held](#change-the-schema-a-driver-or-the-build) | required with resources |
 | `ResourceInstallationID` | A UUID that is this installation's alone and never changes | required with resources |
 | `ResourceRunner` | Lets this client call the drivers. At least one running client needs it ([which replicas](#which-replicas-need-resourcerunner)). Without any, intents are only recorded, and a loop that holds a started resource cannot end | off |
 | `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock | required with a local driver |
@@ -259,7 +260,9 @@ resource needs none of it.
 Call `Client.Migrate`, then bind and trust the store ([First
 binding](#first-binding)). `Client.Start` refuses a store that is not bound, or
 is bound to another installation or host. A store that is bound and not trusted
-starts **quarantined**: loops run, and no resource starts or stops.
+starts **quarantined**: loops run, and no resource starts or stops. A client with
+`ResourceRunner` also refuses a store that holds attempts of a driver it does not
+have.
 
 ### Which replicas need `ResourceRunner`
 
@@ -337,6 +340,93 @@ then, even with a `ResourceStateDir`. Make sure yourself that the service is
 stopped. On PostgreSQL an operator may work beside a running service, and none of
 this applies.
 
+## Change the schema, a driver or the build
+
+The store decides what a loop holds, and not the schema. An attempt keeps the
+name, the driver key and the spec it was opened with until it is released, and no
+loop ends before that. So a build may meet attempts it does not know:
+
+| The attempt's resource | Its driver | What happens |
+| --- | --- | --- |
+| not declared | registered | It is probed as before and told to the looks. It is released when its loop ends, with a `stop_timeout` of one minute, since the declared one is gone |
+| either | **not registered** | Nobody can probe or stop it. A client with `ResourceRunner` refuses to start, and names each driver and how many attempts it holds. Any other client logs that as an error and starts. Both log it again every ten minutes, also if it appears later. `next` is `driver` |
+
+An attempt nobody probes becomes `unknown` after about three minutes, with one
+note and the error `driver_missing`. In a quarantined store it keeps its last
+state until the store is trusted, which needs the driver too. The log goes on.
+`Restart` is refused for such an attempt. If its loop ends, the ending stays open
+and the loop hears `stop_failed` when its time is over. Resources opened before it
+in the same loop wait as well: releases go one at a time, the last opened first.
+`waits_for` in the list names the attempt they
+wait for. **To repair any of this register the driver again.** It then goes on
+from where it was.
+
+The check before each step below is the list of what a driver key still holds. Set
+`DRIVER` to the key:
+
+```sh
+leasectl resources list --driver "$DRIVER"
+```
+
+It is done when that says `resources=0 of 0`. `loom.resource.held` has the same
+number by driver. Use a binary that can open the store. It need not have the
+driver.
+
+### Remove a resource from the schema
+
+1. Check that the driver works: nothing of it is listed with the error
+   `driver_error` or `stop_failed`. A stop has to succeed below.
+2. Deploy looks that no longer `Hold` it and that `Release` it. The schema still
+   declares it: without that the generated name is gone, and `Release` refuses an
+   undeclared one.
+3. Check that the list shows no attempt of that resource. One in a parked loop
+   stays: [release it](#parked-release) as an operator.
+4. Remove it from the schema, generate and deploy. **Leave the driver
+   registered.** If you did this before step 2, nothing is lost: what is held is
+   released when its loop ends, or by an operator.
+5. If no other resource names the driver, check that the list is empty for its key
+   and that `resources reconcile` reports no `orphaned` instance of it. Only then
+   remove its registration. The sweep looks only at registered drivers.
+
+### Rename a driver key
+
+The key is part of every instance's identity, so a held instance cannot move to
+another one. Both keys have to be registered for a while.
+
+1. Check that no attempt of the old key has the `next` action `resolve` or the
+   error `stop_failed`. Those need a person first.
+2. Register the driver under **both** keys, each configured for its own key where a
+   driver takes one. Leave the schema as it is. Deploy that to every client.
+3. Check that every client runs that build. An older one with `ResourceRunner`
+   refuses to start on what the next step opens.
+4. Change the key in the schema, generate and deploy. New attempts use the new key.
+   What is held stays with the old one until its loop ends or calls `Restart`,
+   which stops the old instance and then starts one under the new key.
+5. Check that the list is empty for the old key, and that `resources reconcile`
+   reports no `orphaned` instance of it. Then remove the old registration.
+
+### Roll back a build
+
+1. Find out what the older build has: the keys in its `ResourceDrivers`, and
+   whether its version of Loom knows of undeclared resources. One from before
+   `next` could be `driver` does not. **It ends loops that hold resources its schema
+   does not declare, and leaves the instances running.**
+2. List each driver key that the older build does not register, and for such an old
+   Loom also each resource that its schema does not declare.
+3. If the list is empty, roll back.
+4. If it is not, there are two ways. Best add the registration to the older build,
+   which needs no change of its schema. That is not enough for such an old Loom.
+   Otherwise release what is listed, while the **newer** build still runs: deploy
+   looks that `Release` it, or [release each attempt](#parked-release) as an
+   operator, which also bars new holds. Then check the list again.
+5. Roll back the clients with `ResourceRunner` first. One that lacks a driver
+   refuses to start and says which, before anything else has changed.
+6. Check the list for each key once more after the last newer client has stopped.
+   It may have opened something in the meantime. The older clients log it within
+   a minute or so.
+
+A rollback of the store itself is a [restore](#backup-restore-and-trust-reset).
+
 ## What a driver must guarantee
 
 `loom.ResourceDriver` is implemented outside the core. Loom relies on this:
@@ -387,6 +477,7 @@ otherwise.
 | `start_failed` | Proved not to have started within `start_timeout` | `decide` | The loop |
 | `stopping` | To be released | `release` | Loom |
 | `stopping`, error `stop_failed` | Not confirmed gone after three `stop_timeout`s | `release` | Loom retries every minute. The loop is told. **Repair the backend** |
+| any but `released`, its driver not registered | Nobody can say. What ran is `unknown` after about three minutes, error `driver_missing` | `driver` | **An operator**: [register it](#change-the-schema-a-driver-or-the-build) |
 | `released` | Confirmed gone, or never started | none | nobody |
 
 - **A crash of the controller** loses nothing committed. The next controller
@@ -406,8 +497,15 @@ otherwise.
   such stops take does not count as a gap in the sweeps. Any other gap of more
   than three `LoopEvery` starts every grace over, and so does a restart.
 
+- **A step back of the store's clock** delays nothing for longer than a minute or
+  two. The runner corrects times that lie further ahead than Loom writes them. The
+  holder of a claim keeps it for the longest time a claim can have.
+- **An answer that cannot be recorded** is tried again for five seconds. If a proof
+  that nothing started is still not on record, the same process uses it when it
+  looks into the attempt. Another process cannot, and the attempt is `unknown`.
+
 `Error` on records and notes is one of `not_started`, `start_unresolved`,
-`stop_failed` and `driver_error`. A driver's own text is never shown.
+`stop_failed`, `driver_error` and `driver_missing`. A driver's own text is never shown.
 
 Alert on these metrics. Their labels are the service, driver, operation and
 outcome only:
@@ -1268,6 +1366,7 @@ whole fault matrix is under R15 in the [backlog](../../specs/loom-held-resources
 | Binding, restore, trust | [`resource_trust_test.go`](../../resource_trust_test.go), [`resource_restore_test.go`](../../resource_restore_test.go), [`restore_test.go`](../../cli/resources/restore_test.go), [`resource_binding_test.go`](../../resource_binding_test.go) |
 | Claims and starts | [`resource_claim_test.go`](../../resource_claim_test.go), [`resource_plan_test.go`](../../resource_plan_test.go), [`resources_start_test.go`](../../internal/e2e/resources_start_test.go) |
 | Release and endings | [`resource_release_test.go`](../../resource_release_test.go), [`resources_release_test.go`](../../internal/e2e/resources_release_test.go) |
+| Undeclared resources, missing drivers, lost answers, a store clock that steps back | [`resource_undeclared_test.go`](../../resource_undeclared_test.go), [`resources_undeclared_test.go`](../../internal/e2e/resources_undeclared_test.go) |
 | Observation, parking | [`resources_watch_test.go`](../../internal/e2e/resources_watch_test.go) |
 | Sweeps, their limit and refusals | [`resource_sweep_test.go`](../../resource_sweep_test.go), [`resources_sweep_test.go`](../../internal/e2e/resources_sweep_test.go) |
 | The complete look, and what `loomtest` offers | [`held_lease_test.go`](../../loomtest/held_lease_test.go), [`resource_store_test.go`](../../loomtest/resource_store_test.go) |

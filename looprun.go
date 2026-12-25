@@ -491,14 +491,18 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		_, err := c.looked(ctx, l, start, Looking{}, nil, l.fired, false, nil, nil, 0)
 		return err
 	}
-	if len(def.Resources) > 0 {
-		held, err := c.holdEndingLook(ctx, l)
+	// The store may hold resources of the instance that this build's schema no
+	// longer declares. Only a service that has any is asked.
+	resources := len(def.Resources) > 0
+	if resources || c.usesResources() {
+		held, known, err := c.holdEndingLook(ctx, l)
 		if busy := asHandoffBusy(err); busy != nil {
 			return c.deferHandoff(ctx, l, busy)
 		}
 		if err != nil || held {
 			return err
 		}
+		resources = resources || known
 	}
 	// Bound cooperative work to the remaining lease. Reserve the last
 	// fifth for recording failure on the parent context. Use the store's
@@ -576,7 +580,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return fail(err)
 		}
 	}
-	if len(def.Resources) > 0 {
+	if resources {
 		// On the runner's context: the look's deadline is no failed probe.
 		if err := c.refreshLookResources(ctx, loopInstance{l.aggregate, l.namespace, l.id}); err != nil {
 			return fail(err)
@@ -622,7 +626,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			// Staged operation decisions and their commands share the fenced
 			// settlement, just like a supervised handoff. So do resource
 			// intents and note acknowledgements.
-			if parent == nil && len(def.Resources) == 0 && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
+			if parent == nil && !resources && len(turn.said.restarts) == 0 && turn.said.plan == nil && len(turn.said.operations) == 0 && len(turn.said.repairs) == 0 {
 				return c.Dispatch(dctx, cmds...)
 			}
 			if c.pool != nil {

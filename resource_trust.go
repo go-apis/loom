@@ -119,7 +119,7 @@ func (c *Client) matchResourceBinding(b *ResourceBinding) error {
 // checkStoredResourceBinding is Client.Start's check. A quarantined store
 // starts, so its loops and an operator can see it, but holds nothing.
 func (c *Client) checkStoredResourceBinding(ctx context.Context) error {
-	if len(c.resourceDrivers) == 0 {
+	if len(c.resourceDrivers) == 0 || !c.usesResources() {
 		return nil // nor does the store need the resource tables
 	}
 	b, err := c.readResourceBinding(ctx, c.db, "")
@@ -456,11 +456,11 @@ func (c *Client) distrustResourceAttempts(ctx context.Context, tx Tx) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE loom_resources SET claim_id=NULL, claimed_by=NULL, lease_until=NULL, claim_epoch=claim_epoch+1,
 			uncertain_start=(uncertain_start OR (handle IS NULL AND status NOT IN ('start_failed', 'gone')))
-		WHERE installation=$1 AND service=$2 AND status<>'released'`, c.resourceInstallationID, c.reg.Service)
+		WHERE installation=$1 AND service=$2 AND status<>'released'`, c.resourceInstallation(), c.reg.Service)
 	return err
 }
 
-// resourceInventory lists every declared driver. Its errors name the driver
+// resourceInventory lists every registered driver. Its errors name the driver
 // and carry a safe code, and the objects that a ResourceInventoryRefused
 // names, not the backend's text.
 func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error) {
@@ -535,14 +535,18 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 	if len(claimed) > 0 {
 		return none, errResourceEvidence
 	}
-	held, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND status<>'released' ORDER BY opened_at, seq`, c.resourceInstallationID, c.reg.Service)
+	held, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND status<>'released' ORDER BY opened_at, seq`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return none, err
 	}
+	byDriver := heldByDriver{}
 	for _, a := range held {
-		if c.resourceDrivers[a.driver] == nil {
-			return none, fmt.Errorf("%w: driver %q holds attempts and is not registered", errResourceInventory, a.driver)
-		}
+		byDriver[a.driver]++
+	}
+	if missing := c.unregistered(byDriver); len(missing) > 0 {
+		return none, missing.err(errResourceInventory)
+	}
+	for _, a := range held {
 		if !found[a.key(c.reg.Service)] {
 			report.Missing = append(report.Missing, a.outside)
 		}
@@ -558,7 +562,7 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 // removes the evidence it uses from claimed.
 func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, claimed map[ResourceKey]ResourceOwnership) (bool, error) {
 	rows, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND driver=$3 AND outside=$4 FOR UPDATE`,
-		c.resourceInstallationID, c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
+		c.resourceInstallation(), c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
 	if err != nil {
 		return false, err
 	}
@@ -579,7 +583,7 @@ func (c *Client) adoptResource(ctx context.Context, tx Tx, h ResourceHandle, cla
 			return false, err
 		}
 		a = resourceAttempt{
-			installation: c.resourceInstallationID, incarnation: e.Incarnation, instance: in, name: e.Resource, attempt: e.Attempt,
+			installation: c.resourceInstallation(), incarnation: e.Incarnation, instance: in, name: e.Resource, attempt: e.Attempt,
 			driver: e.Driver, outside: h.Key.Name, ownerDigest: h.Key.OwnerDigest, specDigest: h.Key.SpecDigest, spec: e.Spec,
 			desired: resourceHold, status: ResourceUnknown, barrier: mark.generation,
 		}

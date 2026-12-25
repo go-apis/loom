@@ -94,6 +94,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
 | The lead for resource work, apart from the process lease | [election](../../election.go) | `resourceLead` |
 | Warning that no client does resource work | [unworked](../../resource_unworked.go) | `watchUnworkedResources` |
+| Attempts whose resource or driver a build does not know | [undeclared](../../resource_undeclared.go) | `findResourcesAtStart` |
 | Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |
 | Stops, and the ending of a loop that holds resources | [release](../../resource_release.go) | `releaseResource` |
 | Orphan reports and cleanup | [sweep](../../resource_sweep.go) | `sweepResources` |

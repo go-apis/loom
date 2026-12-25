@@ -25,9 +25,13 @@ var (
 	errResourceLockUnsupported      = errors.New("loom: local resource controller locks are unavailable on this platform")
 )
 
+// localResources reports that this controller has work tied to its host. A
+// local driver no resource names counts only if the store holds attempts of
+// it, or registering one would cost a service its hand-over.
 func (c *Client) localResources() bool {
-	for _, driver := range c.resourceDrivers {
-		if driver.Local() {
+	left := c.resourcesLeft.Load()
+	for name, driver := range c.resourceDrivers {
+		if driver.Local() && (c.declaresResourceDriver(name) || left != nil && (*left)[name] > 0) {
 			return true
 		}
 	}

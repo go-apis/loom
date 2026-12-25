@@ -44,7 +44,7 @@ const resourceArchivable = `installation=$1 AND service=$2 AND aggregate_type=$3
 // quarantined store keeps them all: they may be needed to account for what
 // its drivers list.
 func (c *Client) archiveResources(ctx context.Context, aggregate string, cutoff time.Time) error {
-	if c.resourceInstallationID == uuid.Nil {
+	if c.resourceInstallation() == uuid.Nil {
 		return nil
 	}
 	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
@@ -54,11 +54,11 @@ func (c *Client) archiveResources(ctx context.Context, aggregate string, cutoff 
 		n := 0
 		err := c.inTx(ctx, func(tx Tx) error {
 			b, err := c.readResourceBinding(ctx, tx, " FOR SHARE")
-			if err != nil || b == nil || !b.Trusted || b.InstallationID != c.resourceInstallationID {
+			if err != nil || b == nil || !b.Trusted || b.InstallationID != c.resourceInstallation() {
 				return err
 			}
 			settled, err := c.queryResourceAttempts(ctx, tx, resourceArchivable+fmt.Sprintf(` ORDER BY ended_at LIMIT %d FOR UPDATE SKIP LOCKED`, resourceArchiveBatch),
-				c.resourceInstallationID, c.reg.Service, aggregate, cutoff)
+				c.resourceInstallation(), c.reg.Service, aggregate, cutoff)
 			if err != nil {
 				return err
 			}
@@ -93,7 +93,7 @@ func moveResourcesToArchive(ctx context.Context, tx Tx, where string, args ...an
 // archived, so an instance under it is not one to adopt.
 func (c *Client) resourceArchived(ctx context.Context, tx Tx, key ResourceKey) (archived bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_resource_archive WHERE installation=$1 AND service=$2 AND driver=$3 AND outside=$4)`,
-		c.resourceInstallationID, c.reg.Service, key.Scope.Driver, key.Name).Scan(&archived)
+		c.resourceInstallation(), c.reg.Service, key.Scope.Driver, key.Name).Scan(&archived)
 	return archived, err
 }
 

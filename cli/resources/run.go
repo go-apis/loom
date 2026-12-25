@@ -586,6 +586,9 @@ func (c *command) table(list listed) error {
 		}
 		at("deadline", r.Deadline)
 		at("ending_deadline", r.EndingDeadline)
+		if r.WaitsFor != "" {
+			fmt.Fprintf(&b, " waits_for=%q", r.WaitsFor)
+		}
 		b.WriteByte('\n')
 		for _, n := range r.Notes {
 			fmt.Fprintf(&b, "  note %q at=%s", n.What, n.At.UTC().Format(time.RFC3339))

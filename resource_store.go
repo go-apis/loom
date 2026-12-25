@@ -115,7 +115,7 @@ func (c *Client) queryResourceAttempts(ctx context.Context, q querier, where str
 const resourceInstanceIs = `installation=$1 AND service=$2 AND aggregate_type=$3 AND namespace=$4 AND aggregate_id=$5`
 
 func (c *Client) resourceInstanceArgs(in loopInstance, more ...any) []any {
-	return append([]any{c.resourceInstallationID, c.reg.Service, in.aggregate, in.namespace, in.id}, more...)
+	return append([]any{c.resourceInstallation(), c.reg.Service, in.aggregate, in.namespace, in.id}, more...)
 }
 
 // resourceAttempts reads an instance's attempts in the order they opened.
@@ -471,7 +471,7 @@ func (c *Client) takeResourceInstance(ctx context.Context, tx Tx, h ResourceHand
 const resourceClaimIs = `installation=$1 AND service=$2 AND driver=$3 AND outside=$4 AND backend_id=$5`
 
 func (c *Client) resourceClaimArgs(claim resourceInstanceClaim, more ...any) []any {
-	return append([]any{c.resourceInstallationID, c.reg.Service, claim.handle.Key.Scope.Driver, claim.handle.Key.Name, claim.backend}, more...)
+	return append([]any{c.resourceInstallation(), c.reg.Service, claim.handle.Key.Scope.Driver, claim.handle.Key.Name, claim.backend}, more...)
 }
 
 // claimResourceCleanup takes an instance no attempt accounts for,
@@ -502,7 +502,7 @@ func (c *Client) claimResourceCleanup(ctx context.Context, h ResourceHandle, wor
 // none of its name, or it is released and is the owner the instance names.
 func (c *Client) resourceOrphaned(ctx context.Context, tx Tx, h ResourceHandle) (bool, error) {
 	rows, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND driver=$3 AND outside=$4`,
-		c.resourceInstallationID, c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
+		c.resourceInstallation(), c.reg.Service, h.Key.Scope.Driver, h.Key.Name)
 	if err != nil || len(rows) == 0 {
 		return err == nil, err
 	}
@@ -544,7 +544,7 @@ func (c *Client) auditResource(ctx context.Context, tx Tx, r resourceAudit) erro
 		INSERT INTO loom_resource_audit (installation, service, aggregate_type, namespace, aggregate_id, incarnation, action, outcome,
 			actor, reason, evidence, name, attempt, claim_epoch, barrier_generation, at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,clock_timestamp())`,
-		c.resourceInstallationID, c.reg.Service, r.target.aggregate, r.target.namespace, orNull(r.target.id), orNull(r.incarnation), r.action, r.outcome,
+		c.resourceInstallation(), c.reg.Service, r.target.aggregate, r.target.namespace, orNull(r.target.id), orNull(r.incarnation), r.action, r.outcome,
 		r.actor, r.reason, r.evidence, r.name, r.attempt, r.claimEpoch, r.barrierGeneration)
 	return err
 }

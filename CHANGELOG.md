@@ -62,6 +62,21 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `TrustResources` refuses a store that is trusted already (`refused_trusted`)
   and points to the trust reset. It used to answer success without asking any
   driver.
+- No build abandons a resource it does not know. A loop ends only when the store
+  holds nothing of it, whatever the schema declares. An attempt whose resource is
+  no longer declared is probed and released through its registered driver. If the
+  driver is not registered, a client with `ResourceRunner` refuses to start and
+  names the drivers and their attempts. Others log it. The attempt becomes
+  `unknown` with the new error `driver_missing`, its next action is `driver`, and
+  what waits behind it shows `waits_for`. The [guide](docs/notes/held-resources.md#change-the-schema-a-driver-or-the-build)
+  says how to remove a resource, rename a driver key and roll back a build.
+- Every driver in `Config.ResourceDrivers` is now in use, also one that no
+  resource names: `TrustResources` and the sweep ask for its inventory too.
+  `New` still warns of it. Remove a registration that serves nothing.
+- A runner tries for five seconds to record what a driver answered, and uses a kept
+  proof that nothing started when it reconciles a held attempt. A driver that
+  panics in `Find` counts as a failed lookup. After the store's clock steps back,
+  retries and abandoned claims wait no longer than about two minutes.
 - Operator calls trim white space around the actor, reason and evidence, so a
   grant with a space added is still the same, used grant.
 - The JSON of a `ResourceInspection`, and so of `GET /resources` and

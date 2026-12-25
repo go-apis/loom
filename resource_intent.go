@@ -42,6 +42,7 @@ type lookResources struct {
 	drivers map[string]ResourceDriver
 	refs    map[string]struct{}
 	marks   map[string]resourceMark
+	lost    map[string]string // the unregistered driver of a held attempt, by resource
 
 	intents  []resourceIntent
 	conflict error
@@ -123,6 +124,9 @@ func sayResource(ctx context.Context, call, action, name string, spec any) error
 				continue
 			}
 			barred = barred || held.Blocked
+			if driver := r.lost[name]; action == resourceRestart && driver != "" {
+				return fmt.Errorf("loom: %s %s: %w", call, name, lostResourceDriver(driver))
+			}
 			if action == resourceRestart && (held.Queued || unresolvedResource(held.Status)) {
 				return fmt.Errorf("loom: %s %s: %w", call, name, errResourceUnresolved)
 			}
@@ -133,6 +137,12 @@ func sayResource(ctx context.Context, call, action, name string, spec any) error
 	}
 	r.intents = append(r.intents, intent)
 	return nil
+}
+
+// lostResourceDriver refuses a restart: nobody could stop the attempt that
+// runs, and the next one would wait behind it without end.
+func lostResourceDriver(driver string) error {
+	return fmt.Errorf("%w: it is held by driver %q, which is not registered", errResourceUnresolved, driver)
 }
 
 func unresolvedResource(status string) bool {
@@ -208,6 +218,12 @@ func (c *Client) prepareLookResources(ctx context.Context, told *Looking, said *
 		return err
 	}
 	for i, a := range attempts {
+		if a.status != ResourceReleased && c.resourceDrivers[a.driver] == nil {
+			if said.lost == nil {
+				said.lost = map[string]string{}
+			}
+			said.lost[a.name] = a.driver
+		}
 		if len(a.notes) > 0 {
 			given := givenResourceNotes{attempt: a}
 			for _, n := range a.notes {
@@ -250,7 +266,15 @@ func (c *Client) resourceMarks(ctx context.Context, in loopInstance) (map[string
 // the loop row is locked, in the order resource_store.go gives.
 func (c *Client) settleLookResources(ctx context.Context, tx Tx, in loopInstance, said *lookSaid) error {
 	r := &said.resources
-	if len(r.intents) > 0 || said.done && len(r.defs) > 0 {
+	ends := said.done && len(r.defs) > 0
+	if said.done && !ends {
+		// Not declared does not mean not held (resource_undeclared.go).
+		var err error
+		if ends, err = c.holdsResources(ctx, tx, in); err != nil {
+			return err
+		}
+	}
+	if len(r.intents) > 0 || ends {
 		b, err := c.readResourceBinding(ctx, tx, " FOR SHARE")
 		if err != nil {
 			return err
@@ -271,7 +295,7 @@ func (c *Client) settleLookResources(ctx context.Context, tx Tx, in loopInstance
 			said.again = LoopSoon // its released note is waiting
 		}
 	}
-	if said.done && len(r.defs) > 0 {
+	if ends {
 		if err := c.beginLookEnding(ctx, tx, in, said); err != nil {
 			return err
 		}
@@ -301,6 +325,9 @@ func (c *Client) settleResourceIntent(ctx context.Context, tx Tx, in loopInstanc
 	}
 	if intent.Action == resourceHold && len(held) > 0 {
 		return false, nil
+	}
+	if i := slices.IndexFunc(held, func(a resourceAttempt) bool { return c.resourceDrivers[a.driver] == nil }); i >= 0 && intent.Action == resourceRestart {
+		return false, lostResourceDriver(held[i].driver)
 	}
 	if intent.Action == resourceRestart && slices.ContainsFunc(held, func(a resourceAttempt) bool {
 		return a.desired == resourceRelease || a.uncertainStart || unresolvedResource(a.status) ||

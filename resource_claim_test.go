@@ -768,13 +768,14 @@ func TestResourceClaimFence(t *testing.T) {
 				// What it does not is an error, and nothing is started on it.
 				{"claim lost", claimWrite, commitLost, "hold/requested epoch=0 claimed=false uncertain=false handle=false due=true notes=[] wakes=0", none},
 				{"launch lost", beginWrite, commitLost, "hold/requested epoch=1 claimed=true uncertain=false handle=false due=true notes=[] wakes=0", none},
-				{"answer lost", completeWrite, commitLost, "hold/starting epoch=1 claimed=true uncertain=true handle=false due=true notes=[] wakes=0", launched},
+				// Only the answer is recorded again: no one else knows it.
+				{"answer lost", completeWrite, commitLost, running, launched},
 			} {
 				t.Run(c.name, func(t *testing.T) {
 					f := newFence(t, store)
 					fired := 0
 					f.store.commit = func(sql string) commitFault {
-						if !strings.Contains(sql, c.write) {
+						if !strings.Contains(sql, c.write) || fired > 0 {
 							return commitKept
 						}
 						fired++
@@ -785,14 +786,14 @@ func TestResourceClaimFence(t *testing.T) {
 						claim = a
 						return fenceStart(ctx, d, a)
 					})
-					if landed := c.fault == commitUnacked; fired != 1 || ok != landed || landed != (err == nil) || !landed && !errors.Is(err, errFenceCommit) {
+					if landed := c.fault == commitUnacked || c.write == completeWrite; fired != 1 || ok != landed || landed != (err == nil) || !landed && !errors.Is(err, errFenceCommit) {
 						t.Fatalf("fired=%d ok=%v err=%v", fired, ok, err)
 					}
 					f.want(t, c.state, c.counts)
 					f.store.commit = nil
 					if c.write == completeWrite {
 						// The worker repeats an answer it is unsure of.
-						if ok := f.complete(t, claim, fenceFind(ctx, f.backend, claim)); ok != (c.fault == commitLost) {
+						if ok := f.complete(t, claim, fenceFind(ctx, f.backend, claim)); ok {
 							t.Fatalf("repeated answer: %v", ok)
 						}
 						f.want(t, running, launched)

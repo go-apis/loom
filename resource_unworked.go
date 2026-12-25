@@ -80,8 +80,9 @@ func (c *Client) unworkedResource(ctx context.Context) (*unworkedResource, error
 	}
 	var claimed bool
 	if err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_resources
-		WHERE installation=$1 AND service=$2 AND status<>'released' AND lease_until > clock_timestamp())`,
-		c.resourceInstallationID, c.reg.Service).Scan(&claimed); err != nil || claimed {
+		WHERE installation=$1 AND service=$2 AND status<>'released' AND lease_until > clock_timestamp()
+		AND lease_until <= clock_timestamp() + $3 * interval '1 microsecond')`, // none is longer (boundResourceTimes)
+		c.resourceInstallation(), c.reg.Service, longestResourceLease().Microseconds()).Scan(&claimed); err != nil || claimed {
 		return nil, err
 	}
 	// By lane, as the runner reads it, so that each has its index.

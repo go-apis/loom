@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -51,18 +52,30 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.refuseMultiInstanceSQLite(); err != nil {
 		return err
 	}
-	resourceLock, err := c.lockLocalResources()
+	// The schema alone can call for the controller lock, and a configuration
+	// without it is refused before any query. So can what the store holds.
+	var resourceLock *resourceLock
+	defer func() {
+		if err != nil && resourceLock != nil {
+			_ = resourceLock.Close()
+		}
+	}()
+	if resourceLock, err = c.lockLocalResources(); err != nil {
+		return err
+	}
+	held, err := c.findResourcesAtStart(ctx)
 	if err != nil {
 		return err
 	}
-	if resourceLock != nil {
-		defer func() {
-			if err != nil {
-				_ = resourceLock.Close()
-			}
-		}()
+	if resourceLock == nil {
+		if resourceLock, err = c.lockLocalResources(); err != nil {
+			return err
+		}
 	}
 	if err := c.checkStoredResourceBinding(ctx); err != nil {
+		return err
+	}
+	if err := c.refuseUnregisteredDrivers(ctx, held); err != nil {
 		return err
 	}
 	if poll <= 0 {
@@ -123,7 +136,18 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	c.startTimerRunner(ctx, poll)
 	c.startBatchRunner(ctx, poll)
 	loopDone := c.startLoopRunner(ctx)
-	resourcesDone := c.startResourceRunner(ctx)
+	// the watchdog runs on the lease holder: a service watched for its
+	// dead letters or lag stands for the lease even with no local process
+	stands := c.watching() || slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
+		local, _ := c.splitSubscriptions(p)
+		return len(local) > 0
+	})
+	var resourcesDone <-chan struct{}
+	if c.usesResources() {
+		resourcesDone = c.startResources(ctx, poll, stands, c.unregistered(held))
+	} else {
+		c.startResourcesOnce(ctx, poll, stands)
+	}
 	if resourceLock != nil {
 		go func() {
 			<-ctx.Done()
@@ -155,11 +179,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		pos := c.track(newRunnerPos(runner, rw))
 		go c.runLogLoop(ctx, runner, poll, rw, c.projectionStep(p, pos))
 	}
-	var localProcesses bool
 	for _, p := range c.reg.Processes {
 		local, _ := c.splitSubscriptions(p)
 		if len(local) > 0 {
-			localProcesses = true
 			runner := "process:" + p.Name
 			rw := c.fan.register(runner, local)
 			pos := c.track(newRunnerPos(runner, rw))
@@ -169,17 +191,8 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// the positions runners reach by passing events they do not
 	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
 	go c.runCheckpointFlusher(ctx)
-	// the watchdog runs on the lease holder: a service watched for its
-	// dead letters or lag stands for the lease even with no local process
-	stands := localProcesses || c.watching()
 	if stands {
 		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.processLead(), poll) })
-	}
-	if c.electsResourceRunner() {
-		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.resourceLead(), poll) })
-	}
-	if !c.resourceRunner && c.declaresResources() {
-		c.clock.Go(ctx, func(ctx context.Context) { c.watchUnworkedResources(ctx, stands) })
 	}
 	if c.watching() {
 		go c.runWatchdog(ctx, poll)

@@ -393,12 +393,12 @@ func (s *resourceSweep) owners(ctx context.Context, revision int64) (owners map[
 // resourceOwnerRows reads the service's attempts by driver and outside name.
 func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]string]*resourceOwnerRow, error) {
 	rows, err := q.Query(ctx, `SELECT driver, outside, owner_digest, spec_digest, status, handle, uncertain_start, aggregate_type, namespace, aggregate_id, name, attempt
-		FROM loom_resources WHERE installation=$1 AND service=$2`, c.resourceInstallationID, c.reg.Service)
+		FROM loom_resources WHERE installation=$1 AND service=$2`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	owners := map[[2]string]*resourceOwnerRow{}
+	owners, held := map[[2]string]*resourceOwnerRow{}, heldByDriver{}
 	for rows.Next() {
 		var o resourceOwnerRow
 		var driver string
@@ -407,13 +407,19 @@ func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]strin
 			&o.instance.aggregate, &o.instance.namespace, &o.instance.id, &o.name, &o.attempt); err != nil {
 			return nil, err
 		}
-		if o.status != ResourceReleased && c.resourceDrivers[driver] == nil {
-			return nil, fmt.Errorf("%w: driver %q holds attempts and is not registered", errResourceInventory, driver)
+		if o.status != ResourceReleased {
+			held[driver]++
 		}
 		o.key.Scope, o.ref = c.resourceScope(driver), ref
 		owners[[2]string{driver, o.key.Name}] = &o
 	}
-	return owners, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if missing := c.unregistered(held); len(missing) > 0 {
+		return nil, missing.err(errResourceInventory)
+	}
+	return owners, nil
 }
 
 // suspectOrphans answers the instances no attempt accounts for. One whose
@@ -574,7 +580,7 @@ func (s *resourceSweep) stop(ctx context.Context, o *resourceOrphan, claim resou
 	if !ok {
 		return sweepDeferred, ctx.Err()
 	}
-	h, found, err := c.findOrphan(ctx, driver, o.handle.Key)
+	h, found, err := c.findResource(ctx, driver, o.handle.Key)
 	release()
 	switch {
 	case ctx.Err() != nil:
@@ -655,17 +661,6 @@ func (c *Client) holdsResourceLease(ctx context.Context, q querier) (bool, error
 		return false, nil
 	}
 	return err == nil && c.resourceLeader.Load() && pid == c.resourceLeader.pid.Load(), err
-}
-
-// findOrphan is findResource, where a panic is one more failed call.
-func (c *Client) findOrphan(ctx context.Context, d ResourceDriver, key ResourceKey) (h ResourceHandle, found bool, err error) {
-	defer func() {
-		if r := recover(); r != nil { // the value may hold backend text
-			c.log.ErrorContext(ctx, "resource driver panicked", "outside", key.Name, "driver", key.Scope.Driver, "type", fmt.Sprintf("%T", r))
-			err = errors.New("loom: resource lookup panicked")
-		}
-	}()
-	return c.findResource(ctx, d, key)
 }
 
 // orphanStopTimeout is the longest stop_timeout of the driver's resources:

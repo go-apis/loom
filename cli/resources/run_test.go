@@ -490,3 +490,37 @@ func TestAnInstanceAfterResolveIsReported(t *testing.T) {
 		}
 	})
 }
+
+// A build that has neither the resource nor its driver lists it all the same.
+func TestResourceCLIListsWhatABuildDoesNotKnow(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := newService(t, store)
+		loomtest.TrustFreshResourceStore(t, s.client, s.installation, "host-1")
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		if err := s.client.Start(ctx, 200*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.client.Dispatch(ctx, &take{s.lease}); err != nil {
+			t.Fatal(err)
+		}
+		s.until("the pod to run", func() bool { r, _ := s.attempt(1); return r.Status == loom.ResourceRunning })
+		stop()
+
+		s.config.Registry.Aggregates[0].Resources = nil
+		s.open() // its driver is still registered
+		if out := s.must(nil, "list", "--driver", "fake"); !strings.Contains(out, "resources=1 of 1") || !strings.Contains(out, `next="observe"`) {
+			t.Fatalf("listed\n%s", out)
+		}
+		s.config.ResourceDrivers, s.config.ResourceInstallationID = nil, uuid.Nil
+		s.open()
+		for _, args := range [][]string{{"list"}, {"list", "--driver", "fake"}} {
+			if out := s.must(nil, args...); !strings.Contains(out, "resources=1 of 1") || !strings.Contains(out, `next="driver" driver="fake"`) {
+				t.Fatalf("%q listed\n%s", args, out)
+			}
+		}
+		if out := s.must(nil, "list", "--driver", "other"); !strings.Contains(out, "resources=0 of 0") {
+			t.Fatalf("listed\n%s", out)
+		}
+	})
+}

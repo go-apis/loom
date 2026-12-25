@@ -305,6 +305,9 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
   operator bound and trusted. Binding, trusting, resetting trust, releasing,
   resolving, settling grants after a restore and `Config.ResourceSweepCleanup` are the operator's decisions:
   propose the command, do not run it. Never edit `loom_resource*` tables.
+- Before you remove a resource from the schema, rename a driver's key or drop a
+  registration, follow "Change the schema, a driver or the build" in the guide. A
+  driver stays registered until nothing it started is held.
 - Test the look with `loomtest.LoopScenario` (`Resources`, `ResourceNotes`,
   `ResourceIntents`), and a whole client with `loomtest.NewFakeDriver` and
   `loomtest.TrustFreshResourceStore`, which is for tests only.

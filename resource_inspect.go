@@ -18,6 +18,7 @@ const (
 	ResourceActionDecide    = "decide"    // it ended: the loop restarts or releases it
 	ResourceActionRelease   = "release"   // it is to be stopped and released
 	ResourceActionWait      = "wait"      // queued behind an earlier attempt, or barred
+	ResourceActionDriver    = "driver"    // nobody can work on it here: an operator must register its driver
 )
 
 // ResourceInspection is an operator's view of one attempt. It holds neither
@@ -43,6 +44,10 @@ type ResourceInspection struct {
 	// EndingDeadline is set while the loop is ending, on what it still has to
 	// release: when it is told that this takes too long.
 	EndingDeadline *time.Time `json:"ending_deadline,omitempty"`
+	// WaitsFor is the outside name of the attempt that is released before this
+	// one. An instance's resources are released one at a time, the last opened
+	// first, so one that cannot be stopped holds up those opened before it.
+	WaitsFor string `json:"waits_for,omitempty"`
 }
 
 // MarshalJSON leaves the installation out of the scope.
@@ -61,7 +66,7 @@ func (r ResourceInspection) MarshalJSON() ([]byte, error) {
 // Resources reads every retained attempt of one instance, by name and
 // attempt. It authorizes nobody: expose it only to trusted operators.
 func (c *Client) Resources(ctx context.Context, aggregate, namespace string, id uuid.UUID) ([]ResourceInspection, error) {
-	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+	if kept, err := c.readableResources(ctx); err != nil || !kept {
 		return nil, err
 	}
 	in := loopInstance{aggregate, namespace, id}
@@ -80,7 +85,7 @@ func (c *Client) Resources(ctx context.Context, aggregate, namespace string, id 
 // all the service's instances, or of every driver if driver is empty. Like
 // Resources it authorizes nobody.
 func (c *Client) HeldResources(ctx context.Context, driver string) ([]ResourceInspection, error) {
-	if kept, err := resourcesKept(ctx, c.db); err != nil || !kept {
+	if kept, err := c.readableResources(ctx); err != nil || !kept {
 		return nil, err
 	}
 	marks, err := c.heldResourceMarks(ctx)
@@ -90,7 +95,7 @@ func (c *Client) HeldResources(ctx context.Context, driver string) ([]ResourceIn
 	// A successor queues behind its predecessor whatever driver that has, so
 	// read them all.
 	attempts, err := c.queryResourceAttempts(ctx, c.db, `installation=$1 AND service=$2 AND status<>'released'
-		ORDER BY aggregate_type, namespace, aggregate_id, name, attempt, seq`, c.resourceInstallationID, c.reg.Service)
+		ORDER BY aggregate_type, namespace, aggregate_id, name, attempt, seq`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +113,7 @@ func (c *Client) heldResourceMarks(ctx context.Context) (map[loopInstance]map[st
 		FROM loom_resource_owners mark WHERE installation=$1 AND service=$2 AND EXISTS (SELECT 1 FROM loom_resources held
 			WHERE held.installation=mark.installation AND held.service=mark.service AND held.aggregate_type=mark.aggregate_type
 			AND held.namespace=mark.namespace AND held.aggregate_id=mark.aggregate_id AND held.name=mark.name AND held.status<>'released')`,
-		c.resourceInstallationID, c.reg.Service)
+		c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +151,12 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 		name string
 	}
 	held := map[resource]bool{} // those with an unreleased attempt so far
+	releasing := map[loopInstance]resourceAttempt{}
+	for _, a := range attempts {
+		if first := releasing[a.instance]; a.desired == resourceRelease && a.status != ResourceReleased && a.seq > first.seq {
+			releasing[a.instance] = a
+		}
+	}
 	for _, a := range attempts {
 		in, this := a.instance, resource{a.instance, a.name}
 		mark := marks[in][a.name]
@@ -160,6 +171,12 @@ func (c *Client) inspectResources(ctx context.Context, attempts []resourceAttemp
 			r.Notes = append(r.Notes, n.public())
 		}
 		r.NextAction = a.nextAction(r.Queued || mark.barred || mark.generation != a.barrier, r.Deadline, now)
+		if r.NextAction != "" && c.resourceDrivers[a.driver] == nil {
+			r.NextAction = ResourceActionDriver
+		}
+		if first := releasing[in]; a.desired == resourceRelease && a.status != ResourceReleased && a.seq < first.seq {
+			r.WaitsFor = first.outside
+		}
 		if at, ok := endings[in]; ok && a.status != ResourceReleased {
 			r.EndingDeadline = &at
 		}
@@ -176,7 +193,7 @@ func (c *Client) openResourceEndings(ctx context.Context, attempts []resourceAtt
 		return nil, nil
 	}
 	rows, err := c.db.Query(ctx, `SELECT aggregate_type, namespace, aggregate_id, deadline FROM loom_resource_endings
-		WHERE installation=$1 AND service=$2 AND escalated_at IS NULL AND completed_at IS NULL`, c.resourceInstallationID, c.reg.Service)
+		WHERE installation=$1 AND service=$2 AND escalated_at IS NULL AND completed_at IS NULL`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return nil, err
 	}

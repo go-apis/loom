@@ -41,6 +41,7 @@ type releaseBackend struct {
 	start func(ResourceKey) (ResourceHandle, error) // stands in for Start when set
 	stop  func(name string) error                   // runs before an instance is removed
 	alive func(name string) error
+	find  func(name string) error
 }
 
 func (d *releaseBackend) ReplaySafe() bool { return d.replay }
@@ -78,7 +79,12 @@ func (d *releaseBackend) Start(_ context.Context, key ResourceKey, _ json.RawMes
 }
 
 func (d *releaseBackend) Find(_ context.Context, key ResourceKey) (ResourceHandle, bool, error) {
-	d.called("find", key.Name)
+	name := d.called("find", key.Name)
+	if d.find != nil {
+		if err := d.find(name); err != nil {
+			return ResourceHandle{}, false, err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	h, ok := d.live[key.Name]

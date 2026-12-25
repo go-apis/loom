@@ -29,6 +29,153 @@ const resourceClaimMargin = 5 * time.Second
 // claim of a longer call is renewed while the call runs.
 var resourceLease = time.Minute
 
+// boundResourceTimes disbelieves times that Loom cannot have written by the
+// store's clock as it is now. After that clock stepped back, everything
+// written before lies up to the size of the step too far ahead, and would
+// hold up a retry, a probe or a claim's successor for that long. The runner
+// that leads calls it, on a trusted store, when it takes the lead and then
+// every LoopEvery, so nothing waits longer than that and its proper time.
+//
+//   - No retry is ever put off by more than LoopEvery. One further ahead is due
+//     now. That only has the attempt claimed, which anybody may do.
+//   - A claim's lease is not ended, since its holder may still work. No claim
+//     or renewal asks for more than resourceLease and the margin, so the lease
+//     is cut to that much from now. That is safe, because the holder had at
+//     most as much left when the clock stepped: its call ends by its own clock
+//     before the lease it asked for, and the lease it gets here is no shorter.
+//     A call that takes longer goes on renewing from the store's new time. If
+//     its answer comes late all the same, the claim's epoch refuses it, as it
+//     does after any lease that ran out.
+//   - A sweep's claim lasts as long as its driver's stop, which another build
+//     may have set. How long it was given is on record, and it is given that
+//     much again from now.
+//   - An ending keeps its window, counted from now.
+//   - What happened in the future happened now.
+func (c *Client) boundResourceTimes(ctx context.Context) error {
+	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.Trusted {
+		return err
+	}
+	const (
+		now   = `clock_timestamp()`
+		late  = now + ` + $3 * interval '1 microsecond'`
+		lease = now + ` + $4 * interval '1 microsecond'`
+	)
+	past := func(column string) string {
+		return column + `=CASE WHEN ` + column + ` > ` + now + ` THEN ` + now + ` ELSE ` + column + ` END`
+	}
+	// A locked row is somebody's at this moment: it is left for the next
+	// turn, since a look's settlement locks several in its own order.
+	if _, err := c.db.Exec(ctx, `UPDATE loom_resources SET
+			retry_at=CASE WHEN retry_at > `+late+` THEN NULL ELSE retry_at END,
+			lease_until=CASE WHEN lease_until > `+lease+` THEN `+lease+` ELSE lease_until END,
+			`+past("first_start_at")+`, `+past("first_stop_at")+`, `+past("observed_at")+`
+		WHERE installation=$1 AND service=$2 AND outside IN (SELECT outside FROM loom_resources
+			WHERE installation=$1 AND service=$2 AND status<>'released' AND (retry_at > `+late+` OR lease_until > `+lease+`
+				OR first_start_at > `+now+` OR first_stop_at > `+now+` OR observed_at > `+now+`)
+			FOR UPDATE SKIP LOCKED)`,
+		c.resourceInstallation(), c.reg.Service, LoopEvery.Microseconds(), longestResourceLease().Microseconds()); err != nil {
+		return err
+	}
+	if err := c.boundResourceEndings(ctx); err != nil {
+		return err
+	}
+	return c.inTx(ctx, func(tx Tx) error { return c.boundSweepClaims(ctx, tx) })
+}
+
+// longestResourceLease is the most that a claim on an attempt asks for.
+func longestResourceLease() time.Duration { return resourceLease + resourceClaimMargin }
+
+// boundSweepClaims is boundResourceTimes for the claims on single instances.
+func (c *Client) boundSweepClaims(ctx context.Context, tx Tx) error {
+	now, err := c.agentClock(ctx, tx)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT driver, outside, backend_id, claim_epoch, lease_until, updated_at FROM loom_resource_cleanups
+		WHERE installation=$1 AND service=$2 AND lease_until > $3 AND updated_at > $3`, c.resourceInstallation(), c.reg.Service, now)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type claim struct {
+		driver, outside, backend string
+		epoch                    int64
+		until, given             time.Time
+	}
+	var claims []claim
+	for rows.Next() {
+		var s claim
+		if err := rows.Scan(&s.driver, &s.outside, &s.backend, &s.epoch, &s.until, &s.given); err != nil {
+			return err
+		}
+		claims = append(claims, s)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, s := range claims {
+		if _, err := tx.Exec(ctx, `UPDATE loom_resource_cleanups SET lease_until=$7, updated_at=$8
+			WHERE `+resourceClaimIs+` AND claim_epoch=$6 AND updated_at=$9`,
+			c.resourceInstallation(), c.reg.Service, s.driver, s.outside, s.backend, s.epoch, now.Add(s.until.Sub(s.given)), now, s.given); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// boundResourceEndings is boundResourceTimes for the endings under way. Each
+// loop's next look waits for the deadline of its ending.
+func (c *Client) boundResourceEndings(ctx context.Context) error {
+	rows, err := c.db.Query(ctx, `SELECT aggregate_type, namespace, aggregate_id FROM loom_resource_endings
+		WHERE installation=$1 AND service=$2 AND escalated_at IS NULL AND completed_at IS NULL AND started_at > clock_timestamp()`,
+		c.resourceInstallation(), c.reg.Service)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ahead []loopInstance
+	for rows.Next() {
+		var in loopInstance
+		if err := rows.Scan(&in.aggregate, &in.namespace, &in.id); err != nil {
+			return err
+		}
+		ahead = append(ahead, in)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, in := range ahead {
+		if err := c.inTx(ctx, func(tx Tx) error {
+			_, generation, err := c.lockResourceInstance(ctx, tx, in)
+			if err != nil {
+				return err
+			}
+			e, err := c.resourceEnding(ctx, tx, in, generation)
+			if err != nil || !e.open() {
+				return err
+			}
+			now, err := c.agentClock(ctx, tx)
+			if err != nil || !e.startedAt.After(now) {
+				return err
+			}
+			deadline := now.Add(e.deadline.Sub(e.startedAt))
+			if _, err := tx.Exec(ctx, `UPDATE loom_resource_endings SET started_at=$7, deadline=$8 WHERE `+resourceInstanceIs+` AND generation=$6`,
+				c.resourceInstanceArgs(in, generation, now, deadline)...); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE loom_loop_due SET next_look=LEAST(next_look, $5)
+				WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+				c.reg.Service, in.aggregate, in.namespace, in.id, deadline)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var errResourceAnswer = errors.New("loom: a resource answer contradicts its attempt")
 
 // resourceLaunchIs holds for an attempt that may be started: every earlier
@@ -75,11 +222,14 @@ const resourceDueIs = `(lease_until IS NULL OR lease_until <= clock_timestamp())
 // of the drivers this client has and matching every condition in only.
 // Reading one gives no right to it: only claimResourceAttempt does.
 func (c *Client) dueResourceAttempts(ctx context.Context, limit int, only ...string) ([]resourceAttempt, error) {
+	if len(c.resourceDrivers) == 0 {
+		return nil, nil
+	}
 	where := `installation=$1 AND service=$2 AND ` + resourceDueIs
 	for _, condition := range only {
 		where += ` AND (` + condition + `)`
 	}
-	args := []any{c.resourceInstallationID, c.reg.Service, limit}
+	args := []any{c.resourceInstallation(), c.reg.Service, limit}
 	var drivers []string
 	for name := range c.resourceDrivers {
 		args = append(args, name)
@@ -421,13 +571,26 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	if settled {
 		c.resourceLate.add(claim, answer.handle)
 	}
-	for {
+	var cause error // why the last try that had its time failed
+	for try := 1; ; try++ {
 		accepted, err = c.completeResourceClaim(record, claim, answer)
-		if asHandoffBusy(err) == nil {
-			break
+		if err == nil && !accepted && try > 1 {
+			// An earlier try may have landed without a word: under one epoch
+			// only its claimant advances the revision.
+			got, readErr := c.resourceAttempt(record, c.db, claim)
+			accepted = readErr == nil && got.claimEpoch == claim.claimEpoch && got.observationRev > claim.observationRev
 		}
-		// The loop's end could not be handed to its parent, which is busy.
-		// Without another try the instance would be stopped again.
+		if err == nil || errors.Is(err, errResourceAnswer) || errors.Is(err, errResourceIdentity) {
+			break // recorded, refused, or no answer to this attempt
+		}
+		// The store failed, or the loop's end could not be handed to its
+		// parent, which is busy. What the call established is known only
+		// here: without another try a proof that nothing started would be
+		// lost, and an instance stopped again.
+		if record.Err() != nil {
+			return false, errors.Join(cause, err)
+		}
+		cause = err
 		select {
 		case <-record.Done():
 			return false, err
