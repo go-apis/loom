@@ -3,7 +3,6 @@
 package proc
 
 import (
-	"errors"
 	"io/fs"
 	"os"
 	"syscall"
@@ -19,34 +18,10 @@ func ownedByUser(info fs.FileInfo) bool {
 	return ok && int(stat.Uid) == os.Geteuid()
 }
 
-func signalGroup(group int, sig syscall.Signal) error {
-	if group <= 1 {
-		return errIdentity
-	}
-	if err := syscall.Kill(-group, sig); !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	return nil
-}
-
-// groupEmpty reports whether nothing in the group runs. The kernel's own
-// answer counts for more than an empty list, which can lack processes that are
-// hidden from this user.
-func groupEmpty(group int) (bool, error) {
-	if group <= 1 {
-		return false, errIdentity
-	}
-	if err := syscall.Kill(-group, 0); errors.Is(err, syscall.ESRCH) {
-		return true, nil
-	}
-	members, err := groupMembers(group)
-	if err != nil {
-		return false, err
-	}
-	for _, m := range members {
-		if !m.Ended {
-			return false, nil
-		}
-	}
-	return len(members) > 0, nil
-}
+// killGroup has the kernel signal a whole group, or with signal 0 only answer
+// whether it could. For a group in which nothing runs, but a zombie is left
+// that nobody waited for, the answers differ: Linux says nil, macOS EPERM.
+// macOS can say EPERM for a process that is still ending, too. Once the last
+// zombie is waited for, both say ESRCH. So ESRCH proves that a group is empty,
+// and neither nil nor EPERM tells whether something in it runs.
+func killGroup(group int, sig syscall.Signal) error { return syscall.Kill(-group, sig) }

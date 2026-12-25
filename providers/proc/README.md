@@ -41,7 +41,10 @@ are `/dev/null`: a process that logs must do so by itself.
   the resource's whole group is gone, because the kernel does not reuse a PID
   that is still the ID of a group.
 - **Stop ends the group, not only its leader.** `SIGTERM`, then after
-  `StopGrace` `SIGKILL`. It succeeds only when nothing in the group runs.
+  `StopGrace` `SIGKILL`. It succeeds only when nothing in the group runs. If the
+  kernel refuses a signal (`EPERM`), `Stop` goes on until the group has ended or
+  its context ends, and then reports the refusal: macOS also refuses to signal a
+  group that is just ending.
 - Processes outlive the controller, and a new controller adopts them.
 
 ## Limits
@@ -81,7 +84,7 @@ A restart of the host settles it for the driver as well: no process survives.
 ## Tests
 
 ```sh
-sh specs/loom-held-resources-check.sh 'TestResourceProcessLifecycle' ./providers/proc
+sh specs/loom-held-resources-check.sh 'TestResourceProcessLifecycle TestSignalOfAnEndingGroup' ./providers/proc
 go test -race -count=1 ./providers/proc
 ```
 
@@ -93,5 +96,5 @@ that fails, one that panics and a test binary that is killed.
 
 | Platform | Evidence |
 | --- | --- |
-| Linux 6.18.33.1 (WSL2), amd64, Go 1.26.11 | Tests above passed, 2026-12-24 |
-| macOS | **Not run.** `GOOS=darwin go vet ./providers/proc` type-checks the driver and its tests. A run on a Mac is left to the release gate, R18 |
+| Linux 6.18.33.1 (WSL2), amd64, Go 1.26.11 | Tests above passed, 2026-12-25 |
+| macOS 27.2.1, arm64, Go 1.26.11 | **Failed** on 615a0b2, 2026-12-25: `Stop` returned the `EPERM` that macOS answers for a group that has just ended. That is fixed since, and `TestSignalOfAnEndingGroup` gives the same answer on Linux. **A run on a Mac with the fix is outstanding** |

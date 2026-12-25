@@ -90,6 +90,8 @@ type Driver struct {
 
 	// Tests lose the controller, or its state, at these points.
 	afterReserve, afterSpawn func()
+	// killGroup is the kernel's. Tests answer as another kernel does.
+	killGroup func(group int, sig syscall.Signal) error
 }
 
 var _ loom.ResourceDriver = (*Driver)(nil)
@@ -114,7 +116,7 @@ func New(cfg Config) (*Driver, error) {
 		dir: cfg.StateDir, templates: make(map[string]Template, len(cfg.Templates)),
 		lookupEnv: cfg.LookupEnv, grace: cfg.StopGrace, host: h,
 		starting: map[string]bool{}, children: map[string]*child{},
-		afterReserve: func() {}, afterSpawn: func() {},
+		afterReserve: func() {}, afterSpawn: func() {}, killGroup: killGroup,
 	}
 	if d.lookupEnv == nil {
 		d.lookupEnv = os.LookupEnv
@@ -351,12 +353,20 @@ func (d *Driver) Alive(ctx context.Context, h loom.ResourceHandle) (loom.Resourc
 // Stop ends the whole process group: SIGTERM, a grace period, SIGKILL. It
 // verifies the group each time before it signals, and answers nil only when
 // nothing of the group is left.
+//
+// A refused signal (EPERM) does not end it. macOS refuses to signal a group
+// that is just ending, see killGroup, so Stop looks again and goes on. If the
+// refusal had another cause, it is part of the error once ctx ends.
 func (d *Driver) Stop(ctx context.Context, h loom.ResourceHandle) error {
 	grace := d.grace
 	if end, ok := ctx.Deadline(); ok {
 		grace = min(grace, time.Until(end)/2)
 	}
-	if done, err := d.signal(ctx, h, syscall.SIGTERM); done || err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done, refused, err := d.signal(h, syscall.SIGTERM)
+	if done || err != nil {
 		return err
 	}
 	kill := time.NewTimer(grace)
@@ -367,40 +377,49 @@ func (d *Driver) Stop(ctx context.Context, h loom.ResourceHandle) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return errors.Join(errStillRuns, ctx.Err())
 		case <-kill.C:
 			sig = syscall.SIGKILL // and again, for what was forked meanwhile
 		case <-poll.C:
 		}
-		if done, err := d.signal(ctx, h, sig); done || err != nil {
+		if err := ctx.Err(); err != nil { // also if a timer was chosen
+			return errors.Join(errStillRuns, err, refused)
+		}
+		done, again, err := d.signal(h, sig)
+		if done || err != nil {
 			return err
+		}
+		if sig != 0 {
+			refused = again // what the latest signal met
 		}
 	}
 }
 
 // signal sends sig to what is left of the group, if it is verified to be the
-// resource's, and settles the record once nothing is.
-func (d *Driver) signal(ctx context.Context, h loom.ResourceHandle, sig syscall.Signal) (done bool, err error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
+// resource's, and settles the record once nothing is. A signal the kernel did
+// not permit is answered as refused, apart from every other error: it proves
+// neither that the group runs nor that it has ended.
+func (d *Driver) signal(h loom.ResourceHandle, sig syscall.Signal) (done bool, refused, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	rec, settled, err := d.loadInstance(h)
 	if err != nil || settled {
-		return settled, err
+		return settled, nil, err
 	}
 	group, err := d.observe(rec)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if group.live == 0 {
-		return true, d.settle(rec.Key.OwnerDigest)
+		return true, nil, d.settle(rec.Key.OwnerDigest)
 	}
 	if sig == 0 {
-		return false, nil
+		return false, nil, nil
 	}
-	return false, signalGroup(rec.Process.Group, sig)
+	err = d.signalGroup(rec.Process.Group, sig)
+	if errors.Is(err, syscall.EPERM) {
+		return false, fmt.Errorf("proc: %v to the process group: %w", sig, err), nil
+	}
+	return false, nil, err
 }
 
 // Abandon settles an unresolved reservation by the outside name of its

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 	"testing"
@@ -250,12 +251,23 @@ func (l *lab) helper(role string) registered {
 	return found[0]
 }
 
+// start returns once the process has registered. Before that, close would not
+// know of it, and it could still write into a directory that is being removed.
 func (l *lab) start(d *Driver, key loom.ResourceKey, template string) loom.ResourceHandle {
 	l.Helper()
 	h, err := d.Start(l.Context(), key, specFor(template))
 	if err != nil {
 		l.Fatal(err)
 	}
+	var id identity
+	if err := json.Unmarshal(h.Ref, &id); err != nil {
+		l.Fatal(err)
+	}
+	eventually(l.T, "the started process registers", func() bool {
+		return slices.ContainsFunc(l.helpers("worker"), func(p registered) bool {
+			return p.PID == id.PID && p.Start == id.Start
+		})
+	})
 	return h
 }
 

@@ -14,7 +14,6 @@ var errPlatform = errors.New("processes are supported on Linux and macOS only")
 func currentHost() (host, error)               { return host{}, errPlatform }
 func lookupProcess(int) (process, bool, error) { return process{}, false, errPlatform }
 func groupMembers(int) ([]process, error)      { return nil, errPlatform }
-func groupEmpty(int) (bool, error)             { return false, errPlatform }
-func signalGroup(int, syscall.Signal) error    { return errPlatform }
+func killGroup(int, syscall.Signal) error      { return errPlatform }
 func ownSession() *syscall.SysProcAttr         { return nil }
 func ownedByUser(fs.FileInfo) bool             { return false }

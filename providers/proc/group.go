@@ -1,8 +1,10 @@
 package proc
 
 import (
+	"errors"
 	"os/exec"
 	"slices"
+	"syscall"
 )
 
 // host tells apart what a PID means: which boot, and which PID namespace.
@@ -97,7 +99,7 @@ func (d *Driver) observe(rec *record) (groupState, error) {
 		}
 		// Nothing that runs was seen. A member forked meanwhile could have
 		// been missed.
-		empty, err := groupEmpty(p.Group)
+		empty, err := d.groupEmpty(p.Group)
 		if err != nil {
 			return none, err
 		}
@@ -106,6 +108,42 @@ func (d *Driver) observe(rec *record) (groupState, error) {
 		}
 	}
 	return none, errUnverified
+}
+
+// signalGroup is not refused for a group that is empty by now.
+func (d *Driver) signalGroup(group int, sig syscall.Signal) error {
+	if group <= 1 {
+		return errIdentity
+	}
+	if err := d.killGroup(group, sig); !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
+}
+
+// groupEmpty reports whether nothing in the group runs. The kernel's own
+// answer counts for more than an empty list, which can lack processes that are
+// hidden from this user. Only ESRCH is such an answer. For a group of nothing
+// but zombies it is nil on Linux and EPERM on macOS (see killGroup), and both
+// are also what a group that runs can get. Then the process table decides: the
+// group has ended if it lists members, and all of them as zombies.
+func (d *Driver) groupEmpty(group int) (bool, error) {
+	if group <= 1 {
+		return false, errIdentity
+	}
+	if err := d.killGroup(group, 0); errors.Is(err, syscall.ESRCH) {
+		return true, nil
+	}
+	members, err := groupMembers(group)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range members {
+		if !m.Ended {
+			return false, nil
+		}
+	}
+	return len(members) > 0, nil
 }
 
 // holdsGroup reports whether a member recorded before was in the group while

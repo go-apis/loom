@@ -168,6 +168,7 @@ func testLateRecord(l *lab) {
 	if err == nil || isNotStarted(err) {
 		l.Fatalf("Start = %v, want an ambiguous error", err)
 	}
+	worker := l.helper("worker") // it runs, whatever fails below
 	if _, ok, err := d.Find(l.Context(), key); ok || err == nil {
 		l.Errorf("Find without a state directory = %v, %v", ok, err)
 	}
@@ -178,7 +179,6 @@ func testLateRecord(l *lab) {
 	if err != nil || !ok {
 		l.Fatalf("Find = %v, %v", ok, err)
 	}
-	worker := l.helper("worker")
 	if again, ok, err := l.driver().Find(l.Context(), key); err != nil || !ok || string(again.Ref) != string(h.Ref) {
 		l.Errorf("it was not recorded: %v, %v", ok, err)
 	}
