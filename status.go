@@ -305,7 +305,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	}
 	var pid int32
 	var app string
-	switch err := c.db.QueryRow(ctx, leaseHolder, c.reg.Service).Scan(&pid, &app); {
+	switch err := c.db.QueryRow(ctx, leaseHolder, c.processLead().key(c.reg.Service)).Scan(&pid, &app); {
 	case errors.Is(err, pgx.ErrNoRows):
 	case err != nil:
 		return nil, err

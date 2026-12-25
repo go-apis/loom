@@ -92,6 +92,8 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Held resource attempts, claims and audit | [resources](../../resource_store.go) | `openResourceAttempt` |
 | Resource claims, launches and fenced answers | [claims](../../resource_claim.go) | `workResource` |
 | Starts after commit, and uncertain ones | [resource runner](../../resource_runner.go) | `startResourceRunner` |
+| The lead for resource work, apart from the process lease | [election](../../election.go) | `resourceLead` |
+| Warning that no client does resource work | [unworked](../../resource_unworked.go) | `watchUnworkedResources` |
 | Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |
 | Stops, and the ending of a loop that holds resources | [release](../../resource_release.go) | `releaseResource` |
 | Orphan reports and cleanup | [sweep](../../resource_sweep.go) | `sweepResources` |
@@ -124,7 +126,10 @@ Resource storage and look settlement call no driver. Pass
 anything that starts or stops work. Make driver calls through `workResource`:
 it holds no transaction during the call, records a possible start before it,
 and refuses the answer of a claim that expired or was superseded.
-The resource runner is off unless `Config.ResourceRunner` is set. It looks for
+The resource runner is off unless `Config.ResourceRunner` is set. With remote
+drivers on PostgreSQL the clients that set it elect one of themselves
+(`leadsResources`). Never tie resource work to the process lease or to `newest`:
+a client without a runner may have either. It looks for
 an instance before it repeats an uncertain start, and repeats one only for a
 driver that is safe to replay.
 Attempts are released one at a time per loop instance, the last opened first

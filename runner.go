@@ -170,10 +170,16 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
 	go c.runCheckpointFlusher(ctx)
 	// the watchdog runs on the lease holder: a service watched for its
-	// dead letters or lag stands for the lease even with no local process,
-	// and so does one whose leader reconciles its resources
-	if localProcesses || c.watching() || c.electsResourceRunner() {
-		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, poll) })
+	// dead letters or lag stands for the lease even with no local process
+	stands := localProcesses || c.watching()
+	if stands {
+		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.processLead(), poll) })
+	}
+	if c.electsResourceRunner() {
+		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.resourceLead(), poll) })
+	}
+	if !c.resourceRunner && c.declaresResources() {
+		c.clock.Go(ctx, func(ctx context.Context) { c.watchUnworkedResources(ctx, stands) })
 	}
 	if c.watching() {
 		go c.runWatchdog(ctx, poll)

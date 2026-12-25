@@ -575,7 +575,8 @@ generated switches, folds from generated assignments.
   `loom.Hold`, `loom.Restart` or `loom.Release`, which only stage intent:
   `settleLookResources` commits it, with the note acknowledgements, in the
   transaction of the look's commands, and no driver is called there. With
-  `Config.ResourceRunner` (off by default) a runner then claims due attempts
+  `Config.ResourceRunner` (off by default) a runner, on PostgreSQL the one
+  that the clients with it elect apart from the process lease, then claims due attempts
   and calls the `ResourceDriver` outside any transaction (`workResource`).
   A possible start is on record before `Start`. After a crash, timeout or
   lost reply the runner looks for the instance (`Find`), and repeats the
@@ -594,7 +595,8 @@ generated switches, folds from generated assignments.
   repeats from an exported audit (`ReleaseResource`, `SettleResourceGrant`)
   before it is trusted again. Orphans are reported, and stopped only with
   `Config.ResourceSweepCleanup` and within `Config.ResourceSweepMax`.
-  Local drivers need one controller on one host, under a file lock. At
+  A client without a runner cannot keep others from the work, and warns if
+  nobody does it. Local drivers need one controller on one host, under a file lock. At
   10,000 held attempts neither store finished a round of probes within
   `LoopEvery`. Real-driver and Mesh evidence is still outstanding. States,
   limits, runbook and what is deferred:

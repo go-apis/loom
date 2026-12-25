@@ -342,7 +342,7 @@ func TestWorkflowW07ProcessLeaseReleasedOnCanceledHeartbeat(t *testing.T) {
 			defer cancel()
 			fault := &w07ElectionFault{Storage: db, cancel: cancel}
 			c.db = fault
-			held, yielded, err := c.lead(ctx, time.Millisecond)
+			held, yielded, err := c.lead(ctx, c.processLead(), time.Millisecond)
 			c.db = db
 			if !held || yielded || (err != nil && !errors.Is(err, context.Canceled)) || !fault.interrupted {
 				t.Fatalf("heartbeat interruption: held=%t yielded=%t err=%v interrupted=%t", held, yielded, err, fault.interrupted)

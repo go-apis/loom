@@ -155,7 +155,7 @@ func (c *Client) newResourceSweep() *resourceSweep {
 
 // reset forgets every observation: each suspect waits its whole grace again.
 func (s *resourceSweep) reset() {
-	s.term, s.revision, s.ended, s.stopping = s.c.leader.term.Load(), 0, time.Time{}, 0
+	s.term, s.revision, s.ended, s.stopping = s.c.resourceLeader.term.Load(), 0, time.Time{}, 0
 	s.orphans = map[resourceInstanceID]*resourceOrphan{}
 }
 
@@ -178,7 +178,7 @@ func (c *Client) sweepResources(ctx context.Context) {
 // leads reports that this controller has had the lead since the last reset.
 func (s *resourceSweep) leads() bool {
 	c := s.c
-	return c.newest() && (!c.electsResourceRunner() || c.leading() && c.leader.term.Load() == s.term)
+	return c.leadsResources() && c.resourceLeader.term.Load() == s.term
 }
 
 // sweep takes one inventory, and with ResourceSweepCleanup stops what it
@@ -633,7 +633,7 @@ func (s *resourceSweep) confirm(ctx context.Context, o *resourceOrphan, claim re
 		} else if !orphaned {
 			return errResourceClaimed
 		}
-		if held, err := c.holdsProcessLease(ctx, tx); err != nil {
+		if held, err := c.holdsResourceLease(ctx, tx); err != nil {
 			return err
 		} else if !held || !s.leads() {
 			return errResourceLeadership
@@ -642,19 +642,19 @@ func (s *resourceSweep) confirm(ctx context.Context, o *resourceOrphan, claim re
 	})
 }
 
-// holdsProcessLease asks the store whether the lead this controller believes
+// holdsResourceLease asks the store whether the lead this controller believes
 // in is still its session's. It is true where nothing is elected.
-func (c *Client) holdsProcessLease(ctx context.Context, q querier) (bool, error) {
+func (c *Client) holdsResourceLease(ctx context.Context, q querier) (bool, error) {
 	if !c.electsResourceRunner() {
 		return true, nil
 	}
 	var pid int32
 	var app string
-	err := q.QueryRow(ctx, leaseHolder, c.reg.Service).Scan(&pid, &app)
+	err := q.QueryRow(ctx, leaseHolder, c.resourceLead().key(c.reg.Service)).Scan(&pid, &app)
 	if errors.Is(err, ErrNoRows) {
 		return false, nil
 	}
-	return err == nil && c.leading() && pid == c.leader.pid.Load(), err
+	return err == nil && c.resourceLeader.Load() && pid == c.resourceLeader.pid.Load(), err
 }
 
 // findOrphan is findResource, where a panic is one more failed call.

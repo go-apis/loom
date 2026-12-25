@@ -20,6 +20,7 @@ import (
 	"github.com/go-apis/loom/internal/e2e"
 	"github.com/go-apis/loom/internal/faultschedule"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The inventories here are synthetic: sweepBackend holds handles in memory
@@ -920,16 +921,17 @@ func TestResourceSweepQuarantine(t *testing.T) {
 			return // SQLite has one controller by nature
 		}
 		t.Run("leadership", func(t *testing.T) {
-			// lead has the client hold the service's lease until stop.
-			lead := func(t *testing.T, h *sweeps) (stop func()) {
+			// hold has the client hold a lease of the service until stop.
+			hold := func(t *testing.T, h *sweeps, l lease) (stop func()) {
 				ctx, cancel := context.WithCancel(ctx)
 				done := make(chan struct{})
-				go func() { defer close(done); _, _, _ = h.Client.lead(ctx, time.Hour) }()
+				go func() { defer close(done); _, _, _ = h.Client.lead(ctx, l, time.Hour) }()
 				stop = sync.OnceFunc(func() { cancel(); <-done })
 				t.Cleanup(stop)
-				eventually(t, "the lead", h.leading)
+				eventually(t, "the lead", l.flag.Load)
 				return stop
 			}
+			lead := func(t *testing.T, h *sweeps) (stop func()) { return hold(t, h, h.resourceLead()) }
 			elected := func(cfg *Config) { cfg.ResourceRunner = true }
 
 			t.Run("never had", func(t *testing.T) {
@@ -939,6 +941,35 @@ func TestResourceSweepQuarantine(t *testing.T) {
 				if h.fake.count("list") != 0 {
 					t.Fatal("a follower took an inventory")
 				}
+			})
+			t.Run("only of the processes", func(t *testing.T) {
+				h := newSweeps(t, store, elected)
+				hold(t, h, h.processLead())
+				h.restart()
+				h.fake.plant(h.key("fake"))
+				h.run("refused_leadership", 0)
+			})
+			t.Run("of another", func(t *testing.T) {
+				h := newSweeps(t, store, elected)
+				stop := lead(t, h)
+				h.restart()
+				fake, other := h.ripe()
+				// Another process has sessions of its own.
+				pool, err := pgxpool.NewWithConfig(ctx, store.DB.Config())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(pool.Close)
+				// The next leader has the lock, and this one has not noticed.
+				h.fake.onFind = func(l ResourceHandle, ok bool) (ResourceHandle, bool, error) {
+					stop()
+					next := h.connect(elected, func(cfg *Config) { cfg.DB = pool })
+					hold(t, &sweeps{Client: next}, next.resourceLead())
+					h.resourceLeader.Store(true)
+					return l, ok, nil
+				}
+				h.run("refused_leadership", 0)
+				h.kept(fake, other)
 			})
 			t.Run("held", func(t *testing.T) {
 				h := newSweeps(t, store, elected)
@@ -983,14 +1014,14 @@ func TestResourceSweepQuarantine(t *testing.T) {
 				fake, other := h.ripe()
 				// The session is gone, and the leader has not noticed.
 				var ended bool
-				if err := h.db.QueryRow(ctx, `SELECT pg_terminate_backend($1)`, h.leader.pid.Load()).Scan(&ended); err != nil || !ended {
+				if err := h.db.QueryRow(ctx, `SELECT pg_terminate_backend($1)`, h.resourceLeader.pid.Load()).Scan(&ended); err != nil || !ended {
 					t.Fatal(ended, err)
 				}
 				eventually(t, "the session to end", func() bool {
-					held, err := h.holdsProcessLease(ctx, h.db)
+					held, err := h.holdsResourceLease(ctx, h.db)
 					return err == nil && !held
 				})
-				if !h.leading() {
+				if !h.leadsResources() {
 					t.Fatal("it noticed")
 				}
 				h.run("refused_leadership", 0)

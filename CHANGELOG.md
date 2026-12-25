@@ -80,6 +80,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `loomtest.TrustFreshResourceStore` binds and trusts the empty store of a test's
   client, and `FakeDriver.PlantOrphan` plants an instance that a sweep recognizes
   as an orphan.
+- On PostgreSQL the clients with `Config.ResourceRunner` elect the one that works
+  on held resources among themselves, under a lease and a connection apart from the
+  process lease. A replica without it can no longer keep resources from being
+  worked on by leading the processes, or by being of a newer generation. If
+  resource work is due and no client does it, a client without it warns once
+  ([which replicas need it](docs/notes/held-resources.md#which-replicas-need-resourcerunner)).
 - The end of a refused orphan sweep is recorded: the first complete sweep after
   one that was refused or over the limit writes a `complete` row to
   `loom_resource_audit`, also from a new controller. Each controller logs its

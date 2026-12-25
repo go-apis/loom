@@ -247,7 +247,7 @@ resource needs none of it.
 | --- | --- | --- |
 | `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one and warns of an unused one | required with resources |
 | `ResourceInstallationID` | A UUID that is this installation's alone and never changes | required with resources |
-| `ResourceRunner` | Lets this client call the drivers. Without it intents are only recorded, and a loop that holds a started resource cannot end | off |
+| `ResourceRunner` | Lets this client call the drivers. At least one running client needs it ([which replicas](#which-replicas-need-resourcerunner)). Without any, intents are only recorded, and a loop that holds a started resource cannot end | off |
 | `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock | required with a local driver |
 | `ResourceHostID` | This host's name, stable and unique | required with a local driver on PostgreSQL |
 | `ResourceSecretRefs` | Aliases that specs may name | none |
@@ -260,6 +260,37 @@ Call `Client.Migrate`, then bind and trust the store ([First
 binding](#first-binding)). `Client.Start` refuses a store that is not bound, or
 is bound to another installation or host. A store that is bound and not trusted
 starts **quarantined**: loops run, and no resource starts or stops.
+
+### Which replicas need `ResourceRunner`
+
+Those that are to call the drivers, and only those. The others record intents and
+run looks as usual.
+
+- **On PostgreSQL with remote drivers** set it on any replicas, best on two or more
+  so that one can take over. They elect one of themselves to do all the resource
+  work, under a lease apart from the process lease. A replica without it never has
+  that lease, so it does no harm that it leads the processes or has hooks. If the
+  leader stops or loses its session, another takes over within about a poll.
+- **Generations count among the runners only.** A newer runner takes the lead from
+  an older one. A newer replica *without* `ResourceRunner` does not, and the older
+  runner goes on with the resource work, although it leaves timers, batches,
+  projections and looks to the newer build. So web and worker may be deployed
+  apart, in any order.
+- **With SQLite or a local driver** there is one client. Set it there. Every client
+  with a local driver takes the controller's lock, also one without
+  `ResourceRunner`, and then a second one cannot start.
+
+A runner logs `resource lease acquired` when it takes the lead. `Client.Leading`
+and the lease in `Client.Status` are about the processes only. The lease costs its
+leader one more pooled connection.
+
+**If no runner is there,** a client without `ResourceRunner` logs
+`resource work is due and no client does it` as a warning, one to two minutes
+after the work became due, and once until somebody does it or nothing is due. If
+the service has processes or hooks, only the leader of the processes warns, and a
+new leader warns again. Otherwise each such client does. It does not warn while
+the store is quarantined. If no client runs at all nobody can warn, so also alert
+if `loom.resource.sweeps` is not counted ([refused sweep](#refused-sweep)).
 
 The operator commands need the service's own client, for its registry and
 drivers. Link [`cli/resources`](../../cli/resources/run.go) into a binary of the
@@ -369,7 +400,7 @@ otherwise.
   barriers survive both.
 - **Orphans** are instances no attempt accounts for. They are compared at startup
   and every `LoopEvery`, and reported. A stop needs `ResourceSweepCleanup`, a
-  trusted store, the lead, complete inventories and the whole grace. A stop that
+  trusted store, the lead for resource work, complete inventories and the whole grace. A stop that
   hangs lasts one `stop_timeout`. The least recently tried orphan is always next,
   so one that hangs is tried again but does not keep the others waiting. The time
   such stops take does not count as a gap in the sweeps. Any other gap of more
@@ -397,7 +428,9 @@ outcome only:
   handover. On PostgreSQL it also requires `ResourceHostID` and
   refuses another host than the bound one. A negative `Config.Generation` alone
   proves none of this.
-- **Remote drivers on PostgreSQL** are worked on by the elected leader alone.
+- **Remote drivers on PostgreSQL** are worked on by one client at a time, which the
+  clients with `ResourceRunner` elect
+  ([which replicas](#which-replicas-need-resourcerunner)).
 - At most eight probes run at once per controller, each for five seconds.
   Launches and releases have eight workers each. One loop's resources are
   stopped one after another.
@@ -442,7 +475,7 @@ Rules for all of it:
 - "The outcome is unknown" means just that. Read the state before repeating.
 - Never edit or delete rows of the `loom_resource*` tables.
 - Decisions write intent. A client with `ResourceRunner` has to run for anything
-  to start or stop.
+  to start or stop. Other replicas do not replace it, nor keep it from working.
 
 **What was tested:** `TestResourceRunbook` in
 [`runbook_test.go`](../../cli/resources/runbook_test.go) reads the commands and
@@ -832,7 +865,8 @@ these numbers.
 
 3. Make sure that a controller with `ResourceRunner` runs. For a local driver it
    has to be on the same host. If `lease_until` has passed and nothing takes over,
-   that is what is missing, or the store is quarantined.
+   that is what is missing, or the store is quarantined. Without a runner another
+   client [warns](#which-replicas-need-resourcerunner).
 4. Check that the epoch rose and the outside name did not change.
 
    ```sh
@@ -917,7 +951,8 @@ Alert on the metric, if one of these lasts for more than a few sweeps:
 | `refused_quarantined`, `refused_unbound`, `refused_installation_mismatch`, `refused_host_mismatch` | [First binding](#first-binding), or [trust reset](#backup-restore-and-trust-reset) after a restore |
 | `sweep_failed` | The store does not answer |
 
-Alert also if no sweep is counted for some minutes: then no controller sweeps. A
+Alert also if no sweep is counted for some minutes: then no controller sweeps,
+perhaps because [none has `ResourceRunner`](#which-replicas-need-resourcerunner). A
 single `refused_leadership`, `refused_stale` or `refused_claimed` is normal when
 the lead or an attempt changes hands.
 

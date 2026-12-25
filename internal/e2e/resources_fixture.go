@@ -61,6 +61,9 @@ const ownConns = 6
 // too many at once make every case slow.
 var ownSQLite = make(chan struct{}, 14)
 
+// Postgres reports that the store is, or once it is open will be, PostgreSQL.
+func (s ResourceStore) Postgres() bool { return s.postgres || s.DB != nil }
+
 // Own opens an empty store that no other case uses. Call it once the case
 // runs in parallel, never from the parent of parallel cases.
 func (s ResourceStore) Own(t *testing.T) ResourceStore {

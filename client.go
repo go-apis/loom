@@ -239,6 +239,13 @@ type Config struct {
 	// loop that holds a started resource cannot end. Nor can one whose start
 	// stays unknown, until an operator calls ResolveResource.
 	//
+	// It need not be set on every replica. On PostgreSQL with remote drivers
+	// the clients that set it elect one of themselves to do the work,
+	// apart from the process lease, and the newest Generation among them has
+	// it. Clients without it do not count, whatever they lead and however
+	// new they are. Set it on at least two for a hand-over. While nobody does
+	// the work, a client without it logs a warning (resource_unworked.go).
+	//
 	// The runner also compares each driver's inventory with the store every
 	// LoopEvery, and reports instances no attempt accounts for: orphans.
 	ResourceRunner bool
@@ -301,6 +308,7 @@ type Client struct {
 	release         int64                         // Config.Release, or LOOM_RELEASE
 	floors          floors                        // what is known of loom_event_floors (floor.go)
 	genOnce         sync.Once                     // the generation is resolved once, by whichever runner needs it first
+	resourceLeader  leaderFlag                    // this instance leads the service's resource work (election.go)
 	superseded      atomic.Bool                   // a newer generation is alive: this instance leaves the service's work to it (instances.go)
 	beaten          atomic.Pointer[chan struct{}] // closed after the instance's first beat; nil until Start
 	beatNudge       chan struct{}                 // another instance announced itself: beat now (instances.go)

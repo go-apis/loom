@@ -46,11 +46,23 @@ func (c *Client) nudgeResources() {
 	}
 }
 
-// electsResourceRunner reports that the service's leader does this work.
-// Local drivers have one controller by their host lock, and SQLite one by
+// electsResourceRunner reports that one of the service's clients with
+// Config.ResourceRunner is elected to do this work (resourceLead). Local
+// drivers have one controller by their host lock, and SQLite one by
 // nature.
 func (c *Client) electsResourceRunner() bool {
 	return c.resourceRunner && c.pool != nil && !c.localResources()
+}
+
+// leadsResources reports that this controller is the one to work on the
+// service's resources now. Where it is elected, a newer generation takes the
+// lead over instead of just being there: only one that has ResourceRunner
+// may keep an older one from the work.
+func (c *Client) leadsResources() bool {
+	if !c.electsResourceRunner() {
+		return c.newest()
+	}
+	return c.resourceLeader.Load() && c.beatFresh()
 }
 
 // startResourceRunner works on due attempts until ctx ends. The channel it
@@ -94,6 +106,7 @@ func (c *Client) runResources(ctx context.Context) {
 	var watchers sync.WaitGroup
 	defer watchers.Wait()
 	var unwatch func() // set while this controller observes
+	var term int64     // the leadership under which it does
 	defer func() {
 		if unwatch != nil {
 			unwatch()
@@ -102,14 +115,15 @@ func (c *Client) runResources(ctx context.Context) {
 	t := c.clock.NewTicker(ctx, LoopSoon)
 	defer t.Stop()
 	for {
-		if !c.newest() || c.electsResourceRunner() && !c.leading() {
-			if unwatch != nil {
-				unwatch()
-				unwatch = nil
-			}
-		} else {
+		leads, now := c.leadsResources(), c.resourceLeader.term.Load()
+		// A lead lost and regained since the last turn is a new one as well.
+		if unwatch != nil && (!leads || now != term) {
+			unwatch()
+			unwatch = nil
+		}
+		if leads {
 			if unwatch == nil {
-				unwatch = c.observeResources(ctx, &watchers)
+				unwatch, term = c.observeResources(ctx, &watchers), now
 			}
 			if err := c.dispatchResources(ctx, busy[:], worked); err != nil && ctx.Err() == nil {
 				c.log.ErrorContext(ctx, "resource runner failed", "error", err)

@@ -57,7 +57,8 @@ func Postgres(t testing.TB) *pgxpool.Pool {
 	}
 	cfg.ConnConfig.Database = name
 	// Every started client parks two connections for its whole life: one
-	// on LISTEN, one holding the process lease. A test that runs two
+	// on LISTEN, one holding the process lease (and one more if it leads
+	// the service's resource work). A test that runs two
 	// services off this pool has lost four before it issues a query, and
 	// pgx sizes a pool at max(NumCPU, 4) — exactly four on a small CI
 	// runner, where every Load and Dispatch would then wait on the pool

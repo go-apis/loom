@@ -411,7 +411,8 @@ and [the runtime review/benchmarks](docs/measurements/background-runtime-review.
 
 Budget the pool for the listener and process lease: a started client
 holds one connection per active `LISTEN` session (closed and replaced on
-reconnect), plus the lease connection while it leads, and
+reconnect), plus the lease connection while it leads, plus another while it
+leads the work on [held resources](docs/notes/held-resources.md), and
 everything else — `Dispatch`, `Load`, the readers, the relay — queues
 behind what is left. `pgxpool` defaults to `max(NumCPU, 4)` connections,
 so two services sharing one pool on a four-core host park all four and
@@ -1281,7 +1282,8 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
 Loom commits the intent with the look, then starts, watches and stops the
 instance through a driver. A restarted controller adopts what runs. A start
 whose outcome is not known is reported, not repeated on a guess. It is off
-until you configure drivers, bind the store and set `Config.ResourceRunner`.
+until you configure drivers, bind the store and set `Config.ResourceRunner` on
+the replicas that are to do this.
 `providers/proc` (processes) and `providers/podman` work on the controller's
 own host. The release evidence is not complete, and neither store kept up with
 10,000 held attempts when measured. Read

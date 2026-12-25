@@ -300,7 +300,8 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
 - A spec names a trusted template. Never put a credential in it: use
   `loom.ResourceSecretRef` and `Config.ResourceSecretRefs`.
 - Nothing starts without `Config.ResourceDrivers`,
-  `Config.ResourceInstallationID`, `Config.ResourceRunner` and a store that an
+  `Config.ResourceInstallationID`, a running client with `Config.ResourceRunner`
+  (not every replica needs it) and a store that an
   operator bound and trusted. Binding, trusting, resetting trust, releasing,
   resolving, settling grants after a restore and `Config.ResourceSweepCleanup` are the operator's decisions:
   propose the command, do not run it. Never edit `loom_resource*` tables.

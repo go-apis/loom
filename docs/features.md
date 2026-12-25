@@ -183,7 +183,8 @@ func (l *Look) LookItem(ctx context.Context) (loom.Commands, error) {
 
 A `@loop` aggregate declares `resource pod { driver: "podman" }`, and its look
 calls `loom.Hold(ctx, "pod", spec)`. Loom commits the intent with the look's
-commands. With `Config.ResourceRunner` it then starts the instance, probes it,
+commands. A client with `Config.ResourceRunner`, whichever replica leads the
+processes, then starts the instance, probes it,
 adopts it after a crash of the controller and stops it at `loom.Release` or
 `loom.LookDone`. The look reads `LookingAt(ctx).Resource("pod")` and
 `ResourceNotes`. Drivers are `providers/proc`, `providers/podman` or your own

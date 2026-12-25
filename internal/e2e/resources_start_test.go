@@ -220,6 +220,9 @@ type heldLease struct {
 	refs    []string             // Config.ResourceSecretRefs
 	driver  loom.ResourceDriver  // stands in front of the backend when set
 	logs    io.Writer            // gets the client's log when set
+	config  func(*loom.Config)   // changes the configuration last
+
+	replicas int // how many clients replicate has started
 
 	watched  bool          // the client sees that the backend can be watched
 	again    time.Duration // until the next look; 0 waits for LoopEvery or a wake-up
@@ -341,6 +344,9 @@ func (h *heldLease) client(t *testing.T, runner bool) *loom.Client {
 		Retention:              h.retain,
 		ResourceSecretRefs:     h.refs,
 	}
+	if h.config != nil {
+		h.config(&cfg)
+	}
 	open := func() (*loom.Client, error) { return loom.New(cfg) }
 	if h.clock != nil {
 		open = func() (*loom.Client, error) {
@@ -412,8 +418,19 @@ func goroutinesOf(t *testing.T, controller string) string {
 // open provisions the store, starts a controller and takes the lease.
 func (h *heldLease) open(t *testing.T, runner bool) (*loom.Client, context.CancelFunc) {
 	t.Helper()
-	ctx := t.Context()
 	c := h.client(t, runner)
+	h.provision(t, c)
+	stop := h.start(t, c)
+	if err := c.Dispatch(t.Context(), &takeLease{h.base}); err != nil {
+		t.Fatal(err)
+	}
+	return c, stop
+}
+
+// provision migrates, binds and trusts the store.
+func (h *heldLease) provision(t *testing.T, c *loom.Client) {
+	t.Helper()
+	ctx := t.Context()
 	if _, _, err := c.ResourceBinding(ctx); err != nil { // not migrated yet
 		if err := c.Migrate(ctx); err != nil {
 			t.Fatal(err)
@@ -428,11 +445,6 @@ func (h *heldLease) open(t *testing.T, runner bool) (*loom.Client, context.Cance
 	if _, err := c.TrustResources(ctx, auth); err != nil {
 		t.Fatal(err)
 	}
-	stop := h.start(t, c)
-	if err := c.Dispatch(ctx, &takeLease{h.base}); err != nil {
-		t.Fatal(err)
-	}
-	return c, stop
 }
 
 // attempts reads the lease's attempts as an operator does.
