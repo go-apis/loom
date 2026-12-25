@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -52,18 +53,21 @@ func runHelper(args []string) {
 	registry, role, options := args[0], args[2], args[3:]
 	lifetime, err := time.ParseDuration(args[1])
 	check(err)
+	end := time.Now().Add(lifetime)
 	time.AfterFunc(lifetime, func() { os.Exit(4) })
 	var controller []string
 	if role == "controller" { // state directory, template, stage
 		controller, options = options, nil
 	}
-	var family bool
+	var family, chain bool
 	for _, option := range options {
 		switch option {
 		case "stubborn":
 			signal.Ignore(syscall.SIGTERM)
 		case "family":
 			family = true
+		case "chain":
+			chain = true
 		}
 	}
 	self, found, err := lookupProcess(os.Getpid())
@@ -71,17 +75,21 @@ func runHelper(args []string) {
 		os.Exit(5)
 	}
 	writeJSON(filepath.Join(registry, fmt.Sprintf("%s-%d.json", role, self.PID)), registered{role, self, os.Environ()})
+	if role == "link" {
+		runLink(registry, end)
+	}
 	go func() {
 		for ; ; time.Sleep(20 * time.Millisecond) {
-			_, closed := os.Stat(filepath.Join(registry, closedFile))
-			_, open := os.Stat(registry)
-			if closed == nil || open != nil {
+			if isClosed(registry) {
 				os.Exit(4)
 			}
 		}
 	}()
 	if family { // in the same group, and it outlives a SIGTERM
 		check(exec.Command(os.Args[0], helperArg, registry, args[1], "descendant", "stubborn").Start())
+	}
+	if chain {
+		startLink(registry, end)
 	}
 	if controller != nil {
 		runController(registry, args[1], controller[0], controller[1], controller[2])
@@ -93,6 +101,37 @@ func runHelper(args []string) {
 			os.Exit(code)
 		}
 	}
+}
+
+func isClosed(registry string) bool {
+	_, closed := os.Stat(filepath.Join(registry, closedFile))
+	_, open := os.Stat(registry)
+	return closed == nil || open != nil
+}
+
+// runLink is one member of a chain: it starts the next one in the same group,
+// and ends once that one has registered. So one of them always runs, and the
+// registry knows it. The whole chain has one lifetime.
+func runLink(registry string, end time.Time) {
+	time.Sleep(10 * time.Millisecond)
+	if isClosed(registry) {
+		os.Exit(4)
+	}
+	next := startLink(registry, end)
+	for ; ; time.Sleep(time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(registry, fmt.Sprintf("link-%d.json", next))); err == nil {
+			os.Exit(0)
+		}
+		if _, err := os.Stat(registry); err != nil {
+			os.Exit(4)
+		}
+	}
+}
+
+func startLink(registry string, end time.Time) (pid int) {
+	cmd := exec.Command(os.Args[0], helperArg, registry, time.Until(end).String(), "link", "stubborn")
+	check(cmd.Start())
+	return cmd.Process.Pid
 }
 
 // runController starts one resource, and stays at the given stage of it until
@@ -112,6 +151,22 @@ func runController(registry, lifetime, state, template, stage string) {
 	}
 	h, err := d.Start(context.Background(), testKey("a"), specFor(template))
 	check(err)
+	if stage == "leaving" { // not killed: it ends while it keeps an ended leader
+		for ; ; time.Sleep(10 * time.Millisecond) {
+			members, _, err := groupMembers(d.children[h.Key.OwnerDigest].cmd.Process.Pid)
+			check(err)
+			status, err := d.Alive(context.Background(), h)
+			check(err)
+			if status.State == loom.ResourceExited && len(members) == 2 {
+				break
+			}
+		}
+		if d.children[h.Key.OwnerDigest].waited {
+			check(errors.New("the leader was given up"))
+		}
+		writeJSON(filepath.Join(registry, "reached"), h)
+		os.Exit(0)
+	}
 	reached(h)
 }
 
@@ -144,6 +199,7 @@ func helperConfig(registry, state, lifetime string) Config {
 		StateDir: state,
 		Templates: map[string]Template{
 			"worker": template("worker"), "stubborn": template("worker", "stubborn"), "family": template("worker", "family"),
+			"chain":      template("worker", "chain"),
 			"broken":     {Path: filepath.Join(registry, "not-there"), Dir: registry},
 			"unresolved": missing,
 		},
@@ -193,12 +249,20 @@ func (l *lab) close() {
 		l.Error(err)
 	}
 	for _, p := range l.helpers("") {
-		if !ended(l.T, p.process) {
+		if p.Role != "link" && !ended(l.T, p.process) {
 			_ = syscall.Kill(p.PID, syscall.SIGKILL)
 		}
 	}
-	for _, p := range l.helpers("") {
-		l.waitEnded(p.process)
+	// A link ends by itself, but only after the next one has registered.
+	for waited := 0; ; {
+		all := l.helpers("")
+		if len(all) == waited {
+			return
+		}
+		for _, p := range all {
+			l.waitEnded(p.process)
+		}
+		waited = len(all)
 	}
 }
 
@@ -275,23 +339,36 @@ func (l *lab) start(d *Driver, key loom.ResourceKey, template string) loom.Resou
 // It returns the handle, if that process had one.
 func (l *lab) loseController(template, stage string) loom.ResourceHandle {
 	l.Helper()
+	cmd := l.controller(template, stage)
+	defer func() {
+		_ = cmd.Process.Kill() // SIGKILL
+		_ = cmd.Wait()
+	}()
+	h := l.reached()
+	if stage != "reserved" {
+		l.helper("worker") // it is up before its controller dies
+	}
+	return h
+}
+
+// controller has another process run a controller, see runController.
+func (l *lab) controller(template, stage string) *exec.Cmd {
+	l.Helper()
 	cmd := exec.Command(os.Args[0], helperArg, l.registry, l.lifetime.String(), "controller", l.state, template, stage)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		l.Fatal(err)
 	}
-	defer func() {
-		_ = cmd.Process.Kill() // SIGKILL
-		_ = cmd.Wait()
-	}()
-	var h loom.ResourceHandle
-	eventually(l.T, "the controller is "+stage, func() bool {
+	return cmd
+}
+
+// reached waits for the controller's stage, and returns the handle it had.
+func (l *lab) reached() (h loom.ResourceHandle) {
+	l.Helper()
+	eventually(l.T, "the controller reaches its stage", func() bool {
 		raw, err := os.ReadFile(filepath.Join(l.registry, "reached"))
 		return err == nil && json.Unmarshal(raw, &h) == nil
 	})
-	if stage != "reserved" {
-		l.helper("worker") // it is up before its controller dies
-	}
 	return h
 }
 

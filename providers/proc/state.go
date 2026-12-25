@@ -41,6 +41,8 @@ type record struct {
 	// of them is left in it, the group is still the same one.
 	Members []member `json:"members,omitempty"`
 	Exit    *exit    `json:"exit,omitempty"`
+	// Proof is what an operator gave to AbandonProcess.
+	Proof string `json:"proof,omitempty"`
 }
 
 // identity is the immutable identity of the group's leader, and the Ref of a

@@ -92,6 +92,8 @@ type Driver struct {
 	afterReserve, afterSpawn func()
 	// killGroup is the kernel's. Tests answer as another kernel does.
 	killGroup func(group int, sig syscall.Signal) error
+	// groupMembers reads the process table. Tests have it miss a member.
+	groupMembers func(group int) (members []process, complete bool, err error)
 }
 
 var _ loom.ResourceDriver = (*Driver)(nil)
@@ -100,8 +102,8 @@ var _ loom.ResourceDriver = (*Driver)(nil)
 // PID cannot be reused.
 type child struct {
 	cmd    *exec.Cmd
-	waited bool
-	exit   *exit
+	exit   *exit // how it ended, known before it is waited for
+	waited bool  // by this driver, or by something else in this program
 }
 
 func New(cfg Config) (*Driver, error) {
@@ -116,7 +118,7 @@ func New(cfg Config) (*Driver, error) {
 		dir: cfg.StateDir, templates: make(map[string]Template, len(cfg.Templates)),
 		lookupEnv: cfg.LookupEnv, grace: cfg.StopGrace, host: h,
 		starting: map[string]bool{}, children: map[string]*child{},
-		afterReserve: func() {}, afterSpawn: func() {}, killGroup: killGroup,
+		afterReserve: func() {}, afterSpawn: func() {}, killGroup: killGroup, groupMembers: groupMembers,
 	}
 	if d.lookupEnv == nil {
 		d.lookupEnv = os.LookupEnv
@@ -286,6 +288,7 @@ func (d *Driver) Find(ctx context.Context, key loom.ResourceKey) (loom.ResourceH
 func (d *Driver) List(ctx context.Context, scope loom.ResourceScope) ([]loom.ResourceHandle, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapEnded()
 	owners, err := d.owners()
 	if err != nil {
 		return nil, err
@@ -343,7 +346,7 @@ func (d *Driver) Alive(ctx context.Context, h loom.ResourceHandle) (loom.Resourc
 		return loom.ResourceStatus{State: loom.ResourceRunning}, nil
 	case rec.Exit != nil:
 		return rec.Exit.status(), nil
-	case group.leader || group.live > 0:
+	case group.leader || !group.empty:
 		// It ended, and whoever waited for it was not this driver.
 		return loom.ResourceStatus{State: loom.ResourceExited}, nil
 	}
@@ -409,7 +412,7 @@ func (d *Driver) signal(h loom.ResourceHandle, sig syscall.Signal) (done bool, r
 	if err != nil {
 		return false, nil, err
 	}
-	if group.live == 0 {
+	if group.empty {
 		return true, nil, d.settle(rec.Key.OwnerDigest)
 	}
 	if sig == 0 {
@@ -425,26 +428,76 @@ func (d *Driver) signal(h loom.ResourceHandle, sig syscall.Signal) (done bool, r
 // Abandon settles an unresolved reservation by the outside name of its
 // resource. Call it only with proof that no process of that attempt runs, and
 // none can still be spawned: from then on the attempt counts as absent. It is
-// refused for an attempt with a recorded process, which Stop settles.
+// refused for an attempt with a recorded process, which Stop settles, or
+// AbandonProcess if Stop cannot.
 func (d *Driver) Abandon(outside string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	owners, err := d.owners()
+	rec, err := d.named(outside)
 	if err != nil {
 		return err
+	}
+	if d.starts(rec) || rec.Process != nil {
+		return errors.New("proc: the attempt is being started or has a recorded process")
+	}
+	return d.settle(rec.Key.OwnerDigest)
+}
+
+// AbandonProcess settles a recorded process of another PID namespace of this
+// boot, by the outside name of its resource. A replaced container leaves such
+// records if StateDir is on a volume. A PID says nothing across namespaces, so
+// Alive and Stop refuse to guess, until the host restarts.
+//
+// Call it only with proof that nothing of that attempt runs, neither its
+// process nor another of its group: from then on it counts as ended, and
+// nothing is signalled. The proof, in words, is kept with the record. It is
+// refused for every other attempt: Stop settles a process of this namespace or
+// of an earlier boot, and Abandon a start without a recorded process.
+func (d *Driver) AbandonProcess(outside, proof string) error {
+	if strings.TrimSpace(proof) == "" {
+		return errors.New("proc: a proof is required that nothing of the attempt runs")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rec, err := d.named(outside)
+	if err != nil {
+		return err
+	}
+	switch p := rec.Process; {
+	case d.starts(rec):
+		return errors.New("proc: the attempt is being started, or was by this controller: Stop settles it")
+	case p == nil:
+		return ErrUnresolved
+	case p.Boot != d.host.Boot || p.Space == d.host.Space:
+		return errors.New("proc: the process is not of another PID namespace of this boot: Stop settles it")
+	}
+	rec.Proof = proof
+	if err := d.save(rec); err != nil {
+		return err
+	}
+	return d.settle(rec.Key.OwnerDigest)
+}
+
+// starts reports that this driver is starting the attempt, or did.
+func (d *Driver) starts(rec *record) bool {
+	owner := rec.Key.OwnerDigest
+	return d.starting[owner] || d.children[owner] != nil
+}
+
+// named reads the record of an attempt that is not settled.
+func (d *Driver) named(outside string) (*record, error) {
+	owners, err := d.owners()
+	if err != nil {
+		return nil, err
 	}
 	for _, owner := range owners {
 		rec, err := d.read(owner + activeSuffix)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if rec.Key.Name != outside {
-			continue
+		if rec.Key.Name == outside {
+			return rec, nil
 		}
-		if _, ok := d.children[owner]; ok || d.starting[owner] || rec.Process != nil {
-			return errors.New("proc: the attempt is being started or has a recorded process")
-		}
-		return d.settle(owner)
 	}
-	return errNoRecord
+	return nil, errNoRecord
 }

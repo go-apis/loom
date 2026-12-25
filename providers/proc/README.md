@@ -45,6 +45,11 @@ are `/dev/null`: a process that logs must do so by itself.
   kernel refuses a signal (`EPERM`), `Stop` goes on until the group has ended or
   its context ends, and then reports the refusal: macOS also refuses to signal a
   group that is just ending.
+- **A controller does not lose a group that it started.** A leader that has ended
+  stays a zombie, and so holds its PID and the group's ID, until the group is
+  confirmed to be empty. Its exit code is reported at once. The zombie is waited
+  for by the probe that finds the group empty, or by `Stop`, or by Loom's next
+  inventory (every minute), because Loom does not probe an exited resource again.
 - Processes outlive the controller, and a new controller adopts them.
 
 ## Limits
@@ -55,13 +60,25 @@ are `/dev/null`: a process that logs must do so by itself.
   Templates must not daemonize.
 - Only the controller that spawned a process learns its exit code. Another one
   reports `exited` or `gone` without a code.
-- If a leader ends while no controller runs, the driver knows its group by the
-  members it saw last. If none of those is left but others are, `Alive` and
-  `Stop` fail, and an operator must end them.
+- **After a restart of the controller a group can still be lost.** The new
+  controller is not the parent of the processes it adopts, so nothing holds the
+  PID of a leader that ends, whether before or after the restart. The driver then
+  knows the group by the members it saw last. If all of those have ended and
+  others that they forked run, `Alive` and `Stop` fail with `the process group
+  cannot be verified`, and nothing is signalled. A group whose leader still runs,
+  or that has a member left from the last look, is not lost.
+  [What to do](#ending-a-lost-group).
+- The service must not wait for children it does not know, as with `wait4(-1)`,
+  nor ignore `SIGCHLD`. Either gives up the PID of an ended leader: its exit code
+  is lost, and its group can be, as after a restart.
+- A process of another PID namespace of the same boot cannot be verified: a PID
+  says nothing across namespaces. That is the case after a container is replaced
+  whose `StateDir` is on a volume. `Alive` and `Stop` fail in the same way until
+  the host restarts, or [an operator settles it](#settling-a-process-of-another-pid-namespace).
 - For an adopted process, a few microseconds pass between the verification and
   the signal. A group that ends and has its ID reused in that time would be hit.
   A process spawned by the same controller holds its PID until the driver waits
-  for it.
+  for it, which it never does before a signal.
 - There is no watcher. Exits are found by Loom's probes.
 - A service manager can kill the processes together with the controller. With
   systemd, set `KillMode=process`.
@@ -81,10 +98,42 @@ and the time of the reservation, and has no `process`.
 
 A restart of the host settles it for the driver as well: no process survives.
 
+## Ending a lost group
+
+Only for `the process group cannot be verified` in the PID namespace the process
+was started in. The file `<owner digest>.json` in `StateDir` holds the `process`,
+with its `group`, and the `template`.
+
+1. List the group: `pgrep -a -g GROUP` on Linux, `pgrep -l -g GROUP` on macOS.
+2. Check that these are processes of that template. The ID can belong to a
+   group of something else by now. Then leave it alone: the attempt settles once
+   that group has ended, or the host has restarted.
+3. End them, with `kill -KILL -- -GROUP`. The next probe or `Stop` finds the group
+   empty and settles it. Nothing has to be called.
+
+## Settling a process of another PID namespace
+
+Only if `process.space` in the file differs from `readlink /proc/self/ns/pid` in
+the service, and `process.boot` equals `/proc/sys/kernel/random/boot_id`.
+
+1. Prove that nothing of the attempt runs, neither the process nor another of its
+   group. That the container which ran it was removed is such a proof: a PID
+   namespace ends with its first process, and every process in it. If the
+   container shared the namespace of the host or of another container, it is not:
+   look for the processes there, and end them.
+2. Call `Driver.AbandonProcess(outsideName, proof)` in the service. The proof, in
+   words, is kept in the settled file. Nothing is signalled.
+3. The next probe answers `gone`, `Stop` succeeds, and the attempt can still not be
+   started again.
+
+It is refused for a process of this boot and namespace and for one of an earlier
+boot, which `Stop` settles, for an attempt that this controller is starting or
+started, and for one without a recorded process, which is for `Abandon`.
+
 ## Tests
 
 ```sh
-sh specs/loom-held-resources-check.sh 'TestResourceProcessLifecycle TestSignalOfAnEndingGroup' ./providers/proc
+sh specs/loom-held-resources-check.sh 'TestResourceProcessLifecycle TestSignalOfAnEndingGroup TestAGroupOutlivesItsLeader TestAProcessOfAnotherNamespaceCanBeSettled' ./providers/proc
 go test -race -count=1 ./providers/proc
 ```
 
@@ -97,4 +146,4 @@ that fails, one that panics and a test binary that is killed.
 | Platform | Evidence |
 | --- | --- |
 | Linux 6.18.33.1 (WSL2), amd64, Go 1.26.11 | Tests above passed, 2026-12-25 |
-| macOS 27.2.1, arm64, Go 1.26.11 | **Failed** on 615a0b2, 2026-12-25: `Stop` returned the `EPERM` that macOS answers for a group that has just ended. That is fixed since, and `TestSignalOfAnEndingGroup` gives the same answer on Linux. **A run on a Mac with the fix is outstanding** |
+| macOS 27.2.1, arm64, Go 1.26.11 | `TestResourceProcessLifecycle` and `TestSignalOfAnEndingGroup` passed on commit 1558402, 50 of 50 runs. **A run of the change after it is outstanding**: it keeps an ended leader with `waitid` and adds the other two tests. It was only compiled and vetted for macOS |

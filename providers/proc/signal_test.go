@@ -33,7 +33,7 @@ func TestSignalOfAnEndingGroup(t *testing.T) {
 
 // killAsMacOS signals a group, but refuses one of nothing but zombies.
 func killAsMacOS(group int, sig syscall.Signal) error {
-	members, err := groupMembers(group)
+	members, _, err := groupMembers(group)
 	if err != nil {
 		return err
 	}

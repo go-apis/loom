@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 func currentHost() (host, error) {
@@ -66,29 +69,69 @@ func parseStat(text string) (process, error) {
 	return process{PID: pid, Group: group, Start: fields[19], Ended: ended}, nil
 }
 
-func groupMembers(group int) ([]process, error) {
+// Linux signals a zombie without an error.
+const zombiesTakeSignals = true
+
+// groupMembers lists a group. complete is false if any process of the host
+// ended between its listing and its lookup: it can have been a member, and can
+// have forked another one that is not listed. On a busy host processes end all
+// the time, so only a few are listed at once, and looked up before the next.
+func groupMembers(group int) (members []process, complete bool, err error) {
 	dir, err := os.Open("/proc")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer dir.Close()
-	names, err := dir.Readdirnames(-1)
-	if err != nil {
-		return nil, fmt.Errorf("proc: listing processes: %w", err)
-	}
-	var members []process
-	for _, name := range names {
-		pid, err := strconv.Atoi(name)
-		if err != nil {
+	complete = true
+	var names []string
+	buf := make([]byte, 128) // an entry takes up to about 48 bytes
+	for {
+		n, err := unix.ReadDirent(int(dir.Fd()), buf)
+		if err == unix.EINTR {
 			continue
 		}
-		p, found, err := lookupProcess(pid)
+		if err != nil {
+			return nil, false, fmt.Errorf("proc: listing processes: %w", err)
+		}
+		if n == 0 {
+			return members, complete, nil
+		}
+		_, _, names = unix.ParseDirent(buf[:n], -1, names[:0])
+		for _, name := range names {
+			pid, err := strconv.Atoi(name)
+			if err != nil {
+				continue
+			}
+			p, found, err := lookupProcess(pid)
+			if err != nil {
+				return nil, false, err
+			}
+			complete = complete && found
+			if found && p.Group == group {
+				members = append(members, p)
+			}
+		}
+	}
+}
+
+// peekExit answers how a child ended, or nil if it has not. It neither blocks
+// nor waits for the child, which keeps its PID. ECHILD: there is none.
+func peekExit(pid int) (*exit, error) {
+	var info unix.Siginfo
+	for {
+		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil)
+		if err == unix.EINTR {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		if found && p.Group == group {
-			members = append(members, p)
-		}
+		break
 	}
-	return members, nil
+	// After three numbers, and aligned as a pointer: si_pid, si_uid, si_status.
+	child := (*[3]int32)(unsafe.Add(unsafe.Pointer(&info), 8+unsafe.Sizeof(uintptr(0))))
+	if int(child[0]) != pid {
+		return nil, nil // the kernel left it 0: the child has not ended
+	}
+	return exitOf(info.Code, child[2]), nil
 }
