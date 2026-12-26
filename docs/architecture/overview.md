@@ -26,6 +26,9 @@ the symbol alongside its path when moving code.
 | Release by a build that has the handler | [release](../../workflow_hold.go) | `checkVersionHolds` |
 | Hold of an operation with a child that the build cannot run | [hold](../../operation_hold.go) | `askSupports` |
 | Migration of an operation's policy | [migration](../../operation_migration.go) | `MigrateOperation` |
+| Migration of an instance to another version | [migration](../../workflow_migration.go) | `MigrateWorkflow` |
+| Open work, token and records of an instance | [inspection](../../workflow_open.go) | `InspectWorkflow` |
+| Redrive of a dead letter as another version | [redrive](../../workflow_redrive.go) | `RedriveDeadLetterAs` |
 | Open work at each version | [counts](../../workflow_hold.go) | `WorkflowVersions` |
 | Version of a new loop instance | [pin](../../workflow_version.go) | `newLoopVersion` |
 | Floor against a Loom that does not read versions | [floor](../../floor.go) | `keepVersionFloor` |

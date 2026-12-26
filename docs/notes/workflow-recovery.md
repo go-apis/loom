@@ -1042,10 +1042,10 @@ next_action=resolve_version wait="loom.looks-failing" owner="operators" deadline
 version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item at [1]: deploy a build that carries version 2, or migrate the instance"
 ```
 
-- **To resolve it, deploy a build that carries the version**, or roll back to one. It
+- **To resolve it, deploy a build that carries the version**, roll back to one, or
+  [migrate the instance](#migrating-an-instance-to-another-version). A build that carries it
   releases the instance itself when it starts as the newest, or within a minute. The failure count,
-  retry time or park from before the hold are as they were. This Loom has no command that
-  migrates an instance to another version yet.
+  retry time or park from before the hold are as they were.
 - `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
   instance held, and its parent is told once that it is parked.
 - Events, messages, answers of people and agents, and finishes of operation children are
@@ -1067,6 +1067,57 @@ operation name="Item" version=1 open=1
 An `operation` is one that has not joined. A loop version that is not listed
 has no open work. A `delivery` line counts the unfinished deliveries of a process that declares `@v`, with
 those that are dead letters. `Client.WorkflowVersions` gives the same.
+
+## Migrating an instance to another version
+
+Declare the move in the schema, `migrate @from(1) @to(2)`, and write the generated function. It runs
+only when an operator asks, for one instance. It must name everything that is open:
+
+```go
+func (Handlers) MigrateItemV1ToV2(ctx context.Context) ([]loom.Command, error) {
+    loom.StopWaiting(ctx, "bill") // ends a wait; WaitFor replaces or adds one
+    if err := loom.Release(ctx, "egress"); err != nil { // version 2 has no such resource
+        return nil, err
+    }
+    return nil, loom.KeepOpen(ctx, loom.Keeping{
+        Waits: []string{"ship"}, Approvals: []string{"spend"}, Agents: []string{"reviewer"},
+        Resources: []string{"pod"}, Operations: []string{planID},
+    })
+}
+```
+
+The migration needs the application's code. Mount `workflow.Run` (`cli/workflow`) in its operator
+binary, and let only trusted operators run that. The `loom` binary only prints the usage.
+
+```console
+$ shop-ops workflow migrate --namespace ns --aggregate Item --id "$ID" --to 2 --actor ada --reason "version 1 is gone" --dry-run
+$ shop-ops workflow migrate --namespace ns --aggregate Item --id "$ID" --to 2 --actor ada --reason "version 1 is gone" --token "$TOKEN"
+```
+
+The dry run runs the function, prints the record with what is open before and after, and rolls all of it
+back. Its `token` stands for the instance as it was. `loom workflow inspect --open` prints the token and the
+open work without the application. In Go these are `Client.MigrateWorkflow` and `Client.InspectWorkflow`.
+
+- **One transaction** has the commands, the changed waits, the releases, the new version, the end of a hold, and the
+  record. An operation that is kept goes on with the look of the new version. Its frozen plan stays.
+- **The function runs under the lease**, once for each call, a dry run too. So it only reads and
+  says. Events, messages, notes and expired waits are left for the first look at the new version, which is due at
+  once.
+- **Refused, and nothing changes but the record of the refusal** (`ErrWorkflowMigrationRefused`): no actor, reason or
+  token; a build without the migration or the target version; an instance that has changed (also
+  `ErrWorkflowChanged`), is being looked at, or is ending; open work that was left out, which the error names; an
+  error or panic of the function; a command that fails; a lost lease. A refused dry run leaves no record.
+- **What can only be kept**: approvals, agent requests and operations. An agent request that the new version does not declare
+  is refused, since no look would hear the answer. Wait for it to end. A resource that it does not declare must be
+  released, and a declared deadline that it does not have must be stopped.
+- Stored commands (timers, batches, planned commands) are not the instance's. The record lists them, and they stay as
+  they are, unless the function returns `loom.CancelTimer`. Children keep their own version.
+
+`Client.WorkflowRecords` reads the records of an instance, also after it has ended: holds, releases, migrations and
+refusals. Each has both versions, the actor, reason, time, release and generation.
+
+**Before a rollback, migrate down** (`migrate @from(2) @to(1)`) on the newer build, which has the function. The older
+build then finds instances at its own version.
 
 ## An operation with a child that the build cannot run
 
@@ -1185,7 +1236,14 @@ subscribes to the event, or no longer has the process.
 
 - **To resolve it, deploy a build that carries the version, then redrive the letter.** Nothing
   redrives it by itself, and the redrive ladder leaves it alone. On a build without the version a
-  redrive is refused with the same failure. This Loom cannot redrive it as another version yet.
+  redrive is refused with the same failure.
+- **Or redrive it as another version** that reacts to the event: `Client.RedriveDeadLetterAs`, or
+  `workflow redrive --letter 7 --to 2 --actor ada --reason "version 1 is gone"` in the application's
+  operator binary. It is a migration of the delivery, with a record. It is refused while an effect is in
+  doubt: the new version may have another name for it, and would make the call again. Settle that with
+  `ResolveEffect` first. **An effect that is done under a name that the new version does not use is
+  not known to it either**: the record lists all of them (`Before.Effects`), so look before you do it.
+  If the reaction then fails, the letter stays and the delivery is at the new version.
 - An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
 - A delivery that waits for a retry becomes a dead letter when its time comes. One from another
   service does when the bus delivers it again: only the bus has the event. Until then

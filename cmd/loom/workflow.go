@@ -13,19 +13,22 @@ import (
 	"time"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/cli/workflow"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const workflowUsage = `usage: loom workflow status --service NAME --namespace NS (--sqlite FILE | --postgres)
-       loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME | --operation ID [--format summary|json]] (--sqlite FILE | --postgres)
+       loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME | --operation ID [--format summary|json] | --open] (--sqlite FILE | --postgres)
        loom workflow retries --service NAME --namespace NS [--process NAME] [--aggregate NAME] [--id UUID] [--limit N] [--after CURSOR] (--sqlite FILE | --postgres)
        loom workflow versions --service NAME (--sqlite FILE | --postgres)
+       loom workflow <migrate|redrive> --help (application-bound operator command)
 
+inspect --open adds what is open on the instance, and the token that a migration of it takes.
 retries lists the process reactions that wait to run again, and inspect those of its instance. The reason
 is the application's own text.
 versions counts the open work at each version of a loop or a process, over all namespaces of the service.
-A build may drop a loop's version that it counts nothing at. Versions of deliveries are not recorded yet.
+A build may drop a loop's version that it counts nothing at.
 `
 
 var errWorkflowRead = errors.New("workflow: cannot read the requested scope. Check database access, schema migration and stored metadata")
@@ -35,8 +38,11 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		_, err := io.WriteString(out, workflowUsage)
 		return err
 	}
+	if len(args) > 0 && (args[0] == "migrate" || args[0] == "redrive") {
+		return workflow.Run(ctx, nil, args, out)
+	}
 	if len(args) == 0 || (args[0] != "status" && args[0] != "inspect" && args[0] != "retries" && args[0] != "versions") {
-		return errors.New("workflow requires status, inspect, retries or versions. See loom workflow --help")
+		return errors.New("workflow requires status, inspect, retries, versions, migrate or redrive. See loom workflow --help")
 	}
 	action := args[0]
 	flags := flag.NewFlagSet("workflow "+action, flag.ContinueOnError)
@@ -50,6 +56,7 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	postgres := flags.Bool("postgres", false, "use the PostgreSQL environment")
 	var aggregate, rawID, agent, operation, format string
 	var waiting loom.RetryFilter
+	var open bool
 	if action == "inspect" || action == "retries" {
 		flags.StringVar(&aggregate, "aggregate", "", "exact aggregate")
 		flags.StringVar(&rawID, "id", "", "workflow aggregate ID")
@@ -62,6 +69,7 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	if action == "inspect" {
 		flags.StringVar(&agent, "agent", "", "read one agent request, operation number and timing")
 		flags.StringVar(&operation, "operation", "", "read one grouped operation")
+		flags.BoolVar(&open, "open", false, "print what is open on the instance, and its token")
 		flags.StringVar(&format, "format", "", "operation view format (summary or json)")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
@@ -91,6 +99,9 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		if (operation != "" && (agent != "" || strings.TrimSpace(operation) == "")) ||
 			(format != "" && (operation == "" || (format != "summary" && format != "json"))) {
 			return errors.New("workflow inspect requires one of --agent or --operation when specified, and --format summary|json requires --operation")
+		}
+		if open && (agent != "" || operation != "") {
+			return errors.New("workflow inspect takes --open for the whole instance, without --agent or --operation")
 		}
 	}
 
@@ -228,6 +239,15 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 				due.Ready, lease, worker, leaseDeadline, due.Failures, due.Parked)
 			fmt.Fprintf(&report, "next_look=%s ", workflowTime(&due.NextLook))
 			writeWorkflowAction(&report, due.NextAction)
+			if open {
+				in, found, err := c.InspectWorkflow(ctx, loom.ChildRef{Aggregate: aggregate, Namespace: *namespace, ID: id})
+				if err != nil {
+					return errWorkflowRead
+				}
+				if found {
+					writeWorkflowOpen(&report, in)
+				}
+			}
 		} else {
 			report.WriteString("loop=none\n")
 		}
@@ -238,6 +258,30 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	}
 	_, err = io.WriteString(out, report.String())
 	return err
+}
+
+// writeWorkflowOpen names what a migration of the instance has to name, and the
+// stored commands, which it does not.
+func writeWorkflowOpen(out *strings.Builder, in loom.WorkflowInspection) {
+	fmt.Fprintf(out, "version=%d token=%s\n", in.Version, in.Token)
+	for _, w := range in.Open.Waits {
+		fmt.Fprintf(out, "open wait=%q owner=%q deadline=%s\n", w.Name, w.Owner, workflowTime(&w.Deadline))
+	}
+	for _, a := range in.Open.Approvals {
+		fmt.Fprintf(out, "open approval=%q role=%q deadline=%s\n", a.Name, a.Owner, workflowTime(a.Deadline))
+	}
+	for _, a := range in.Open.Agents {
+		fmt.Fprintf(out, "open agent=%q attempt=%d deadline=%s\n", a.Name, a.Attempt, workflowTime(a.Deadline))
+	}
+	for _, r := range in.Open.Resources {
+		fmt.Fprintf(out, "open resource=%q attempt=%d status=%s\n", r.Name, r.Attempt, r.Status)
+	}
+	for _, o := range in.Open.Operations {
+		fmt.Fprintf(out, "open operation=%q version=%d revision=%d\n", o.Name, o.Version, o.Revision)
+	}
+	for _, s := range in.Open.Commands {
+		fmt.Fprintf(out, "stored command=%q in=%s version=%d at=%s\n", s.Name, s.Owner, s.Version, workflowTime(s.Deadline))
+	}
 }
 
 func writeWorkflowVersions(out *strings.Builder, service string, counts []loom.WorkflowVersion) {

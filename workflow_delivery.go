@@ -26,7 +26,7 @@ import (
 //     receipt of a foreign event, the end of a retry or a redrive, a dismissal.
 //   - A version that no reaction of the build fits runs nothing. The delivery
 //     becomes a dead letter (holdDelivery) and keeps its row, for a redrive on
-//     a build that has the version.
+//     a build that has the version, or as another one (workflow_redrive.go).
 //   - A new leader reads the rows before its processes step (resumeDeliveries).
 //     Only so does it learn of a delivery whose event the build no longer
 //     subscribes to: the walk over the log would pass it.
@@ -90,7 +90,7 @@ func (c *Client) noReaction(process string, version int) *WorkflowFailure {
 	}
 	return &WorkflowFailure{
 		Class: FailureDependency, Code: NoWorkflowHandler, Owner: LoopParkedOwner,
-		Remedy: fmt.Sprintf("%s: deploy a build that carries version %d, then redrive the dead letter", has, version),
+		Remedy: fmt.Sprintf("%s: deploy a build that carries version %d, then redrive the dead letter, or redrive it as another version", has, version),
 	}
 }
 
@@ -212,17 +212,20 @@ func (c *Client) holdLetter(ctx context.Context, id int64, d delivery, version i
 }
 
 func (c *Client) auditDeliveryHold(ctx context.Context, tx Tx, d delivery, version int, raw []byte, failure *WorkflowFailure) error {
+	return c.writeWorkflowRecord(ctx, tx, WorkflowRecord{Action: "hold", Outcome: workflowDone, Instance: envelopeInstance(raw),
+		Process: d.process, Event: d.key(), From: version, Reason: failure.Remedy, At: c.workflowNow()})
+}
+
+// envelopeInstance is the instance whose event a dead letter has. If it cannot
+// be read, the delivery's key names the event all the same.
+func envelopeInstance(raw []byte) ChildRef {
 	var of struct {
 		Aggregate string    `json:"aggregate_type"`
 		Namespace string    `json:"namespace"`
 		ID        uuid.UUID `json:"aggregate_id"`
 	}
-	_ = json.Unmarshal(raw, &of) // the key names the event all the same
-	_, err := tx.Exec(ctx, `
-		INSERT INTO loom_workflow_audit (service, action, outcome, aggregate_type, namespace, aggregate_id, process, event_key, from_version, reason, release, generation, at)
-		VALUES ($1,'hold','done',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-		c.reg.Service, of.Aggregate, of.Namespace, of.ID, d.process, d.key(), version, failure.Remedy, c.release, max(c.gen.n, 0), c.workflowNow())
-	return err
+	_ = json.Unmarshal(raw, &of)
+	return ChildRef{of.Aggregate, of.Namespace, of.ID}
 }
 
 // openDeliveries is what this instance knows of the rows without asking.

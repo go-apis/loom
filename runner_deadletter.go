@@ -142,7 +142,16 @@ var errRedriveLost = errors.New("loom: the redrive could not keep its claim on t
 //
 // While it runs it has the letter to itself: another redrive or a dismissal is
 // refused with ErrDeadLetterRedriving.
+//
+// The delivery keeps the version it began with. RedriveDeadLetterAs moves it to
+// another one.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
+	return c.redriveLetter(ctx, id, nil)
+}
+
+// redriveLetter is RedriveDeadLetter. before runs first, under the claim on the
+// letter, and its error ends the redrive.
+func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, runner string, raw []byte) error) error {
 	claim := redriveClaim{c: c, id: id, token: uuid.NewString(), until: time.Now().Add(c.redriveLease)}
 	var runner string
 	var raw []byte
@@ -159,6 +168,11 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 	}
 	running, end := claim.hold(ctx)
 	defer end()
+	if before != nil {
+		if err := before(running, runner, raw); err != nil {
+			return err
+		}
+	}
 
 	var handled *delivery
 	switch {

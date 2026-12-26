@@ -97,8 +97,11 @@ Rules enforced at parse/validate time:
   `ReactorDef.Version` and `.Carried`. The insert that creates a loop's row
   pins the current version (`loom_loop_due.definition_version`,
   `newLoopVersion`), and a plan takes that of the look that froze it
-  (`loom_operation_plans.definition_version`). No update changes either. Null
-  means version 1. `runLook` takes the look, deadlines, agents and resources of that version
+  (`loom_operation_plans.definition_version`). Only a migration changes the first, and
+  none changes the second. Null means version 1. `Client.MigrateWorkflow`
+  (`workflow_migration.go`) runs the registered function under the row's lease, with the
+  lock on the row only where a look settles, and compares there what it read before. An operation goes on at
+  `loom_operation_runs.advanced_by`. `loom_workflow_audit` has the record. `runLook` takes the look, deadlines, agents and resources of that version
   (`AggregateDef.ForVersion`). If the build has none, it holds the row
   (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
   said before, for the build that releases it. Election does not look at versions.
@@ -114,7 +117,8 @@ Rules enforced at parse/validate time:
   `loom_delivery_versions` before the reaction, and removes it with the write that finishes
   the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and
   effects of that version (`ReactorDef.reactionAt`). If the build has none, the delivery
-  is a dead letter with the code `no_workflow_handler`
+  is a dead letter with the code `no_workflow_handler`. `Client.RedriveDeadLetterAs`
+  (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt
 - effects are declared on processes only (a policy runs in the producing
   transaction and must not touch the outside world); `loom.Once` refuses
   undeclared keys — a typo'd key would be a fresh journal identity and a

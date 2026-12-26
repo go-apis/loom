@@ -414,7 +414,8 @@ version writes a [release floor](../README.md#execution-semantics-there-are-exac
 older build that states a release refuses to start. A build with no release is not
 protected. An instance is looked at by the look of its version. One that no look of
 the build fits is [held](notes/workflow-recovery.md#an-instance-that-no-handler-fits) until a build
-that has it is deployed, and `loom workflow versions` counts the open work at each version.
+that has it is deployed, or an operator [migrates](notes/workflow-recovery.md#migrating-an-instance-to-another-version)
+the instance, and `loom workflow versions` counts the open work at each version.
 A delivery to a process keeps the version it began with through a retry, a crash, a dead letter and
 a redrive, so an effect in doubt is settled under the name that it was begun with. One that no
 reaction of the build fits becomes a [dead letter](notes/workflow-recovery.md#a-delivery-that-no-handler-fits).

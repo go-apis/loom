@@ -258,11 +258,11 @@ func (c *Client) parentOf(ctx context.Context, l dueLook) (parent *ChildRef, kno
 // auditVersion records what was done about an instance's version. The record
 // outlives the instance's loop.
 func (c *Client) auditVersion(ctx context.Context, tx Tx, action string, in loopInstance, from int, to *int, reason string, at time.Time) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO loom_workflow_audit (service, action, outcome, aggregate_type, namespace, aggregate_id, from_version, to_version, reason, release, generation, at)
-		VALUES ($1,$2,'done',$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-		c.reg.Service, action, in.aggregate, in.namespace, in.id, from, to, reason, c.release, max(c.gen.n, 0), at)
-	return err
+	r := WorkflowRecord{Action: action, Outcome: workflowDone, Instance: ChildRef{in.aggregate, in.namespace, in.id}, From: from, Reason: reason, At: at}
+	if to != nil {
+		r.To = *to
+	}
+	return c.writeWorkflowRecord(ctx, tx, r)
 }
 
 // checkVersionHolds releases the held instances that this build fits, if it is

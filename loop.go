@@ -384,6 +384,9 @@ type lookSaid struct {
 	// (LoadOperationPolicy), by operation
 	policies map[string][2]string
 	repairs  []operationRepairDraft
+	// migrating is set for a migration to another version, which is no look
+	// (workflow_migration.go)
+	migrating *workflowMigrating
 }
 
 type lookSaidKey struct{}

@@ -94,8 +94,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   earlier failure count, when a build that carries the version is the newest. `Client.EndWait`
   answers `loom.ErrWorkflowHeld`, and `RestartChild` leaves it held. `Child.Version` tells a parent the
   version of a child. `loom workflow versions` and `Client.WorkflowVersions` count the open
-  work at each version, so that you know when a build may drop one. An operator cannot
-  migrate a held instance yet
+  work at each version, so that you know when a build may drop one
   ([guide](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits)).
 - A delivery to a process that declares `@v` keeps its version through a retry, a crash, a dead
   letter and a redrive. An effect in doubt is settled by the version that began it, under the
@@ -114,6 +113,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   supports every child goes on. Deadlines run on meanwhile. The operations of an instance that no handler
   fits show that hold as well. `Wait` has a new field `Reason`
   ([guide](docs/notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)).
+- **An operator can move one loop instance to another version, with a record**: `Client.MigrateWorkflow`, or
+  `workflow migrate` in the application's operator binary (`cli/workflow`). It runs the
+  `migrate @from(1) @to(2)` of the schema under the instance's lease. That must name every open wait, approval,
+  agent request, resource and operation (`loom.KeepOpen`, `StopWaiting`, `WaitFor`, `Release`), and one that it leaves out is a
+  refusal that names it. The commands, waits, version, end of a hold and record commit together. It takes the
+  token of the inspection that was reviewed (`Client.InspectWorkflow`, `loom workflow inspect --open`), and
+  `--dry-run` prints the record and rolls back. `Client.WorkflowRecords` reads the records, with the refusals.
+  **Migrate down on the newer build before you roll back**
+  ([guide](docs/notes/workflow-recovery.md#migrating-an-instance-to-another-version)).
+- A dead letter can be redriven as another version of its process: `Client.RedriveDeadLetterAs` or `workflow
+  redrive`. That is recorded, and refused while an effect is in doubt
+  ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
 - **The policy of an open operation can be migrated, with a record.** Register the function in
   `Config.OperationMigrations` and call `Client.MigrateOperation` with an actor (`loom.WithMeta`), a reason
   and the run version that was reviewed. `DryRun` answers the new policy and writes nothing.
