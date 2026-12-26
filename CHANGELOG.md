@@ -114,6 +114,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   supports every child goes on. Deadlines run on meanwhile. The operations of an instance that no handler
   fits show that hold as well. `Wait` has a new field `Reason`
   ([guide](docs/notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)).
+- **The policy of an open operation can be migrated, with a record.** Register the function in
+  `Config.OperationMigrations` and call `Client.MigrateOperation` with an actor (`loom.WithMeta`), a reason
+  and the run version that was reviewed. `DryRun` answers the new policy and writes nothing.
+  The frozen plan and its children stay as they are. Looks read the policy in use with
+  `loom.LoadOperationPolicy`, and list the revisions that they read besides the frozen one in
+  `OperationAdvance.PolicyRevisions`: **a build that does not list the revision in use holds the operation**
+  with the code `policy_revision`. So after a rollback, deploy the newer build again, or migrate back to
+  the frozen revision, which needs no function. `Client.OperationMigrations` reads the
+  records. `OperationView.PolicyRevision` and `loom workflow inspect --operation` show the revision in use,
+  and each attempt the one that it began with. **An older Loom ignores a migration** and uses the
+  frozen policy, so migrate back before you roll back past this release
+  ([guide](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation)).
 - **Instances of a `@loop` that the build no longer has are held too**, also in a service without
   versions. Before, they were rescheduled every minute unseen. On PostgreSQL this
   needs a generation. Without one they are still rescheduled, and logged.

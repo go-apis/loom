@@ -145,7 +145,7 @@ func (c *Client) FinishOperationChildWithEvidence(ctx context.Context, parent Ch
 
 // Serialize external operation updates with turn settlement and LookDone.
 // SQLite's write transactions serialize these updates before the read.
-func (c *Client) lockOperationParent(ctx context.Context, tx Tx, parent ChildRef) (bool, error) {
+func (c *Client) lockOperationParent(ctx context.Context, tx querier, parent ChildRef) (bool, error) {
 	var one int
 	err := tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 FOR UPDATE`,
@@ -176,9 +176,10 @@ func (f OperationFinish) validate() error {
 func (c *Client) readOperationRun(ctx context.Context, q querier, parent ChildRef, id string) (OperationControlledRun, int64, []byte, error) {
 	var raw []byte
 	var revision int64
-	err := q.QueryRow(ctx, `SELECT revision, state FROM loom_operation_runs
+	var policy string
+	err := q.QueryRow(ctx, `SELECT revision, state, COALESCE(policy_revision, '') FROM loom_operation_runs
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`,
-		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, id).Scan(&revision, &raw)
+		c.reg.Service, parent.Aggregate, parent.Namespace, parent.ID, id).Scan(&revision, &raw, &policy)
 	if errors.Is(err, ErrNoRows) {
 		return OperationControlledRun{}, 0, nil, nil
 	}
@@ -189,6 +190,7 @@ func (c *Client) readOperationRun(ctx context.Context, q querier, parent ChildRe
 	if err := json.Unmarshal(raw, &run); err != nil {
 		return OperationControlledRun{}, 0, nil, fmt.Errorf("loom: decode operation run: %w", err)
 	}
+	run.PolicyRevision = policy // an older Loom drops it from the state
 	return run, revision, raw, nil
 }
 

@@ -18,12 +18,16 @@ var ErrOperationInterventionInactive = errors.New("loom: operation child cannot 
 
 // OperationControlledRun includes the version and active controls on a
 // committed operation run. Controls are keyed by child ID. Hold is set while a
-// build that cannot carry on with the operation holds it.
+// build that cannot carry on with the operation holds it. PolicyRevision is the
+// policy revision in use if a migration changed it (Client.MigrateOperation), or
+// empty for that of the frozen plan.
 type OperationControlledRun struct {
 	OperationRun
 	Version  int64                            `json:"version,omitempty"`
 	Controls map[string]OperationChildControl `json:"controls,omitempty"`
 	Hold     *OperationHold                   `json:"hold,omitempty"`
+
+	PolicyRevision string `json:"policy_revision,omitempty"`
 }
 
 // OperationChildControl describes an active dispatch hold or pending stop.

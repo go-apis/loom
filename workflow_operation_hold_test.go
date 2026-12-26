@@ -23,6 +23,10 @@ type opBuild struct {
 	kinds []string // nil for a build from before Supports
 	// late has the command builder say what it cannot do, and not Supports.
 	late bool
+	// policies is the migrated policy revisions that it reads, and migrations
+	// those that it can make.
+	policies   []string
+	migrations []OperationMigration
 }
 
 // operationRig is a versionRig whose loop runs a plan as Rigger does: the policy
@@ -35,6 +39,9 @@ type operationRig struct {
 	opts  OperationAdvance
 	build opBuild
 	step  func(context.Context) (int, error)
+
+	loaded   func() // called in a look, once it has read the policy
+	advanced func() // called in a look, once it has advanced the plan
 
 	turn     OperationTurn
 	asked    []string       // what the product was asked in the last look, in order
@@ -87,6 +94,7 @@ func (r *operationRig) deploy(b opBuild) {
 	p := &ReactorDef{Name: "steps", From: FromOrigin, Events: []string{"ChildActionRecorded"}, Effects: []string{"step"},
 		Retry: &RetryPolicy{Max: 3, Min: time.Second, MaxBackoff: time.Second}, React: r.react}
 	cfg.Registry.Processes = []*ReactorDef{p}
+	cfg.OperationMigrations = b.migrations
 	r.open(cfg)
 	r.step = w05Step(r.Client, p)
 }
@@ -124,24 +132,38 @@ func (r *operationRig) look(ctx context.Context, _ int) ([]Command, error) {
 	}
 	base := CommandBase{Namespace: at.Namespace, AggregateID: at.ID}
 	opts := r.opts
+	opts.PolicyRevisions = r.build.policies
+	inUse, found, err := LoadOperationPolicy(ctx, plan.ID)
+	if err != nil || !found {
+		return nil, fmt.Errorf("policy in use: found=%t %w", found, err)
+	}
+	if r.loaded != nil {
+		r.loaded()
+	}
 	if r.build.kinds != nil && !r.build.late {
 		opts.Supports = func(policy OperationPolicy, child OperationChild) error {
 			r.asked = append(r.asked, "supports "+child.ID)
-			if policy.Revision != "1" {
-				r.t.Errorf("asked about policy revision %q", policy.Revision)
+			if policy.Revision != inUse.Revision || (policy.Revision != "1" && !slices.Contains(r.build.policies, policy.Revision)) {
+				r.t.Errorf("asked about policy revision %q, in use is %q", policy.Revision, inUse.Revision)
 			}
 			return r.can(policy.Policy, child.ID)
 		}
 	}
 	r.turn, err = AdvanceOperation(ctx, plan.ID, opts, func(a OperationAction) (Command, error) {
 		r.asked = append(r.asked, string(a.Kind)+" "+a.Child.ID)
-		if err := r.can(plan.Policy, a.Child.ID); err != nil {
+		if err := r.can(inUse.Policy, a.Child.ID); err != nil {
 			return nil, err
+		}
+		if a.Kind == OperationStartAttempt {
+			a.Reason = "run " + r.kindOf(inUse.Policy, a.Child.ID) // what the command asks for
 		}
 		return &g02WorkCommand{CommandBase: base, Action: a}, nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if r.advanced != nil {
+		r.advanced()
 	}
 	if r.turn.Joining {
 		return []Command{&g02JoinedCommand{CommandBase: base}}, nil

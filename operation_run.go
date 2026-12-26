@@ -63,6 +63,11 @@ type OperationAdvance struct {
 	// one unsupported child holds the operation. Any other error fails the
 	// turn. It only reads its arguments. Nil supports every child.
 	Supports func(policy OperationPolicy, child OperationChild) error
+	// PolicyRevisions is the policy revisions that this build reads besides the
+	// one a plan was frozen with. An operation that a migration moved to a
+	// revision that is not listed is held (UnreadPolicyRevision). Empty: the
+	// build reads the frozen revision only.
+	PolicyRevisions []string
 }
 
 // OperationChildStatus describes the runtime disposition of one planned child.
@@ -97,7 +102,8 @@ type OperationFinish struct {
 // until first dispatched. Finish is the accepted report for the current
 // attempt, when present. Reason describes a runtime disposition such as
 // deadline, dependency, or parent closure. For holds and pending stops, see
-// Client.OperationRunControl.
+// Client.OperationRunControl. PolicyRevision is the policy revision that the
+// current attempt began with, or empty for that of the frozen plan.
 type OperationChildRun struct {
 	ID       string               `json:"id"`
 	Status   OperationChildStatus `json:"status"`
@@ -105,6 +111,8 @@ type OperationChildRun struct {
 	Attempt  int                  `json:"attempt"`
 	Finish   *OperationFinish     `json:"finish,omitempty"`
 	Reason   string               `json:"reason,omitempty"`
+
+	PolicyRevision string `json:"policy_revision,omitempty"`
 }
 
 // OperationRun is the durable execution state of a frozen plan. Joined says
@@ -145,7 +153,8 @@ type OperationAction struct {
 // true only on the turn that changes Run.Joined to true. Return any parent
 // transition commands from that turn's look to commit them with the join.
 // Outcome evaluates the proposed child states before the turn settles. Held is
-// set if this build cannot run a child of the operation. The turn then changes
+// set if this build cannot run a child of the operation, or does not read the
+// policy revision that a migration gave it. The turn then changes
 // nothing else: Run is as it was stored, and a Close passed to the turn is not
 // taken, so pass it again.
 type OperationTurn struct {
@@ -184,22 +193,16 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	if slices.ContainsFunc(said.operations, func(d operationRunDraft) bool { return d.id == operationID }) {
 		return OperationTurn{}, fmt.Errorf("loom: operation %q already advanced in this turn", operationID)
 	}
-	var plan OperationPlan
-	if said.plan != nil && said.plan.id == operationID {
-		if err := json.Unmarshal(said.plan.raw, &plan); err != nil {
-			return OperationTurn{}, err
-		}
-	} else {
-		var err error
-		if plan, ok, err = LoadOperationPlan(ctx, operationID); err != nil {
-			return OperationTurn{}, err
-		}
-		if !ok {
-			return OperationTurn{}, fmt.Errorf("%w: %q", ErrOperationNotFrozen, operationID)
-		}
+	plan, ok, err := said.operationPlan(ctx, operationID)
+	if err != nil {
+		return OperationTurn{}, err
+	}
+	if !ok {
+		return OperationTurn{}, fmt.Errorf("%w: %q", ErrOperationNotFrozen, operationID)
 	}
 	l := LookingAt(ctx)
-	run, revision, prior, err := c.readOperationRun(ctx, c.db, ChildRef{l.Aggregate, l.Namespace, l.ID}, operationID)
+	parent := ChildRef{l.Aggregate, l.Namespace, l.ID}
+	run, revision, prior, err := c.readOperationRun(ctx, c.db, parent, operationID)
 	if err != nil {
 		return OperationTurn{}, err
 	}
@@ -240,18 +243,28 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	}
 	// Nothing is computed until the product was asked about every unfinished
 	// child, and nothing of it is kept if a command cannot be built after all.
-	err = opts.askSupports(plan, run.OperationRun)
-	if err == nil {
-		err = propose()
+	held := opts.unreadPolicy(plan, run)
+	if held == nil {
+		var policy OperationPolicy
+		if policy, err = c.operationPolicy(ctx, parent, plan, run.PolicyRevision); err == nil {
+			err = said.samePolicy(operationID, policy)
+		}
+		if err == nil {
+			err = opts.askSupports(plan, policy, run.OperationRun)
+		}
+		if err == nil {
+			err = propose()
+		}
+		var unsupported *unsupportedChildError
+		if errors.As(err, &unsupported) {
+			held = &OperationHold{Code: UnsupportedOperationChild, Child: unsupported.child, Reason: unsupported.reason,
+				Remedy: "deploy a build that supports it, or migrate the policy"}
+		}
 	}
-	var unsupported *unsupportedChildError
-	if errors.As(err, &unsupported) {
+	if held != nil {
 		run, cmds, draft.startBy = before, nil, time.Time{}
-		run.setHold(OperationHold{
-			Code: UnsupportedOperationChild, Child: unsupported.child, Reason: unsupported.reason,
-			Since: l.At, Release: c.release, Owner: run.Dispatch.Owner,
-			Remedy: "deploy a build that supports it, or migrate the policy",
-		})
+		held.Since, held.Release, held.Owner = l.At, c.release, run.Dispatch.Owner
+		run.setHold(*held)
 		next = run.Hold.Deadline
 		err = draft.encode(&run, before, prior)
 	}
@@ -474,6 +487,7 @@ func (r *OperationControlledRun) dispatchReady(plan OperationPlan, at time.Time)
 			continue
 		}
 		child.Status, child.Attempt, child.Finish = OperationRunning, child.Attempt+1, nil
+		child.PolicyRevision = r.PolicyRevision
 		actions = append(actions, OperationAction{Kind: OperationStartAttempt, OperationID: plan.ID, Child: *child})
 		free--
 	}

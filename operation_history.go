@@ -23,6 +23,13 @@ type operationHistoryDelta struct {
 	Evidence []string                         `json:"evidence,omitempty"`
 	Controls map[string]OperationChildControl `json:"controls,omitempty"`
 	Hold     *OperationHold                   `json:"hold,omitempty"`
+	// Policy is set on the revision of a policy migration only.
+	Policy *operationPolicyChange `json:"policy,omitempty"`
+}
+
+type operationPolicyChange struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // An empty value clears a control in the replayed run.
@@ -148,6 +155,9 @@ func (h *operationHistory) apply(revision int64, at *time.Time, raw []byte) erro
 	if delta.Joined && !h.run.Joined {
 		h.timing.EndedAt = stamp
 	}
+	if delta.Policy != nil {
+		h.run.PolicyRevision = delta.Policy.To
+	}
 	h.run.Joined, h.run.Close, h.run.Hold = delta.Joined, delta.Close, delta.Hold
 	h.revision = revision
 	return nil
@@ -177,7 +187,7 @@ func (h *operationChildHistory) apply(child OperationChildRun, at time.Time, evi
 		return
 	}
 	if len(h.attempts) == 0 || h.attempts[len(h.attempts)-1].Number != child.Attempt {
-		attempt := OperationAttemptView{Number: child.Attempt, Status: child.Status}
+		attempt := OperationAttemptView{Number: child.Attempt, Status: child.Status, PolicyRevision: child.PolicyRevision}
 		if child.Status == OperationRunning {
 			attempt.StartedAt = at
 			if child.Attempt == 1 {

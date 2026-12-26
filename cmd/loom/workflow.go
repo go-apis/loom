@@ -273,8 +273,8 @@ func writeWorkflowRetries(out *strings.Builder, page loom.RetryPage) {
 }
 
 func writeWorkflowOperation(out *strings.Builder, view loom.OperationView, at time.Time) {
-	fmt.Fprintf(out, "operation=%q verdict=%s joined=%t revision=%d owner=%q elapsed=%s history_complete=%t\n",
-		view.ID, view.Verdict, view.Joined, view.Revision, view.Owner, workflowOperationElapsed(view.OperationWallTime, at), view.HistoryComplete)
+	fmt.Fprintf(out, "operation=%q verdict=%s joined=%t revision=%d policy_revision=%q owner=%q elapsed=%s history_complete=%t\n",
+		view.ID, view.Verdict, view.Joined, view.Revision, view.PolicyRevision, view.Owner, workflowOperationElapsed(view.OperationWallTime, at), view.HistoryComplete)
 	if h := view.Hold; h != nil {
 		fmt.Fprintf(out, "hold=%s since=%s release=%d", h.Code, workflowTime(&h.Since), h.Release)
 		if h.Child != "" {

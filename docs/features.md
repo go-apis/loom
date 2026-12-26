@@ -421,7 +421,8 @@ reaction of the build fits becomes a [dead letter](notes/workflow-recovery.md#a-
 Declare `@v(1)` on a process one deploy before `@v(2)`.
 A look can say which children of a plan this build can run (`OperationAdvance.Supports`). One that it
 cannot [holds the operation](notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)
-before anything of it is advanced
+before anything of it is advanced. An operator can [move an open operation's policy](notes/workflow-recovery.md#migrating-the-policy-of-an-operation)
+to another revision with a registered function. That leaves a record, and the frozen plan as it was
 ([ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 
 Makes unnecessary: a version field kept on an aggregate to know which rules it

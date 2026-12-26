@@ -11,7 +11,9 @@ import (
 
 // An operation that this build cannot carry on with (ADR 0022). Its policy is
 // the product's own, so only the product can say so: OperationAdvance.Supports
-// before anything is advanced, or the command builder as a fallback. A held
+// before anything is advanced, or the command builder as a fallback. A policy
+// revision that a migration introduced is the one thing that Loom checks
+// itself (OperationAdvance.PolicyRevisions). A held
 // operation starts, stops, retries, fails, skips and joins nothing. Finishes
 // and interventions are still accepted.
 //
@@ -20,17 +22,17 @@ import (
 // Loom, which knows no holds, wrote it.
 
 // UnsupportedOperationChild is the OperationHold.Code of an operation with a
-// child that the build cannot run. NoWorkflowHandler is the other code: no look
-// of the build fits the whole instance.
+// child that the build cannot run. The other codes are UnreadPolicyRevision, and
+// NoWorkflowHandler: no look of the build fits the whole instance.
 const UnsupportedOperationChild = "unsupported_child"
 
 // OperationHold is why nothing of an operation is advanced, and who is to act.
-// It ends by itself at the first look of a build that supports every unfinished
-// child, or that carries the instance's version. Deadlines run on meanwhile.
+// It ends by itself at the first look of a build that reads the policy revision
+// and supports every unfinished child, or that carries the instance's version. Deadlines run on meanwhile.
 type OperationHold struct {
 	Code string `json:"code"`
 	// Child is the first child, in plan order, that the build cannot run, and
-	// Reason what the product said of it. NoWorkflowHandler names no child.
+	// Reason what the product said of it. The other codes name no child.
 	Child  string `json:"child,omitempty"`
 	Reason string `json:"reason"`
 	// Since is when the operation was first held, and Release that of the
@@ -81,12 +83,25 @@ func unsupportedAt(child string, err error) error {
 
 // askSupports asks about every unfinished child, in plan order. It answers the
 // first that the build does not support as an *unsupportedChildError.
-func (o OperationAdvance) askSupports(plan OperationPlan, run OperationRun) error {
+func (o OperationAdvance) askSupports(plan OperationPlan, policy OperationPolicy, run OperationRun) error {
+	var first error
+	err := o.eachUnsupported(plan, policy, run, func(u *unsupportedChildError) {
+		if first == nil {
+			first = u
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return first
+}
+
+// eachUnsupported asks about every unfinished child, in plan order, and names
+// those that the build does not support.
+func (o OperationAdvance) eachUnsupported(plan OperationPlan, policy OperationPolicy, run OperationRun, unsupported func(*unsupportedChildError)) error {
 	if o.Supports == nil || run.Joined {
 		return nil
 	}
-	policy := OperationPolicy{Revision: plan.PolicyRevision, Policy: plan.Policy}
-	var first error
 	i := 0
 	for _, group := range plan.Groups {
 		for _, child := range group.Children {
@@ -96,16 +111,16 @@ func (o OperationAdvance) askSupports(plan OperationPlan, run OperationRun) erro
 				continue
 			}
 			err := unsupportedAt(child.ID, o.Supports(policy, child))
-			var unsupported *unsupportedChildError
-			if err != nil && !errors.As(err, &unsupported) {
+			var no *unsupportedChildError
+			switch {
+			case errors.As(err, &no):
+				unsupported(no)
+			case err != nil:
 				return err
-			}
-			if first == nil {
-				first = err
 			}
 		}
 	}
-	return first
+	return nil
 }
 
 // setHold holds the run, or keeps the hold it has if that says the same.

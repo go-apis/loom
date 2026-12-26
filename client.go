@@ -231,6 +231,10 @@ type Config struct {
 	MeshTenant     string
 	MeshHookSecret []byte
 
+	// OperationMigrations registers the moves of an operation's policy between
+	// revisions that Client.MigrateOperation can make. None runs by itself.
+	OperationMigrations []OperationMigration
+
 	// ResourceDrivers registers the drivers named by the schema's resources.
 	// Keep one registered for as long as the store holds attempts of it, also
 	// when no resource names it any more: they are probed, and released when
@@ -424,6 +428,7 @@ type Client struct {
 	resourceSweepMax       int
 	askHolds               atomic.Bool // look for held workflows now (workflow_hold.go)
 	deliveries             openDeliveries
+	operationMigrations    []OperationMigration // Config.OperationMigrations
 }
 
 func New(cfg Config) (*Client, error) {
@@ -432,6 +437,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
+	}
+	if err := checkOperationMigrations(cfg.Registry, cfg.OperationMigrations); err != nil {
+		return nil, err
 	}
 	resourceDrivers, err := registeredResourceDrivers(cfg)
 	if err != nil {
@@ -582,6 +590,7 @@ func New(cfg Config) (*Client, error) {
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 		sqlitePath:        cfg.SQLitePath,
 
+		operationMigrations:    slices.Clone(cfg.OperationMigrations),
 		resourceDrivers:        resourceDrivers,
 		resourceInstallationID: cfg.ResourceInstallationID,
 		resourceStateDir:       cfg.ResourceStateDir,

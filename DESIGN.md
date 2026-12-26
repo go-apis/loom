@@ -105,7 +105,11 @@ Rules enforced at parse/validate time:
   A plan's policy is opaque, so `OperationAdvance.Supports` says which children the build can
   run. One that it cannot holds the operation and not the loop (`operation_hold.go`): the
   hold is in the run and in each history revision while it stands, so a revision by an
-  older Loom ends it.
+  older Loom ends it. `Client.MigrateOperation` moves the policy to another revision
+  (`operation_migration.go`). The plan's row stays as it is: `loom_operation_runs.policy_revision`
+  names the revision in use, and the last row of `loom_operation_migrations` to that revision has
+  the policy. Null means that of the plan, also after a return to it. The run's revision
+  fences a look that raced it, and an attempt keeps the revision that it began with.
   A process that declares a version writes that of a delivery to
   `loom_delivery_versions` before the reaction, and removes it with the write that finishes
   the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and

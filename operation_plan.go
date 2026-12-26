@@ -176,7 +176,7 @@ func encodeOperationPlan(plan OperationPlan) ([]byte, error) {
 	if !operationPlanKey(plan.ID) || !operationPlanKey(plan.InputDigest) || !operationPlanKey(plan.PolicyRevision) || plan.Deadline.IsZero() {
 		return nil, errors.New("operation ID, input digest, policy revision and deadline are required")
 	}
-	if !utf8.Valid(plan.Policy) || !json.Valid(plan.Policy) || bytes.Equal(bytes.TrimSpace(plan.Policy), []byte("null")) {
+	if !validOperationPolicy(plan.Policy) {
 		return nil, errors.New("policy must be non-null JSON")
 	}
 	if len(plan.Groups) == 0 {

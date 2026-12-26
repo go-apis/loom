@@ -1102,7 +1102,8 @@ owner="build-ops" by=2026-12-27T10:04:00Z next="deploy a build that supports it,
 ```
 
 - **To resolve it, deploy a build that supports the child.** Every look asks again, so the first
-  that can clears the hold within a minute. This Loom cannot migrate a policy yet.
+  that can clears the hold within a minute. Or [migrate the policy](#migrating-the-policy-of-an-operation)
+  to one that this build can run.
 - Finishes are accepted, so a person who answers during the hold is heard. Interventions are
   too: cancel the child if nobody will support it.
 - **A hold does not stop the clock.** Deadlines are frozen in the plan. After the hold, a child past its
@@ -1116,6 +1117,62 @@ owner="build-ops" by=2026-12-27T10:04:00Z next="deploy a build that supports it,
 If no look of the build fits the whole [instance](#an-instance-that-no-handler-fits), each of its
 open operations shows a hold too, with the code `no_workflow_handler` and the owner
 `operators`. It ends when the instance is released.
+
+## Migrating the policy of an operation
+
+A frozen plan never changes, but the policy that an open operation runs under can. Register the
+move, and have the looks read the policy in use:
+
+```go
+cfg.OperationMigrations = []loom.OperationMigration{
+    {Aggregate: "Item", From: "1", To: "2", Migrate: policyV1ToV2},
+}
+
+policy, found, err := loom.LoadOperationPolicy(ctx, planID) // not plan.Policy
+turn, err := loom.AdvanceOperation(ctx, planID, loom.OperationAdvance{
+    Dispatch: dispatch, Supports: supports,
+    PolicyRevisions: []string{"2"}, // what this build reads besides the frozen revision
+}, commandFor(policy))
+```
+
+`policyV1ToV2` gets the frozen plan and the policy in use, and returns the new policy. It only
+computes. It cannot change children, order, deadlines, requirements or budgets: freeze a new
+operation for that. Nothing runs it until somebody asks:
+
+```go
+run, _, err := client.OperationRunControl(ctx, parentRef, planID) // what the operator reviews
+ctx = loom.WithMeta(ctx, loom.Metadata{Actor: actorID})
+request := loom.OperationMigrationRequest{
+    From: "1", To: "2", Reason: "script format 2", ExpectedVersion: run.Version,
+    DryRun: true, Supports: supports,
+}
+preview, err := client.MigrateOperation(ctx, parentRef, planID, request)
+request.DryRun = false
+result, err := client.MigrateOperation(ctx, parentRef, planID, request)
+```
+
+A dry run makes the same checks, answers the new policy and the children that `Supports` refuses under
+it (`Unsupported`), and writes nothing.
+
+- **The record** has the actor, reason, time, both revisions, a digest of both policies, the new policy, the
+  run's version and the build's release. It commits with the change and a wake.
+  `Client.OperationMigrations` reads the records, also after the join.
+- **A running attempt goes on under the revision that it began with.** Later starts, retries too, use the
+  new one. `OperationChildRun.PolicyRevision` says which, and is empty for that of the plan. Look
+  at it when you build a stop command.
+- A look that races the migration is dropped and decides again.
+- **Refused, and nothing changes** (`ErrOperationMigrationRefused`): no actor, no reason, another run version (also
+  `ErrOperationVersionConflict`), another revision in use than `From`, a run that is closing or has joined,
+  or no registered function. Authenticate the actor and authorize the parent in your product.
+
+**After a rollback**, a build that does not list the revision in use holds the operation with the
+code `policy_revision`. Finishes are still accepted. Either deploy the newer build again, and the
+hold ends by itself, or return to the frozen revision: `MigrateOperation` with `To` set to it. That
+needs no function, so the older build can do it. It is refused while an attempt that began
+under another revision can still finish: wait for it, or cancel the child. What has finished stays finished.
+
+**A Loom from before policy migrations ignores one**, and starts children under the frozen policy. Return to the
+frozen revision before you roll back that far.
 
 ## A delivery that no handler fits
 

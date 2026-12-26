@@ -380,7 +380,10 @@ type lookSaid struct {
 	plan              *operationPlanDraft
 	operations        []operationRunDraft
 	operationCommands []Command
-	repairs           []operationRepairDraft
+	// policies is the revision and digest of each policy that the look read
+	// (LoadOperationPolicy), by operation
+	policies map[string][2]string
+	repairs  []operationRepairDraft
 }
 
 type lookSaidKey struct{}
