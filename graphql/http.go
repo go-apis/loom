@@ -28,13 +28,14 @@ func originFrom(ctx context.Context) string {
 var playgroundHTML []byte
 
 type handler struct {
-	fieldRules map[string]map[string][]loom.Rule
-	gates      map[string]rootGate
-	schema     gql.Schema
-	auth       Auth
-	policy     Policy
-	maxDepth   int
-	limits     Limits
+	filterIntrospection bool
+	fieldRules          map[string]map[string][]loom.Rule
+	gates               map[string]rootGate
+	schema              gql.Schema
+	auth                Auth
+	policy              Policy
+	maxDepth            int
+	limits              Limits
 	// subsOpen counts each tenant's open subscriptions (Limits.MaxSubscriptions)
 	subsMu   sync.Mutex
 	subsOpen map[string]int
@@ -100,8 +101,16 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		writeBudgetError(w, e)
 		return
 	}
+	if h.filterIntrospection {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
+	schema, err := h.requestSchema(r.Context(), req.Query)
+	if err != nil {
+		http.Error(w, `{"errors":[{"message":"schema unavailable"}]}`, http.StatusInternalServerError)
+		return
+	}
 	params := gql.Params{
-		Schema:         h.schema,
+		Schema:         schema,
 		RequestString:  req.Query,
 		VariableValues: req.Variables,
 		OperationName:  req.OperationName,

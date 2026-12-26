@@ -16,6 +16,8 @@ import (
 
 	gql "github.com/graphql-go/graphql"
 	"github.com/graphql-go/graphql/language/ast"
+
+	"github.com/go-apis/loom/opprofile"
 )
 
 // Limits bounds the work one request may ask of the gateway, on top of
@@ -181,17 +183,24 @@ func (h *handler) admit(ctx context.Context, query string, vars map[string]any, 
 			return be
 		}
 	}
-	if h.maxDepth <= 0 && h.limits.MaxFields <= 0 && h.limits.MaxCost <= 0 {
+	restricted := opprofile.Restricted(ctx)
+	if !restricted && h.maxDepth <= 0 && h.limits.MaxFields <= 0 && h.limits.MaxCost <= 0 {
 		return nil
 	}
 	doc := parseQuery(query)
 	if doc == nil {
+		if restricted {
+			return &budgetError{status: http.StatusBadRequest, msg: "invalid query"}
+		}
 		return nil // the executor reports syntax errors
 	}
 	if h.maxDepth > 0 {
 		if d := docDepth(doc); d > h.maxDepth {
 			return &budgetError{status: http.StatusBadRequest, msg: fmt.Sprintf("query depth %d exceeds the limit of %d", d, h.maxDepth)}
 		}
+	}
+	if restricted && !h.profileAdmits(ctx, doc, opName) {
+		return &budgetError{status: http.StatusForbidden, msg: "access denied"}
 	}
 	if h.limits.MaxFields <= 0 && h.limits.MaxCost <= 0 {
 		return nil

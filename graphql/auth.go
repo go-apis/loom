@@ -226,7 +226,12 @@ func baseline(d Decision) error {
 			if !a.All {
 				return fmt.Errorf(`access denied: namespace "*" needs all-namespace access`)
 			}
-			return nil
+			// At discovery, * is also a probe for the caller's wildcard
+			// role. Only lists actually accept * as a cross-namespace
+			// document read; a single read still needs a matching role.
+			if !d.Probe || d.List {
+				return nil
+			}
 		}
 		if !a.allows(d.Namespace) {
 			return fmt.Errorf("access denied: namespace %q", d.Namespace)
@@ -299,6 +304,9 @@ func policyFrom(ctx context.Context) Policy {
 // context's Policy — or DefaultPolicy when none is mounted.
 func decide(ctx context.Context, d Decision) error {
 	d.Access, d.HasAccess = AccessFrom(ctx)
+	if err := checkProfile(ctx, d); err != nil {
+		return err
+	}
 	if p := policyFrom(ctx); p != nil {
 		return p(ctx, d)
 	}

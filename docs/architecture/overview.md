@@ -45,6 +45,7 @@ limits separate from normal project loading. For schema branches see
 | Series | [series](../../api_series.go) | `apiAppendSeries` |
 | Query decoding and JSON responses | [codec](../../api_codec.go) | `queryFromURL` |
 | GraphQL field selection | [resolvers](../../graphql/resolvers.go) | `listFields` |
+| Job operation profiles | [admission](../../graphql/profile_admission.go) | `profileAdmits` |
 | List cursors | [lists](../../graphql/lists.go) | `queryFromArgs` |
 
 Trace a write from Dispatch through the transaction and the command handler.
