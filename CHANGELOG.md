@@ -23,8 +23,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - Both suites pass on PostgreSQL and SQLite, with and without `-race`, a store of `v0.223.0` migrates
   on both, and both builds work on one PostgreSQL database at the same time. Dispatch and
   snapshots cost what they did, and timers on PostgreSQL fire 2 to 4 times as fast
-  ([report](docs/measurements/release-candidate/README.md)). As before, **`Migrate` beside a running
-  service can fail with a deadlock** (SQLSTATE 40P01), or make one of its dispatches fail: repeat the call.
+  ([report](docs/measurements/release-candidate/README.md)).
 
 - **A workflow that v0.223.0 left open goes on after the upgrade as it would have**, on a build with new
   versions too, and after a rollback: the same commands, deadlines, effects with their keys, and repairs. A service that
@@ -79,6 +78,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- **`Migrate` beside a running service on PostgreSQL no longer fails with a deadlock** (SQLSTATE 40P01). It tries
+  the step again by itself, up to 10 times, so a deploy need not repeat the call. It also locks one table
+  at a time now, and leaves out what is there already, so that it no longer brings the service's dispatches into
+  deadlocks: 23% of them before in a busy test, and none after ([measurements](docs/measurements/migrate-deadlocks.md)).
+  Loom's own schema is therefore no longer applied in one transaction. If `Migrate` is stopped, the next call
+  completes it. Loom does not repeat a dispatch that ends in a deadlock.
 - **A batch on SQLite now completes, and runs each command once.** Its items could not be
   marked done there, so the runner failed and dispatched them again on every poll.
 

@@ -116,6 +116,14 @@ An unconfirmed apply exits nonzero before inspection. A confirmed apply first in
 
 The CLI executes no SQL from manifests or plans and performs no drift repair. Apply runs configured backfills and provisions partitions. For this call it skips immediate series expiry and index removal, preserving existing rows and old partitions. The application’s scheduled maintenance and TimescaleDB retention policies still enforce configured retention. Direct calls to `Client.Migrate(ctx)` keep their existing maintenance behavior. Keep this command separate from service startup.
 
+## Beside a running service
+
+On PostgreSQL, Migrate may run while services dispatch. Each statement of Loom's own schema is a transaction of its own that locks one table, and a column or index that is there already takes no lock. A missing column needs a short exclusive lock on its table, so it waits for the transactions that use the table, and later ones wait behind it.
+
+**Do not repeat Migrate by hand after a deadlock (SQLSTATE 40P01).** It tries the step again itself, up to 10 times, with a growing wait of at most 2 seconds, and keeps the migration lock meanwhile. The wait ends when the context does. If all tries fail, the error gives their number and unwraps to the `*pgconn.PgError`: look for what else locks the tables, such as another tool's DDL. Any other error returns at once.
+
+Loom does not repeat a dispatch that ends in a deadlock, since the caller decides that. None did in the [measurements](../measurements/migrate-deadlocks.md). SQLite has no such error.
+
 ## Catalog coverage
 
 - The planner checks core tables, archive storage, dedup blocks, shred epochs, configured indexes, typed tables and series. It compares column names, declared types, nullability, defaults, primary-key order and the event stream uniqueness constraint. SQLite typed tables accept the runtime and generated SQL type spellings. An extra column on a managed table is reported for review. Unrelated tables and undeclared indexes are left alone.

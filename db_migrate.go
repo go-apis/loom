@@ -21,6 +21,11 @@ import (
 // partition of a @retain series, from colliding in the catalog, so the
 // instances of a rollout, or a test suite's packages on one DSN, wait
 // their turn on a lock held for the whole migration.
+//
+// It may run beside a service on PostgreSQL. A step that ends in a deadlock
+// (SQLSTATE 40P01) is tried again under the same lock, up to 10 times with a
+// growing wait that ends with ctx. After the last try the error gives their
+// number and unwraps to the *pgconn.PgError. Any other error returns at once.
 func (c *Client) Migrate(ctx context.Context) error {
 	if _, fixture := c.db.(*workflowTestStorage); fixture {
 		// Schema defaults and database functions keep the store's native clock.
@@ -31,17 +36,27 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	schema := postgres.DDL
-	if c.pool == nil {
-		schema = sqlitedialect.DDL
+	if c.pool != nil {
+		if err := c.migratePostgresDDL(ctx, postgres.DDL+dedupDDL+shredEpochDDL); err != nil {
+			return err
+		}
+	} else {
+		schema := sqlitedialect.DDL
 		if c.sqliteListIndexes {
 			schema += sqlitedialect.ListIndexDDL
 		}
+		if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
+			return err
+		}
 	}
-	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
-		return err
+	// each step retries its own deadlocks: as a whole where that is safe, and
+	// in smaller parts where it is not, or where a part takes long
+	whole := func(step func(context.Context) error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			return c.retryDeadlock(ctx, func() error { return step(ctx) })
+		}
 	}
-	if err := c.migrateOperationHistory(ctx); err != nil {
+	if err := whole(c.migrateOperationHistory)(ctx); err != nil {
 		return err
 	}
 	if c.pool == nil {
@@ -84,33 +99,24 @@ func (c *Client) Migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := c.migrateArchive(ctx); err != nil {
-		return err
+	for _, step := range []func(context.Context) error{
+		c.migrateArchive,
+		whole(c.seedFloors),
+		c.migrateTables,
+		c.migrateEntityReuse,
+		// CREATE INDEX CONCURRENTLY refuses a transaction: declared @table
+		// indexes go after the table DDL, each on its own connection
+		c.migrateIndexes,
+		c.dropRetiredIndexes,
+		whole(c.migrateSeries),
+		whole(c.checkStoredCommands),
+		whole(c.checkLogTypes),
+	} {
+		if err := step(ctx); err != nil {
+			return err
+		}
 	}
-	if err := c.seedFloors(ctx); err != nil {
-		return err
-	}
-	if err := c.migrateTables(ctx); err != nil {
-		return err
-	}
-	if err := c.migrateEntityReuse(ctx); err != nil {
-		return err
-	}
-	// CREATE INDEX CONCURRENTLY refuses a transaction: declared @table
-	// indexes go after the table DDL, each on its own connection
-	if err := c.migrateIndexes(ctx); err != nil {
-		return err
-	}
-	if err := c.dropRetiredIndexes(ctx); err != nil {
-		return err
-	}
-	if err := c.migrateSeries(ctx); err != nil {
-		return err
-	}
-	if err := c.checkStoredCommands(ctx); err != nil {
-		return err
-	}
-	return c.checkLogTypes(ctx)
+	return nil
 }
 
 func (c *Client) migrateSQLiteColumn(ctx context.Context, table, name, ddl string) error {

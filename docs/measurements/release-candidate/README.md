@@ -7,7 +7,7 @@ was published, merged or tagged.
 **Result:** the last run of each suite passes on both stores, with and without `-race`,
 and no data race was reported. A v0.223.0 store migrates on both, and both builds work on one
 PostgreSQL database at the same time. No benchmark shows a loss. There are
-[two findings](#findings) for the maintainer, and neither is fixed here. The first has been fixed since.
+[two findings](#findings) for the maintainer, and neither is fixed here. Both have been fixed since.
 
 ## Suites
 
@@ -173,4 +173,8 @@ it cancels the context of `Start`, for want of `Close`, after the time is taken.
    the service fail with one. It takes exclusive locks on many tables in one transaction. **v0.223.0 does the
    same**: beside a running v0.223.0, in three rounds of 20 calls each, 3 of its calls failed and 3 of the
    candidate's, all in the busiest round. The first migration to the candidate met it in 3 of 4 tries. Nothing is half done, and a
-   repeated call succeeds. Repeat `Migrate` on this error in a deploy.
+   repeated call succeeds.
+   **Fixed since:** `Migrate` tries a step again by itself after a deadlock, and locks one table at a time, and only
+   if something is missing. Do not repeat it by hand. Beside a busy service 51 of 300 calls failed before and none
+   after, and 1,752 of 7,506 dispatches ended in a deadlock before and none of 7,565 after
+   ([measurements](../migrate-deadlocks.md)). v0.223.0 itself still needs the repeat.

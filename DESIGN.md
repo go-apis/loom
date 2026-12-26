@@ -946,7 +946,8 @@ generated switches, folds from generated assignments.
   uses, so before each create `Migrate` looks the name up in `pg_index`:
   valid is a no-op (a second `Migrate` changes nothing), invalid is dropped
   `CONCURRENTLY` and created again, up to 3 attempts, then an error naming
-  the index and table. An index is matched by name only — a changed
+  the index and table. A build that ends in a deadlock goes through the retry
+  that every step of `Migrate` has (`retryDeadlock`, `db_migrate_steps.go`). An index is matched by name only — a changed
   column list gets a new default name, and the old index is left for the
   operator to drop, like an extra column. `Rebuild` and `Reset` empty
   tables with `DELETE`, never truncate or drop, so declared indexes (slow
