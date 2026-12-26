@@ -323,10 +323,9 @@ func (c *Client) releaseLooks(due []dueLook) {
 
 // lookDueSQLite is lookDue's claim on SQLite, where UPDATE cannot both
 // join a FOR UPDATE SKIP LOCKED-claimed subquery and RETURNING the
-// row's pre-update value (claimDueTimersSQLite, timers.go). A single
-// process has no other claimant to skip past, so claiming each
-// candidate row with the same not-already-leased condition the read
-// just saw, re-checked at update time, is enough.
+// row's pre-update value. A single process has no other claimant to skip
+// past, so claiming each candidate row with the same not-already-leased
+// condition the read just saw, re-checked at update time, is enough.
 func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error) {
 	var due []dueLook
 	rows, err := c.db.Query(ctx, `

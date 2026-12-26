@@ -3,9 +3,7 @@ package loom
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -103,57 +101,6 @@ func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error 
 	return err
 }
 
-// startTimerRunner fires due timers until ctx ends. Runs on every
-// instance of the newest generation alive (every instance, with no
-// generations); SKIP LOCKED leases make concurrent runners safe.
-func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
-	c.goWork(ctx, "timers", func(ctx context.Context) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-c.beatReady():
-		}
-		t := time.NewTicker(poll)
-		defer t.Stop()
-		var ensured time.Time
-		for {
-			// the newest build's registry is the schedule: read it into
-			// the timer table now and again (schedules.go)
-			if c.newest() && time.Since(ensured) >= scheduleEnsure {
-				if err := c.ensureSchedules(ctx); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					c.log.ErrorContext(ctx, "schedules not written", "error", err)
-				} else {
-					ensured = time.Now()
-				}
-			}
-			// an instance a newer generation has superseded leaves the
-			// timers to it: they hold commands, and the newest build is
-			// the one to run them (instances.go)
-			for c.newest() {
-				n, err := c.fireDueTimers(ctx, 50)
-				if err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					c.log.ErrorContext(ctx, "timer runner failed", "error", err)
-					break
-				}
-				if n == 0 {
-					break
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-		}
-	})
-}
-
 // timerLease is how long a claimed timer is hidden from other pollers
 // while it fires. A claim pushes fire_at this far out and commits; if the
 // process dies before the post-fire delete, the row comes due again when
@@ -177,9 +124,9 @@ type dueTimer struct {
 // No transaction across a dispatch (docs/adr/0002). The audit, per
 // runner:
 //
-//   - timers (fireDueTimers, here): claim -> commit -> fire. The claim is
-//     one autocommitted UPDATE that leases the batch; every fire, park and
-//     conditional delete runs after it, with no claim transaction open.
+//   - timers (timer_runner.go): claim -> commit -> fire. The claim is one
+//     autocommitted UPDATE that leases the row; its fire, park and
+//     conditional delete run after it, with no claim transaction open.
 //     Before this, the claim transaction held the rows' FOR UPDATE locks
 //     across each fire: a fired command whose reactions re-armed the same
 //     key waited on that row lock while holding the namespace append lock
@@ -187,7 +134,7 @@ type dueTimer struct {
 //     dispatch — a cycle half in the application, which Postgres cannot
 //     see (runsheet on v0.50.0, 2026-09-25).
 //   - durable reaction retries and effect lease waits (retry.go fireRetry):
-//     claimed in the same lease;
+//     claimed by the same lease;
 //     c.react runs with no transaction open, and only its outcome (clear,
 //     re-arm, park) is written, in a short transaction of its own.
 //   - batches (batch.go batchStep): already claim -> commit -> work; each
@@ -204,130 +151,6 @@ type dueTimer struct {
 //     dispatch inline, but it is another service's: its append lock,
 //     outbox and timer rows are none the relay holds, so it cannot close
 //     this cycle. Documented, not changed.
-
-// fireDueTimers leases a batch of due timers, then — the claim committed —
-// dispatches each in its own unit of work and deletes the fired row if it
-// is still the version it claimed. A timer whose dispatch keeps failing is
-// parked to dead letters — fired loudly-broken, never lost.
-func (c *Client) fireDueTimers(ctx context.Context, limit int) (int, error) {
-	batch, err := c.claimDueTimers(ctx, limit)
-	if err != nil || len(batch) == 0 {
-		return 0, err
-	}
-	for i, d := range batch {
-		if err := c.fireClaimed(ctx, d); err != nil {
-			c.releaseTimers(batch[i:])
-			return 0, err
-		}
-	}
-	return len(batch), nil
-}
-
-// claimDueTimers leases up to limit due timers in one autocommitted
-// statement: SKIP LOCKED keeps concurrent pollers apart for the instant of
-// the claim, and the pushed-out fire_at keeps them apart afterwards, with
-// no lock held.
-func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, error) {
-	if c.pool == nil {
-		return c.claimDueTimersSQLite(ctx, limit)
-	}
-	rows, err := c.db.Query(ctx, `
-		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3)
-		FROM (
-			SELECT service, key, fire_at FROM loom_timers
-			WHERE service = $1 AND fire_at <= now()
-			ORDER BY fire_at ASC
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
-		) due
-		WHERE t.service = due.service AND t.key = due.key
-		RETURNING t.key, t.command_type, t.command_version, t.command, t.meta, t.fire_at, due.fire_at`,
-		c.reg.Service, limit, timerLease.Seconds())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var batch []dueTimer
-	for rows.Next() {
-		var d dueTimer
-		if err := rows.Scan(&d.key, &d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.leasedAt, &d.dueAt); err != nil {
-			return nil, err
-		}
-		batch = append(batch, d)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.SliceStable(batch, func(i, j int) bool { return batch[i].dueAt.Before(batch[j].dueAt) })
-	return batch, nil
-}
-
-// claimDueTimersSQLite is claimDueTimers on SQLite, where UPDATE cannot
-// both join a FOR UPDATE SKIP LOCKED-claimed subquery and RETURNING the
-// row's pre-update value. A single process has no other claimant to
-// skip past, so the CAS on fire_at — update only if it still reads what
-// this read just saw — is enough: a row that changed between the two
-// (another poller, in theory, or the row firing twice) is simply
-// skipped, exactly as a lost SKIP LOCKED race would be.
-func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTimer, error) {
-	rows, err := c.db.Query(ctx, `
-		SELECT service, key, fire_at FROM loom_timers
-		WHERE service = $1 AND fire_at <= now()
-		ORDER BY fire_at ASC
-		LIMIT $2`, c.reg.Service, limit)
-	if err != nil {
-		return nil, err
-	}
-	type seen struct {
-		service, key string
-		fireAt       time.Time
-	}
-	var dues []seen
-	for rows.Next() {
-		var s seen
-		if err := rows.Scan(&s.service, &s.key, &s.fireAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		dues = append(dues, s)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	leaseTo := nowUTC().Add(timerLease)
-	var batch []dueTimer
-	for _, s := range dues {
-		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at = $4
-			WHERE service = $1 AND key = $2 AND fire_at = $3`,
-			s.service, s.key, s.fireAt, leaseTo)
-		if err != nil {
-			return nil, err
-		}
-		if tag.RowsAffected() == 0 {
-			continue // claimed, deleted or rearmed since the read above
-		}
-		var d dueTimer
-		d.key = s.key
-		d.dueAt = s.fireAt
-		d.leasedAt = leaseTo
-		if err := c.db.QueryRow(ctx, `
-			SELECT command_type, command_version, command, meta FROM loom_timers
-			WHERE service = $1 AND key = $2`, s.service, s.key).
-			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta); err != nil {
-			if errors.Is(err, ErrNoRows) {
-				continue
-			}
-			return nil, err
-		}
-		batch = append(batch, d)
-	}
-	sort.SliceStable(batch, func(i, j int) bool { return batch[i].dueAt.Before(batch[j].dueAt) })
-	return batch, nil
-}
 
 // fireClaimed fires one leased timer. Nothing here runs inside the claim.
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
@@ -366,21 +189,18 @@ func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) erro
 	return err
 }
 
-// releaseTimers hands claims back unfired (the runner is stopping, or a
-// fire's bookkeeping failed), restoring their due time so the next poll
-// takes them instead of waiting out the lease. Best effort: a release that
-// fails leaves the lease to expire.
-func (c *Client) releaseTimers(batch []dueTimer) {
+// releaseTimer hands a claim back (the runner is stopping, or a fire's
+// bookkeeping failed), restoring its due time so the next poll takes it
+// instead of waiting out the lease. Best effort: a release that fails
+// leaves the lease to expire.
+func (c *Client) releaseTimer(d dueTimer) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, d := range batch {
-		if _, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at=$5
-			WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-			c.reg.Service, d.key, d.leasedAt, d.cmd, d.dueAt); err != nil {
-			c.log.WarnContext(ctx, "timer release failed; lease will expire", "key", d.key, "error", err)
-			return
-		}
+	if _, err := c.db.Exec(ctx, `
+		UPDATE loom_timers SET fire_at=$5
+		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
+		c.reg.Service, d.key, d.leasedAt, d.cmd, d.dueAt); err != nil {
+		c.log.WarnContext(ctx, "timer release failed; lease will expire", "key", d.key, "error", err)
 	}
 }
 

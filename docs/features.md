@@ -49,6 +49,27 @@ schedule clientSweep every 1m -> SweepClients @in(platform)
 A cache each instance keeps in its own memory is not this: each instance
 must refresh its own, and its ticker stays.
 
+### Timers side by side
+
+**Since** the next release (`Config.TimerConcurrency`)
+
+One client fires up to `Config.TimerConcurrency` due timers, schedules,
+`Client.Every` functions and `@retry` reactions at a time: half the pool, at
+most 8, unless set. A call that hangs delays none of the others while a slot is
+free. Commands to the same aggregate instance keep their due order.
+
+Makes unnecessary: a goroutine started inside an `Every` function so that a slow
+sweep does not hold up the rest (it outlives the tick, and `Close` does not wait
+for it); a second service for the slow ones.
+
+```go
+loom.New(loom.Config{DB: pool, Registry: reg, TimerConcurrency: 4})
+```
+
+`Start` refuses a pool that is too small for it
+([connections](cloud-run.md#postgres-connections),
+[measurements](measurements/timers.md)).
+
 ## Instances that wait or must be watched
 
 ### `@loop` aggregates, waits and approvals

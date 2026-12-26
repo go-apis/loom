@@ -88,9 +88,18 @@ func (s ResourceStore) Another(t *testing.T) ResourceStore {
 	return ResourceStore{DB: newPostgres(t, 4)}
 }
 
+// BenchmarkStore opens an empty store, "postgres" or "sqlite", for a benchmark.
+func BenchmarkStore(b *testing.B, store string) ResourceStore {
+	b.Helper()
+	if store == "sqlite" {
+		return ResourceStore{SQLitePath: filepath.Join(b.TempDir(), "loom.db")}
+	}
+	return ResourceStore{DB: newPostgres(b, 20)}
+}
+
 func resourcePostgres(t *testing.T) *pgxpool.Pool { t.Helper(); return newPostgres(t, 20) }
 
-func newPostgres(t *testing.T, conns int32) *pgxpool.Pool {
+func newPostgres(t testing.TB, conns int32) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("LOOM_TEST_PG")
 	if dsn == "" {

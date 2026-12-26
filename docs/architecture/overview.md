@@ -60,6 +60,7 @@ projection that can lag the log.
 | --- | --- | --- |
 | Startup | [runners](../../runner.go) | `Start` |
 | Background work and its end | [close](../../close.go) | `Close` |
+| Due timers side by side, their order and the least pool | [timers](../../timer_runner.go) | `timerRunner` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
@@ -82,6 +83,11 @@ events. An in-memory position can lead its durable checkpoint. Check restart,
 idle and competing-runner behavior before changing when a position is saved.
 Do not carry a database transaction across a process reaction's dispatch.
 
+A due timer is claimed by the goroutine that fires it, never before it has a slot.
+Rows that must keep an order share a lane (`timerLane`). Anything new that a client
+keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`
+counts against the pool.
+
 ## Storage
 
 | Change | Source | Symbol |
@@ -102,7 +108,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | The lead for resource work, apart from the process lease | [election](../../election.go) | `resourceLead` |
 | Warning that no client does resource work | [unworked](../../resource_unworked.go) | `watchUnworkedResources` |
 | Attempts whose resource or driver a build does not know | [undeclared](../../resource_undeclared.go) | `findResourcesAtStart` |
-| Clients that learn of resources while they run, and the least pool | [late](../../resource_late.go) | `learnResources` |
+| Clients that learn of resources while they run | [late](../../resource_late.go) | `learnResources` |
 | Offering the resource lead when a driver is missing | [undeclared](../../resource_undeclared.go) | `offerResourceLead` |
 | Held attempts that no loop will release | [loopless](../../resource_loopless.go) | `checkLooplessResources` |
 | Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |

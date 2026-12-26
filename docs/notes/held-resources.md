@@ -360,13 +360,14 @@ On PostgreSQL a client keeps these connections of its pool, and works with the r
 | One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt` |
 | One for the resource lease | while it leads the resource work. It can with `ResourceRunner` and no local driver in use |
 
-If a pool has no more than that, everything in the client waits for ever. So `Start`
-of a client with `ResourceRunner` refuses such a pool and names the smallest
-`MaxConns` that works: **4** for a runner that can hold both leases, **3** for one that
-can hold one of them. A runner whose service has no resources yet is counted as if it
-had. This is the least that works, not a good size, because all work then takes turns
-on one connection. The check knows of one client: if several share a pool, add up
-what each keeps. Other clients are not checked.
+If a pool has no more than that, everything in the client waits for ever. Each timer
+that fires may hold one too. So `Start` refuses a pool without room for these, the
+timers and one more, and names the smallest `MaxConns` that works. With one timer at a
+time that is **5** for a runner that can hold both leases, and **4** for one that can hold
+one of them ([the count](../cloud-run.md#postgres-connections)). A runner whose service
+has no resources yet is counted as if it had. This is the least that works, not a good
+size, because all other work then takes turns on one connection. The check knows of one
+client: if several share a pool, add up what each needs.
 
 **If no runner is there,** a client without `ResourceRunner` logs
 `resource work is due and no client does it` as a warning, one to two minutes

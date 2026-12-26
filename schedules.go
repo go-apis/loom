@@ -47,6 +47,10 @@ const tickType = "loom:tick"
 // instance keeps in its own memory is not that: every instance must
 // refresh its own, and a plain ticker in the instance is the right tool.
 //
+// fn may run at the same time as other functions, commands and reactions,
+// up to Config.TimerConcurrency, but never as itself. One that hangs keeps
+// its slot, so give what it calls a deadline.
+//
 // Call Every before Start. name is the schedule's, unique among the
 // service's schedules and the schema's; it is how the work is told
 // apart in Status and the timer table, so keep it across builds.

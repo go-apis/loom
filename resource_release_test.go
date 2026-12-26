@@ -1014,8 +1014,10 @@ func (h *releases) crashDuringStop(work func()) {
 	}
 }
 
+// Its stores run beside each other: it is the slowest test by far.
 func TestResourceEndingRecovery(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		ctx := t.Context()
 		done := func(h *releases) {
 			h.t.Helper()

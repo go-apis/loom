@@ -24,7 +24,7 @@ import (
 // Postgres (db.go): every statement the rest of the package writes in
 // Postgres' dialect is rewritten in sqlitedialect.Translate before it reaches the
 // driver, so none of those ~25 files know which store they are talking
-// to. A few call sites whose SQL has no SQLite equivalent (claimDueTimers,
+// to. A few call sites whose SQL has no SQLite equivalent (claimTimer,
 // flushCheckpoints, migrateLock) are special-cased on c.pool == nil
 // instead.
 

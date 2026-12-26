@@ -417,8 +417,10 @@ everything else — `Dispatch`, `Load`, the readers, the relay — queues
 behind what is left. `pgxpool` defaults to `max(NumCPU, 4)` connections,
 so two services sharing one pool on a four-core host park all four and
 deadlock. Size `MaxConns` for the services on the pool, not for the host.
-Only a client with `Config.ResourceRunner` checks this: its `Start` refuses a
-pool with no connection to spare beside those it may keep, up to three.
+`Start` refuses a pool without room for the connections this client may keep (up
+to three), one for each timer it fires at once and one more, and names the
+smallest that works ([the count](docs/cloud-run.md#postgres-connections)). It
+knows of one client only.
 
 A process reacts to what happens after it is deployed. On `Start`, a
 process with no checkpoint row is checkpointed at the log's head before
@@ -683,6 +685,23 @@ loom.CancelTimer(&CancelOrder{...})            // delete the pending timer
 A runner fires due timers; a firing that keeps failing parks to dead
 letters. Three-year W-8 expiries and 200ms test timers use the same
 mechanism.
+
+Due timers, schedules, `Client.Every` functions and `@retry` reactions fire
+side by side, up to `Config.TimerConcurrency` at a time (half the pool, at
+most 8, unless set). One that hangs takes one of those and delays none of the
+others, until as many hang as there are: give every outside call a deadline.
+What waits for a free slot is not claimed, so it spends none of its 5-minute
+lease and another instance may take it.
+
+Commands to the same aggregate instance keep their due order and never
+overlap, across instances of the service too, and so do the events of one
+aggregate instance that one process retries. (Another instance can tell only
+while all run this release, and for the 5 minutes of the lease.) If a process
+dies, what it was firing, and later commands to the same aggregate instance,
+wait for that lease to end. A key never overlaps itself in a process.
+Everything else may run at the same time, so functions and reactions
+that share memory have to guard it. On SQLite, which has one writer, commands
+take turns with each other, but not with functions or reactions.
 
 Commands declare what they emit (`-> OrderPlaced`) and reactions declare
 what they dispatch — both are runtime-enforced contracts, so the schema can

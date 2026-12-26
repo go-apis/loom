@@ -109,17 +109,39 @@ Each started client reserves:
 - one more while leading the work on
   [held resources](notes/held-resources.md#connections), only with
   `Config.ResourceRunner` and remote drivers;
-- working connections for runner steps, instance beats, the relay,
-  timers, HTTP requests and notifications.
+- one for each timer that fires, and working connections for runner steps,
+  instance beats, the relay, HTTP requests and notifications.
 
 So a client keeps up to three connections for as long as it runs or leads.
-With `Config.ResourceRunner`, `Start` refuses a pool that is not larger than what
-that client may keep, and names the smallest `MaxConns` that works: 4 for one that
-can hold both leases, 3 for one that never contests the process lease. That is the
-least at which nothing hangs, not a recommended size: all work then takes turns on
-one connection. The check knows of one client. If several share a pool, add up what
-each keeps. A client without `ResourceRunner` is not checked: it keeps up to two,
-and needs at least 3.
+
+Timers can keep more. Up to `Config.TimerConcurrency` of them fire at once. Loom
+uses one connection at a time for each, and one to look for due rows, but a timer
+may keep its connection for as long as it runs: a command's handler runs in its
+transaction, and a `Client.Every` function may open one on the pool. Such a
+function may also need a second one, to `Dispatch`. So the smallest pool that works is
+
+```
+MaxConns = kept (1 to 3) + TimerConcurrency + 1
+```
+
+With that, every lease gets its connection even while all timers hang, and of the
+timers that wait for a second connection one always gets it. With one less, as many
+functions as there are slots can wait for each other for ever. `Start` refuses such
+a pool, and names the smallest one that works:
+
+| The client | Kept | With 1 timer at a time | With 2 | With 8 |
+| --- | --- | --- | --- | --- |
+| has no local process, hook or resource runner | 1 | 3 | 4 | 10 |
+| can take the process lease, or the resource lease | 2 | 4 | 5 | 11 |
+| can take both | 3 | 5 | 6 | 12 |
+
+If `TimerConcurrency` is not set it is half of `MaxConns`, at most 8, and never more
+than this leaves room for, so only a pool below the column for 1 is refused. At 1 a
+slow timer delays the others, and `Start` logs a warning that names the `MaxConns`
+for 2. These are the least at which nothing hangs, not recommended sizes: all other
+work then takes turns on one connection. The check knows of one client. If several
+share a pool, add up what each needs. It cannot know what your code does either: a
+timer that holds two connections and waits for a third needs more.
 
 `StepConcurrency` limits projection/process steps only. It is not a
 reservation for HTTP traffic and does not limit all background loops.

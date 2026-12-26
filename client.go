@@ -90,6 +90,21 @@ type Config struct {
 	// dispatches always find headroom regardless of pool size.
 	StepConcurrency int
 
+	// TimerConcurrency is how many due timers one client fires at a time:
+	// commands from At and After, schedules, Every functions and @retry
+	// reactions together. One that hangs takes one of these and delays none
+	// of the others while another is free. Commands to the same aggregate
+	// instance keep their due order, and so do an instance's events that one
+	// process retries. On SQLite, which has one writer, commands take turns
+	// whatever this says. 1 fires everything in turn.
+	//
+	// Each timer that fires may hold a connection, so Start refuses a pool
+	// with fewer than this many, one more to work with, and those the client
+	// keeps for as long as it runs (docs/cloud-run.md). Zero (the default)
+	// takes half the pool's MaxConns, at most 8, and no more than fit. On
+	// SQLite, where Loom opens the connections, that is 5.
+	TimerConcurrency int
+
 	// RunnerIdlePoll is how long a projection or process runner with
 	// nothing to do may sleep before it steps unwoken. New events wake a
 	// runner at once through the log fan-out (NOTIFY), so the unwoken
@@ -254,10 +269,9 @@ type Config struct {
 	// that lacks the driver of a held attempt offers the lead to the others now
 	// and then.
 	//
-	// The leader keeps a connection of DB for it. Start refuses a pool that is
-	// not larger than what this client may keep: at least 3, and 4 if it also
-	// has a process of local events, or OnDeadLetter, OnRunnerLag or
-	// OnEffectInDoubt.
+	// The leader keeps a connection of DB for it, and Start counts it: the
+	// smallest pool is then 4, and 5 if the client also has a process of local
+	// events, or OnDeadLetter, OnRunnerLag or OnEffectInDoubt (TimerConcurrency).
 	//
 	// The runner also compares each driver's inventory with the store every
 	// LoopEvery, and reports instances no attempt accounts for: orphans.
@@ -299,40 +313,41 @@ type Client struct {
 	work   clientWork // what runs in the background, for Close (close.go)
 	// seriesTimescale records what migrateSeries found: with the extension,
 	// retention is a hypertable policy and partition upkeep is a no-op.
-	seriesTimescale bool
-	bus             Bus
-	reg             *Registry
-	log             *slog.Logger
-	readerNudge     chan struct{} // log advanced: wake the fan-out reader (runReader)
-	fan             *logFanout    // shared log tail + typed runner wake-ups
-	relayNudge      chan struct{} // outbox rows written: wake the relay
-	batchNudge      chan struct{} // batch enqueued: wake the batch runner
-	stepSem         chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
-	runnerIdlePoll  time.Duration // Config.RunnerIdlePoll
-	checkpointEvery time.Duration // Config.CheckpointEvery
-	posMu           sync.Mutex    // guards positions
-	positions       []*runnerPos  // every runner's position, for the checkpoint flusher
-	notifyMu        sync.Mutex    // guards the burst-scoped notifier
-	notifying       bool
-	notifyPending   bool
-	started         atomic.Bool                   // Start is called at most once successfully
-	loopFails       int                           // Config.LoopFailureLimit
-	loopWorker      string                        // identifies this client's workflow claims
-	clock           runnerClock                   // real time, except in this module's own tests (clock.go)
-	leader          leaderFlag                    // this instance holds the service's process lease (election.go)
-	gen             generation                    // Config.Generation, Config.Revision as the election orders them
-	release         int64                         // Config.Release, or LOOM_RELEASE
-	floors          floors                        // what is known of loom_event_floors (floor.go)
-	genOnce         sync.Once                     // the generation is resolved once, by whichever runner needs it first
-	resourceLeader  leaderFlag                    // this instance leads the service's resource work (election.go)
-	superseded      atomic.Bool                   // a newer generation is alive: this instance leaves the service's work to it (instances.go)
-	beaten          atomic.Pointer[chan struct{}] // closed after the instance's first beat; nil until Start
-	beatNudge       chan struct{}                 // another instance announced itself: beat now (instances.go)
-	beatAt          atomic.Pointer[time.Time]     // last successful instance beat
-	beatStale       atomic.Bool                   // a stale episode has been reported
-	beatFreshFor    time.Duration                 // initialized before beaten closes
-	every           []*ScheduleDef                // recurring functions added with Every (schedules.go)
-	procSteps       atomic.Int64                  // process runner steps in flight (a yielding leader drains them)
+	seriesTimescale  bool
+	bus              Bus
+	reg              *Registry
+	log              *slog.Logger
+	readerNudge      chan struct{} // log advanced: wake the fan-out reader (runReader)
+	fan              *logFanout    // shared log tail + typed runner wake-ups
+	relayNudge       chan struct{} // outbox rows written: wake the relay
+	batchNudge       chan struct{} // batch enqueued: wake the batch runner
+	stepSem          chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
+	timerConcurrency int           // Config.TimerConcurrency; 0 for what fits the pool
+	runnerIdlePoll   time.Duration // Config.RunnerIdlePoll
+	checkpointEvery  time.Duration // Config.CheckpointEvery
+	posMu            sync.Mutex    // guards positions
+	positions        []*runnerPos  // every runner's position, for the checkpoint flusher
+	notifyMu         sync.Mutex    // guards the burst-scoped notifier
+	notifying        bool
+	notifyPending    bool
+	started          atomic.Bool                   // Start is called at most once successfully
+	loopFails        int                           // Config.LoopFailureLimit
+	loopWorker       string                        // identifies this client's workflow claims
+	clock            runnerClock                   // real time, except in this module's own tests (clock.go)
+	leader           leaderFlag                    // this instance holds the service's process lease (election.go)
+	gen              generation                    // Config.Generation, Config.Revision as the election orders them
+	release          int64                         // Config.Release, or LOOM_RELEASE
+	floors           floors                        // what is known of loom_event_floors (floor.go)
+	genOnce          sync.Once                     // the generation is resolved once, by whichever runner needs it first
+	resourceLeader   leaderFlag                    // this instance leads the service's resource work (election.go)
+	superseded       atomic.Bool                   // a newer generation is alive: this instance leaves the service's work to it (instances.go)
+	beaten           atomic.Pointer[chan struct{}] // closed after the instance's first beat; nil until Start
+	beatNudge        chan struct{}                 // another instance announced itself: beat now (instances.go)
+	beatAt           atomic.Pointer[time.Time]     // last successful instance beat
+	beatStale        atomic.Bool                   // a stale episode has been reported
+	beatFreshFor     time.Duration                 // initialized before beaten closes
+	every            []*ScheduleDef                // recurring functions added with Every (schedules.go)
+	procSteps        atomic.Int64                  // process runner steps in flight (a yielding leader drains them)
 
 	watchMu  sync.Mutex
 	watchers map[chan struct{}]bool // SSE streams awaiting log advances
@@ -481,6 +496,9 @@ func New(cfg Config) (*Client, error) {
 			}
 		}
 	}
+	if cfg.TimerConcurrency < 0 {
+		return nil, errors.New("loom: Config.TimerConcurrency cannot be negative")
+	}
 	if cfg.Registry.hasPII() && cfg.Keys == nil {
 		return nil, fmt.Errorf("loom: the schema declares @pii fields — Config.Keys is required (see loom.LocalKeys)")
 	}
@@ -504,6 +522,8 @@ func New(cfg Config) (*Client, error) {
 		if sdb, err = openSQLite(cfg.SQLitePath); err != nil {
 			return nil, fmt.Errorf("loom: open sqlite: %w", err)
 		}
+		// room for them all, the process lease and one to work with
+		sdb.SetMaxOpenConns(max(sdb.Stats().MaxOpenConnections, cfg.TimerConcurrency+2))
 		db = &sqliteStorage{db: sdb}
 	}
 	c := &Client{
@@ -523,6 +543,7 @@ func New(cfg Config) (*Client, error) {
 		mesh:              cfg.Mesh,
 		meshTenant:        cfg.MeshTenant,
 		meshSecret:        cfg.MeshHookSecret,
+		timerConcurrency:  cfg.TimerConcurrency,
 		runnerIdlePoll:    cfg.RunnerIdlePoll,
 		checkpointEvery:   cfg.CheckpointEvery,
 		watchers:          map[chan struct{}]bool{},

@@ -18,6 +18,24 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   commit, and has neither held resources nor the changes of `v0.220.0`. Use
   `v0.223.0` or later. `v0.221.0` is not affected.
 
+### Changed
+
+- Due timers, schedules, `Client.Every` functions and `@retry` reactions now fire side
+  by side, up to the new `Config.TimerConcurrency` at a time: half the pool, at most 8,
+  unless set, and 5 on SQLite. One call that hung held up all of them before. A row is
+  claimed only once it can start, so one that waits no longer uses up its lease and
+  is not fired twice for it. Commands to the same aggregate instance keep their due
+  order. **Functions and reactions that share memory now have to guard it**, or set
+  `TimerConcurrency: 1` to fire everything in turn as before
+  ([timers](README.md#timers), [measurements](docs/measurements/timers.md)).
+- **`Start` refuses a PostgreSQL pool in which timers could block each other or a
+  lease for ever**, for every client and not only with `Config.ResourceRunner`. With one
+  timer at a time the least `MaxConns` is 3, 4 for a client that can take the
+  process lease or the resource lease, and 5 for one that can take both (it was 4).
+  pgx's default is 4 on a host with up to four CPUs, so set it for the last of
+  these before you upgrade. The error names the number
+  ([the count](docs/cloud-run.md#postgres-connections)).
+
 ### Added
 
 - `Client.Close(ctx)` stops a client's background work, waits until all of it has
@@ -106,9 +124,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   one that knew at `Start`. It matters if a first rollout is taken back while the old
   replicas go on. A service that never has resources pays one indexed query a minute
   ([guide](docs/notes/held-resources.md#turn-it-on)).
-- `Start` of a client with `Config.ResourceRunner` refuses a PostgreSQL pool that is not
-  larger than the connections this client may keep, and names the smallest `MaxConns`
-  that works. It hung without a word before. Other clients start as before
+- `Start` counts the connection that a leading resource runner keeps, and refuses a
+  PostgreSQL pool that has no room for it
   ([connections](docs/notes/held-resources.md#connections)).
 - A leading resource runner that finds held attempts of a driver it does not register
   gives up the lead for two polls, so that one with the driver can take it. If none

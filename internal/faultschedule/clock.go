@@ -329,6 +329,10 @@ func (c *Clock) Advance(d time.Duration) error {
 	return nil
 }
 
+// Jump moves the clock on without waiting for anybody, for a test in which a
+// goroutine blocks on purpose. What came due is rung at the next Step.
+func (c *Clock) Jump(d time.Duration) { c.offset.Add(int64(d)) }
+
 // Handled is how many ticks of tickers with this period have been received
 // and acted on.
 func (c *Clock) Handled(period time.Duration) int {

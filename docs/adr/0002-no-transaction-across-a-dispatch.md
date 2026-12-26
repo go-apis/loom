@@ -88,6 +88,14 @@ original `fire_at`, conditional on the lease, so a deploy does not hold them
 for the full lease. A leased row shows on `GET /timers` with its lease expiry
 as `fire_at`.
 
+**Changed 2026-12-26:** timers now fire side by side (`timer_runner.go`), so there is
+no batch. A row is read without a lock, and claimed by the same kind of statement, for
+one key and only if `fire_at` is still what was read, once a slot is free for it. What
+waits for a slot is not leased. The claim also writes the lease into the row's `meta`
+(`claimed_until`), so that another instance can tell a claimed row from one that is due
+in a few minutes, and leaves later commands to the same aggregate instance alone until
+it has fired. The rest of this decision stands.
+
 ### Durable retry rows
 
 `@retry` rows (`command_type = 'loom:retry'`) are claimed by the same lease.
