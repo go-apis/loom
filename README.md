@@ -696,9 +696,21 @@ lease and another instance may take it.
 Commands to the same aggregate instance keep their due order and never
 overlap, across instances of the service too, and so do the events of one
 aggregate instance that one process retries. (Another instance can tell only
-while all run this release, and for the 5 minutes of the lease.) If a process
-dies, what it was firing, and later commands to the same aggregate instance,
-wait for that lease to end. A key never overlaps itself in a process.
+while all run this release, and on PostgreSQL only for the 5 minutes of the
+lease.) A key never overlaps itself in a process.
+
+If a process dies, what it was firing is fired again: at least once, so what a
+timer does has to bear repeating. On PostgreSQL that, and later commands to the
+same aggregate instance, wait for the lease to end, since another instance may
+hold the row. On SQLite the next poll of any client on the file fires them, in
+their old order. Loom can tell because every timer that fires there has a locked
+file in `<database>-timers`, beside the database, and the kernel lets go of it
+when the process ends. A timer that a living client fires is never taken, however
+long it runs. Do not delete the files of a running service: without its file, only
+the 5 minutes protect a timer. A client that cannot write that directory or lock
+a file in it fires no timer, and one that cannot read it takes none. Both log
+the error and try again at each poll.
+
 Everything else may run at the same time, so functions and reactions
 that share memory have to guard it. On SQLite, which has one writer, commands
 take turns with each other, but not with functions or reactions.

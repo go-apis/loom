@@ -96,6 +96,34 @@ waits for a slot is not leased. The claim also writes the lease into the row's `
 in a few minutes, and leaves later commands to the same aggregate instance alone until
 it has fired. The rest of this decision stands.
 
+**Changed 2026-12-26, for SQLite:** the lease is only the fallback there. All clients
+of a SQLite file are on one host, so the kernel can say whether the holder of a claim
+still exists. Each fire holds an exclusive `flock` on a file of its own in
+`<database>-timers`, from before the claim until its outcome is recorded, and the
+claim writes that file's name into the row's `meta` (`claimed_by`). The file says
+which row it is for and when that was due. Every pass over the due rows first tries
+to lock the files it finds (`timer_hold.go`):
+
+- It succeeds: nobody fires the timer. The row gets its due time back, if it still
+  has that claim, and the file is removed.
+- It fails: somebody does. The row and its lane are left alone, also after the lease.
+- It cannot be tried, such as for want of rights or of file descriptors: that counts as
+  a failure, and is logged. If the directory cannot be read, no timer is fired.
+- The row names a file that is missing, or none: that proves nothing, and the lease
+  decides. So it is for the claims of older releases, and after a power failure that
+  lost the file.
+
+A client that cannot create and lock its file does not claim the row, and tries again
+at the next poll. Firing without the lock would leave another process nothing but the
+lease, which may end while the timer still fires. Every platform that SQLite's driver
+runs on has such a lock: `flock`, and `LockFileEx` on Windows.
+
+We did not record a process ID, since IDs are reused and containers that share a
+volume each have their own, nor one lock for each client or for the store, since a
+second client that lives would then hide that the first has died. The lock is per
+fire, so a client that is canceled, or whose `Close` timed out, keeps a timer for
+just as long as it fires it. PostgreSQL keeps the lease alone.
+
 ### Durable retry rows
 
 `@retry` rows (`command_type = 'loom:retry'`) are claimed by the same lease.
@@ -139,7 +167,7 @@ leased `fire_at` and `command`:
 
 - Timers keep at-least-once delivery. A crash between the claim and the
   delete delays the re-fire by up to 5 minutes instead of re-firing on the
-  next poll.
+  next poll. (On PostgreSQL. On SQLite it re-fires on the next poll again.)
 - A same-key re-arm by the fired command's reactions, whether from a policy
   inside the fire's transaction or a process after it, completes and
   survives. `internal/e2e/timer_rearm_test.go` pins this. On the old claim,

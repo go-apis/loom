@@ -84,6 +84,8 @@ idle and competing-runner behavior before changing when a position is saved.
 Do not carry a database transaction across a process reaction's dispatch.
 
 A due timer is claimed by the goroutine that fires it, never before it has a slot.
+On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)), which
+is how others tell a claim of a dead process from that of a living client.
 Rows that must keep an order share a lane (`timerLane`). Anything new that a client
 keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`
 counts against the pool.

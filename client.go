@@ -310,7 +310,9 @@ type Client struct {
 	pool *pgxpool.Pool
 	// sqlite is the database New opened, for Close; nil with Config.DB.
 	sqlite *sql.DB
-	work   clientWork // what runs in the background, for Close (close.go)
+	// timerHolds is how SQLite tells who fires a timer (timer_hold.go).
+	timerHolds timerHolds
+	work       clientWork // what runs in the background, for Close (close.go)
 	// seriesTimescale records what migrateSeries found: with the extension,
 	// retention is a hypertable policy and partition upkeep is a no-op.
 	seriesTimescale  bool

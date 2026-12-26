@@ -107,6 +107,9 @@ func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error 
 // the lease runs out and is re-fired (at-least-once, as before). A fire
 // that outlasts the lease may be fired a second time by another poller —
 // the same duplicate a crash could always cause.
+//
+// On SQLite the lease is only the fallback: a claim is given back as soon as
+// whoever fired it has gone, and never before that (timer_hold.go).
 const timerLease = 5 * time.Minute
 
 // dueTimer is one claimed loom_timers row. leasedAt and cmd are the row's
@@ -192,8 +195,9 @@ func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) erro
 // releaseTimer hands a claim back (the runner is stopping, or a fire's
 // bookkeeping failed), restoring its due time so the next poll takes it
 // instead of waiting out the lease. Best effort: a release that fails
-// leaves the lease to expire.
-func (c *Client) releaseTimer(d dueTimer) {
+// leaves the lease to expire, or on SQLite the claim to be found by the next
+// pass.
+func (c *Client) releaseTimer(d dueTimer) (released bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := c.db.Exec(ctx, `
@@ -201,7 +205,9 @@ func (c *Client) releaseTimer(d dueTimer) {
 		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
 		c.reg.Service, d.key, d.leasedAt, d.cmd, d.dueAt); err != nil {
 		c.log.WarnContext(ctx, "timer release failed; lease will expire", "key", d.key, "error", err)
+		return false
 	}
+	return true
 }
 
 func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte) (retErr error) {

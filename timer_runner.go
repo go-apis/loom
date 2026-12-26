@@ -23,7 +23,9 @@ import (
 // instance whose event a durable retry reacts to, or one of its own. A lane
 // fires one row at a time, in due order, also across processes: a claim is
 // marked in the row's meta (timerClaimed), and no process starts a row whose
-// lane holds one that another process fires.
+// lane holds one that another process fires. On SQLite the file of a claim says
+// so for as long as it fires, and gives the row back if its process dies
+// (timer_hold.go).
 
 const (
 	// timerPage is how many due rows are read at a time.
@@ -39,7 +41,8 @@ const (
 type timerRow struct {
 	key, lane string
 	at        time.Time
-	writes    bool // it fires a command: one transaction from end to end
+	writes    bool   // it fires a command: one transaction from end to end
+	claim     string // the last claim on it, on SQLite (timerClaimedBy)
 }
 
 // timerFired is how a fire ended.
@@ -140,14 +143,24 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 	r.c.goClocked(ctx, "timers", func(ctx context.Context) {
 		fired := timerFired{row: row}
 		defer func() { r.done <- fired }()
-		d, ok, err := r.c.claimTimer(ctx, row)
-		if err != nil || !ok {
+		hold, err := r.c.holdTimer(ctx, row)
+		if err != nil {
 			fired.lost, fired.err = true, err
 			return
 		}
-		if fired.err = r.c.fireClaimed(ctx, d); fired.err != nil {
-			r.c.releaseTimer(d)
+		settled := false
+		defer func() { hold.end(settled) }()
+		d, ok, err := r.c.claimTimer(ctx, row, hold)
+		if err != nil || !ok {
+			// After an error the row may be claimed all the same.
+			settled, fired.lost, fired.err = err == nil, true, err
+			return
 		}
+		if fired.err = r.c.fireClaimed(ctx, d); fired.err != nil {
+			settled = r.c.releaseTimer(d)
+			return
+		}
+		settled = true
 	})
 }
 
@@ -170,7 +183,17 @@ func (r *timerRunner) finished(f timerFired) {
 // claimed before the page is not in it, but is found by the second statement
 // for as long as it fires, and one claimed after it is in the page, ahead of
 // the rest of its lane, and is lost when this process tries to claim it.
+//
+// On SQLite a pass begins with the claims whose process has gone: their rows are
+// due again before the first page is read, so they are in their old place.
 func (r *timerRunner) read(ctx context.Context) error {
+	if r.after == (timerRow{}) {
+		held, _, err := r.c.sweepTimerHolds(ctx)
+		if err != nil {
+			return err
+		}
+		r.shutHeld(held)
+	}
 	page, err := r.c.timerRows(ctx, `fire_at <= now() AND (fire_at, key) > ($2, $3) ORDER BY fire_at, key LIMIT $4`,
 		r.after.at, r.after.key, timerPage)
 	if err != nil {
@@ -193,10 +216,25 @@ func (r *timerRunner) read(ctx context.Context) error {
 			r.shut[row.lane] = true
 		}
 	}
+	// A row restored by now may be missing from the page.
+	held, restored, err := r.c.sweepTimerHolds(ctx)
+	if err != nil {
+		return err
+	}
+	r.shutHeld(held)
+	r.shutHeld(restored)
+	fires := map[string]bool{}
+	for _, claim := range held {
+		fires[claim.ID] = true
+	}
 	for _, row := range page {
-		if _, own := r.firing[row.key]; own || r.remains[row.lane] == timerLaneRows {
-			// It is due again while it fires, or there are too many: what is
-			// behind it in the lane waits for the next pass too.
+		if row.claim != "" && !fires[row.claim] {
+			_, fires[row.claim] = heldHere(row.claim) // a database without a file
+		}
+		if _, own := r.firing[row.key]; own || fires[row.claim] || r.remains[row.lane] == timerLaneRows {
+			// It is due again while it fires, here or in another client whose
+			// lease ran out, or there are too many: what is behind it in the
+			// lane waits for the next pass too.
 			r.shut[row.lane] = true
 		}
 		if r.shut[row.lane] || r.failed[row.lane] {
@@ -208,13 +246,22 @@ func (r *timerRunner) read(ctx context.Context) error {
 	return nil
 }
 
+// shutHeld shuts the lanes of claims that this runner does not fire itself.
+func (r *timerRunner) shutHeld(claims []timerClaim) {
+	for _, claim := range claims {
+		if _, own := r.firing[claim.Key]; !own && claim.Service == r.c.reg.Service {
+			r.shut[claim.Lane] = true
+		}
+	}
+}
+
 // timerRows reads rows of the timer table for the runner, without what they
 // would fire.
 func (c *Client) timerRows(ctx context.Context, where string, args ...any) ([]timerRow, error) {
 	rows, err := c.db.Query(ctx, `
 		SELECT key, command_type, fire_at, namespace, COALESCE(command->>'aggregate_id', ''),
 		       COALESCE(command->>'process', ''), COALESCE(command->'event'->>'aggregate_type', ''),
-		       COALESCE(command->'event'->>'aggregate_id', '')
+		       COALESCE(command->'event'->>'aggregate_id', ''), COALESCE(meta->>'`+timerClaimedBy+`', '')
 		FROM loom_timers WHERE service = $1 AND `+where, append([]any{c.reg.Service}, args...)...)
 	if err != nil {
 		return nil, err
@@ -224,7 +271,7 @@ func (c *Client) timerRows(ctx context.Context, where string, args ...any) ([]ti
 	for rows.Next() {
 		var row timerRow
 		var cmdType, namespace, id, process, eventOf, eventID string
-		if err := rows.Scan(&row.key, &cmdType, &row.at, &namespace, &id, &process, &eventOf, &eventID); err != nil {
+		if err := rows.Scan(&row.key, &cmdType, &row.at, &namespace, &id, &process, &eventOf, &eventID, &row.claim); err != nil {
 			return nil, err
 		}
 		switch cmdType {
@@ -268,17 +315,18 @@ const timerClaimMark = `((extract(epoch FROM fire_at) * 1000000)::bigint)::text`
 // claimTimer leases one due row in one autocommitted statement, if it is still
 // as it was read. SKIP LOCKED passes over one that somebody is writing, and the
 // pushed-out fire_at keeps other pollers off it afterwards, with no lock held.
-func (c *Client) claimTimer(ctx context.Context, row timerRow) (d dueTimer, ok bool, err error) {
+// hold is what holdTimer answered for the row.
+func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold) (d dueTimer, ok bool, err error) {
 	d = dueTimer{key: row.key, dueAt: row.at}
 	if c.pool == nil {
-		// one process, so nothing to skip: the condition on fire_at is enough.
+		// one writer, so nothing to skip: the condition on fire_at is enough.
 		// SQLite gives a time in RETURNING no type, so the lease is bound.
 		d.leasedAt = c.workflowNow().Add(timerLease)
 		err = c.db.QueryRow(ctx, `
-			UPDATE loom_timers SET fire_at = $4, meta = json_set(meta, '$.`+timerClaimed+`', $5)
+			UPDATE loom_timers SET fire_at = $4, meta = json_set(meta, '$.`+timerClaimed+`', $5, '$.`+timerClaimedBy+`', $6)
 			WHERE service = $1 AND key = $2 AND fire_at = $3
 			RETURNING command_type, command_version, command, meta`,
-			c.reg.Service, row.key, row.at, d.leasedAt, d.leasedAt.UnixMicro()).
+			c.reg.Service, row.key, row.at, d.leasedAt, d.leasedAt.UnixMicro(), hold.id).
 			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta)
 	} else {
 		err = c.db.QueryRow(ctx, `

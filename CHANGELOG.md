@@ -36,6 +36,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   these before you upgrade. The error names the number
   ([the count](docs/cloud-run.md#postgres-connections)).
 
+- On SQLite, timers, schedules, `Client.Every` functions and `@retry` reactions that a
+  killed process was firing are fired again at the next process's first poll, at their
+  old place in the order. They waited up to 5 minutes before. A timer that a living
+  client still fires is no longer taken when its 5 minutes are over, by another process
+  or by another client of the same one. Loom locks a file for each timer that fires, in
+  a new directory `<database>-timers` beside the database, and **fires no timer if it
+  cannot**, so every process that opens the file needs to read and write there. There is no change of the
+  schema, and rows that an older release claimed fire when their lease ends, as they
+  would have. PostgreSQL keeps its lease ([timers](README.md#timers)).
+
 ### Added
 
 - `Client.Close(ctx)` stops a client's background work, waits until all of it has

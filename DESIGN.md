@@ -914,7 +914,9 @@ generated switches, folds from generated assignments.
   delete leaves it alone. Delivery is at-least-once. A process that dies
   between the claim and the delete leaves a leased row that comes due
   again when the lease expires. A fire that outlasts the lease may be
-  repeated by another poller. A runner stopping mid-batch hands its unfired
+  repeated by another poller. On SQLite neither holds: a claim is a locked
+  file as well (`timer_hold.go`), so it is given back as soon as its
+  process has gone, and not before. A runner stopping mid-batch hands its unfired
   claims back at their original due time. Before this change the claim's
   FOR UPDATE was held across the fires. A same-key re-arm then waited on
   that lock while holding the namespace append lock, and the poller waited

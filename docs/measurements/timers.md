@@ -34,6 +34,10 @@ WSL2), as the mean of three rounds:
 go test -run '^$' -bench '^BenchmarkTimers$' -benchtime 3x .
 ```
 
+The locked file that each fire holds on SQLite since then ([ADR 0002](../adr/0002-no-transaction-across-a-dispatch.md))
+does not show: in three rounds that took turns, on a busier machine, SQLite without a
+wait gave 40, 51 and 30 timers/s before it and 43, 55 and 24 with it.
+
 ## The smallest pool
 
 A client needs the connections it keeps for good, one for each timer that fires at

@@ -46,7 +46,8 @@ pool.Close()
 - A `*loom.CloseError`: `ctx` ended first. `Running` names what still runs, such
   as `timers`, `loops` or `process:billing`, and `errors.Is` finds the context's
   error. The store is still open and the controller lock is held, so no second
-  controller with a local driver can start. Call `Close` again to go on waiting.
+  controller with a local driver can start. On SQLite no other client takes a timer
+  that this one still fires. Call `Close` again to go on waiting.
 - Any other error came from closing the SQLite file or the lock. The client is
   closed all the same, and every later `Close` answers the same.
 
@@ -85,6 +86,10 @@ With the service stopped:
 5. Copy what is not in the file: the blob store, any remote archive, and the keys of
    `@pii` fields, which belong somewhere else than the backup.
 6. Start a new client. A closed one cannot be started again.
+
+The directory `loom.db-timers` says which timers fire at this moment. After `Close`
+returned `nil` it is empty or has only claims to give back, and it is not part of a
+backup. Without it those wait for their lease, 5 minutes.
 
 While the service runs, never copy `loom.db` by itself. Use SQLite's own backup, which
 includes the log: `sqlite3 loom.db "VACUUM INTO 'backup.db'"`.
