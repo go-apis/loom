@@ -1108,8 +1108,15 @@ filled from its whole history, until its next due snapshot. Snapshots saved by
 v0.223.0 or earlier are not loaded either.
 
 **A fold that changes while the fields stay the same is not detected**, such as a
-corrected upcast. The [guide](docs/notes/snapshot-shape.md) says what to do then,
-and what a fold of a long stream costs.
+corrected upcast. The [guide](docs/notes/snapshot-shape.md) says which
+changes these are, and what a fold of a long stream costs.
+
+`snapshots.Run` (`cli/snapshots`) and `Client.BackfillSnapshots` save the snapshots
+that are missing, too old or of another shape, such as after `@snapshot` was added
+to an aggregate with long streams. They only print the plan unless told to apply
+it. With `Rebuild` they replace current ones too, for a changed fold. They run beside
+dispatches and can be interrupted and repeated
+([guide](docs/notes/snapshot-backfill.md)).
 
 ### Commands at rest
 

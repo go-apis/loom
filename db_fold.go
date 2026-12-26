@@ -185,15 +185,16 @@ func (c *Client) sealSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, nam
 	return c.encryptFields(ctx, tx, namespace, id, data, agg.StatePII)
 }
 
+const upsertSnapshotSQL = `
+	INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state, shape, shape_version)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$5)
+	ON CONFLICT (service, namespace, aggregate_type, aggregate_id)
+	DO UPDATE SET version = EXCLUDED.version, state = EXCLUDED.state,
+		shape = EXCLUDED.shape, shape_version = EXCLUDED.shape_version`
+
 // writeSnapshot persists data — already sealed by sealSnapshot — as agg's
 // snapshot at version, with the shape of the state it was sealed from.
 func (c *Client) writeSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, namespace string, id uuid.UUID, data []byte, version int, shape string) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state, shape, shape_version)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$5)
-		ON CONFLICT (service, namespace, aggregate_type, aggregate_id)
-		DO UPDATE SET version = EXCLUDED.version, state = EXCLUDED.state,
-			shape = EXCLUDED.shape, shape_version = EXCLUDED.shape_version`,
-		c.reg.Service, namespace, agg.Name, id, version, data, shape)
+	_, err := tx.Exec(ctx, upsertSnapshotSQL, c.reg.Service, namespace, agg.Name, id, version, data, shape)
 	return err
 }

@@ -34,6 +34,8 @@ limits separate from normal project loading. For schema branches see
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
+| Snapshot backfill and rebuild | [backfill](../../snapshot_backfill.go) | `BackfillSnapshots` |
+| Operator snapshot command | [command](../../cli/snapshots/run.go) | `Run` |
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
 | Aggregate reads | [reads](../../client_read.go) | `Load` |
 | Batched entity reads | [reads](../../client_read.go) | `Entities` |
@@ -51,7 +53,8 @@ Trace a write from Dispatch through the transaction and the command handler.
 Aggregate commands reconstruct state, produce events and may write snapshots.
 A snapshot is loaded only with the shape of this build's state
 ([schema](../../schema/shape.go) `StateShape`, [runtime](../../snapshot_shape.go)
-`snapshotShape`, [why](../notes/snapshot-shape.md)).
+`snapshotShape`, [why](../notes/snapshot-shape.md)). Those that no dispatch saved are
+saved by a [backfill](../notes/snapshot-backfill.md).
 Keep the append lock and published outbox writes on the transaction; waking
 readers is not a substitute for commit. Planning rolls back and skips the
 normal log lock. Aggregate reads reconstruct state; entity reads observe a

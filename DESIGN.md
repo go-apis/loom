@@ -323,6 +323,12 @@ generated switches, folds from generated assignments.
   ([docs/notes/snapshot-shape.md](docs/notes/snapshot-shape.md)). Where
   generated code has no `StateShape`, the Go type of the state is hashed by
   reflection. A changed fold with the same fields is not detected.
+- **Snapshot backfill** (`BackfillSnapshots`): folds streams without a usable
+  snapshot from their first event in a read-only transaction, and saves in a
+  second, short one. Neither takes the log lock. The save locks the last event
+  against `DeleteStream`, compares the service's shred epoch with the fold's, and
+  replaces a row only if its version is not later
+  ([docs/notes/snapshot-backfill.md](docs/notes/snapshot-backfill.md)).
 - **Lazy decode**: the local log read (`readLog`) decrypts every row but
   decodes none: the payload rides `Event.raw` and each runner decodes only
   the types its own subscription check already let through, into a copy

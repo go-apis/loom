@@ -35,10 +35,10 @@ Some changes give another state in the same shape, and Loom cannot see them. **I
 - an event is declared in the aggregate's block, or marked `@retired`, which adds or removes its fold ([ADR 0016](../adr/0016-an-aggregate-folds-every-event-it-declares.md));
 - an upcast is corrected, or a fold written by hand is.
 
-After such a change, rebuild the aggregate's snapshots. The command for that is item O07 of the [operability backlog](../../specs/loom-operability.harn.md), whose rebuild option replaces current snapshots too, and is not there yet. Until it is, delete them once no instance of the build before is running, and each stream folds from its events until its next due snapshot:
+After such a change, and once no instance of the build before is running, [rebuild the aggregate's snapshots](snapshot-backfill.md#rebuild-after-a-changed-fold). It folds every stream from its events and replaces current snapshots too:
 
-```sql
-DELETE FROM loom_snapshots WHERE service = 'orders' AND aggregate_type = 'Order';
+```sh
+./orders-ops backfill-snapshots --aggregate Order --rebuild --apply
 ```
 
 [Replay verification](replay-verification.md) finds a snapshot that its events do not give, as `drift`.
@@ -73,6 +73,6 @@ SELECT s.aggregate_type, s.namespace, s.aggregate_id, s.version
 FROM loom_snapshots s WHERE s.service = 'orders' ORDER BY s.version DESC LIMIT 20;
 ```
 
-O07's backfill will write the missing snapshots ahead of their next due write.
+[`backfill-snapshots`](snapshot-backfill.md) saves the missing snapshots ahead of their next due write, beside the running service. Without `--apply` it only counts them.
 
 A fold from the first event also needs every event of the stream. If an archived one cannot be read, or an old one no longer decodes, the load fails with that error, where a snapshot used to hide it. After a shred, the sealed fields are empty, as in any replay.

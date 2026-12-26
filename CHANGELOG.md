@@ -66,6 +66,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.BackfillSnapshots` and the command `backfill-snapshots`
+  (`cli/snapshots`, mounted in the application's operator binary) find the streams
+  whose snapshot is missing, too old or of another shape: after `@snapshot` was
+  added to long streams, after the state changed, and after this upgrade. They print the
+  plan with counts, and save the snapshots only with `Apply` (`--apply`). `Rebuild`
+  (`--rebuild`) replaces current ones too, after a fold changed. They work in batches
+  beside running dispatches, without the append lock, keep any newer
+  snapshot, and can be interrupted and repeated. A stream that cannot be folded is
+  reported and passed over. No change of the schema
+  ([guide](docs/notes/snapshot-backfill.md)).
 - `Client.DismissDeadLetter(ctx, id, reason)` takes a dead letter that nobody will
   redrive off the list, `loom.dead_letters.depth`, the redrive ladder and
   `OnDeadLetter`. `Client.DismissedDeadLetters` lists the records: the letter, who
