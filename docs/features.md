@@ -412,8 +412,10 @@ the version that it began with, and an operation plan that of the look that froz
 it. Rows from before have none, which means 1. The first release that declares a
 version writes a [release floor](../README.md#execution-semantics-there-are-exactly-three), so that an
 older build that states a release refuses to start. A build with no release is not
-protected. Loom does not choose the handler by version yet, so a loop or a process
-has to begin at `@v(1)`
+protected. An instance is looked at by the look of its version. One that no look of
+the build fits is [held](notes/workflow-recovery.md#an-instance-that-no-handler-fits) until a build
+that has it is deployed, and `loom workflow versions` counts the open work at each version.
+Loom does not keep the version of a delivery yet, so a process has to begin at `@v(1)`
 ([ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 
 Makes unnecessary: a version field kept on an aggregate to know which rules it

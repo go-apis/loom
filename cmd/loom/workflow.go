@@ -20,9 +20,12 @@ import (
 const workflowUsage = `usage: loom workflow status --service NAME --namespace NS (--sqlite FILE | --postgres)
        loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME | --operation ID [--format summary|json]] (--sqlite FILE | --postgres)
        loom workflow retries --service NAME --namespace NS [--process NAME] [--aggregate NAME] [--id UUID] [--limit N] [--after CURSOR] (--sqlite FILE | --postgres)
+       loom workflow versions --service NAME (--sqlite FILE | --postgres)
 
 retries lists the process reactions that wait to run again, and inspect those of its instance. The reason
 is the application's own text.
+versions counts the open work at each version of a loop or a process, over all namespaces of the service.
+A build may drop a loop's version that it counts nothing at. Versions of deliveries are not recorded yet.
 `
 
 var errWorkflowRead = errors.New("workflow: cannot read the requested scope. Check database access, schema migration and stored metadata")
@@ -32,19 +35,22 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		_, err := io.WriteString(out, workflowUsage)
 		return err
 	}
-	if len(args) == 0 || (args[0] != "status" && args[0] != "inspect" && args[0] != "retries") {
-		return errors.New("workflow requires status, inspect or retries. See loom workflow --help")
+	if len(args) == 0 || (args[0] != "status" && args[0] != "inspect" && args[0] != "retries" && args[0] != "versions") {
+		return errors.New("workflow requires status, inspect, retries or versions. See loom workflow --help")
 	}
 	action := args[0]
 	flags := flag.NewFlagSet("workflow "+action, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	service := flags.String("service", "", "exact service")
-	namespace := flags.String("namespace", "", "exact namespace")
+	namespace := new(string)
+	if action != "versions" {
+		flags.StringVar(namespace, "namespace", "", "exact namespace")
+	}
 	sqlite := flags.String("sqlite", "", "existing SQLite file")
 	postgres := flags.Bool("postgres", false, "use the PostgreSQL environment")
 	var aggregate, rawID, agent, operation, format string
 	var waiting loom.RetryFilter
-	if action != "status" {
+	if action == "inspect" || action == "retries" {
 		flags.StringVar(&aggregate, "aggregate", "", "exact aggregate")
 		flags.StringVar(&rawID, "id", "", "workflow aggregate ID")
 	}
@@ -65,7 +71,13 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return fmt.Errorf("workflow: %w", err)
 	}
-	if flags.NArg() != 0 || strings.TrimSpace(*service) == "" || strings.TrimSpace(*namespace) == "" ||
+	if action == "versions" {
+		// A version is dropped for the whole service, so a count of one
+		// namespace would mislead.
+		if flags.NArg() != 0 || strings.TrimSpace(*service) == "" || (*sqlite != "") == *postgres {
+			return errors.New("workflow versions requires an exact service and one of --sqlite FILE or --postgres")
+		}
+	} else if flags.NArg() != 0 || strings.TrimSpace(*service) == "" || strings.TrimSpace(*namespace) == "" ||
 		*namespace == "*" || (*sqlite != "") == *postgres {
 		return errors.New("workflow requires an exact service and namespace and one of --sqlite FILE or --postgres")
 	}
@@ -122,7 +134,13 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		return errWorkflowRead
 	}
 	var report strings.Builder
-	if action == "status" {
+	if action == "versions" {
+		counts, err := c.WorkflowVersions(ctx)
+		if err != nil {
+			return errWorkflowRead
+		}
+		writeWorkflowVersions(&report, *service, counts)
+	} else if action == "status" {
 		st, err := c.NamespaceLoopsStatus(ctx, *namespace)
 		if err != nil {
 			return errWorkflowRead
@@ -220,6 +238,21 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	}
 	_, err = io.WriteString(out, report.String())
 	return err
+}
+
+func writeWorkflowVersions(out *strings.Builder, service string, counts []loom.WorkflowVersion) {
+	var open, held int64
+	for _, v := range counts {
+		open, held = open+v.Open, held+v.Held
+	}
+	fmt.Fprintf(out, "service=%q open=%d held=%d\n", service, open, held)
+	for _, v := range counts {
+		fmt.Fprintf(out, "%s name=%q version=%d open=%d", v.Kind, v.Name, v.Version, v.Open)
+		if v.Kind == "loop" {
+			fmt.Fprintf(out, " held=%d", v.Held)
+		}
+		out.WriteByte('\n')
+	}
 }
 
 func writeWorkflowRetries(out *strings.Builder, page loom.RetryPage) {
@@ -331,6 +364,9 @@ func writeWorkflowAction(out *strings.Builder, action loom.LoopAction) {
 		action.Kind, workflowLabel(action.Wait), workflowLabel(action.Owner), workflowTime(action.Deadline))
 	if action.Reason != "" {
 		fmt.Fprintf(out, " reason=%s", action.Reason)
+	}
+	if h := action.Hold; h != nil {
+		fmt.Fprintf(out, " version=%d carries=%v since=%s remedy=%q", h.Version, h.Carries, workflowTime(&h.Since), h.Remedy)
 	}
 	out.WriteByte('\n')
 }

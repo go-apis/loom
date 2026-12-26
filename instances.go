@@ -124,6 +124,8 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 			}
 		}
 		if newest <= c.gen.n && (was || recovered) {
+			// another build may have held what this one fits, or left what it lacks
+			c.askHolds.Store(true)
 			// A superseded or stale runner may be asleep on a long idle poll.
 			// The successful refresh restores its work now, not at that poll.
 			c.fan.wakeAll()

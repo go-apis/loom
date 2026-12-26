@@ -43,6 +43,8 @@ type ChildRef struct {
 // Child is how a live child stands, as its parent's look is told.
 type Child struct {
 	ChildRef
+	// Version is the version of its loop that the child began with.
+	Version   int              `json:"version"`
 	Failures  int              `json:"failures"`
 	LastError string           `json:"last_error,omitempty"`
 	Failure   *WorkflowFailure `json:"failure,omitempty"`
@@ -73,7 +75,8 @@ type ChildNote struct {
 // RestartChild queues a restart of an existing child in the parent's
 // namespace. A successful parent turn commits the restart with its
 // settlement. The child is unparked and due at once, with its other
-// waits intact. Outside a look RestartChild does nothing.
+// waits intact. A child that is held because no handler fits its version stays
+// held (NoWorkflowHandler). Outside a look RestartChild does nothing.
 func RestartChild(ctx context.Context, child ChildRef) {
 	if s, ok := ctx.Value(lookSaidKey{}).(*lookSaid); ok {
 		s.restarts = append(s.restarts, child)
@@ -110,7 +113,7 @@ func (c *Client) supervises(aggregate string) bool {
 // childrenOf reads the live children of a parent instance.
 func (c *Client) childrenOf(ctx context.Context, aggregate, namespace string, id uuid.UUID) ([]Child, error) {
 	rows, err := c.db.Query(ctx, `
-		SELECT aggregate_type, aggregate_id, failures, last_error, parked, waits, workflow_failure, workflow_retry_at
+		SELECT aggregate_type, aggregate_id, failures, last_error, parked, waits, workflow_failure, workflow_retry_at, definition_version
 		FROM loom_loop_due
 		WHERE service=$1 AND namespace=$2 AND parent_type=$3 AND parent_id=$4
 		ORDER BY aggregate_type, aggregate_id`,
@@ -124,8 +127,9 @@ func (c *Client) childrenOf(ctx context.Context, aggregate, namespace string, id
 		var (
 			ch             Child
 			waits, failure []byte
+			version        *int
 		)
-		if err := rows.Scan(&ch.Aggregate, &ch.ID, &ch.Failures, &ch.LastError, &ch.Parked, &waits, &failure, &ch.RetryAt); err != nil {
+		if err := rows.Scan(&ch.Aggregate, &ch.ID, &ch.Failures, &ch.LastError, &ch.Parked, &waits, &failure, &ch.RetryAt, &version); err != nil {
 			return nil, err
 		}
 		if len(failure) > 0 {
@@ -133,7 +137,7 @@ func (c *Client) childrenOf(ctx context.Context, aggregate, namespace string, id
 				return nil, err
 			}
 		}
-		ch.Namespace = namespace
+		ch.Namespace, ch.Version = namespace, versionOf(version)
 		_ = json.Unmarshal(waits, &ch.Waits)
 		out = append(out, ch)
 	}
@@ -255,13 +259,20 @@ func (c *Client) restartChildren(ctx context.Context, tx Tx, parent ChildRef, ch
 		}
 		seen[ch] = true
 		args := []any{c.reg.Service, ch.Aggregate, ch.Namespace, ch.ID, parent.Aggregate, parent.ID}
-		var raw []byte
-		err := tx.QueryRow(ctx, `SELECT waits FROM loom_loop_due `+owned+` FOR UPDATE`, args...).Scan(&raw)
+		var raw, failureRaw, held []byte
+		var parked bool
+		err := tx.QueryRow(ctx, `SELECT waits, parked, workflow_failure, version_hold FROM loom_loop_due `+owned+` FOR UPDATE`, args...).Scan(&raw, &parked, &failureRaw, &held)
 		if errors.Is(err, ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return handoffError(ch, err)
+		}
+		if hold, err := storedHold(held, parked, failureRaw); err != nil {
+			return err
+		} else if hold != nil {
+			c.log.InfoContext(ctx, "child not restarted: "+ErrWorkflowHeld.Error(), "aggregate", ch.Aggregate, "namespace", ch.Namespace, "id", ch.ID, "parent", by)
+			continue
 		}
 		var waits []Wait
 		if err := json.Unmarshal(raw, &waits); err != nil {

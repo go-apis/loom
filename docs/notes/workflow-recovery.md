@@ -938,6 +938,9 @@ to return an error.
   `StopWaiting` or the application ends the wait through `Client.EndWait`.
   A look that runs after the deadline can see both the event and the
   expiry. The application decides how to handle them.
+- `resolve_version` means that no look of the build fits the instance's version, or
+  that the build has no loop of it.
+  [It is held](#an-instance-that-no-handler-fits) until a build that has one is deployed.
 - `retry_handoff` means a handoff turn will retry after lock contention.
   `probe_handoff` means Loom will check the blocked row after the full-turn
   budget is exhausted. The recovery deadline appears under the action.
@@ -954,7 +957,10 @@ loom workflow status --service workflow --namespace north --sqlite workflow.db
 loom workflow inspect --service workflow --namespace north --aggregate Item \
   --id 40000000-0000-4000-8000-000000000007 --sqlite workflow.db
 loom workflow retries --service workflow --namespace north --sqlite workflow.db
+loom workflow versions --service workflow --sqlite workflow.db
 ```
+
+The store needs the migration of this Loom, also to be read. `Client.Migrate` adds what is missing.
 
 `retries` lists the process reactions that wait to run again, one per line, with
 what the last attempt answered. `inspect` ends with those of its instance, also
@@ -1009,6 +1015,47 @@ The existing Mesh adapter checks signed callbacks and uses a deadline if a hook
 never arrives. Expiry is **not** proof the provider never finished. Ordered feed
 reconciliation, recovery of historical orphan rows and a durable remote cancel
 receipt are separate work. Do not use retries as a substitute for reconciliation.
+
+## An instance that no handler fits
+
+A loop instance is looked at by the look of the version that it began with
+(`@v` in the schema). A build that has no such look **holds** the instance and runs no
+other. The same happens to the instances of a `@loop` that the build no longer
+has, with versions or without. On PostgreSQL that needs a generation. Without one they are
+rescheduled each minute, and logged, since a newer build may have the loop.
+
+`inspect` names the version, those that this build carries, and the remedy (on one line, wrapped here):
+
+```text
+next_action=resolve_version wait="loom.looks-failing" owner="operators" deadline=2026-12-24T11:23:13Z reason=dependency
+version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item at [1]: deploy a build that carries version 2, or migrate the instance"
+```
+
+- **To resolve it, deploy a build that carries the version**, or roll back to one. It
+  releases the instance itself when it starts as the newest, or within a minute. The failure count,
+  retry time or park from before the hold are as they were. This Loom has no command that
+  migrates an instance to another version yet.
+- `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
+  instance held, and its parent is told once that it is parked.
+- Events, messages, answers of people and agents, and finishes of operation children are
+  recorded, and the first look after the hold is told. The deadline action of an
+  approval waits for that look. No operation child is started.
+- Held resources stay up and are probed. An operator can release them, and an ending that
+  had begun completes.
+
+Before a build drops a version, count what is still open at it, over all namespaces:
+
+```console
+$ loom workflow versions --service workflow --sqlite workflow.db
+service="workflow" open=5 held=1
+loop name="Item" version=1 open=3 held=0
+loop name="Item" version=2 open=1 held=1
+operation name="Item" version=1 open=1
+```
+
+An `operation` is one that has not joined. A loop version that is not listed
+has no open work. A `delivery` line counts the unfinished deliveries of a process, but Loom
+does not record their versions yet, so **no `delivery` line says nothing about a process**. `Client.WorkflowVersions` gives the same.
 
 ## Example recovery timeline
 

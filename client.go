@@ -422,6 +422,7 @@ type Client struct {
 	resourceSweepCleanup   bool
 	resourceOrphanGrace    time.Duration
 	resourceSweepMax       int
+	askHolds               atomic.Bool // look for held workflows now (workflow_hold.go)
 }
 
 func New(cfg Config) (*Client, error) {

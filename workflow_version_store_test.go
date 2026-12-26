@@ -186,9 +186,6 @@ func storedVersion(t *testing.T, c *Client, q string, args ...any) string {
 // TestWorkflowVersionLegacyInstanceIsVersionOne: an instance without a version
 // is at 1 and stays there. Every other keeps the version it was created with,
 // and so does a plan, whatever the schema calls current later.
-//
-// New refuses a loop that begins above 1 until V04 chooses the look by the
-// version, so the test raises the current version after New.
 func TestWorkflowVersionLegacyInstanceIsVersionOne(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
 		c := g02Client(t, store)
@@ -255,6 +252,7 @@ func TestWorkflowVersionLegacyInstanceIsVersionOne(t *testing.T) {
 		frozen := readPlan()
 
 		item.Version = 2
+		item.Looks = map[int]LookFunc{1: func(ctx context.Context) ([]Command, error) { return item.Look(ctx) }}
 		for _, ref := range []ChildRef{legacy, undeclared, first} {
 			event(ref)
 			if err := c.Wait(ctx, ref.Aggregate, ref.Namespace, ref.ID, Wait{Name: "answer", Owner: "operators", Deadline: at}); err != nil {

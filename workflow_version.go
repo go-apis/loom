@@ -44,23 +44,51 @@ func (c *Client) newLoopVersion(aggregate string) *int {
 	return nil
 }
 
-// checkWorkflowVersions refuses a registry whose versions this release would
-// not keep apart. The version of an instance is recorded, but every instance
-// is still looked at with the one current look, whatever its version, and that
-// of a delivery is not recorded. To run a later version's code on work from
-// before would be the silent change that versions are to prevent (ADR 0022).
-// V04 and V05 of that record choose the handler, and replace this check.
-func checkWorkflowVersions(reg *Registry) error {
-	for _, a := range reg.Aggregates {
-		if a.Version > 1 {
-			return fmt.Errorf("loom: aggregate %s begins at @v(%d), but this release does not choose the look by an instance's version yet: declare @v(1)", a.Name, a.Version)
-		}
-		for _, d := range a.Deadlines {
-			if len(d.Versions) > 0 && !slices.Contains(d.Versions, 1) {
-				return fmt.Errorf("loom: aggregate %s: deadline %s is not for version 1, but this release would start it for every instance", a.Name, d.Name)
-			}
-		}
+// currentVersion is the version at which the loop's new instances begin.
+func (a *AggregateDef) currentVersion() int { return max(a.Version, 1) }
+
+// ForVersion is the loop as an instance at that version has it: the version's
+// look, and the deadlines, agents and resources that belong to it (@in). It is
+// nil if this build carries no look of the version.
+func (a *AggregateDef) ForVersion(version int) *AggregateDef {
+	look := a.Look
+	if version != a.currentVersion() {
+		look = a.Looks[version]
 	}
+	if look == nil {
+		return nil
+	}
+	if a.Version == 0 {
+		return a
+	}
+	def := *a
+	def.Look = look
+	def.Deadlines = inVersion(a.Deadlines, version, func(d DeadlineDef) []int { return d.Versions })
+	def.Agents = inVersion(a.Agents, version, func(d AgentDef) []int { return d.Versions })
+	def.Resources = inVersion(a.Resources, version, func(d ResourceDef) []int { return d.Versions })
+	return &def
+}
+
+func inVersion[T any](defs []T, version int, in func(T) []int) []T {
+	return slices.DeleteFunc(slices.Clone(defs), func(d T) bool {
+		versions := in(d)
+		return len(versions) > 0 && !slices.Contains(versions, version)
+	})
+}
+
+// versionOf reads a recorded version: none is 1.
+func versionOf(stored *int) int {
+	if stored == nil {
+		return 1
+	}
+	return *stored
+}
+
+// checkWorkflowVersions refuses a process that begins above version 1. The
+// version of a delivery is not recorded yet, and to run a later version's code
+// on one from before would be the silent change that versions are to prevent
+// (ADR 0022). V05 of that record chooses the reaction, and replaces this check.
+func checkWorkflowVersions(reg *Registry) error {
 	for _, p := range reg.Processes {
 		if p.Version > 1 {
 			return fmt.Errorf("loom: process %s begins at @v(%d), but this release does not keep the version of a delivery yet: declare @v(1)", p.Name, p.Version)

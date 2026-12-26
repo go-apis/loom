@@ -36,6 +36,10 @@ import (
 // immediately. Classified holds require an explicit resume. A successful
 // look clears the failure count.
 //
+// An instance is looked at by the look of the version it began with. One that
+// no look of this build fits is held, and no other look runs
+// (workflow_hold.go).
+//
 // A look that keeps sending the same commands while nothing recorded
 // about its instance changes is held back (LoopState.Acting, loop.go): the events
 // of a look's own commands are noted apart from events from outside
@@ -186,10 +190,8 @@ func (in loopInput) settledVersion(changed, succeeded bool) int64 {
 // startLoopRunner looks at due instances until ctx ends, once the
 // instance knows where it stands among the generations.
 func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
-	if !c.loops() {
-		return nil
-	}
 	done := make(chan struct{})
+	c.askHolds.Store(true)
 	c.goClocked(ctx, "loops", func(ctx context.Context) {
 		defer close(done)
 		defer c.resourceRefreshes.Wait()
@@ -198,12 +200,47 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 			return
 		case <-c.beatReady():
 		}
-		t := c.clock.NewTicker(ctx, loopPoll)
+		// A build without any loop has nothing to do here, unless the store
+		// still has instances of one. It asks when it becomes the newest.
+		loops, every := c.loops(), loopPoll
+		if !loops {
+			every = LoopSoon
+		}
+		t := c.clock.NewTicker(ctx, every)
 		defer t.Stop()
+		var nextHolds time.Time
 		for {
 			// an instance a newer generation has superseded leaves the
 			// looks to it: they are the newest build's code to run
 			for c.newest() {
+				if !loops {
+					if !c.askHolds.Swap(false) {
+						break
+					}
+					left, err := c.hasLoops(ctx)
+					if err != nil {
+						c.askHolds.Store(true)
+						if ctx.Err() == nil {
+							c.log.ErrorContext(ctx, "loop runner failed", "error", err)
+						}
+						break
+					}
+					if !c.holdsRemovedLoops() {
+						if left {
+							c.log.WarnContext(ctx, "the store has instances of loops that this build does not have: they are not looked at, and not held, since a build without a generation cannot tell whether a newer one has them")
+						}
+						return
+					}
+					if !left {
+						if c.gen.n <= 0 {
+							return // no other build runs beside this one
+						}
+						break
+					}
+					loops = true
+					c.askHolds.Store(true)
+				}
+				c.checkVersionHolds(ctx, &nextHolds)
 				n, err := c.lookDue(ctx, loopBatch)
 				if err != nil {
 					if ctx.Err() != nil {
@@ -488,16 +525,21 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return err
 		}
 	}
-	def := c.looping(l.aggregate)
-	if def == nil {
+	loop := c.looping(l.aggregate)
+	if loop == nil && !c.holdsRemovedLoops() {
 		// this build's registry has no loop for it: leave the row to a
 		// build that does
+		c.log.WarnContext(ctx, "this build has no loop of the instance: it is left to a build that has", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id)
 		_, err := c.looked(ctx, l, start, Looking{}, nil, l.fired, false, nil, nil, 0)
 		return err
 	}
+	var def *AggregateDef // the loop at the instance's version
+	if loop != nil {
+		def = loop.ForVersion(versionOf(l.version))
+	}
 	// The store may hold resources of the instance that this build's schema no
 	// longer declares. Only a service that has any is asked.
-	resources := len(def.Resources) > 0
+	resources := def != nil && len(def.Resources) > 0
 	if resources || c.usesResources() {
 		held, known, err := c.holdEndingLook(ctx, l)
 		if busy := asHandoffBusy(err); busy != nil {
@@ -507,6 +549,9 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return err
 		}
 		resources = resources || known
+	}
+	if def == nil {
+		return c.holdLook(ctx, l, start)
 	}
 	// Bound cooperative work to the remaining lease. Reserve the last
 	// fifth for recording failure on the parent context. Use the store's
@@ -1004,7 +1049,7 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 		       parent_type=coalesce($13, parent_type), parent_id=coalesce($14, parent_id), acting=$15, acting_sent=$16, wake_version=$17,
 		       event_version=$18, outside_version=$19,
 		       event_observed_at=coalesce(event_at,$20), outside_observed_at=coalesce(outside_at,$20),
-		       workflow_failure=$21, workflow_retry_at=$22, handoff_contention=NULL
+		       workflow_failure=$21, workflow_retry_at=$22, handoff_contention=NULL, version_hold=NULL
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		AND leased_until >= clock_timestamp()`,
 		c.reg.Service, l.aggregate, l.namespace, l.id, start, next, raw, state.Failures, state.LastError, state.Parked, firedRaw, notesRaw, parentType, parentID, state.Acting, state.Sent, wakeVersion, pendingEvent, pendingOutside, time.Time{}, failure, state.RetryAt)
@@ -1084,25 +1129,30 @@ type LoopDue struct {
 	RestartedAt *time.Time         `json:"restarted_at,omitempty"`
 	RestartedBy string             `json:"restarted_by,omitempty"`
 	Contention  *HandoffContention `json:"handoff_contention,omitempty"`
+	// Version is the version of the loop that the instance began with.
+	Version int `json:"version"`
 	LoopState
 }
 
 // LoopAction describes what the runtime is waiting for or will do next.
 // Owner names the party accountable for a recorded wait or failure. Deadline
 // is its wait, review, or retry time. Reason is a workflow failure class,
-// "classified_failure" for an unknown class, or "lock_contention".
+// "classified_failure" for an unknown class, or "lock_contention". Hold is set
+// for the kind ResolveVersion: no handler fits the instance's version.
 type LoopAction struct {
 	Kind     string     `json:"kind"`
 	Reason   string     `json:"reason,omitempty"`
 	Wait     string     `json:"wait,omitempty"`
 	Owner    string     `json:"owner,omitempty"`
 	Deadline *time.Time `json:"deadline,omitempty"`
+
+	Hold *WorkflowHold `json:"hold,omitempty"`
 }
 
 // LoopDue reads the schedule, lease, waits, and recorded recovery state of
 // a @loop instance. ok is false when no loop row exists in the exact scope.
 // Callers must authorize that scope and filter application data such as
-// LastError, Failure.Remedy and Contention.Target before sharing the result.
+// LastError, Failure.Remedy, NextAction.Hold and Contention.Target before sharing the result.
 func (c *Client) LoopDue(ctx context.Context, aggregate, namespace string, id uuid.UUID) (LoopDue, bool, error) {
 	due, err := scanLoopDue(c.db.QueryRow(ctx, c.loopInspectionSQL(" AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4")+loopDueSelect,
 		c.reg.Service, aggregate, namespace, id))
@@ -1119,7 +1169,7 @@ const loopDueSelect = `
 	       acting_sent, waits, failures, last_error, parked, parent_type, parent_id, restarted_at, restarted_by,
 	       leased_until, ` + loopLiveClaim + `, (` + loopDueNow + loopUnclaimed + `), handoff_pacing,
 	       CASE WHEN lease_worker_until = leased_until THEN coalesce(lease_worker, '') ELSE '' END,
-	       workflow_failure, workflow_retry_at, handoff_contention
+	       workflow_failure, workflow_retry_at, handoff_contention, definition_version, version_hold
 	FROM inspected`
 
 func scanLoopDue(row ScanRow) (due LoopDue, err error) {
@@ -1128,11 +1178,13 @@ func scanLoopDue(row ScanRow) (due LoopDue, err error) {
 		parentID                   *uuid.UUID
 		looked, event, outside     *time.Time
 		waits, failure, contention []byte
+		held                       []byte
+		version                    *int
 		pacing                     bool
 	)
 	err = row.Scan(&due.Aggregate, &due.Namespace, &due.ID, &due.NextLook, &looked, &event, &outside,
 		&due.Acting, &due.Sent, &waits, &due.Failures, &due.LastError, &due.Parked, &parentType, &parentID,
-		&due.RestartedAt, &due.RestartedBy, &due.LeasedUntil, &due.Leased, &due.Ready, &pacing, &due.Worker, &failure, &due.RetryAt, &contention)
+		&due.RestartedAt, &due.RestartedBy, &due.LeasedUntil, &due.Leased, &due.Ready, &pacing, &due.Worker, &failure, &due.RetryAt, &contention, &version, &held)
 	if err != nil {
 		return LoopDue{}, err
 	}
@@ -1172,6 +1224,15 @@ func scanLoopDue(row ScanRow) (due LoopDue, err error) {
 	due.NextLook = effectiveLoopSchedule(due.NextLook, retry, pace)
 	due.LeaseExpired = due.LeasedUntil != nil && !due.Leased
 	due.NextAction = due.nextAction(pace)
+	due.Version = versionOf(version)
+	hold, err := heldBy(held, due.Parked, due.Failure)
+	if err != nil {
+		return LoopDue{}, err
+	}
+	if hold != nil {
+		due.NextAction.Kind = ResolveVersion
+		due.NextAction.Hold = &WorkflowHold{Since: hold.Since, Version: due.Version, Carries: hold.Carries, Remedy: due.Failure.Remedy}
+	}
 	return due, nil
 }
 

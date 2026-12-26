@@ -18,7 +18,11 @@ the symbol alongside its path when moving code.
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
 | Loop and process versions | [schema](../../schema/version.go) | `Migration` |
 | Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
-| Versions that this release refuses to run | [check](../../workflow_version.go) | `checkWorkflowVersions` |
+| Process versions that this release refuses to run | [check](../../workflow_version.go) | `checkWorkflowVersions` |
+| Loop handler of an instance's version | [choice](../../workflow_version.go) | `ForVersion` |
+| Hold of an instance that no handler fits | [hold](../../workflow_hold.go) | `holdLook` |
+| Release by a build that has the handler | [release](../../workflow_hold.go) | `checkVersionHolds` |
+| Open work at each version | [counts](../../workflow_hold.go) | `WorkflowVersions` |
 | Version of a new loop instance | [pin](../../workflow_version.go) | `newLoopVersion` |
 | Floor against a Loom that does not read versions | [floor](../../floor.go) | `keepVersionFloor` |
 | Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |

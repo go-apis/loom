@@ -144,6 +144,10 @@ func (s *LoopScenario) Instance(aggregate, namespace string, id uuid.UUID) *Loop
 	for _, a := range s.reg.Aggregates {
 		if a.Name == aggregate {
 			s.def, s.ns, s.id = a, namespace, id
+			// a new instance: what is declared @in another version is not its
+			def := *a
+			def.Look = s.look // the registry need not have one wired
+			s.def = def.ForVersion(max(a.Version, 1))
 			return s
 		}
 	}

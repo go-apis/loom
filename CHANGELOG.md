@@ -83,10 +83,24 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name
   their version (`LookItemV2`), and `loom compat` reports a removed version, a changed
-  declaration that a carried version uses, and a first `@v` above 1. **Loom does not choose the
-  handler by version yet**, so `New` refuses a loop or a process that begins above 1: declare
-  `@v(1)` for now. Without `@v` the generated code is the same as before
+  declaration that a carried version uses, and a first `@v` above 1. Loom does not keep the
+  version of a delivery yet, so `New` refuses **a process** that begins above 1: declare `@v(1)`
+  for now. Without `@v` the generated code is the same as before
   ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+- Loom looks at a loop instance with the look of the version that it began with. **An instance that no
+  look of the build fits is held**, and no other look runs: a park with the code
+  `no_workflow_handler`, the owner `operators`, a review time and the next action
+  `resolve_version`, which names its version, those that the build carries and the remedy. Events,
+  answers, finishes and messages are still recorded. The hold ends by itself, with the
+  earlier failure count, when a build that carries the version is the newest. `Client.EndWait`
+  answers `loom.ErrWorkflowHeld`, and `RestartChild` leaves it held. `Child.Version` tells a parent the
+  version of a child. `loom workflow versions` and `Client.WorkflowVersions` count the open
+  work at each version, so that you know when a build may drop one. An operator cannot
+  migrate a held instance yet
+  ([guide](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits)).
+- **Instances of a `@loop` that the build no longer has are held too**, also in a service without
+  versions. Before, they were rescheduled every minute unseen. On PostgreSQL this
+  needs a generation. Without one they are still rescheduled, and logged.
 - The store records versions. A loop instance keeps the version that was current when its
   row was created, and an operation plan that of the look that froze it. No version means 1,
   as for all rows from before. `Migrate` adds five nullable columns, to `loom_loop_due`,

@@ -98,9 +98,12 @@ Rules enforced at parse/validate time:
   pins the current version (`loom_loop_due.definition_version`,
   `newLoopVersion`), and a plan takes that of the look that froze it
   (`loom_operation_plans.definition_version`). No update changes either. Null
-  means version 1. **The runtime does not choose a handler by version yet**,
-  so `New` refuses a loop or a process that begins above 1, and a deadline that is
-  not for version 1 (`checkWorkflowVersions`)
+  means version 1. `runLook` takes the look, deadlines, agents and resources of that version
+  (`AggregateDef.ForVersion`). If the build has none, it holds the row
+  (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
+  said before, for the build that releases it. Election does not look at versions.
+  **The version of a delivery is not kept yet**, so `New` refuses a process that
+  begins above 1 (`checkWorkflowVersions`)
 - effects are declared on processes only (a policy runs in the producing
   transaction and must not touch the outside world); `loom.Once` refuses
   undeclared keys — a typo'd key would be a fresh journal identity and a

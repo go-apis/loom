@@ -106,6 +106,9 @@ func (r *replayRun) start(ctx context.Context, head int64) error {
 		replayStep{"resources", r.workResources},
 		replayStep{"watchdog", r.watch},
 	)
+	if err := c.releaseVersionHolds(ctx, true); err != nil {
+		return err
+	}
 	return r.collect(ctx)
 }
 

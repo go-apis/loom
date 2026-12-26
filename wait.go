@@ -141,7 +141,8 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 // Ending an instance's LoopParkedWait clears the hold and its failure state
 // and durably schedules a fresh look. A parked legacy row with no parking
 // wait can also resume. Live claims and handoff pacing continue. Callers
-// authorize the target and action. Managed waits are refused.
+// authorize the target and action. Managed waits are refused, and so is the
+// LoopParkedWait of an instance that no handler fits (ErrWorkflowHeld).
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
 	if ManagedWait(name) {
 		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)
@@ -188,15 +189,15 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 		}
 	}
 	var (
-		raw    []byte
-		parked bool
-		acting int
+		raw, failureRaw, holdRaw []byte
+		parked                   bool
+		acting                   int
 	)
 	err := tx.QueryRow(ctx, `
-		SELECT waits, parked, acting FROM loom_loop_due
+		SELECT waits, parked, acting, workflow_failure, version_hold FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		FOR UPDATE`,
-		c.reg.Service, aggregate, namespace, id).Scan(&raw, &parked, &acting)
+		c.reg.Service, aggregate, namespace, id).Scan(&raw, &parked, &acting, &failureRaw, &holdRaw)
 	if errors.Is(err, ErrNoRows) {
 		return nil
 	}
@@ -210,6 +211,13 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 	held.Parked = parked
 	held.Acting = acting
 	changed, lookNow := change(held)
+	if lookNow {
+		if hold, err := storedHold(holdRaw, parked, failureRaw); err != nil {
+			return err
+		} else if hold != nil {
+			return ErrWorkflowHeld
+		}
+	}
 	waits := changed.Waits
 	out, err := json.Marshal(waits)
 	if err != nil {

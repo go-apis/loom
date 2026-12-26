@@ -35,9 +35,6 @@ const workflowInboxBatch = 100
 // WakeLoop makes an existing loop due now. Repeated wakes coalesce before a
 // claim, and a wake during that turn keeps the loop due for another turn.
 func (c *Client) WakeLoop(ctx context.Context, aggregate, namespace string, id uuid.UUID) error {
-	if c.looping(aggregate) == nil {
-		return ErrWorkflowInactive
-	}
 	return c.wakeLoop(ctx, c.db, aggregate, namespace, id)
 }
 
@@ -68,21 +65,18 @@ func (c *Client) DeliverWorkflowMessage(ctx context.Context, aggregate, namespac
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	active := false
-	if c.looping(aggregate) != nil {
-		// The due row serializes acceptance for this target, including
-		// sequence allocation and races with LookDone. SQLite uses
-		// BEGIN IMMEDIATE and serializes writers across targets.
-		var one int
-		err := tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 FOR UPDATE`,
-			c.reg.Service, aggregate, namespace, id).Scan(&one)
-		if err != nil && !errors.Is(err, ErrNoRows) {
-			return 0, err
-		}
-		active = err == nil
+	// The due row serializes acceptance for this target, including
+	// sequence allocation and races with LookDone. SQLite uses
+	// BEGIN IMMEDIATE and serializes writers across targets. A row counts
+	// also if this build has no such loop: its instance is then held.
+	var one int
+	err = tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 FOR UPDATE`,
+		c.reg.Service, aggregate, namespace, id).Scan(&one)
+	if err != nil && !errors.Is(err, ErrNoRows) {
+		return 0, err
 	}
-	if active {
+	if err == nil {
 		var cursor int64
 		err := tx.QueryRow(ctx, `
 			INSERT INTO loom_workflow_inbox (service, aggregate_type, namespace, aggregate_id, cursor, source, delivery_id, payload)

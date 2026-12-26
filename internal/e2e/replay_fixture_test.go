@@ -435,8 +435,12 @@ func TestReplayFixtureMadeByV0223(t *testing.T) {
 		t.Fatalf("%s is not what is captured of %s: see the README there", madeFixture, madeStore)
 	}
 
-	// what must be in it, read back through the client's own API
+	// what must be in it, read back through the client's own API, which needs
+	// the columns of this release
 	ctx, in := t.Context(), replayfixture.Release
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	due, found, err := c.LoopDue(ctx, in.Aggregate, in.Namespace, in.ID)
 	if err != nil || !found || !slices.ContainsFunc(due.Waits, func(w loom.Wait) bool {
 		return w.Name == "customer" && w.Deadline.Equal(time.Date(2026, 3, 5, 9, 0, 0, 0, time.UTC))
