@@ -1,0 +1,216 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5070803 ns/op	       197.2 dispatches/s	         1.000 events/op	     35092 projection-events/s	         2.000 projection-steps	    8384 B/op	     179 allocs/op
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-32         	     300	   4594442 ns/op	       217.7 dispatches/s	         1.000 events/op	     25417 projection-events/s	         2.000 projection-steps	    8488 B/op	     180 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=1-32              	     300	   3778429 ns/op	       264.7 dispatches/s	         1.000 events/op	     15651 projection-events/s	         2.000 projection-steps	   19028 B/op	     341 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=4-32              	     300	   5491170 ns/op	       182.1 dispatches/s	         1.000 events/op	     13426 projection-events/s	         2.000 projection-steps	   18968 B/op	     342 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-32     	     300	    520541 ns/op	      1921 dispatches/s	         1.000 events/op	     37134 projection-events/s	         2.000 projection-steps	    7861 B/op	     160 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-32     	     300	    293886 ns/op	      3403 dispatches/s	         1.000 events/op	     33607 projection-events/s	         2.000 projection-steps	    8842 B/op	     163 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=1-32          	     300	    811526 ns/op	      1232 dispatches/s	         1.000 events/op	      7317 projection-events/s	         2.000 projection-steps	   18013 B/op	     297 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=4-32          	     300	    362007 ns/op	      2762 dispatches/s	         1.000 events/op	      6990 projection-events/s	         2.000 projection-steps	   19123 B/op	     302 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSnapshotDispatch/native-32         	     300	    569378 ns/op	         1.000 fold-queries/op	         5.123 queries/op	   10811 B/op	     222 allocs/op
+BenchmarkSnapshotDispatch/portable-32       	     300	    627049 ns/op	         2.000 fold-queries/op	         6.123 queries/op	   11850 B/op	     252 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkPerfDispatchOne-32              	     300	    526871 ns/op
+BenchmarkPerfDispatchToALongStream-32    	     300	   1427978 ns/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/postgres/wait=0s-32         	       1	 874545441 ns/op	         6.000 conns	      1352 timers/s
+BenchmarkTimers/postgres/wait=5ms-32        	       1	3756245619 ns/op	         6.000 conns	       153.0 timers/s
+BenchmarkTimers/sqlite/wait=0s-32           	       1	9096183569 ns/op	         4.000 conns	        77.18 timers/s
+BenchmarkTimers/sqlite/wait=5ms-32          	       1	12796440990 ns/op	         4.000 conns	        51.01 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5283164 ns/op	       189.3 dispatches/s	         1.000 events/op	     27091 projection-events/s	         2.000 projection-steps	    8506 B/op	     179 allocs/op
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-32         	     300	   5928136 ns/op	       168.7 dispatches/s	         1.000 events/op	     26767 projection-events/s	         2.000 projection-steps	    8589 B/op	     181 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=1-32              	     300	   4442204 ns/op	       225.1 dispatches/s	         1.000 events/op	     17966 projection-events/s	         2.000 projection-steps	   18954 B/op	     341 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=4-32              	     300	   4030049 ns/op	       248.1 dispatches/s	         1.000 events/op	     15426 projection-events/s	         2.000 projection-steps	   18897 B/op	     342 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-32     	     300	    446896 ns/op	      2238 dispatches/s	         1.000 events/op	     41455 projection-events/s	         2.000 projection-steps	    7822 B/op	     160 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-32     	     300	    255325 ns/op	      3917 dispatches/s	         1.000 events/op	     41626 projection-events/s	         2.000 projection-steps	    8787 B/op	     163 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=1-32          	     300	    804878 ns/op	      1242 dispatches/s	         1.000 events/op	      7379 projection-events/s	         2.000 projection-steps	   18027 B/op	     298 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=4-32          	     300	    307042 ns/op	      3257 dispatches/s	         1.000 events/op	      6159 projection-events/s	         2.000 projection-steps	   19143 B/op	     302 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSnapshotDispatch/native-32         	     300	    628141 ns/op	         1.000 fold-queries/op	         5.123 queries/op	   10798 B/op	     222 allocs/op
+BenchmarkSnapshotDispatch/portable-32       	     300	    608966 ns/op	         2.000 fold-queries/op	         6.123 queries/op	   11833 B/op	     252 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkPerfDispatchOne-32              	     300	    495911 ns/op
+BenchmarkPerfDispatchToALongStream-32    	     300	   1475444 ns/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/postgres/wait=0s-32         	       1	 942487611 ns/op	         6.000 conns	      1156 timers/s
+BenchmarkTimers/postgres/wait=5ms-32        	       1	3808022726 ns/op	         6.000 conns	       151.5 timers/s
+BenchmarkTimers/sqlite/wait=0s-32           	       1	8040943577 ns/op	         4.000 conns	        94.76 timers/s
+BenchmarkTimers/sqlite/wait=5ms-32          	       1	12109761133 ns/op	         4.000 conns	        53.29 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3521873 ns/op	       283.9 dispatches/s	         1.000 events/op	     29898 projection-events/s	         2.000 projection-steps	    8501 B/op	     179 allocs/op
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-32         	     300	   4870500 ns/op	       205.3 dispatches/s	         1.000 events/op	     23863 projection-events/s	         2.000 projection-steps	    8538 B/op	     181 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=1-32              	     300	   3983878 ns/op	       251.0 dispatches/s	         1.000 events/op	      9809 projection-events/s	         2.000 projection-steps	   18956 B/op	     341 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=4-32              	     300	   4578999 ns/op	       218.4 dispatches/s	         1.000 events/op	     13177 projection-events/s	         2.000 projection-steps	   19098 B/op	     343 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-32     	     300	   1175333 ns/op	       850.8 dispatches/s	         1.000 events/op	     14273 projection-events/s	         2.000 projection-steps	    7826 B/op	     160 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-32     	     300	    474129 ns/op	      2109 dispatches/s	         1.000 events/op	     19928 projection-events/s	         2.000 projection-steps	    8857 B/op	     163 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=1-32          	     300	   1125178 ns/op	       888.7 dispatches/s	         1.000 events/op	      5382 projection-events/s	         2.000 projection-steps	   18023 B/op	     298 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=4-32          	     300	    424585 ns/op	      2355 dispatches/s	         1.000 events/op	      4854 projection-events/s	         2.000 projection-steps	   19118 B/op	     301 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSnapshotDispatch/native-32         	     300	   1049128 ns/op	         1.000 fold-queries/op	         5.123 queries/op	   10832 B/op	     222 allocs/op
+BenchmarkSnapshotDispatch/portable-32       	     300	   1068728 ns/op	         2.000 fold-queries/op	         6.123 queries/op	   11867 B/op	     252 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkPerfDispatchOne-32              	     300	   1038833 ns/op
+BenchmarkPerfDispatchToALongStream-32    	     300	   2828705 ns/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/postgres/wait=0s-32         	       1	1532724936 ns/op	         6.000 conns	       629.5 timers/s
+BenchmarkTimers/postgres/wait=5ms-32        	       1	4637295331 ns/op	         6.000 conns	       127.1 timers/s
+BenchmarkTimers/sqlite/wait=0s-32           	       1	9529060966 ns/op	         4.000 conns	        73.49 timers/s
+BenchmarkTimers/sqlite/wait=5ms-32          	       1	15535864177 ns/op	         4.000 conns	        44.61 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3511799 ns/op	       284.8 dispatches/s	         1.000 events/op	     33573 projection-events/s	         2.000 projection-steps	    8507 B/op	     179 allocs/op
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-32         	     300	   5461943 ns/op	       183.1 dispatches/s	         1.000 events/op	     25577 projection-events/s	         2.000 projection-steps	    8600 B/op	     182 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=1-32              	     300	   3977971 ns/op	       251.4 dispatches/s	         1.000 events/op	     14162 projection-events/s	         2.000 projection-steps	   30145 B/op	     430 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=4-32              	     300	   4176740 ns/op	       239.4 dispatches/s	         1.000 events/op	     13496 projection-events/s	         2.000 projection-steps	   31254 B/op	     431 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-32     	     300	    566168 ns/op	      1766 dispatches/s	         1.000 events/op	     35290 projection-events/s	         2.000 projection-steps	    7838 B/op	     160 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-32     	     300	    325275 ns/op	      3074 dispatches/s	         1.000 events/op	     37509 projection-events/s	         2.000 projection-steps	    8842 B/op	     163 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=1-32          	     300	   1341734 ns/op	       745.3 dispatches/s	         1.000 events/op	      5004 projection-events/s	         2.000 projection-steps	   18067 B/op	     298 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=4-32          	     300	    348576 ns/op	      2869 dispatches/s	         1.000 events/op	      4985 projection-events/s	         2.000 projection-steps	   19134 B/op	     302 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSnapshotDispatch/native-32         	     300	    748049 ns/op	         1.000 fold-queries/op	         5.123 queries/op	   10827 B/op	     222 allocs/op
+BenchmarkSnapshotDispatch/portable-32       	     300	    884701 ns/op	         2.000 fold-queries/op	         6.123 queries/op	   11825 B/op	     252 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkPerfDispatchOne-32              	     300	    561716 ns/op
+BenchmarkPerfDispatchToALongStream-32    	     300	   1926208 ns/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/postgres/wait=0s-32         	       1	1056997029 ns/op	         6.000 conns	       993.3 timers/s
+BenchmarkTimers/postgres/wait=5ms-32        	       1	3927682602 ns/op	         6.000 conns	       147.1 timers/s
+BenchmarkTimers/sqlite/wait=0s-32           	       1	8654238648 ns/op	         4.000 conns	        81.60 timers/s
+BenchmarkTimers/sqlite/wait=5ms-32          	       1	10296132151 ns/op	         4.000 conns	        64.28 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3300022 ns/op	       303.0 dispatches/s	         1.000 events/op	     33609 projection-events/s	         2.000 projection-steps	    8643 B/op	     179 allocs/op
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-32         	     300	   5271287 ns/op	       189.7 dispatches/s	         1.000 events/op	     20603 projection-events/s	         2.000 projection-steps	    8430 B/op	     180 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=1-32              	     300	   4088857 ns/op	       244.6 dispatches/s	         1.000 events/op	     14325 projection-events/s	         2.000 projection-steps	   18859 B/op	     341 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=4-32              	     300	   5374548 ns/op	       186.1 dispatches/s	         1.000 events/op	     13605 projection-events/s	         2.000 projection-steps	   19093 B/op	     342 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-32     	     300	    725163 ns/op	      1379 dispatches/s	         1.000 events/op	     34211 projection-events/s	         2.000 projection-steps	    7823 B/op	     160 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-32     	     300	    348637 ns/op	      2868 dispatches/s	         1.000 events/op	     24860 projection-events/s	         2.000 projection-steps	    8846 B/op	     163 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=1-32          	     300	    966160 ns/op	      1035 dispatches/s	         1.000 events/op	      7010 projection-events/s	         2.000 projection-steps	   18023 B/op	     298 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=4-32          	     300	    363601 ns/op	      2750 dispatches/s	         1.000 events/op	      6436 projection-events/s	         2.000 projection-steps	   19129 B/op	     302 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSnapshotDispatch/native-32         	     300	    751791 ns/op	         1.000 fold-queries/op	         5.123 queries/op	   10808 B/op	     222 allocs/op
+BenchmarkSnapshotDispatch/portable-32       	     300	    763348 ns/op	         2.000 fold-queries/op	         6.123 queries/op	   11872 B/op	     252 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkPerfDispatchOne-32              	     300	    519912 ns/op
+BenchmarkPerfDispatchToALongStream-32    	     300	   1632353 ns/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/postgres/wait=0s-32         	       1	1000360070 ns/op	         6.000 conns	      1062 timers/s
+BenchmarkTimers/postgres/wait=5ms-32        	       1	3952606949 ns/op	         5.000 conns	       147.0 timers/s
+BenchmarkTimers/sqlite/wait=0s-32           	       1	8229152172 ns/op	         4.000 conns	        89.97 timers/s
+BenchmarkTimers/sqlite/wait=5ms-32          	       1	11207793485 ns/op	         4.000 conns	        57.72 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3963065 ns/op	       252.3 dispatches/s	         1.000 events/op	     27964 projection-events/s	         2.000 projection-steps	    8573 B/op	     179 allocs/op
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-32         	     300	   4705145 ns/op	       212.5 dispatches/s	         1.000 events/op	     24229 projection-events/s	         2.000 projection-steps	    8409 B/op	     180 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=1-32              	     300	   3917812 ns/op	       255.2 dispatches/s	         1.000 events/op	     14886 projection-events/s	         2.000 projection-steps	   18900 B/op	     341 allocs/op
+BenchmarkCommandPathDispatch/SQLite/PII/writers=4-32              	     300	   5640107 ns/op	       177.3 dispatches/s	         1.000 events/op	     13624 projection-events/s	         2.000 projection-steps	   19056 B/op	     342 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-32     	     300	    654966 ns/op	      1527 dispatches/s	         1.000 events/op	     31319 projection-events/s	         2.000 projection-steps	    7825 B/op	     160 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-32     	     300	    306697 ns/op	      3261 dispatches/s	         1.000 events/op	     29995 projection-events/s	         2.000 projection-steps	    8771 B/op	     163 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=1-32          	     300	   1030133 ns/op	       970.7 dispatches/s	         1.000 events/op	      5558 projection-events/s	         2.000 projection-steps	   18027 B/op	     298 allocs/op
+BenchmarkCommandPathDispatch/PostgreSQL/PII/writers=4-32          	     300	    343177 ns/op	      2914 dispatches/s	         1.000 events/op	      6482 projection-events/s	         2.000 projection-steps	   19216 B/op	     302 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkSnapshotDispatch/native-32         	     300	    769054 ns/op	         1.000 fold-queries/op	         5.123 queries/op	   10822 B/op	     222 allocs/op
+BenchmarkSnapshotDispatch/portable-32       	     300	    958090 ns/op	         2.000 fold-queries/op	         6.123 queries/op	   11866 B/op	     252 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom/internal/e2e
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkPerfDispatchOne-32              	     300	    681785 ns/op
+BenchmarkPerfDispatchToALongStream-32    	     300	   1879465 ns/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/postgres/wait=0s-32         	       1	1094269814 ns/op	         6.000 conns	       987.1 timers/s
+BenchmarkTimers/postgres/wait=5ms-32        	       1	4069673204 ns/op	         6.000 conns	       142.9 timers/s
+BenchmarkTimers/sqlite/wait=0s-32           	       1	8474548917 ns/op	         4.000 conns	        85.77 timers/s
+BenchmarkTimers/sqlite/wait=5ms-32          	       1	10841213625 ns/op	         4.000 conns	        59.02 timers/s
+PASS

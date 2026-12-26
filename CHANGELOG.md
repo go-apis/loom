@@ -18,6 +18,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   commit, and has neither held resources nor the changes of `v0.220.0`. Use
   `v0.223.0` or later. `v0.221.0` is not affected.
 
+### Verified
+
+- Both suites pass on PostgreSQL and SQLite, with and without `-race`, a store of `v0.223.0` migrates
+  on both, and both builds work on one PostgreSQL database at the same time. Dispatch and
+  snapshots cost what they did, and timers on PostgreSQL fire 2 to 4 times as fast
+  ([report](docs/measurements/release-candidate/README.md)). As before, **`Migrate` beside a running
+  service can fail with a deadlock** (SQLSTATE 40P01), or make one of its dispatches fail: repeat the call.
+
 ### Changed
 
 - Due timers, schedules, `Client.Every` functions and `@retry` reactions now fire side
