@@ -45,6 +45,19 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   cannot**, so every process that opens the file needs to read and write there. There is no change of the
   schema, and rows that an older release claimed fire when their lease ends, as they
   would have. PostgreSQL keeps its lease ([timers](README.md#timers)).
+- **A snapshot is loaded only if it was saved with the present shape of the state**: the
+  names and types of its fields, and which are sealed. An old one left an added field
+  empty, although events before it held the value. Any other snapshot is ignored, the
+  stream is folded from its events, and the next due write replaces the snapshot.
+  **Snapshots from before this release have no shape and are not loaded**, since nothing
+  says what they lack. So after the upgrade each stream of an aggregate with `@snapshot`
+  folds from its first event until its next due snapshot: 8 to 11 ms for 1,000 events,
+  0.5 to 0.8 s for 100,000 ([measurements](docs/measurements/snapshot-shape.md)).
+  `Migrate` adds two columns to `loom_snapshots`, so run it before the new build
+  starts. An older build may go on writing beside it.
+  `loom generate` adds `AggregateDef.StateShape`. Code generated before compiles and runs,
+  and is checked by the Go type of its state. A fold that changes while the state's
+  fields stay the same is **not** detected ([guide](docs/notes/snapshot-shape.md)).
 - One redrive of a dead letter runs at a time. A second one is refused with
   `loom.ErrDeadLetterRedriving` (HTTP 409); both ran before. After a process died in a
   redrive its letter is free again within 2 minutes.

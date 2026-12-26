@@ -1099,6 +1099,18 @@ service's log holds any type the registry doesn't declare, so a dropped
 declaration is caught at deploy time rather than by whichever runner
 happens to read that row.
 
+### Snapshots and a changed state
+
+A snapshot (`@snapshot(100)`) is loaded only if it was saved with the state's
+present fields and types. After you add, remove, rename or retype a state field,
+or put `@pii` on it, each stream folds from its events again, so the new field is
+filled from its whole history, until its next due snapshot. Snapshots saved by
+v0.223.0 or earlier are not loaded either.
+
+**A fold that changes while the fields stay the same is not detected**, such as a
+corrected upcast. The [guide](docs/notes/snapshot-shape.md) says what to do then,
+and what a fold of a long stream costs.
+
 ### Commands at rest
 
 A command loom keeps to run later — a timer from `loom.After`, a batch

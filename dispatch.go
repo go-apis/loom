@@ -331,7 +331,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	}
 
 	if needSnapshot {
-		if err := c.writeSnapshot(ctx, tx, agg, namespace, id, sealedSnapshot, version); err != nil {
+		if err := c.writeSnapshot(ctx, tx, agg, namespace, id, sealedSnapshot, version, snapshotShape(agg, state)); err != nil {
 			return nil, err
 		}
 	}

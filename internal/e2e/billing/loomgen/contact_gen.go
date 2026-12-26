@@ -55,6 +55,7 @@ func aggregateDefContact(h ContactHandlers) *loom.AggregateDef {
 	return &loom.AggregateDef{
 		Name:          "Contact",
 		SnapshotEvery: 1,
+		StateShape:    "1:380c77a62a8c38d6f13f4244348fcc27",
 		StatePII:      []string{"email"},
 		NewState:      func() loom.AggregateState { return &Contact{} },
 		Commands: []*loom.CommandDef{

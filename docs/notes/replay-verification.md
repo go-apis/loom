@@ -53,7 +53,7 @@ Sampling orders streams by their first retained global sequence. Each round capt
 | Status | Observation |
 | --- | --- |
 | `verified` | The two replays agreed and matched the active saved snapshot at its version. |
-| `replay_only` | Both replays agreed. Snapshotting was disabled or no snapshot row existed. |
+| `replay_only` | Both replays agreed. Snapshotting was disabled, no snapshot row existed, or no load takes the one there is because it has [another shape](snapshot-shape.md). |
 | `drift` | The replays agreed with each other and disagreed with the decoded stored snapshot. |
 | `nondeterminism` | The independent replays produced different documents at one of the comparison points. |
 | `changed_head` | The sampled stream disappeared or its latest sequence changed before the final read. Retry on a later round. |

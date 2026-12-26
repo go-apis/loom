@@ -49,6 +49,9 @@ limits separate from normal project loading. For schema branches see
 
 Trace a write from Dispatch through the transaction and the command handler.
 Aggregate commands reconstruct state, produce events and may write snapshots.
+A snapshot is loaded only with the shape of this build's state
+([schema](../../schema/shape.go) `StateShape`, [runtime](../../snapshot_shape.go)
+`snapshotShape`, [why](../notes/snapshot-shape.md)).
 Keep the append lock and published outbox writes on the transaction; waking
 readers is not a substitute for commit. Planning rolls back and skips the
 normal log lock. Aggregate reads reconstruct state; entity reads observe a

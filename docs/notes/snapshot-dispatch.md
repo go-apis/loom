@@ -14,7 +14,7 @@ The query filters by service, namespace, aggregate type, ID and tail version bef
 
 ## Scope and measurement
 
-This saves one database query per snapshot-enabled transactional fold. It applies to each such load even in a multi-command unit. SQLite, wrapped transactions and reads through the PostgreSQL pool use the portable separate reads. An aggregate with snapshots disabled queries only events, even if an older build left a snapshot. The change requires no migration or generated-code update.
+This saves one database query per snapshot-enabled transactional fold. It applies to each such load even in a multi-command unit. SQLite, wrapped transactions and reads through the PostgreSQL pool use the portable separate reads. An aggregate with snapshots disabled queries only events, even if an older build left a snapshot. Both reads take a snapshot only if it has the shape of this build's state, and otherwise fold from version 1 ([shapes](snapshot-shape.md)).
 
 One fold query is only part of a dispatch. Key lookups, archive object reads, appends, snapshot writes and commit have their own costs. The caller's pgx query mode still controls initial statement preparation. Memory for replay depends on the actual tail, which may include the full stream before the first snapshot.
 

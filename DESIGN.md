@@ -315,6 +315,14 @@ generated switches, folds from generated assignments.
   automatic retry against fresh state), run subscribed policies in the same
   transaction (depth-capped), write outbox rows for published events,
   snapshot every N.
+- **Snapshot shape**: a snapshot is stored with `AggregateDef.StateShape`, a
+  generated hash of the state's fields, and with the version that was written
+  for. Both reads load it only if the shape is this build's and that version is
+  the row's, which an older build's upsert breaks. Any other snapshot, and one
+  from before shapes, is ignored until the next due write replaces it
+  ([docs/notes/snapshot-shape.md](docs/notes/snapshot-shape.md)). Where
+  generated code has no `StateShape`, the Go type of the state is hashed by
+  reflection. A changed fold with the same fields is not detected.
 - **Lazy decode**: the local log read (`readLog`) decrypts every row but
   decodes none: the payload rides `Event.raw` and each runner decodes only
   the types its own subscription check already let through, into a copy

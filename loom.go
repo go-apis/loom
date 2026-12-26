@@ -367,6 +367,12 @@ func (d *SeriesDef) IdentityColumns() []string {
 type AggregateDef struct {
 	Name          string
 	SnapshotEvery int // 0 = disabled
+	// StateShape is the generated fingerprint of the state's fields and
+	// their types. A snapshot is loaded only if it was written with the
+	// same one; any other is ignored and the stream folded from its
+	// events. Empty in code generated before it existed: the Go type of
+	// the state is fingerprinted instead.
+	StateShape string
 	// VerifyReplay opts this aggregate into operator-initiated verification.
 	// Its state factory, folds, upcasters and JSON codecs must be pure.
 	VerifyReplay bool

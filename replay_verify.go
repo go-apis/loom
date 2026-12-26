@@ -168,7 +168,8 @@ func (c *Client) verifyReplayStream(ctx context.Context, a *AggregateDef, o Repl
 	}
 	var stored []byte
 	if a.SnapshotEvery > 0 {
-		err := tx.QueryRow(ctx, "SELECT version,state FROM loom_snapshots WHERE "+replayStream, args...).Scan(&ob.SnapshotVersion, &stored)
+		// One of another shape is not loaded either, so there is none to verify.
+		err := tx.QueryRow(ctx, streamSnapshotSQL, append(args[:len(args):len(args)], snapshotShape(a, a.NewState()))...).Scan(&ob.SnapshotVersion, &stored)
 		switch {
 		case errors.Is(err, ErrNoRows):
 		case err != nil:

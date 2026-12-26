@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS loom_snapshots (
 	state          jsonb NOT NULL,
 	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
 );
+-- the shape of the state (AggregateDef.StateShape) and the version it was
+-- written for: a build from before these columns updates version and leaves
+-- both, so a snapshot has a known shape only while shape_version = version
+ALTER TABLE loom_snapshots ADD COLUMN IF NOT EXISTS shape text;
+ALTER TABLE loom_snapshots ADD COLUMN IF NOT EXISTS shape_version int;
 
 CREATE TABLE IF NOT EXISTS loom_outbox (
 	id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

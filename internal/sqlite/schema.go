@@ -571,6 +571,10 @@ CREATE INDEX IF NOT EXISTS loom_entities_newest ON loom_entities(service,namespa
 CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace,record_type,updated_at DESC,id DESC);
 `
 
+// See the PostgreSQL schema: the shape holds only while shape_version = version.
+const SnapshotShapeColumnDDL = `ALTER TABLE loom_snapshots ADD COLUMN shape text;`
+const SnapshotShapeVersionColumnDDL = `ALTER TABLE loom_snapshots ADD COLUMN shape_version int;`
+
 const LoopWakeColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN wake_version integer NOT NULL DEFAULT 0;`
 const LoopEventColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_version integer;`
 const LoopOutsideColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_version integer;`
