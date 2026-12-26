@@ -128,11 +128,13 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 
 ## P1 — workflow evolution, messaging and operations
 
-- [ ] **W09 — Workflow definition versioning and migration** (G01, T04). Record
+- [ ] **W09 — Workflow definition versioning and migration** (G01, T04a). Record
   the decision version with the frozen plan. Resume a pre-upgrade fixture on
   compatible code, or require a versioned migration with an audit trail. Compare
   next commands, deadlines and repair IDs on upgrade and rollback. If no handler
   is compatible, hold visibly rather than silently changing the plan.
+  [ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
+  proposes the design and splits the work into V01–V10. It awaits the maintainer.
 - [ ] **W10 — Signals and authorised start on signal** (W04). Route a durable
   observation to a running instance. Only explicitly authorised signal types
   may create an instance atomically with its first observation. Race two initial
@@ -165,9 +167,13 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   backlog drain after restart and status reads. Compare with the single-turn
   baseline. Report throughput, p50/p95/p99 wake latency, allocations, database
   writes per transition and oldest due age. Assert final counts before timing claims.
-- [ ] **T04 — Replay without live effects** (W05, T01). Extend [fork and compare](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md)
-  with explicit isolation for unrecorded calls. Compare policy revisions on the
-  same permitted fixture and prove zero live submits, notifications or deployments.
+- [ ] **T04a — Isolated replay** (W05, T01). The first part of T04, before W09.
+  Extend [fork and compare](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md)
+  with explicit isolation for unrecorded calls. Load a recorded instance into an
+  empty store and prove zero live submits, notifications or deployments.
+- [ ] **T04b — Compare policy revisions** (T04a, W09). The rest of T04. Replay a
+  finished operation with another policy revision on the same permitted fixture.
+  List each child whose next command differs, and dispatch nothing.
 
 ## P2 — recurring workflows
 
