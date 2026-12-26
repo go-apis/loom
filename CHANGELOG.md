@@ -106,6 +106,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   nothing for a reaction. **Declare `@v(1)` one deploy before `@v(2)`**: a delivery from before
   versions that left no effect, retry or dead letter runs at the current one
   ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
+- **An operation with a child that this build cannot run is held**, where a look failed until it was parked.
+  Say so in the new `OperationAdvance.Supports`, which each look asks about every unfinished child
+  before it advances anything, or return `loom.UnsupportedChild(reason)` from the command builder.
+  `OperationTurn.Held`, `OperationView`, `RebuildOperationView` and `loom workflow inspect --operation`
+  give the child, the reason, the owner and a date. Finishes are still accepted, and the first build that
+  supports every child goes on. Deadlines run on meanwhile. The operations of an instance that no handler
+  fits show that hold as well. `Wait` has a new field `Reason`
+  ([guide](docs/notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)).
 - **Instances of a `@loop` that the build no longer has are held too**, also in a service without
   versions. Before, they were rescheduled every minute unseen. On PostgreSQL this
   needs a generation. Without one they are still rescheduled, and logged.

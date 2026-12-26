@@ -418,7 +418,10 @@ that has it is deployed, and `loom workflow versions` counts the open work at ea
 A delivery to a process keeps the version it began with through a retry, a crash, a dead letter and
 a redrive, so an effect in doubt is settled under the name that it was begun with. One that no
 reaction of the build fits becomes a [dead letter](notes/workflow-recovery.md#a-delivery-that-no-handler-fits).
-Declare `@v(1)` on a process one deploy before `@v(2)`
+Declare `@v(1)` on a process one deploy before `@v(2)`.
+A look can say which children of a plan this build can run (`OperationAdvance.Supports`). One that it
+cannot [holds the operation](notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)
+before anything of it is advanced
 ([ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 
 Makes unnecessary: a version field kept on an aggregate to know which rules it

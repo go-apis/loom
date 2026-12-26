@@ -48,8 +48,8 @@ func LoadOperationRun(ctx context.Context, operationID string) (OperationRun, bo
 // child attempt and durably wakes the parent in the same transaction. A valid
 // replay of an already accepted attempt returns false with no error, even
 // after retry or parent closure. Only a running attempt before its effective
-// deadline can accept a new finish, including when dispatch is paused. The
-// caller authenticates the source and authorizes the parent and attempt.
+// deadline can accept a new finish, including when dispatch is paused or the
+// operation is held. The caller authenticates the source and authorizes the parent and attempt.
 // Report a failure or skip only after establishing that the attempt has ended,
 // including when retrying a provider operation.
 func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish) (bool, error) {
@@ -116,9 +116,9 @@ func (c *Client) FinishOperationChildWithEvidence(ctx context.Context, parent Ch
 	default:
 		child.Status = OperationSucceeded
 	}
-	change := operationHistoryDelta{
-		Close: run.Close, Joined: run.Joined, Children: []OperationChildRun{*child}, Evidence: refs,
-	}
+	run.dateHold()
+	change := run.delta()
+	change.Children, change.Evidence = []OperationChildRun{*child}, refs
 	if child.Status != OperationRetryWait && run.Controls[child.ID] != "" {
 		delete(run.Controls, child.ID)
 		change.setControl(child.ID, "")

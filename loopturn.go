@@ -303,7 +303,7 @@ func actingAfter(held, state LoopState, said *lookSaid, lookErr error, outsideSi
 }
 
 // sameWaits reports whether two sets of waits hold the same names, each
-// with the same owner and deadline.
+// with the same owner, deadline and reason.
 func sameWaits(a, b []Wait) bool {
 	if len(a) != len(b) {
 		return false
@@ -312,7 +312,7 @@ func sameWaits(a, b []Wait) bool {
 		found := false
 		for _, v := range b {
 			if v.Name == w.Name {
-				found = v.Owner == w.Owner && v.Deadline.Equal(w.Deadline)
+				found = v.Owner == w.Owner && v.Deadline.Equal(w.Deadline) && v.Reason == w.Reason
 				break
 			}
 		}

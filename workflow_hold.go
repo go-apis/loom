@@ -197,6 +197,9 @@ func (c *Client) holdLook(ctx context.Context, l dueLook, start time.Time) (err 
 			return err
 		}
 	}
+	if err := c.holdOpenOperations(ctx, tx, loopInstance{l.aggregate, l.namespace, l.id}, version, start); err != nil {
+		return err
+	}
 	review := start.Add(LoopParkFor).UTC()
 	waits = append(withoutWait(waits, LoopParkedWait), Wait{Name: LoopParkedWait, Owner: failure.Owner, Deadline: review})
 	if waitsRaw, err = json.Marshal(waits); err != nil {
@@ -398,6 +401,9 @@ func (c *Client) releaseHold(ctx context.Context, in loopInstance, version int) 
 	}
 	hold, err := heldBy(holdRaw, parked, failure)
 	if err != nil {
+		return err
+	}
+	if err := c.releaseOpenOperations(ctx, tx, in); err != nil {
 		return err
 	}
 	if hold == nil {

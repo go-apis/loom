@@ -17,11 +17,13 @@ var ErrOperationVersionConflict = errors.New("loom: operation run version change
 var ErrOperationInterventionInactive = errors.New("loom: operation child cannot accept intervention")
 
 // OperationControlledRun includes the version and active controls on a
-// committed operation run. Controls are keyed by child ID.
+// committed operation run. Controls are keyed by child ID. Hold is set while a
+// build that cannot carry on with the operation holds it.
 type OperationControlledRun struct {
 	OperationRun
 	Version  int64                            `json:"version,omitempty"`
 	Controls map[string]OperationChildControl `json:"controls,omitempty"`
+	Hold     *OperationHold                   `json:"hold,omitempty"`
 }
 
 // OperationChildControl describes an active dispatch hold or pending stop.
@@ -149,11 +151,13 @@ func (c *Client) InterveneOperationChild(ctx context.Context, parent ChildRef, o
 		run.Controls[childID] = after.Control
 	}
 
+	run.dateHold()
 	raw, err := json.Marshal(run)
 	if err != nil {
 		return record, err
 	}
-	change := operationHistoryDelta{Close: run.Close, Joined: run.Joined, Children: []OperationChildRun{after.OperationChildRun}}
+	change := run.delta()
+	change.Children = []OperationChildRun{after.OperationChildRun}
 	if before.Control != after.Control {
 		change.setControl(childID, after.Control)
 	}

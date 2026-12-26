@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -904,6 +905,9 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 			out = append(out, ChildNote{ChildRef: self, What: ChildParked, LastError: lastError, Failure: failure, At: start})
 		}
 		for _, w := range told.Expired {
+			if heldWaitTold(w, l.state.Looked) {
+				continue
+			}
 			out = append(out, ChildNote{ChildRef: self, What: ChildWaitExpired, Wait: w.Name, At: start})
 		}
 		if done {
@@ -1137,7 +1141,8 @@ type LoopDue struct {
 // LoopAction describes what the runtime is waiting for or will do next.
 // Owner names the party accountable for a recorded wait or failure. Deadline
 // is its wait, review, or retry time. Reason is a workflow failure class,
-// "classified_failure" for an unknown class, or "lock_contention". Hold is set
+// "classified_failure" for an unknown class, "lock_contention", or the code of
+// the hold of the operation that Wait belongs to (OperationHold). Hold is set
 // for the kind ResolveVersion: no handler fits the instance's version.
 type LoopAction struct {
 	Kind     string     `json:"kind"`
@@ -1300,6 +1305,10 @@ func (d LoopDue) nextAction(pace *time.Time) LoopAction {
 		}
 		if !wait.Deadline.IsZero() {
 			action.Deadline = &wait.Deadline
+		}
+		// Loom's own codes only: the reason of another wait is the application's text
+		if action.Reason == "" && strings.HasPrefix(wait.Name, operationWaitPrefix) {
+			action.Reason = wait.Reason
 		}
 	}
 	if action.Kind == "retry_look" {

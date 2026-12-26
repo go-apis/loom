@@ -106,6 +106,9 @@ type Wait struct {
 	Owner string `json:"owner"`
 	// Deadline is when the wait has run out.
 	Deadline time.Time `json:"deadline"`
+	// Reason is why it is awaited, if there is more to say. The wait of a
+	// held operation has the code of its OperationHold.
+	Reason string `json:"reason,omitempty"`
 }
 
 // Expired reports whether the wait's deadline has passed at at.

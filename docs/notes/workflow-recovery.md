@@ -196,6 +196,17 @@ and update the run snapshot and history.
 The limit and snapshot are scoped per operation. Deployments needing a
 shared provider quota should enforce it in the execution provider.
 
+**A child that waits for a person is a running child.** It uses one of the
+`MaxConcurrent` slots until the person's answer finishes it. With a limit of 4, four
+such children stop the plan. A child deadline is an absolute time, fixed when the plan
+is frozen. So "72 hours from when the step starts" is a limit for your product to keep, not
+a child deadline.
+
+**An attempt runs once only if the command handler just records it.** The handler of a
+start command runs in the look's transaction, which can roll back and run again. Do the step in
+the process reaction to its event, under `OnceReconciled`, with a key of parent, operation, child
+and attempt.
+
 Synthetic candidate A for tenant north with three independent checks and a
 limit of two:
 
@@ -1056,6 +1067,55 @@ operation name="Item" version=1 open=1
 An `operation` is one that has not joined. A loop version that is not listed
 has no open work. A `delivery` line counts the unfinished deliveries of a process that declares `@v`, with
 those that are dead letters. `Client.WorkflowVersions` gives the same.
+
+## An operation with a child that the build cannot run
+
+A frozen plan can outlive the build that froze it. Only your product can read its policy, so
+Loom asks. Set `OperationAdvance.Supports`:
+
+```go
+turn, err := loom.AdvanceOperation(ctx, planID, loom.OperationAdvance{
+    Dispatch: dispatch,
+    Supports: func(policy loom.OperationPolicy, child loom.OperationChild) error {
+        if kind := kindOf(policy, child.ID); !canRun(kind) {
+            return loom.UnsupportedChild(fmt.Sprintf("this build cannot run kind %q", kind))
+        }
+        return nil
+    },
+}, commandForAction)
+```
+
+Each look asks it about every unfinished child, before it computes a start, a stop or a
+deadline. So an unknown kind is found at the first look after a deploy, and not when the child's
+turn comes. The command builder may return `UnsupportedChild` too, and then nothing of that
+turn is kept. Any other error fails the look, as before.
+
+One unsupported child **holds the operation**. `turn.Held` says why, and `err` is nil. Nothing of
+the operation is started, stopped, retried, failed, skipped or joined, and a `Close` passed to
+that turn is not taken: pass it again. The instance's other operations go on.
+`OperationView` and `RebuildOperationView` have the hold, and so does `inspect` (on one
+line, wrapped here):
+
+```text
+hold=unsupported_child since=2026-12-26T10:04:00Z release=412 child="dns-7" reason="this build cannot run kind \"dns_record_v2\""
+owner="build-ops" by=2026-12-27T10:04:00Z next="deploy a build that supports it, or migrate the policy"
+```
+
+- **To resolve it, deploy a build that supports the child.** Every look asks again, so the first
+  that can clears the hold within a minute. This Loom cannot migrate a policy yet.
+- Finishes are accepted, so a person who answers during the hold is heard. Interventions are
+  too: cancel the child if nobody will support it.
+- **A hold does not stop the clock.** Deadlines are frozen in the plan. After the hold, a child past its
+  deadline fails as `child_deadline`, and only then is its attempt told to stop.
+- `by` is the earliest deadline of an unfinished child, or a day after the hold began if
+  that is sooner. Nothing happens then, but a parent is told once that the wait expired. The wait
+  `loom.operation:ID` has the same date, with the reason `unsupported_child`.
+- The hold is one history revision, and its end another. Give the same reason at each look:
+  a different one is a revision of its own.
+
+If no look of the build fits the whole [instance](#an-instance-that-no-handler-fits), each of its
+open operations shows a hold too, with the code `no_workflow_handler` and the owner
+`operators`. It ends when the instance is released.
 
 ## A delivery that no handler fits
 

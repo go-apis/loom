@@ -102,6 +102,10 @@ Rules enforced at parse/validate time:
   (`AggregateDef.ForVersion`). If the build has none, it holds the row
   (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
   said before, for the build that releases it. Election does not look at versions.
+  A plan's policy is opaque, so `OperationAdvance.Supports` says which children the build can
+  run. One that it cannot holds the operation and not the loop (`operation_hold.go`): the
+  hold is in the run and in each history revision while it stands, so a revision by an
+  older Loom ends it.
   A process that declares a version writes that of a delivery to
   `loom_delivery_versions` before the reaction, and removes it with the write that finishes
   the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and

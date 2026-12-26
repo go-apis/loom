@@ -13,6 +13,7 @@ import (
 var ErrOperationHistoryGap = errors.New("loom: operation history has a revision gap")
 
 // Each changed run revision records only the children changed by that write.
+// Close, Joined and Hold are what they are at the revision, changed or not.
 // A row without recorded_at is a snapshot at a revision that lacked history.
 type operationHistoryDelta struct {
 	Dispatch *OperationDispatch               `json:"dispatch,omitempty"`
@@ -21,6 +22,7 @@ type operationHistoryDelta struct {
 	Children []OperationChildRun              `json:"children,omitempty"`
 	Evidence []string                         `json:"evidence,omitempty"`
 	Controls map[string]OperationChildControl `json:"controls,omitempty"`
+	Hold     *OperationHold                   `json:"hold,omitempty"`
 }
 
 // An empty value clears a control in the replayed run.
@@ -146,7 +148,7 @@ func (h *operationHistory) apply(revision int64, at *time.Time, raw []byte) erro
 	if delta.Joined && !h.run.Joined {
 		h.timing.EndedAt = stamp
 	}
-	h.run.Joined, h.run.Close = delta.Joined, delta.Close
+	h.run.Joined, h.run.Close, h.run.Hold = delta.Joined, delta.Close, delta.Hold
 	h.revision = revision
 	return nil
 }

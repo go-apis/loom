@@ -24,6 +24,7 @@ the symbol alongside its path when moving code.
 | Loop handler of an instance's version | [choice](../../workflow_version.go) | `ForVersion` |
 | Hold of an instance that no handler fits | [hold](../../workflow_hold.go) | `holdLook` |
 | Release by a build that has the handler | [release](../../workflow_hold.go) | `checkVersionHolds` |
+| Hold of an operation with a child that the build cannot run | [hold](../../operation_hold.go) | `askSupports` |
 | Open work at each version | [counts](../../workflow_hold.go) | `WorkflowVersions` |
 | Version of a new loop instance | [pin](../../workflow_version.go) | `newLoopVersion` |
 | Floor against a Loom that does not read versions | [floor](../../floor.go) | `keepVersionFloor` |

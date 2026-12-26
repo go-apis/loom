@@ -57,6 +57,12 @@ type OperationClose struct {
 type OperationAdvance struct {
 	Dispatch OperationDispatch
 	Close    *OperationClose
+	// Supports says whether this build can run a child under the policy in
+	// use: nil, or UnsupportedChild(reason). Each turn asks it about every
+	// unfinished child before it computes a start, a stop or a deadline, and
+	// one unsupported child holds the operation. Any other error fails the
+	// turn. It only reads its arguments. Nil supports every child.
+	Supports func(policy OperationPolicy, child OperationChild) error
 }
 
 // OperationChildStatus describes the runtime disposition of one planned child.
@@ -138,11 +144,15 @@ type OperationAction struct {
 // OperationTurn contains the proposed result of AdvanceOperation. Joining is
 // true only on the turn that changes Run.Joined to true. Return any parent
 // transition commands from that turn's look to commit them with the join.
-// Outcome evaluates the proposed child states before the turn settles.
+// Outcome evaluates the proposed child states before the turn settles. Held is
+// set if this build cannot run a child of the operation. The turn then changes
+// nothing else: Run is as it was stored, and a Close passed to the turn is not
+// taken, so pass it again.
 type OperationTurn struct {
 	Run     OperationRun
 	Joining bool
 	Outcome OperationOutcome
+	Held    *OperationHold
 }
 
 type operationRunDraft struct {
@@ -161,7 +171,10 @@ type operationRunDraft struct {
 // Loom dispatches these before the commands returned by the look, in the
 // same fenced transaction as the operation state and wait. The look can
 // consult the proposed group outcomes when choosing its parent commands.
-// Return errors from AdvanceOperation to fail the turn.
+// Return errors from AdvanceOperation to fail the turn. An operation with a
+// child that this build cannot run is no error: it is held (OperationTurn.Held).
+// OperationAdvance.Supports finds that before anything is advanced. Build may
+// return UnsupportedChild as well, and then nothing the turn computed is kept.
 func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdvance, build func(OperationAction) (Command, error)) (OperationTurn, error) {
 	c, ok := ctx.Value(readerKey{}).(*Client)
 	said, looking := ctx.Value(lookSaidKey{}).(*lookSaid)
@@ -203,66 +216,79 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	} else if opts.Dispatch != (OperationDispatch{}) && opts.Dispatch != run.Dispatch {
 		return OperationTurn{}, errors.New("loom: operation dispatch settings are frozen")
 	}
-	previous := slices.Clone(run.Children)
-	previousControls := maps.Clone(run.Controls)
-	if err := run.setClose(opts.Close, plan.Deadline); err != nil {
+	// The stored state is what a hold keeps and the history compares with.
+	before := run
+	before.Children, before.Controls = slices.Clone(run.Children), maps.Clone(run.Controls)
+	joining := !run.Joined
+	var next time.Time
+	var cmds []Command
+	draft := operationRunDraft{id: operationID, revision: revision}
+	propose := func() error {
+		run.Hold = nil
+		if err := run.setClose(opts.Close, plan.Deadline); err != nil {
+			return err
+		}
+		var actions []OperationAction
+		actions, next = run.advance(plan, l.At)
+		// Encode the snapshots before handing actions to product code.
+		if err := draft.encode(&run, before, prior); err != nil {
+			return err
+		}
+		var err error
+		draft.startBy, cmds, err = operationCommands(actions, build)
+		return err
+	}
+	// Nothing is computed until the product was asked about every unfinished
+	// child, and nothing of it is kept if a command cannot be built after all.
+	err = opts.askSupports(plan, run.OperationRun)
+	if err == nil {
+		err = propose()
+	}
+	var unsupported *unsupportedChildError
+	if errors.As(err, &unsupported) {
+		run, cmds, draft.startBy = before, nil, time.Time{}
+		run.setHold(OperationHold{
+			Code: UnsupportedOperationChild, Child: unsupported.child, Reason: unsupported.reason,
+			Since: l.At, Release: c.release, Owner: run.Dispatch.Owner,
+			Remedy: "deploy a build that supports it, or migrate the policy",
+		})
+		next = run.Hold.Deadline
+		err = draft.encode(&run, before, prior)
+	}
+	if err != nil {
 		return OperationTurn{}, err
 	}
-	joining := !run.Joined
-	actions, next := run.advance(plan, l.At)
 	outcome, err := evaluateOperationOutcome(plan, run.OperationRun)
 	if err != nil {
 		return OperationTurn{}, err
 	}
-	raw, err := json.Marshal(run)
-	if err != nil {
-		return OperationTurn{}, err
-	}
-	var history []byte
-	// A revision is checked even on a no-op turn. A concurrent finish or
-	// intervention can change which actions and commands this look should commit.
-	if bytes.Equal(prior, raw) {
-		raw = nil
-	} else {
-		change := operationHistoryDelta{Close: run.Close, Joined: run.Joined}
-		if revision == 0 {
-			change.Dispatch = &run.Dispatch
-			change.Children = run.Children
-		} else {
-			for i, child := range run.Children {
-				if child != previous[i] {
-					change.Children = append(change.Children, child)
-				}
-			}
-			// Advance only clears controls. Record those changes even when
-			// the child's execution state stays the same.
-			for id := range previousControls {
-				if run.Controls[id] == "" {
-					change.setControl(id, "")
-				}
-			}
-		}
-		history, err = json.Marshal(change)
-		if err != nil {
-			return OperationTurn{}, err
-		}
-	}
-	// Encode the snapshots before handing actions to product code.
-	startBy, cmds, err := operationCommands(actions, build)
-	if err != nil {
-		return OperationTurn{}, err
-	}
-	said.operations = append(said.operations, operationRunDraft{
-		id: operationID, revision: revision, raw: raw, history: history, joined: run.Joined, startBy: startBy,
-	})
+	said.operations = append(said.operations, draft)
 	said.operationCommands = append(said.operationCommands, cmds...)
 	name := operationWaitPrefix + operationID
 	if run.Joined {
 		said.stopped = append(said.stopped, name)
 	} else {
-		said.waits = append(said.waits, Wait{Name: name, Owner: run.Dispatch.Owner, Deadline: next})
+		wait := Wait{Name: name, Owner: run.Dispatch.Owner, Deadline: next}
+		if run.Hold != nil {
+			wait.Reason = run.Hold.Code
+		}
+		said.waits = append(said.waits, wait)
 	}
-	return OperationTurn{Run: run.OperationRun, Joining: joining && run.Joined, Outcome: outcome}, nil
+	return OperationTurn{Run: run.OperationRun, Joining: joining && run.Joined, Outcome: outcome, Held: run.Hold}, nil
+}
+
+// encode stages the run for settlement. A revision is checked even on a no-op
+// turn, which has no snapshot: a concurrent finish or intervention can change
+// which actions and commands this look should commit.
+func (d *operationRunDraft) encode(run *OperationControlledRun, before OperationControlledRun, prior []byte) (err error) {
+	d.raw, d.history, d.joined = nil, nil, run.Joined
+	raw, err := json.Marshal(run)
+	if err != nil || bytes.Equal(prior, raw) {
+		return err
+	}
+	d.raw = raw
+	d.history, err = json.Marshal(run.changedFrom(before, d.revision == 0))
+	return err
 }
 
 func operationCommands(actions []OperationAction, build func(OperationAction) (Command, error)) (time.Time, []Command, error) {
@@ -274,7 +300,7 @@ func operationCommands(actions []OperationAction, build func(OperationAction) (C
 		}
 		cmd, err := build(action)
 		if err != nil {
-			return time.Time{}, nil, err
+			return time.Time{}, nil, unsupportedAt(action.Child.ID, err)
 		}
 		if cmd == nil {
 			return time.Time{}, nil, errors.New("loom: operation action needs a command")
