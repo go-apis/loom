@@ -2,7 +2,6 @@ package loom
 
 import (
 	"context"
-	"fmt"
 	"slices"
 )
 
@@ -82,17 +81,4 @@ func versionOf(stored *int) int {
 		return 1
 	}
 	return *stored
-}
-
-// checkWorkflowVersions refuses a process that begins above version 1. The
-// version of a delivery is not recorded yet, and to run a later version's code
-// on one from before would be the silent change that versions are to prevent
-// (ADR 0022). V05 of that record chooses the reaction, and replaces this check.
-func checkWorkflowVersions(reg *Registry) error {
-	for _, p := range reg.Processes {
-		if p.Version > 1 {
-			return fmt.Errorf("loom: process %s begins at @v(%d), but this release does not keep the version of a delivery yet: declare @v(1)", p.Name, p.Version)
-		}
-	}
-	return nil
 }

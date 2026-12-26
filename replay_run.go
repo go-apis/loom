@@ -109,6 +109,9 @@ func (r *replayRun) start(ctx context.Context, head int64) error {
 	if err := c.releaseVersionHolds(ctx, true); err != nil {
 		return err
 	}
+	if err := c.resumeDeliveries(ctx); err != nil {
+		return err
+	}
 	return r.collect(ctx)
 }
 

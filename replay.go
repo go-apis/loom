@@ -83,7 +83,7 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 	if p == nil {
 		return nil, fmt.Errorf("loom: no process is named %q", process)
 	}
-	local, _ := c.splitSubscriptions(p)
+	local, _ := c.splitEvents(p.Events) // a new pass, at the current version
 	types := local
 	if len(opts.Types) > 0 {
 		types = nil

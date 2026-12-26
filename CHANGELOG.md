@@ -83,9 +83,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name
   their version (`LookItemV2`), and `loom compat` reports a removed version, a changed
-  declaration that a carried version uses, and a first `@v` above 1. Loom does not keep the
-  version of a delivery yet, so `New` refuses **a process** that begins above 1: declare `@v(1)`
-  for now. Without `@v` the generated code is the same as before
+  declaration that a carried version uses, and a first `@v` above 1. Without `@v` the
+  generated code is the same as before
   ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 - Loom looks at a loop instance with the look of the version that it began with. **An instance that no
   look of the build fits is held**, and no other look runs: a park with the code
@@ -98,6 +97,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   work at each version, so that you know when a build may drop one. An operator cannot
   migrate a held instance yet
   ([guide](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits)).
+- A delivery to a process that declares `@v` keeps its version through a retry, a crash, a dead
+  letter and a redrive. An effect in doubt is settled by the version that began it, under the
+  same key, so it is not submitted again when a newer version renames it. **A delivery that no reaction
+  of the build fits becomes a dead letter** with the code `no_workflow_handler`, also when the
+  build no longer subscribes to the event: redrive it on a build that has the version. Each
+  delivery of such a process costs one insert and one delete more. A process without `@v` pays
+  nothing for a reaction. **Declare `@v(1)` one deploy before `@v(2)`**: a delivery from before
+  versions that left no effect, retry or dead letter runs at the current one
+  ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
 - **Instances of a `@loop` that the build no longer has are held too**, also in a service without
   versions. Before, they were rescheduled every minute unseen. On PostgreSQL this
   needs a generation. Without one they are still rescheduled, and logged.

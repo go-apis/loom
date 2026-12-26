@@ -423,6 +423,7 @@ type Client struct {
 	resourceOrphanGrace    time.Duration
 	resourceSweepMax       int
 	askHolds               atomic.Bool // look for held workflows now (workflow_hold.go)
+	deliveries             openDeliveries
 }
 
 func New(cfg Config) (*Client, error) {
@@ -431,9 +432,6 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
-	}
-	if err := checkWorkflowVersions(cfg.Registry); err != nil {
-		return nil, err
 	}
 	resourceDrivers, err := registeredResourceDrivers(cfg)
 	if err != nil {

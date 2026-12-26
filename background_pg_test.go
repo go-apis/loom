@@ -177,8 +177,10 @@ func TestStartFailureLaunchesNoWorkersAndCanRetry(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	for _, sql := range trace.take() {
-		// Start itself asks once whether the store has resources.
-		if !strings.Contains(strings.ToLower(sql), "max(global_seq)") && sql != `SELECT to_regclass('loom_resources') IS NOT NULL` {
+		// Start itself asks once whether the store has resources, and which
+		// deliveries are under way.
+		if !strings.Contains(strings.ToLower(sql), "max(global_seq)") && sql != `SELECT to_regclass('loom_resources') IS NOT NULL` &&
+			!strings.HasPrefix(sql, `SELECT process, event_key FROM loom_delivery_versions`) {
 			t.Errorf("worker ran despite startup failure: %s", sql)
 		}
 	}

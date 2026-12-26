@@ -10,8 +10,15 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+// splitSubscriptions are the events that a reaction of any version is for. The
+// current version alone reacts to a new delivery, so of an event that only
+// another one subscribes to, what is under way is all that runs.
 func (c *Client) splitSubscriptions(p *ReactorDef) (local, foreign []string) {
-	for _, name := range p.Events {
+	return c.splitEvents(p.allEvents())
+}
+
+func (c *Client) splitEvents(events []string) (local, foreign []string) {
+	for _, name := range events {
 		def := c.reg.eventDef(name)
 		if def != nil && def.Service != "" {
 			foreign = append(foreign, name)
@@ -46,6 +53,10 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			return 0, nil // a follower or stale generation: leave the checkpoint
 		}
 		pos.begin()
+		if err := c.resumeDeliveries(ctx); err != nil {
+			pos.forget()
+			return 0, err
+		}
 		if ok, err := c.lookCheckpoint(ctx, pos, false); !ok || err != nil {
 			return 0, err
 		}
@@ -64,10 +75,17 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			end(retErr)
 			c.tel.step(ctx, runner, len(events), start, retErr)
 		}()
+		var finished *delivery // the one handled last, if its version is recorded
 		n, err = processWalk{
 			subscribed: local,
 			leading:    func() bool { return c.leading() && c.newest() },
 			handle: func(ctx context.Context, evt *Event) error {
+				finished = nil
+				d := delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}
+				open, known := c.deliveries.find(d)
+				if open.parked || !known && p.onlyCarried(evt.Type) {
+					return nil // its dead letter has it, or only another version reacts to it
+				}
 				// same as the projection: decode this process's own types
 				// only, and into a copy of the shared event
 				decoded, err := c.decodeEvent(evt)
@@ -80,14 +98,27 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				if err != nil || pending {
 					return err
 				}
-				if attempts, err := c.reactWithRetry(ctx, p, decoded, processRetries); err != nil {
-					return c.exhausted(ctx, runner, p, decoded, err, attempts)
+				at, version, err := c.beginDelivery(ctx, p, d, open.version)
+				if err != nil {
+					return err
+				}
+				if at == nil {
+					return c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, evt), 0)
+				}
+				if attempts, err := c.reactWithRetry(ctx, at, decoded, processRetries); err != nil {
+					return c.exhausted(ctx, runner, at, decoded, err, attempts)
+				}
+				if version > 0 {
+					finished = &d
 				}
 				return nil
 			},
 			// an applied event is written at once, from where the runner
 			// last left the row
 			save: func(ctx context.Context, seq int64) (bool, error) {
+				if finished != nil {
+					return c.finishLogged(ctx, pos, *finished)
+				}
 				return c.persist(ctx, c.db, pos, seq)
 			},
 			// a run of events the process does not subscribe to moves
@@ -202,8 +233,18 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if !c.newest() {
 			return ErrSuperseded
 		}
-		if !contains(foreign, env.Type) {
+		// An event that the current version does not react to may still be one
+		// that a delivery of another version is under way for.
+		current := contains(foreign, env.Type) && !p.onlyCarried(env.Type)
+		if !current && (env.Service == c.reg.Service || p.Version == 0 && !c.deliveries.mayBeForeign(p.Name)) {
 			return nil // not ours; other services' events share the bus
+		}
+		d := delivery{process: p.Name, service: env.Service, seq: env.GlobalSeq}
+		var stored foreignDelivery
+		if !current {
+			if stored, err = c.foreignDelivery(ctx, p, d); err != nil || stored.done || stored.version == 0 && !stored.traced {
+				return err
+			}
 		}
 		// join the trace of the dispatch that published this event
 		ctx, end := c.tel.span(extractTrace(ctx, env), "loom.consume",
@@ -214,28 +255,49 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 
 		// before it is decoded: one that never could be is handled once its
 		// dead letter is dismissed, and must not park again
-		key := fmt.Sprintf("%s:%d", env.Service, env.GlobalSeq)
-		done, err := c.alreadyProcessed(ctx, p.Name, key)
-		if err != nil {
-			return err
+		if current {
+			if stored, err = c.foreignDelivery(ctx, p, d); err != nil {
+				return err
+			}
 		}
-		if done {
+		if stored.done {
 			c.tel.count(ctx, c.tel.dedupHits, 1, attribute.String("loom.process", p.Name))
 			return nil
 		}
 
-		evt, err := c.eventFromEnvelope(env)
-		if err != nil {
-			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", err)
-			return c.park(ctx, "process:"+p.Name, &Event{Type: env.Type, Service: env.Service, GlobalSeq: env.GlobalSeq}, err)
+		evt, undecodable := c.eventFromEnvelope(env)
+		bare := &Event{Type: env.Type, Service: env.Service, GlobalSeq: env.GlobalSeq}
+		begins := stored.version
+		if begins == 0 && stored.traced {
+			begins = 1
 		}
-		if pending, err := c.retryPending(ctx, p, evt); err != nil || pending {
+		owned := c.retryPending
+		if begins > 0 {
+			owned = c.retryArmed // also if this build has nothing that arms one
+		}
+		if pending, err := owned(ctx, p, bare); err != nil || pending {
 			return err // a durable retry owns it, and marks it processed
 		}
-		if attempts, err := c.reactWithRetry(ctx, p, evt, processRetries); err != nil {
-			return c.exhausted(ctx, "process:"+p.Name, p, evt, err, attempts)
+		// The version comes before the decoding too: its dead letter is one of
+		// this version, and not one from before versions.
+		at, version, err := c.beginDelivery(ctx, p, d, begins)
+		if err != nil {
+			return err
 		}
-		return c.markProcessed(ctx, p.Name, key)
+		if at == nil {
+			// published events have no @pii fields to seal
+			held := bareEvent(env)
+			held.Data = env.Data
+			return c.holdDeliveryNow(ctx, d, version, c.sealedEnvelope(ctx, c.db, held), 0)
+		}
+		if undecodable != nil {
+			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", undecodable)
+			return c.park(ctx, "process:"+p.Name, bare, undecodable)
+		}
+		if attempts, err := c.reactWithRetry(ctx, at, evt, processRetries); err != nil {
+			return c.exhausted(ctx, "process:"+p.Name, at, evt, err, attempts)
+		}
+		return c.finishForeign(ctx, d, version > 0)
 	})
 }
 
@@ -244,6 +306,13 @@ func (c *Client) eventFromEnvelope(env *Envelope) (*Event, error) {
 	if err != nil {
 		return nil, err
 	}
+	evt := bareEvent(env)
+	evt.Data = payload
+	return evt, nil
+}
+
+// bareEvent is the event of an envelope without its payload.
+func bareEvent(env *Envelope) *Event {
 	at, _ := time.Parse(time.RFC3339Nano, env.At)
 	evt := &Event{
 		Service:       env.Service,
@@ -255,12 +324,11 @@ func (c *Client) eventFromEnvelope(env *Envelope) (*Event, error) {
 		SchemaVersion: env.SchemaVersion,
 		At:            at,
 		Meta:          env.Meta,
-		Data:          payload,
 	}
 	if id, err := uuid.Parse(env.AggregateID); err == nil {
 		evt.AggregateID = id
 	}
-	return evt, nil
+	return evt
 }
 
 func (c *Client) alreadyProcessed(ctx context.Context, process, key string) (bool, error) {

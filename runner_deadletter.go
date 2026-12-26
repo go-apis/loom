@@ -163,7 +163,7 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 	var handled *delivery
 	switch {
 	case strings.HasPrefix(runner, "process:"):
-		handled, err = c.redriveProcess(running, strings.TrimPrefix(runner, "process:"), raw)
+		handled, err = c.redriveProcess(running, id, strings.TrimPrefix(runner, "process:"), raw)
 	case runner == "timer":
 		var parked struct {
 			Key         string          `json:"timer_key"`
@@ -247,10 +247,10 @@ func (r redriveClaim) hold(ctx context.Context) (running context.Context, end fu
 	}
 }
 
-// settle removes the letter of a redrive that succeeded. A delivery from
-// another service parked instead of being marked processed: it is marked now,
-// so a later redelivery no-ops. The redrive has happened, so this is recorded
-// even if ctx has been canceled.
+// settle removes the letter of a redrive that succeeded, and the version of its
+// delivery. A delivery from another service parked instead of being marked
+// processed: it is marked now, so a later redelivery no-ops. The redrive has
+// happened, so this is recorded even if ctx has been canceled.
 func (r redriveClaim) settle(ctx context.Context, handled *delivery) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -260,8 +260,15 @@ func (r redriveClaim) settle(ctx context.Context, handled *delivery) error {
 	}
 	defer tx.Rollback(ctx)
 	if handled != nil {
-		if err := r.c.markProcessedOn(ctx, tx, handled.process, handled.key()); err != nil {
-			return err
+		if handled.service != r.c.reg.Service {
+			if err := r.c.markProcessedOn(ctx, tx, handled.process, handled.key()); err != nil {
+				return err
+			}
+		}
+		if handled.recorded {
+			if err := r.c.endDelivery(ctx, tx, *handled); err != nil {
+				return err
+			}
 		}
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2 AND redrive_claim=$3`,
@@ -278,10 +285,28 @@ func (r redriveClaim) settle(ctx context.Context, handled *delivery) error {
 	return nil
 }
 
-// redriveProcess reacts to a parked event again. It answers the delivery to
-// mark as processed, if the event is another service's.
-func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte) (*delivery, error) {
+// redriveProcess reacts to a parked event again, at the version of its delivery.
+// It answers the delivery that this finished, if the store keeps anything of it.
+func (c *Client) redriveProcess(ctx context.Context, id int64, process string, raw []byte) (*delivery, error) {
 	p := c.process(process)
+	of := letterDelivery("process:"+process, "", raw)
+	if of != nil && !of.replay {
+		version, err := 1, error(nil) // of one from before versions, which this letter is the trace of
+		if p == nil || p.Version == 0 {
+			version, err = c.deliveryVersion(ctx, *of)
+		}
+		at := p
+		if err == nil && p != nil {
+			at, version, err = c.beginDelivery(ctx, p, *of, version)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if at == nil && version > 0 {
+			return nil, c.holdLetter(ctx, id, *of, version, raw)
+		}
+		p, of.recorded = at, version > 0
+	}
 	if p == nil {
 		return nil, fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
 	}
@@ -292,10 +317,10 @@ func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte)
 	if err := c.react(ctx, p, evt); err != nil {
 		return nil, err
 	}
-	if evt.Service == c.reg.Service {
+	if of == nil || evt.Service == c.reg.Service && !of.recorded {
 		return nil, nil
 	}
-	return &delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}, nil
+	return of, nil
 }
 
 // process finds a registered process by name; nil when none.

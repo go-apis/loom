@@ -80,6 +80,7 @@ type delivery struct {
 	process, service string
 	seq              int64
 	replay           bool
+	recorded         bool // its version is in the store (workflow_delivery.go)
 }
 
 func (d delivery) key() string { return fmt.Sprintf("%s:%d", d.service, d.seq) }
@@ -200,6 +201,11 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 		foreign := from != nil && !from.replay && from.service != c.reg.Service
 		if foreign {
 			if err := c.markProcessedOn(ctx, tx, from.process, from.key()); err != nil {
+				return nil, false, err
+			}
+		}
+		if from != nil && !from.replay {
+			if err := c.endDelivery(ctx, tx, *from); err != nil {
 				return nil, false, err
 			}
 		}

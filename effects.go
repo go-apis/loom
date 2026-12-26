@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -222,7 +223,7 @@ func (p *ReactorDef) idempotentEffect(key string) bool {
 
 func (r *Registry) declaresEffect(name string) bool {
 	for _, p := range r.Processes {
-		if p.declaresEffect(name) {
+		if p.declaresEffect(name) || slices.ContainsFunc(p.Carried, func(v ReactionDef) bool { return contains(v.Effects, name) }) {
 			return true
 		}
 	}

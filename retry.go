@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-apis/loom/internal/retry"
@@ -43,6 +44,7 @@ type retryRecord struct {
 	TotalAttempts *int             `json:"total_attempts,omitempty"` // absent in older @retry rows
 	LeaseWait     bool             `json:"lease_wait,omitempty"`
 	MaxAttempts   int              `json:"max_attempts,omitempty"` // @retry's, for a reader without the registry
+	Version       int              `json:"version,omitempty"`      // the delivery's, if it is recorded (workflow_delivery.go)
 	LastError     string           `json:"last_error"`             // see retryReason
 	NotYet        *bool            `json:"not_yet,omitempty"`      // absent in older rows, whose LastError is as it was
 	Failure       *WorkflowFailure `json:"failure,omitempty"`
@@ -79,7 +81,8 @@ func (r *RetryPolicy) allowed() int {
 }
 
 // exhausted handles a reaction that cannot proceed: park it, or arm a
-// durable retry for an active submission lease or @retry policy.
+// durable retry for an active submission lease or @retry policy. p is the
+// process as the delivery's version has it (reactionAt).
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
 	if c.refusedCall(cause) {
 		return nil // where a replay ends for this event
@@ -107,7 +110,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	if classified && requested.After(at) {
 		at = requested
 	}
-	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending, MaxAttempts: p.Retry.allowed(),
+	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending, MaxAttempts: p.Retry.allowed(), Version: p.Version,
 		LastError: c.retryReason(evt, cause), NotYet: ptr(IsNotYet(cause)), Failure: reactionWorkflowFailure(cause), Event: c.sealedEnvelope(ctx, c.db, evt)})
 	if err != nil {
 		return err
@@ -123,9 +126,14 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 
 // retryPending reports whether a durable retry already owns evt for p.
 func (c *Client) retryPending(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
-	if p.Retry == nil && len(p.Effects) == 0 {
+	if p.Retry == nil && len(p.Effects) == 0 && !slices.ContainsFunc(p.Carried, func(r ReactionDef) bool { return len(r.Effects) > 0 }) {
 		return false, nil
 	}
+	return c.retryArmed(ctx, p, evt)
+}
+
+// retryArmed is retryPending for a delivery that another build may have begun.
+func (c *Client) retryArmed(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
 	var one int
 	err := c.db.QueryRow(ctx, `SELECT 1 FROM loom_timers WHERE service=$1 AND key=$2`,
 		c.reg.Service, retryKey(p.Name, evt)).Scan(&one)
@@ -147,8 +155,23 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	runner := "process:" + rec.Process
 	p := c.process(rec.Process)
-	if p == nil {
+	of := letterDelivery(runner, "", rec.Event)
+	if p == nil && (rec.Version == 0 || of == nil) {
 		return c.parkRetryRaw(ctx, d, rec.Event, "retry for unknown process "+rec.Process)
+	}
+	if of != nil && (rec.Version > 0 || p.Version > 0) {
+		var at *ReactorDef
+		version := max(rec.Version, 1) // one from before versions is 1
+		if p != nil {
+			var err error
+			if at, version, err = c.beginDelivery(ctx, p, *of, version); err != nil {
+				return err
+			}
+		}
+		if at == nil {
+			return c.holdRetry(ctx, d, rec, *of, version)
+		}
+		p, rec.Version = at, version
 	}
 	evt, err := c.openEnvelope(ctx, c.db, rec.Event)
 	if err != nil {
@@ -176,16 +199,17 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 				return err
 			}
 		}
+		if rec.Version > 0 && cause == nil {
+			if err := c.endDelivery(ctx, tx, *of); err != nil {
+				return err
+			}
+		}
 		if err := c.deleteClaimed(ctx, tx, d); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
 	}
-	total := processRetries + rec.Attempts // older @retry rows assumed three immediate attempts
-	if rec.TotalAttempts != nil {
-		total = *rec.TotalAttempts
-	}
-	total += attempts
+	total := rec.total() + attempts
 	rec.TotalAttempts = &total
 	rec.LastError, rec.NotYet, rec.MaxAttempts = c.retryReason(evt, cause), ptr(IsNotYet(cause)), p.Retry.allowed()
 	rec.Failure = reactionWorkflowFailure(cause)
@@ -221,6 +245,31 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		at = requested
 	}
 	return c.rearmRetry(ctx, tx, d, rec, at)
+}
+
+// total is how many attempts were made, the immediate ones included.
+func (rec retryRecord) total() int {
+	if rec.TotalAttempts != nil {
+		return *rec.TotalAttempts
+	}
+	return processRetries + rec.Attempts // older @retry rows assumed three immediate attempts
+}
+
+// holdRetry ends the retry of a delivery that no reaction fits as a dead letter.
+// Nothing is decoded: this build may not know the event.
+func (c *Client) holdRetry(ctx context.Context, d dueTimer, rec retryRecord, of delivery, version int) error {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := c.holdDelivery(ctx, tx, of, version, rec.Event, rec.total()); err != nil {
+		return err
+	}
+	if err := c.deleteClaimed(ctx, tx, d); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // rearmRetry moves this claim to its next deadline and commits the write.

@@ -8,9 +8,10 @@ summary: "Accepted by the maintainer on 2026-12-26. A loop instance, a process d
 # ADR 0022 — a workflow's version is pinned, and its handlers are kept
 
 **Accepted by the maintainer on 2026-12-26.** The [work items](#work-items) build
-it one at a time. V01 to V04 are built: the isolated replay, what the schema
-declares, the store's record of the versions of loops and plans, and the choice of a loop's
-handler with its [holds](../../workflow_hold.go). A name of a later item that is not linked to a source file does not exist
+it one at a time. V01 to V05 are built: the isolated replay, what the schema
+declares, the store's record of the versions of loops and plans, the choice of a loop's
+handler with its [holds](../../workflow_hold.go), and the
+[versions of deliveries](../../workflow_delivery.go). A name of a later item that is not linked to a source file does not exist
 yet.
 
 This is W09 of the [workflow backlog](../notes/workflow-backlog.md). Its first

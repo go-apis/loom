@@ -18,7 +18,9 @@ the symbol alongside its path when moving code.
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
 | Loop and process versions | [schema](../../schema/version.go) | `Migration` |
 | Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
-| Process versions that this release refuses to run | [check](../../workflow_version.go) | `checkWorkflowVersions` |
+| Version of a delivery, and the reaction it runs with | [pin](../../workflow_delivery.go) | `beginDelivery` |
+| Deliveries under way when a leader takes the lease | [resume](../../workflow_delivery.go) | `resumeDeliveries` |
+| Dead letter of a delivery that no reaction fits | [hold](../../workflow_delivery.go) | `holdDelivery` |
 | Loop handler of an instance's version | [choice](../../workflow_version.go) | `ForVersion` |
 | Hold of an instance that no handler fits | [hold](../../workflow_hold.go) | `holdLook` |
 | Release by a build that has the handler | [release](../../workflow_hold.go) | `checkVersionHolds` |

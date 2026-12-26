@@ -96,12 +96,18 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.checkStoredResourceBinding(ctx); err != nil {
 		return err
 	}
+	openLocal, openForeign, err := c.findOpenDeliveries(ctx)
+	if err != nil {
+		return err
+	}
 	// the watchdog runs on the lease holder: a service watched for its
-	// dead letters or lag stands for the lease even with no local process
-	stands := c.watching() || slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
+	// dead letters or lag stands for the lease even with no local process,
+	// and so does one with deliveries that a build before it began
+	steps := slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
 		local, _ := c.splitSubscriptions(p)
 		return len(local) > 0
 	})
+	stands := c.watching() || openLocal || steps
 	c.resourcesBarred = c.resourceRunner && !c.usesResources() && c.registersLocalDriver()
 	timers, err := c.timerSlots(ctx, stands)
 	if err != nil {
@@ -139,8 +145,16 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 				return err
 			}
 		}
-		if len(foreign) > 0 {
+		if len(foreign) > 0 || contains(openForeign, p.Name) {
 			if err := c.subscribeForeignWhenReady(ctx, p, foreign, initialized); err != nil {
+				return err
+			}
+		}
+	}
+	for _, name := range openForeign {
+		// a process that is gone: what the bus still owes it is held
+		if c.process(name) == nil && c.holdsRemovedLoops() {
+			if err := c.subscribeForeignWhenReady(ctx, &ReactorDef{Name: name}, nil, initialized); err != nil {
 				return err
 			}
 		}
@@ -203,6 +217,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
 	c.goClocked(ctx, "checkpoints", c.runCheckpointFlusher)
 	if stands {
+		if !steps {
+			c.goWork(ctx, "open deliveries", func(ctx context.Context) { c.runOpenDeliveries(ctx, poll) })
+		}
 		c.goClocked(ctx, "process lease", func(ctx context.Context) { c.runElection(ctx, c.processLead(), poll) })
 	}
 	if c.watching() {

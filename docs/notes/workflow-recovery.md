@@ -1054,8 +1054,33 @@ operation name="Item" version=1 open=1
 ```
 
 An `operation` is one that has not joined. A loop version that is not listed
-has no open work. A `delivery` line counts the unfinished deliveries of a process, but Loom
-does not record their versions yet, so **no `delivery` line says nothing about a process**. `Client.WorkflowVersions` gives the same.
+has no open work. A `delivery` line counts the unfinished deliveries of a process that declares `@v`, with
+those that are dead letters. `Client.WorkflowVersions` gives the same.
+
+## A delivery that no handler fits
+
+A process that declares `@v` records the version of each delivery before the reaction. A
+retry, a crash, a dead letter and a redrive go on with the reaction of that version, and
+so with the names of its effects. A build that has no such reaction runs no other: the
+delivery becomes a **dead letter** of its process, with the class `dependency`, the code
+`no_workflow_handler` and the owner `operators`. This is so too if the build no longer
+subscribes to the event, or no longer has the process.
+
+- **To resolve it, deploy a build that carries the version, then redrive the letter.** Nothing
+  redrives it by itself, and the redrive ladder leaves it alone. On a build without the version a
+  redrive is refused with the same failure. This Loom cannot redrive it as another version yet.
+- An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
+- A delivery that waits for a retry becomes a dead letter when its time comes. One from another
+  service does when the bus delivers it again: only the bus has the event. Until then
+  `loom workflow versions` counts it.
+- Without a generation on PostgreSQL, a process that the build does not have may be a newer
+  build's. Its deliveries are logged and left, except for a retry whose time has come.
+
+**Deliveries from before versions** have none recorded. One that left an effect, a retry or a dead
+letter is version 1. One that left nothing begins at the current version, also if a crash
+cut it off. So declare `@v(1)` one deploy before `@v(2)`. After that, do not set the checkpoint of a
+process back by hand: a delivery with an effect would count as one from before. Use
+`Client.ReplayProcess`, which is a new pass at the current version.
 
 ## Example recovery timeline
 

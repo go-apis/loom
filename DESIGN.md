@@ -102,8 +102,11 @@ Rules enforced at parse/validate time:
   (`AggregateDef.ForVersion`). If the build has none, it holds the row
   (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
   said before, for the build that releases it. Election does not look at versions.
-  **The version of a delivery is not kept yet**, so `New` refuses a process that
-  begins above 1 (`checkWorkflowVersions`)
+  A process that declares a version writes that of a delivery to
+  `loom_delivery_versions` before the reaction, and removes it with the write that finishes
+  the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and
+  effects of that version (`ReactorDef.reactionAt`). If the build has none, the delivery
+  is a dead letter with the code `no_workflow_handler`
 - effects are declared on processes only (a policy runs in the producing
   transaction and must not touch the outside world); `loom.Once` refuses
   undeclared keys — a typo'd key would be a fresh journal identity and a

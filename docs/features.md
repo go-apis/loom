@@ -403,7 +403,7 @@ returns `loom.NotYet("what it waits for")` and is retried the same way.
 Makes unnecessary: retry loops with sleeps inside a reaction; a backoff
 ladder kept as fields on an aggregate; a timer armed to look again.
 
-### Versions of loops and plans
+### Versions of loops, plans and deliveries
 
 **Since** unreleased · **adopt rule** none yet
 
@@ -415,7 +415,10 @@ older build that states a release refuses to start. A build with no release is n
 protected. An instance is looked at by the look of its version. One that no look of
 the build fits is [held](notes/workflow-recovery.md#an-instance-that-no-handler-fits) until a build
 that has it is deployed, and `loom workflow versions` counts the open work at each version.
-Loom does not keep the version of a delivery yet, so a process has to begin at `@v(1)`
+A delivery to a process keeps the version it began with through a retry, a crash, a dead letter and
+a redrive, so an effect in doubt is settled under the name that it was begun with. One that no
+reaction of the build fits becomes a [dead letter](notes/workflow-recovery.md#a-delivery-that-no-handler-fits).
+Declare `@v(1)` on a process one deploy before `@v(2)`
 ([ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 
 Makes unnecessary: a version field kept on an aggregate to know which rules it
