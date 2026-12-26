@@ -453,7 +453,8 @@ process captureOnPaid @retry(20, 5s..5m) {   // 20 more attempts, 5s..5m apart
 Once the in-process attempts run out, the reaction becomes a `loom:retry`
 row in `loom_timers` — keyed by process and event, so a redelivery joins
 it rather than doubling it — and re-fires after an exponential, jittered
-backoff between the bounds. It shows on `GET /timers` while it waits. Only
+backoff between the bounds. `GET /retries` shows it with its last error
+[while it waits](#seeing-why-a-reaction-waits). Only
 when the 20th durable attempt fails does the event park, exactly as it
 would have without `@retry`. Journaled effects make the repeats safe: a
 `done` capture replays, a failed one re-runs.
@@ -797,6 +798,36 @@ that never became ready is for a person. A process with no `@retry`
 that answers `NotYet` is parked at once, saying so. Make the look
 itself directly rather than through `loom.Once`: `Once` remembers a
 result, and a remembered "not ready" would be the answer every time.
+
+### Seeing why a reaction waits
+
+`Client.Retries` lists the reactions that wait to run again, after `NotYet`,
+after an error under `@retry`, or for an effect's submission lease:
+
+```go
+page, err := cli.Retries(ctx, loom.RetryFilter{Namespace: ns, Aggregate: "Deploy", ID: id})
+for _, r := range page.Items {
+    // r.Process, r.Event, r.Position; r.Attempts of r.MaxAttempts;
+    // r.Reason and r.NotYet; r.Running, else r.NextAt
+}
+```
+
+Every field of the filter is optional, `Process` too. A page holds 100 unless
+`Limit` says otherwise, at most 1000; `After: page.Next` reads the next one. A
+reaction that is being run shows as `Running` and has no next time. One that
+succeeds, is parked or is canceled is gone from the list. The console's Issues
+tab shows the list, and so do `GET /retries` and `loom workflow retries`.
+
+**A reason is shown to operators, as an error is.** The list never holds the
+event's payload, and the values of the event's `@pii` fields are replaced by
+`[protected]` before a reason is stored. That finds a value as it stands or
+quoted, in upper or lower case, and one of fewer than four characters only as a word of its own. It
+cannot find one that your code has reformatted, or that comes from elsewhere,
+and it leaves what is not `@pii` as it is. So say what the reaction waits for, and
+name nobody. The error of a dead letter, and the log, are not filtered.
+
+Whoever reaches `/dead_letters` reaches `/retries`: Loom authorizes neither, so
+put both behind your operators' access control.
 
 ### Reacting again to what is already behind
 
@@ -1142,6 +1173,7 @@ GET  /effects?status=running                   the effect journal
 POST /effects/resolve                          settle an in-doubt effect ("redrive": true re-runs its dead letter too)
 GET  /dead_letters                             parked deliveries
 POST /dead_letters/{id}/redrive                re-run one parked delivery
+GET  /retries?namespace=&process=&aggregate=&id=   reactions that wait to run again, and why (limit, after)
 POST /uploads                                  open a resumable file-upload session
 GET  /files?key=...                            stream a stored file back
 POST /shred                                    delete a stream's PII key and files (irreversible)
@@ -1341,7 +1373,7 @@ findings to that repair and use `StageOperationReplacement` when a changed
 input is ready. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
 
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
-for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
+for an exact namespace, and the reactions that wait there with `loom workflow retries`. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.
 The default inspect view shows the managed wait, including a repair's own wait
 or recovery hold. Read a repair's findings and replacement link with
@@ -1989,7 +2021,8 @@ by id), **Events** (log browser: filter by type/aggregate/correlation,
 inspect payloads), **Resources** (held attempts, their next action and
 deadline, read only), **Issues** (runner lag against the log head, a stalled
 projection's failing event and error with skip, in-doubt
-effects with resolve, dead letters with redrive, overdue timers). One
+effects with resolve, dead letters with redrive, waiting reactions with their
+reason, overdue timers). One
 embedded self-contained page over the JSON endpoints — no build step, no
 external assets (the topology layout is ~80 lines of hand-rolled layered
 SVG), auth is whatever wraps the mount.

@@ -19,6 +19,10 @@ import (
 
 const workflowUsage = `usage: loom workflow status --service NAME --namespace NS (--sqlite FILE | --postgres)
        loom workflow inspect --service NAME --namespace NS --aggregate NAME --id UUID [--agent NAME | --operation ID [--format summary|json]] (--sqlite FILE | --postgres)
+       loom workflow retries --service NAME --namespace NS [--process NAME] [--aggregate NAME] [--id UUID] [--limit N] [--after CURSOR] (--sqlite FILE | --postgres)
+
+retries lists the process reactions that wait to run again, and inspect those of its instance. The reason
+is the application's own text.
 `
 
 var errWorkflowRead = errors.New("workflow: cannot read the requested scope. Check database access, schema migration and stored metadata")
@@ -28,8 +32,8 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		_, err := io.WriteString(out, workflowUsage)
 		return err
 	}
-	if len(args) == 0 || (args[0] != "status" && args[0] != "inspect") {
-		return errors.New("workflow requires status or inspect. See loom workflow --help")
+	if len(args) == 0 || (args[0] != "status" && args[0] != "inspect" && args[0] != "retries") {
+		return errors.New("workflow requires status, inspect or retries. See loom workflow --help")
 	}
 	action := args[0]
 	flags := flag.NewFlagSet("workflow "+action, flag.ContinueOnError)
@@ -39,9 +43,17 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	sqlite := flags.String("sqlite", "", "existing SQLite file")
 	postgres := flags.Bool("postgres", false, "use the PostgreSQL environment")
 	var aggregate, rawID, agent, operation, format string
-	if action == "inspect" {
+	var waiting loom.RetryFilter
+	if action != "status" {
 		flags.StringVar(&aggregate, "aggregate", "", "exact aggregate")
 		flags.StringVar(&rawID, "id", "", "workflow aggregate ID")
+	}
+	if action == "retries" {
+		flags.StringVar(&waiting.Process, "process", "", "exact process")
+		flags.IntVar(&waiting.Limit, "limit", 100, "reactions to list, at most 1000")
+		flags.StringVar(&waiting.After, "after", "", "cursor that the page before ended with")
+	}
+	if action == "inspect" {
 		flags.StringVar(&agent, "agent", "", "read one agent request, operation number and timing")
 		flags.StringVar(&operation, "operation", "", "read one grouped operation")
 		flags.StringVar(&format, "format", "", "operation view format (summary or json)")
@@ -69,6 +81,19 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("workflow inspect requires one of --agent or --operation when specified, and --format summary|json requires --operation")
 		}
 	}
+
+	if action == "retries" {
+		var err error
+		if rawID != "" {
+			if id, err = uuid.Parse(rawID); err != nil || id == uuid.Nil {
+				return errors.New("workflow retries requires a UUID for --id")
+			}
+		}
+		if waiting.Limit < 1 || waiting.Limit > 1000 {
+			return errors.New("workflow retries requires a --limit from 1 to 1000")
+		}
+	}
+	waiting.Namespace, waiting.Aggregate, waiting.ID = *namespace, aggregate, id
 
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -117,6 +142,16 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 			fmt.Fprintf(&report, "parked aggregate=%q id=%s ", parked.Aggregate, parked.ID)
 			writeWorkflowAction(&report, parked.NextAction)
 		}
+	} else if action == "retries" {
+		page, err := c.Retries(ctx, waiting)
+		if err != nil {
+			return errWorkflowRead
+		}
+		fmt.Fprintf(&report, "service=%q namespace=%q waiting_reactions=%d more=%t\n", *service, *namespace, len(page.Items), page.Next != "")
+		writeWorkflowRetries(&report, page)
+		if page.Next != "" {
+			fmt.Fprintf(&report, "next_page --after %q\n", page.Next)
+		}
 	} else if operation != "" {
 		view, found, err := c.OperationView(ctx, loom.ChildRef{Aggregate: aggregate, Namespace: *namespace, ID: id}, operation)
 		if errors.Is(err, loom.ErrOperationHistoryGap) {
@@ -152,7 +187,13 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return errWorkflowRead
 		}
-		if !ok {
+		// An instance need not be a loop to have reactions that wait.
+		waiting.Limit = 20
+		retries, err := c.Retries(ctx, waiting)
+		if err != nil {
+			return errWorkflowRead
+		}
+		if !ok && len(retries.Items) == 0 {
 			return fmt.Errorf("no active workflow row. Outcome unavailable: %w", loom.ErrWorkflowInactive)
 		}
 		lease, worker, leaseDeadline := "none", "none", "none"
@@ -164,13 +205,38 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 			worker, leaseDeadline = workflowLabel(due.Worker), workflowTime(due.LeasedUntil)
 		}
 		fmt.Fprintf(&report, "service=%q namespace=%q aggregate=%q id=%s\n", *service, *namespace, aggregate, id)
-		fmt.Fprintf(&report, "ready=%t lease=%s worker=%s lease_until=%s failures=%d parked=%t\n",
-			due.Ready, lease, worker, leaseDeadline, due.Failures, due.Parked)
-		fmt.Fprintf(&report, "next_look=%s ", workflowTime(&due.NextLook))
-		writeWorkflowAction(&report, due.NextAction)
+		if ok {
+			fmt.Fprintf(&report, "ready=%t lease=%s worker=%s lease_until=%s failures=%d parked=%t\n",
+				due.Ready, lease, worker, leaseDeadline, due.Failures, due.Parked)
+			fmt.Fprintf(&report, "next_look=%s ", workflowTime(&due.NextLook))
+			writeWorkflowAction(&report, due.NextAction)
+		} else {
+			report.WriteString("loop=none\n")
+		}
+		writeWorkflowRetries(&report, retries)
+		if retries.Next != "" {
+			report.WriteString("more reactions wait: list them with loom workflow retries\n")
+		}
 	}
 	_, err = io.WriteString(out, report.String())
 	return err
+}
+
+func writeWorkflowRetries(out *strings.Builder, page loom.RetryPage) {
+	for _, r := range page.Items {
+		next := "running"
+		if !r.Running {
+			next = workflowTime(r.NextAt)
+		}
+		answer := "error"
+		if r.LeaseWait {
+			answer = "effect_lease"
+		} else if r.NotYet {
+			answer = "not_yet"
+		}
+		fmt.Fprintf(out, "waiting process=%q event=%q position=%s:%d aggregate=%q id=%s attempts=%d max_attempts=%d total_attempts=%d next=%s answer=%s reason=%q\n",
+			r.Process, r.Event, r.Service, r.Position, r.Aggregate, r.ID, r.Attempts, r.MaxAttempts, r.TotalAttempts, next, answer, r.Reason)
+	}
 }
 
 func writeWorkflowOperation(out *strings.Builder, view loom.OperationView, at time.Time) {

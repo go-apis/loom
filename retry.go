@@ -26,8 +26,8 @@ import (
 //
 // Reusing loom_timers costs no new table or loop: the retry is leased
 // with the same SKIP LOCKED claim as a scheduled command, survives a
-// restart, and shows on /timers (and in /stats' timers_pending) while it
-// waits, so a reaction between its immediate attempts and its eventual
+// restart, and shows on /retries with its reason (and on /timers, and in
+// /stats' timers_pending) while it waits, so a reaction between its immediate attempts and its eventual
 // park is never invisible.
 
 // retryTimerType marks a loom_timers row as a durable retry rather than a
@@ -42,7 +42,9 @@ type retryRecord struct {
 	Attempts      int              `json:"attempts"`
 	TotalAttempts *int             `json:"total_attempts,omitempty"` // absent in older @retry rows
 	LeaseWait     bool             `json:"lease_wait,omitempty"`
-	LastError     string           `json:"last_error"`
+	MaxAttempts   int              `json:"max_attempts,omitempty"` // @retry's, for a reader without the registry
+	LastError     string           `json:"last_error"`             // see retryReason
+	NotYet        *bool            `json:"not_yet,omitempty"`      // absent in older rows, whose LastError is as it was
 	Failure       *WorkflowFailure `json:"failure,omitempty"`
 	Event         json.RawMessage  `json:"event"`
 }
@@ -57,6 +59,14 @@ func retryKey(process string, evt *Event) string {
 // [Min, min(Min·2^(n-1), MaxBackoff)].
 func (r *RetryPolicy) backoff(n int) time.Duration {
 	return retry.Jitter(r.Min, r.MaxBackoff, n)
+}
+
+// allowed is how many durable attempts a process has: none without @retry.
+func (r *RetryPolicy) allowed() int {
+	if r == nil {
+		return 0
+	}
+	return r.Max
 }
 
 // exhausted handles a reaction that cannot proceed: park it, or arm a
@@ -85,8 +95,8 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	if classified && requested.After(at) {
 		at = requested
 	}
-	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending,
-		LastError: cause.Error(), Failure: reactionWorkflowFailure(cause), Event: c.sealedEnvelope(ctx, c.db, evt)})
+	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending, MaxAttempts: p.Retry.allowed(),
+		LastError: c.retryReason(evt, cause), NotYet: ptr(IsNotYet(cause)), Failure: reactionWorkflowFailure(cause), Event: c.sealedEnvelope(ctx, c.db, evt)})
 	if err != nil {
 		return err
 	}
@@ -165,7 +175,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	total += attempts
 	rec.TotalAttempts = &total
-	rec.LastError = cause.Error()
+	rec.LastError, rec.NotYet, rec.MaxAttempts = c.retryReason(evt, cause), ptr(IsNotYet(cause)), p.Retry.allowed()
 	rec.Failure = reactionWorkflowFailure(cause)
 	requested, classified := workflowRetryAt(cause)
 	at, pending := submissionRetryAt(cause)

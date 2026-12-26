@@ -253,6 +253,39 @@ func (c *Client) sweepTimerHolds(ctx context.Context) (held, restored []timerCla
 	return held, restored, nil
 }
 
+// timerFires tells for a reader whether the claim that a row names is still
+// fired by somebody. If not, dueAt is when the row was due, and will be again
+// after the next pass. It changes nothing. Without known, the lease decides.
+//
+// To look, it holds the lock of a claim left behind for a moment. A pass at that
+// very moment leaves the row to the next one.
+func (c *Client) timerFires(ctx context.Context, id string) (fires bool, dueAt time.Time, known bool) {
+	if _, here := heldHere(id); here {
+		return true, dueAt, true
+	}
+	dir, err := c.timerHoldDir(ctx)
+	if _, bad := uuid.Parse(id); err != nil || bad != nil {
+		return false, dueAt, false
+	}
+	if dir == "" {
+		return false, dueAt, true // nobody else can have the database
+	}
+	file, err := os.Open(filepath.Join(dir, id))
+	if err != nil {
+		return false, dueAt, false
+	}
+	defer file.Close()
+	if err := lockTimerFile(file); err != nil {
+		busy := errors.Is(err, errResourceControllerBusy)
+		return busy, dueAt, busy
+	}
+	var claim timerClaim
+	if err := json.NewDecoder(file).Decode(&claim); err != nil {
+		return false, dueAt, false
+	}
+	return false, time.UnixMicro(claim.DueAt).UTC(), true
+}
+
 // restoreTimer gives the row of one claim its due time back if nobody fires it.
 // busy says that somebody does, or that nobody can say. Otherwise the claim it
 // answers has no ID if there is nothing to say of it.

@@ -555,7 +555,8 @@ return nil, &loom.WorkflowFailure{
   `RestartChild`. The operator deadline is a review target.
 - A reaction uses its declared `@retry` budget for classified retries.
   Without that policy or a retry time, it parks on the first failure.
-  Inspect the retry time and failure on `/timers` or the parked failure in
+  Inspect the retry time and last error with `Client.Retries` or on
+  `/retries`, the classified failure on `/timers`, or the parked failure in
   `DeadLetters`. Classified failures stop at the declared budget. After
   remedying the cause, an operator can redrive the letter. An unresolved
   `OnceReconciled` effect still requires provider reconciliation or verified
@@ -951,7 +952,15 @@ controls and audit history or submit an intervention.
 loom workflow status --service workflow --namespace north --sqlite workflow.db
 loom workflow inspect --service workflow --namespace north --aggregate Item \
   --id 40000000-0000-4000-8000-000000000007 --sqlite workflow.db
+loom workflow retries --service workflow --namespace north --sqlite workflow.db
 ```
+
+`retries` lists the process reactions that wait to run again, one per line, with
+what the last attempt answered. `inspect` ends with those of its instance, also
+if that is no loop (`loop=none`). Narrow the list with `--process`, `--aggregate`
+and `--id`. After a page of `--limit` reactions, pass the cursor it ends with as
+`--after`. The reason is the application's own text, unlike the rest of this
+output. The CLI has no list of dead letters: read those on `/dead_letters`.
 
 The first `inspect` shows a synthetic item parked while its integration report
 is unavailable. This example uses an unclassified failure with a limit of one.

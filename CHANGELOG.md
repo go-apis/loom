@@ -48,6 +48,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.Retries` lists the process reactions that wait to run again, and why: the
+  last `loom.NotYet` reason or error, the attempts made and allowed, and the next
+  time, or that it is being run now. It is paged and filtered by namespace, process
+  and aggregate instance. `GET /retries` serves it beside `/dead_letters`, the
+  console's Issues tab shows it, and `loom workflow retries` and `loom workflow
+  inspect` print it. **A reason is shown to operators, as errors are**: put no secret
+  in one. Event payloads are never listed, and values of the event's `@pii` fields
+  are replaced in the reason when it is stored. A reason that an older release stored
+  for an event with `@pii` fields is withheld until the next attempt. While an older
+  release runs beside this one on PostgreSQL, a reaction that it runs shows as due in 5 minutes.
+  No change of the schema ([usage](README.md#seeing-why-a-reaction-waits)).
 - `Client.Close(ctx)` stops a client's background work, waits until all of it has
   ended, closes the SQLite file that Loom opened, and then gives up the controller
   lock of a local resource driver. If `ctx` ends first it returns a

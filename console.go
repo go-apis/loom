@@ -13,7 +13,8 @@ import (
 // The console is the ops UI every service carries: mount HTTPHandler and
 // /console renders Overview, Design (the schema as the registry sees it,
 // including reaction dispatch contracts), Events (log browser), and
-// Issues (dead letters with redrive, in-doubt effects with resolve,
+// Issues (dead letters with redrive, waiting reactions with their reason,
+// in-doubt effects with resolve,
 // runner lag, overdue timers) and Performance (throughput, fold duration
 // and lag history with per-runner drill-down, perf.go), Resources (held
 // attempts, resource_report.go), and Retention

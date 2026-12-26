@@ -8,7 +8,7 @@
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
 //	loom rewrap           re-wrap sealed data keys under a new KeyWrapper
 //	loom resources list   list a running service's held resources, redacted
-//	loom workflow         inspect workflow status or one instance within a namespace
+//	loom workflow         inspect workflow status, one instance or its waiting reactions within a namespace
 package main
 
 import (

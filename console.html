@@ -230,6 +230,8 @@ tr.click.on td { background:var(--accent-soft); }
     <h2>Delivery receipts</h2><div id="receiptStats" class="flow"></div>
     <h2>Effects in doubt / failed</h2><div id="effects"></div>
     <h2>Dead letters</h2><div id="deadLetters"></div>
+    <h2>Waiting reactions <span class="flow">— to run again, and what the last attempt said</span></h2><div id="retries"></div>
+    <p><button class="act" id="rtFirst" hidden>first page</button> <button class="act" id="rtNext" hidden>next page</button></p>
     <h2>Timers</h2><div id="timers"></div>
     <h2 class="bad">Danger zone</h2>
     <div class="danger">
@@ -707,13 +709,32 @@ async function loadIssues() {
     "nothing parked");
   window._letters = dl.items || [];
 
+  await loadRetries();
+
   const tm = await get("timers");
   $("timers").innerHTML = table(["key","namespace","command","fires",""],
     (tm.items||[]).map(t => `<tr><td class="mono">${esc(t.key)}</td><td>${esc(t.namespace)}</td>
-      <td class="mono">${esc(t.command_type)}</td><td>${new Date(t.fire_at).toLocaleString()}</td>
-      <td>${t.overdue?'<span class="bad">overdue</span>':""}</td></tr>`),
+      <td class="mono">${esc(t.command_type)}</td><td>${t.command_type === "loom:retry" ? "see waiting reactions" : new Date(t.fire_at).toLocaleString()}</td>
+      <td>${t.overdue && t.command_type !== "loom:retry"?'<span class="bad">overdue</span>':""}</td></tr>`),
     "no pending timers");
 }
+let retriesAfter = "";
+async function loadRetries() {
+  const rt = await get("retries?" + new URLSearchParams({after: retriesAfter}));
+  $("retries").innerHTML = table(["process","event","aggregate","attempts","last answer","next"],
+    (rt.items||[]).map(x => `<tr><td class="mono">${esc(x.process)}</td>
+      <td class="mono">${esc(x.event)}<br><span class="flow">${esc(x.service)}:${x.position}</span></td>
+      <td class="mono" title="${esc(x.id)}">${esc(x.namespace)} · ${esc(x.aggregate)}/${esc(String(x.id).slice(0,8))}…</td>
+      <td class="mono">${x.max_attempts ? x.attempts + "/" + x.max_attempts : x.total_attempts + " in all"}</td>
+      <td title="${esc(x.reason)}">${x.lease_wait ? '<span class="tag">effect lease</span> ' : x.not_yet ? '<span class="tag">not yet</span> ' : '<span class="bad">error</span> '}${esc(String(x.reason).slice(0,140))}</td>
+      <td>${x.running ? '<span class="ok">running</span>' : new Date(x.next_at).toLocaleString()}${
+        !x.running && Date.now() - new Date(x.next_at) > 60000 ? ' <span class="bad">overdue</span>' : ""}</td></tr>`),
+    retriesAfter ? "none left on this page" : "nothing waiting");
+  $("rtFirst").hidden = !retriesAfter;
+  $("rtNext").hidden = !rt.next;
+  $("rtNext").onclick = () => { retriesAfter = rt.next; loadRetries(); };
+}
+$("rtFirst").onclick = () => { retriesAfter = ""; loadRetries(); };
 window.redrive = async (id) => {
   try { await post("dead_letters/" + id + "/redrive"); loadIssues(); }
   catch (e) { alert("redrive failed: " + e.message); }

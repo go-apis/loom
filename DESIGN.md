@@ -762,9 +762,13 @@ generated switches, folds from generated assignments.
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
   like timers, not only the process leader — the lease is the election. **Visible while it waits**: between the immediate attempts
-  and the eventual park the reaction is a `loom:retry` row on
-  `GET /timers` (its `fire_at` is the next attempt; overdue flags a stuck
-  runner) and counts in `/stats`' `timers_pending` and the timers gauge;
+  and the eventual park the reaction is listed by `Client.Retries`
+  (`retries.go`, `GET /retries`) with its reason, attempts and next time, or
+  as running while a claim on it is live. The statement cuts the event's
+  payload out of the row, and the values of its @pii fields are taken out of
+  the reason when it is recorded. It is also a `loom:retry` row on
+  `GET /timers` (its `fire_at` is the next attempt, or the lease's end while
+  it runs; overdue flags a stuck runner) and counts in `/stats`' `timers_pending` and the timers gauge;
   each failed attempt logs `durable retry failed; re-arming` at WARN with
   the attempt and max, and each fire is a `loom.retry.fire` span. No
   schema change: the rows reuse `loom_timers`' columns.

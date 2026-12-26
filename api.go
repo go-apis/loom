@@ -28,6 +28,7 @@ import (
 //	POST /effects/resolve               settle an in-doubt effect (body: scope, key, result?)
 //	GET  /dead_letters                  parked deliveries
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery
+//	GET  /retries                       reactions that wait to run again, and why (namespace, process, aggregate, id, limit, after)
 //	POST /shred                         delete a stream's @pii data key and files (body: namespace, id) — irreversible
 //	GET /dedup                           receipt and replay-guard counts
 //	GET /retention                       preview event archival (read only)
@@ -79,6 +80,7 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("POST /effects/resolve", c.apiResolveEffect)
 	mux.HandleFunc("GET /dead_letters", c.apiDeadLetters)
 	mux.HandleFunc("POST /dead_letters/{id}/redrive", c.apiRedrive)
+	mux.HandleFunc("GET /retries", c.apiRetries)
 	mux.HandleFunc("POST /shred", c.apiShred)
 	mux.HandleFunc("POST /projections/{name}/rebuild", c.apiRebuild)
 	mux.HandleFunc("POST /runners/{name}/skip", c.apiSkip)

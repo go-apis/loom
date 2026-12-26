@@ -403,6 +403,24 @@ returns `loom.NotYet("what it waits for")` and is retried the same way.
 Makes unnecessary: retry loops with sleeps inside a reaction; a backoff
 ladder kept as fields on an aggregate; a timer armed to look again.
 
+### The reactions that wait, and why
+
+**Since** unreleased · **adopt rule** none yet
+
+`Client.Retries`, `GET /retries`, the console's Issues tab and
+`loom workflow retries` list the reactions that wait to run again: process,
+event and position, aggregate instance, attempts made and allowed, the last
+`NotYet` reason or error, and the next time, or that it runs now. The list is
+paged, and filtered by namespace, process and aggregate instance.
+`loom workflow inspect` shows those of its instance.
+
+A reason is shown to operators, as errors are. The event's payload is never
+listed, and the values of its `@pii` fields are replaced in the reason
+([what that finds](../README.md#seeing-why-a-reaction-waits)).
+
+Makes unnecessary: a status field or a log line that says what a reaction
+waits for; a query on `loom_timers`.
+
 ### Background-work hooks and the redrive ladder
 
 **Since** unreleased · **adopt rule** none yet
