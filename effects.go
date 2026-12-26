@@ -90,6 +90,9 @@ type effectScope struct {
 	// plan is set while a plan runs the reaction: the calls it reaches
 	// are noted and not made (plans.go)
 	plan *plannedEffects
+	// refused is set once a replay has refused a call of the reaction
+	// (replay_isolation.go)
+	refused error
 }
 
 type effectScopeKey struct{}
@@ -148,6 +151,12 @@ func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 	}
 	ctx, outcome := es.startEffect(ctx, key)
 
+	if es.c.isolated != nil {
+		if err := es.refuseOnce(ctx, key); err != nil {
+			outcome("", err)
+			return zero, err
+		}
+	}
 	replay, run, err := es.c.claimEffect(ctx, es.p, es.scope, key)
 	if err != nil {
 		var doubt *EffectInDoubtError
@@ -159,6 +168,7 @@ func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 		return zero, err
 	}
 	if !run {
+		es.c.replayedEffect(es.scope, key)
 		outcome("replayed", nil)
 		if err := json.Unmarshal(replay, &zero); err != nil {
 			return zero, fmt.Errorf("loom: effect %s %s: journaled result does not decode: %w", es.scope, key, err)

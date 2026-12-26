@@ -561,6 +561,10 @@ func (c *Client) offerAgents(ctx context.Context, aggregate, namespace string, i
 		return
 	}
 	for _, r := range open {
+		if c.isolated != nil {
+			c.refuseOffer(ctx, r)
+			continue
+		}
 		if err := c.offerAgent(ctx, r); err != nil {
 			c.log.WarnContext(ctx, "agent offer incomplete", "aggregate", aggregate,
 				"namespace", namespace, "id", id, "agent", r.Name, "error", err)

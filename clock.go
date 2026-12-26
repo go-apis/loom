@@ -9,7 +9,8 @@ import (
 
 // runnerClock is the time that the loop runner, the resource runner and the
 // election act on. Its zero value, which every client from New has, is real
-// time. Only newSimulatedClient sets another, for this module's own tests.
+// time. Only newSimulatedClient sets another, for this module's own tests and for
+// replays.
 //
 // Waits for the database or for another transaction are not on it: they take
 // real time whatever the clock says. The store's times are those of

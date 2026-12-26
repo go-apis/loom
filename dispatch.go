@@ -46,6 +46,11 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 		return err
 	}
 	defer leave()
+	if c.isolated != nil {
+		tapped, done := c.tapCommands(ctx, cmds)
+		ctx = tapped
+		defer func() { done(err) }()
+	}
 	names := make([]string, len(cmds))
 	for i, cmd := range cmds {
 		names[i] = cmd.LoomCommand()
@@ -162,6 +167,8 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 		// unit's own commands
 		by string
 	}
+	tap := commandTapOf(ctx) // nil but in a replay
+	tap.begin()
 	queue := make([]queued, 0, len(cmds))
 	for _, cmd := range cmds {
 		queue = append(queue, queued{cmd: cmd, cause: meta.CausationID})
@@ -180,6 +187,7 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 				CausationID:   q.cause,
 				Actor:         meta.Actor,
 			}
+			tap.note(q.cmd, cmdMeta)
 			// timer and batch wrappers join the transaction instead of
 			// executing
 			switch w := q.cmd.(type) {

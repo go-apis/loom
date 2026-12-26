@@ -336,13 +336,9 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 	if err != nil {
 		return due, err
 	}
-	type candidate struct {
-		aggregate, namespace string
-		id                   uuid.UUID
-	}
-	var candidates []candidate
+	var candidates []loopInstance
 	for rows.Next() {
-		var cand candidate
+		var cand loopInstance
 		if err := rows.Scan(&cand.aggregate, &cand.namespace, &cand.id); err != nil {
 			rows.Close()
 			return due, err
@@ -356,29 +352,35 @@ func (c *Client) lookDueSQLite(ctx context.Context, limit int) ([]dueLook, error
 
 	leaseTo := c.workflowNow().Add(loopLease)
 	for _, cand := range candidates {
-		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_loop_due SET leased_until = $5, lease_worker = $6, lease_worker_until = $5
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
-			  AND next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady,
-			c.reg.Service, cand.aggregate, cand.namespace, cand.id, leaseTo, c.loopWorker)
+		l, claimed, err := c.claimLook(ctx, cand, leaseTo)
 		if err != nil {
-			return append(due, dueLook{aggregate: cand.aggregate, namespace: cand.namespace, id: cand.id, leaseTo: leaseTo}), err
-		}
-		if tag.RowsAffected() == 0 {
-			continue // claimed, or looked at and unleashed, since the read above
-		}
-		l := dueLook{aggregate: cand.aggregate, namespace: cand.namespace, id: cand.id, leaseTo: leaseTo}
-		row := c.db.QueryRow(ctx, `
-			SELECT looked_at, event_at, waits, deadlines_fired, child_notes, wake_version, outside_at, event_version, outside_version,
-			       event_observed_at, outside_observed_at, handoff_contention FROM loom_loop_due
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
-			c.reg.Service, cand.aggregate, cand.namespace, cand.id)
-		if err := l.scanClaim(row); err != nil {
 			return append(due, l), err
 		}
-		due = append(due, l)
+		if claimed {
+			due = append(due, l)
+		} // else claimed, or looked at and unleashed, since the read above
 	}
 	return due, nil
+}
+
+// claimLook claims one due look, if it is still due and unclaimed. The look it
+// answers with an error may be claimed all the same.
+func (c *Client) claimLook(ctx context.Context, in loopInstance, leaseTo time.Time) (l dueLook, claimed bool, err error) {
+	l = dueLook{aggregate: in.aggregate, namespace: in.namespace, id: in.id, leaseTo: leaseTo}
+	tag, err := c.db.Exec(ctx, `
+		UPDATE loom_loop_due SET leased_until = $5, lease_worker = $6, lease_worker_until = $5
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
+		  AND next_look <= now() AND (leased_until IS NULL OR leased_until < now()) AND `+loopRetryReady,
+		c.reg.Service, in.aggregate, in.namespace, in.id, leaseTo, c.loopWorker)
+	if err != nil || tag.RowsAffected() == 0 {
+		return l, false, err
+	}
+	row := c.db.QueryRow(ctx, `
+		SELECT looked_at, event_at, waits, deadlines_fired, child_notes, wake_version, outside_at, event_version, outside_version,
+		       event_observed_at, outside_observed_at, handoff_contention FROM loom_loop_due
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+		c.reg.Service, in.aggregate, in.namespace, in.id)
+	return l, true, l.scanClaim(row)
 }
 
 func (l *dueLook) scanClaim(row ScanRow, prefix ...any) error {

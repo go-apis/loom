@@ -70,6 +70,10 @@ projection that can lag the log.
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
+| Capture and load an instance | [fixture](../../instance_fixture.go) | `CaptureFixture` |
+| Refuse live calls in a replay | [isolation](../../replay_isolation.go) | `isolatedConfig` |
+| Replay work in a fixed order | [replay](../../replay_run.go) | `replayRun` |
+| Compare the records of replays | [record](../../internal/replay/replay.go) | `Record` |
 | Dismiss a dead letter | [dismissal](../../dismiss.go) | `DismissDeadLetter` |
 | Redrive a dead letter, and its claim | [dead letters](../../runner_deadletter.go) | `RedriveDeadLetter` |
 | Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |

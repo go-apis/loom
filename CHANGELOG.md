@@ -72,8 +72,19 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - A foreign event that cannot be decoded is looked up among the handled deliveries
   first, so it does not park again once its dead letter was dismissed.
 
+### Fixed
+
+- **A batch on SQLite now completes, and runs each command once.** Its items could not be
+  marked done there, so the runner failed and dispatched them again on every poll.
+
 ### Added
 
+- Replay a captured workflow instance with no live call. `Client.CaptureFixture` reads one
+  instance, `Client.LoadFixture` writes it into an empty store of either kind, and
+  `loomtest.OpenReplay` runs a build on it. Effects, Mesh, resource drivers, the bus and hooks
+  are refused and counted, a settled effect returns its recorded result, and two records can be
+  compared. **A fixture can hold customer data**, and Loom cannot stop a callback that opens
+  its own connection ([guide](docs/notes/instance-replay.md)).
 - `Client.BackfillSnapshots` and the command `backfill-snapshots`
   (`cli/snapshots`, mounted in the application's operator binary) find the streams
   whose snapshot is missing, too old or of another shape: after `@snapshot` was

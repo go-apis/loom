@@ -505,6 +505,21 @@ Makes unnecessary: hand SQL or a redrive to retry a failed run after a
 fix; waiting for new runs to try changed look or agent code; recorded
 fixtures kept by hand for an eval.
 
+### Replay a captured instance
+
+**Since** unreleased · **adopt rule** none yet
+
+`Client.CaptureFixture` reads everything the store holds of one workflow
+instance, and `Client.LoadFixture` writes it into an empty store of either kind.
+`loomtest.OpenReplay` runs a build on it from the time of the capture. Every
+live call that goes through Loom is refused and counted, and a settled effect
+returns its recorded result. Two records of what a build did can be compared. A
+fixture can hold customer data, and Loom cannot stop a callback that opens its
+own connection ([guide](notes/instance-replay.md)).
+
+Makes unnecessary: a copy of production to try a build on; switching off
+providers by hand before a re-run.
+
 ### Signed export
 
 **Since** v0.102.0 · **adopt rule** none yet

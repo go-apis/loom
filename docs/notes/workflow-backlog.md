@@ -167,10 +167,11 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   backlog drain after restart and status reads. Compare with the single-turn
   baseline. Report throughput, p50/p95/p99 wake latency, allocations, database
   writes per transition and oldest due age. Assert final counts before timing claims.
-- [ ] **T04a — Isolated replay** (W05, T01). The first part of T04, before W09.
+- [x] **T04a — Isolated replay** (W05, T01). The first part of T04, before W09.
   Extend [fork and compare](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md)
   with explicit isolation for unrecorded calls. Load a recorded instance into an
   empty store and prove zero live submits, notifications or deployments.
+  See [replay a captured instance](instance-replay.md).
 - [ ] **T04b — Compare policy revisions** (T04a, W09). The rest of T04. Replay a
   finished operation with another policy revision on the same permitted fixture.
   List each child whose next command differs, and dispatch nothing.

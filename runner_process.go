@@ -121,22 +121,37 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
 		_, classified := workflowRetryAt(err)
-		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
+		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) {
 			return attempt + 1, err
 		}
-		select {
-		case <-ctx.Done():
-			return attempt + 1, ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		if err := c.pauseRetry(ctx, attempt); err != nil {
+			return attempt + 1, err
 		}
 	}
 	return limit, err
+}
+
+// pauseRetry waits between immediate attempts. A replay does not: nothing
+// outside changes for it.
+func (c *Client) pauseRetry(ctx context.Context, attempt int) error {
+	if c.isolated != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		return nil
+	}
 }
 
 func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 	ctx = withReader(ctx, c)
 	ctx = withEffectScope(ctx, c, p, evt)
 	cmds, err := p.React(ctx, evt)
+	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil && es.refused != nil {
+		return es.refused // a replay goes no further than the call it refused
+	}
 	if err != nil {
 		return err
 	}

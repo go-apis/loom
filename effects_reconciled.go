@@ -120,8 +120,17 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		return out, err
 	}
 
+	if es.c.isolated != nil && row.status != "done" && !row.active {
+		kind := liveSubmit
+		if row.status == "running" {
+			kind = liveLookup
+		}
+		return out, es.refuseEffect(kind, key, e.intent.ProviderKey)
+	}
+
 	switch row.status {
 	case "done":
+		es.c.replayedEffect(es.scope, key)
 		if err := json.Unmarshal(row.result, &out); err != nil {
 			return out, fmt.Errorf("loom: effect %s %s: journaled result does not decode: %w", es.scope, key, err)
 		}
@@ -223,6 +232,18 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 	identity, _ := json.Marshal([6]string{service, e.scope, e.key, intent.Namespace, intent.AggregateType, intent.AggregateID.String()})
 	digest := sha256.Sum256(identity)
 	providerKey := hex.EncodeToString(digest[:])
+	if e.c.isolated != nil {
+		// nothing will be submitted, so nothing is reserved
+		var exists bool
+		if err := e.c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3)`,
+			service, e.scope, e.key).Scan(&exists); err != nil {
+			return row, err
+		}
+		if !exists {
+			row.status, e.intent.ProviderKey = "new", providerKey
+			return row, nil
+		}
+	}
 	tag, err := e.c.db.Exec(ctx, `
 		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until)
 		VALUES ($1,$2,$3,'running',$4,$5,now() + $6::bigint * interval '1 microsecond')

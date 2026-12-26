@@ -61,6 +61,15 @@ func (r *RetryPolicy) backoff(n int) time.Duration {
 	return retry.Jitter(r.Min, r.MaxBackoff, n)
 }
 
+// retryBackoff is p's backoff, without the jitter in a replay, where the same
+// run must give the same times.
+func (c *Client) retryBackoff(p *ReactorDef, n int) time.Duration {
+	if c.isolated != nil {
+		return retry.Ceiling(p.Retry.Min, p.Retry.MaxBackoff, n)
+	}
+	return p.Retry.backoff(n)
+}
+
 // allowed is how many durable attempts a process has: none without @retry.
 func (r *RetryPolicy) allowed() int {
 	if r == nil {
@@ -72,6 +81,9 @@ func (r *RetryPolicy) allowed() int {
 // exhausted handles a reaction that cannot proceed: park it, or arm a
 // durable retry for an active submission lease or @retry policy.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
+	if c.refusedCall(cause) {
+		return nil // where a replay ends for this event
+	}
 	at, pending := submissionRetryAt(cause)
 	requested, classified := workflowRetryAt(cause)
 	switch {
@@ -86,10 +98,10 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 		}
 		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
 	case IsNotYet(cause):
-		at = c.workflowNow().Add(p.Retry.backoff(1))
+		at = c.workflowNow().Add(c.retryBackoff(p, 1))
 		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
 	default:
-		at = c.workflowNow().Add(p.Retry.backoff(1))
+		at = c.workflowNow().Add(c.retryBackoff(p, 1))
 		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
 	}
 	if classified && requested.After(at) {
@@ -158,7 +170,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if cause == nil {
+	if cause == nil || c.refusedCall(cause) {
 		if evt.Service != c.reg.Service {
 			if err := c.markProcessedOn(ctx, tx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq)); err != nil {
 				return err
@@ -204,7 +216,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		c.log.WarnContext(ctx, "durable retry failed; re-arming", "runner", runner, "type", evt.Type,
 			"attempt", rec.Attempts, "max", p.Retry.Max, "error", cause)
 	}
-	at = c.workflowNow().Add(p.Retry.backoff(rec.Attempts + 1))
+	at = c.workflowNow().Add(c.retryBackoff(p, rec.Attempts+1))
 	if classified && requested.After(at) {
 		at = requested
 	}

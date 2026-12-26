@@ -222,8 +222,8 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 	// reclaim stale claims first (crashed workers)
 	if _, err := tx.Exec(ctx, `
 		UPDATE loom_batch_items SET status='pending', claimed_at=NULL
-		WHERE service=$1 AND status='working' AND claimed_at < now() - $2::interval`,
-		c.reg.Service, batchStaleReclaim.String()); err != nil {
+		WHERE service=$1 AND status='working' AND claimed_at < now() - make_interval(secs => $2::float8)`,
+		c.reg.Service, batchStaleReclaim.Seconds()); err != nil {
 		return 0, err
 	}
 
@@ -281,15 +281,7 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 			status, msg, counter = "failed", dispatchErr.Error(), "failed"
 		}
 		c.tel.count(ctx, c.tel.batchItems, 1, attribute.String("loom.status", status))
-		if _, err := c.db.Exec(ctx, fmt.Sprintf(`
-			WITH marked AS (
-				UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=NULL
-				WHERE service=$1 AND batch_id=$2 AND seq=$3 AND status='working'
-				RETURNING 1
-			)
-			UPDATE loom_batches SET %s = %s + (SELECT count(*) FROM marked), updated_at=now()
-			WHERE service=$1 AND id=$2`, counter, counter),
-			c.reg.Service, it.batchID, it.seq, status, msg); err != nil {
+		if err := c.markBatchItem(ctx, it.batchID, it.seq, status, msg, counter); err != nil {
 			return 0, err
 		}
 	}
@@ -305,4 +297,26 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 	}
 	c.broadcastLog() // progress watchers wake like everything else
 	return len(chunk), nil
+}
+
+// markBatchItem records how a claimed item ended and counts it, once.
+func (c *Client) markBatchItem(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string) error {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	marked, err := tx.Exec(ctx, `
+		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=NULL
+		WHERE service=$1 AND batch_id=$2 AND seq=$3 AND status='working'`,
+		c.reg.Service, batchID, seq, status, msg)
+	if err != nil || marked.RowsAffected() == 0 {
+		return err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`
+		UPDATE loom_batches SET %s = %s + 1, updated_at=now() WHERE service=$1 AND id=$2`, counter, counter),
+		c.reg.Service, batchID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

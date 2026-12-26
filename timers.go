@@ -26,6 +26,7 @@ type scheduledCommand struct {
 	Command
 	at  time.Time
 	key string
+	in  *time.Duration // from now, as After was given it
 }
 
 type cancelTimer struct {
@@ -40,7 +41,16 @@ func At(cmd Command, t time.Time) Command {
 
 // After schedules cmd to be dispatched d from now.
 func After(cmd Command, d time.Duration) Command {
-	return At(cmd, time.Now().Add(d))
+	return &scheduledCommand{Command: cmd, at: time.Now().Add(d).UTC(), in: &d}
+}
+
+// fireAt is when a scheduled command is due. In a replay After counts from the
+// replay's time.
+func (c *Client) fireAt(sc *scheduledCommand) time.Time {
+	if c.isolated != nil && sc.in != nil {
+		return c.workflowNow().Add(*sc.in)
+	}
+	return sc.at
 }
 
 // WithKey overrides a timer's idempotency key. Apply to the result of
@@ -55,7 +65,7 @@ func WithKey(cmd Command, key string) Command {
 		c.key = key
 		return c
 	default:
-		return &scheduledCommand{Command: cmd, at: time.Now().UTC(), key: key}
+		return &scheduledCommand{Command: cmd, at: time.Now().UTC(), key: key, in: new(time.Duration)}
 	}
 }
 
@@ -91,7 +101,7 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (service, key)
 		DO UPDATE SET command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version`,
-		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, sc.at, c.commandVersion(sc.LoomCommand()))
+		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, c.fireAt(sc), c.commandVersion(sc.LoomCommand()))
 	return err
 }
 
@@ -238,10 +248,8 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 		if attempt+1 == processRetries {
 			break
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		if err := c.pauseRetry(ctx, attempt); err != nil {
+			return err
 		}
 	}
 	return lastErr

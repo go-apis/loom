@@ -45,6 +45,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		return err
 	}
 	defer leave()
+	if c.isolated != nil {
+		return errors.New("loom: a replay client is not started: its replay runs it")
+	}
 	if !c.started.CompareAndSwap(false, true) {
 		return ErrStarted
 	}

@@ -89,7 +89,7 @@ func (c *Client) firstRedrive(runner string, cause error) *time.Time {
 	if len(c.ladder) == 0 || !redrivable(runner) || IsPersistent(cause) || classified {
 		return nil
 	}
-	at := time.Now().Add(c.ladder[0])
+	at := c.workflowNow().Add(c.ladder[0])
 	return &at
 }
 
@@ -185,7 +185,7 @@ func (c *Client) redriveDue(ctx context.Context) error {
 			redrives++
 			_, classified := workflowRetryAt(cause)
 			if redrives < len(c.ladder) && !IsPersistent(cause) && !classified {
-				at := time.Now().Add(c.ladder[redrives])
+				at := c.workflowNow().Add(c.ladder[redrives])
 				next = &at
 			}
 			c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", redrives, "error", cause)
@@ -290,7 +290,7 @@ func (c *Client) checkLag(ctx context.Context) error {
 			return err
 		}
 		if err == nil {
-			lag.Behind = time.Since(at)
+			lag.Behind = c.workflowNow().Sub(at)
 		}
 		lag.Runner = w.runner
 		if lag.Behind <= c.lagThreshold {
