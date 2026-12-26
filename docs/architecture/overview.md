@@ -16,6 +16,9 @@ the symbol alongside its path when moving code.
 | Read-only changes, including missing stubs | [preview](../../gen/preview.go) | `Preview` |
 | Table SQL | [tables](../../gen/tables.go) | `tablesSQL` |
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
+| Loop and process versions | [schema](../../schema/version.go) | `Migration` |
+| Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
+| Versions that this release refuses to run | [check](../../workflow_version.go) | `checkWorkflowVersions` |
 | Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
 | Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |

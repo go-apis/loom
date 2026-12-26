@@ -57,6 +57,8 @@ type AgentDef struct {
 	Name     string
 	Kind     string
 	Deadline time.Duration
+	// Versions (@in) are the loop's versions that it belongs to; nil is all.
+	Versions []int
 }
 
 // AgentAsk is what a look says about one ask, beyond the declared kind

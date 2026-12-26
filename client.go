@@ -431,6 +431,9 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
 	}
+	if err := checkWorkflowVersions(cfg.Registry); err != nil {
+		return nil, err
+	}
 	resourceDrivers, err := registeredResourceDrivers(cfg)
 	if err != nil {
 		return nil, err

@@ -87,7 +87,11 @@ func prepare(s *schema.Schema, cfg Config) (*generator, error) {
 	if cfg.Target != "postgres" && cfg.Target != "sqlite" {
 		return nil, fmt.Errorf("gen: Config.Target must be postgres or sqlite, got %q", cfg.Target)
 	}
-	return &generator{s: s, cfg: cfg, genPkg: filepath.Base(cfg.GenDir)}, nil
+	g := &generator{s: s, cfg: cfg, genPkg: filepath.Base(cfg.GenDir)}
+	if err := g.checkLookMethods(); err != nil {
+		return nil, err
+	}
+	return g, nil
 }
 
 // render returns the regenerated loomgen files (path -> final bytes, gofmt

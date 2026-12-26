@@ -78,9 +78,11 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n\n\t%q\n)\n\n", genImport)
 		fmt.Fprintf(&b, "// %s implements %s.%sReactions. Yours to edit.\n", exported(r.Name), g.genPkg, exported(r.Name))
 		fmt.Fprintf(&b, "type %s struct{}\n\n", exported(r.Name))
-		for _, sub := range r.Subscriptions {
-			fmt.Fprintf(&b, "func (h *%s) On%s(ctx context.Context, evt *loom.Event, data *%s.%s) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n",
-				exported(r.Name), sub.Event, g.genPkg, sub.Event)
+		for _, v := range reactionsOf(r) {
+			for _, sub := range v.Subscriptions {
+				fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, evt *loom.Event, data *%s.%s) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n",
+					exported(r.Name), reactMethod(sub.Event, v.Version), g.genPkg, sub.Event)
+			}
 		}
 		out[path] = b.String()
 	}
@@ -137,7 +139,12 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n)\n\n")
 		fmt.Fprintf(&b, "// Look implements %s.Look — each @loop aggregate's recurring look.\n// loom calls the aggregate's method on an interval and waits between\n// calls (the wait is built in); return commands to dispatch, or none\n// while there is nothing to do yet. Yours to edit.\ntype Look struct{}\n\n", g.genPkg)
 		for _, a := range loopers {
-			fmt.Fprintf(&b, "func (l *Look) %s(ctx context.Context) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n", lookMethod(a))
+			for _, m := range lookMethods(a) {
+				if m.doc != "" {
+					fmt.Fprintf(&b, "// %s\n", m.doc)
+				}
+				fmt.Fprintf(&b, "func (l *Look) %s(ctx context.Context) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n", m.name)
+			}
 		}
 		out["look.go"] = b.String()
 	}

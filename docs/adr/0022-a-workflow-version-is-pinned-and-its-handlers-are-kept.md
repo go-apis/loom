@@ -1,14 +1,16 @@
 ---
 title: "ADR 0022 — a workflow's version is pinned, and its handlers are kept"
-status: proposed
+status: accepted
 date: 2026-12-26
-summary: "Proposed. A loop instance, a process delivery and a frozen plan keep the version they began with. One build carries the handlers of every version still in use, so election does not change. Work that no handler fits is held with an owner and a next action. A change of version or policy revision is a registered migration that somebody runs, with a record. Loom learns that a plan's child is unsupported from the product, before it advances the plan."
+summary: "Accepted by the maintainer on 2026-12-26. A loop instance, a process delivery and a frozen plan keep the version they began with. One build carries the handlers of every version still in use, so election does not change. Work that no handler fits is held with an owner and a next action. A change of version or policy revision is a registered migration that somebody runs, with a record. Loom learns that a plan's child is unsupported from the product, before it advances the plan."
 ---
 
 # ADR 0022 — a workflow's version is pinned, and its handlers are kept
 
-**Proposed. The maintainer accepts it. Nothing here is built**, and every name
-that is not linked to a source file is a proposal.
+**Accepted by the maintainer on 2026-12-26.** The [work items](#work-items) build
+it one at a time. V01 and V02 are built: the isolated replay, and what the schema
+declares. A name of a later item that is not linked to a source file does not exist
+yet.
 
 This is W09 of the [workflow backlog](../notes/workflow-backlog.md). Its first
 user is Rigger, which runs approved plans of 1 to 300 steps as
@@ -192,7 +194,11 @@ limits. Take 20 children, with 5 finished, 1 running and 1 paused by
 command for each attempt. That command is handled inside the look's own transaction,
 which can roll back and run again. So its handler must only record the request. The
 step itself belongs in the process reaction to that event, under `OnceReconciled`
-with a key of parent, operation, child and attempt. Rigger's plan to run the
+with a key of parent, operation, child and attempt. `OnceReconciled` ends a
+submission after 30 seconds (`effectSubmitLease` in
+[effects_reconciled.go](../../effects_reconciled.go)). So a step must finish well
+inside that, start work and check on it later, or run in a
+[held resource](../notes/held-resources.md). Rigger's plan to run the
 WebAssembly module in the command handler does not meet this. A module that a deploy
 interrupts is then reconciled, not run blindly again.
 

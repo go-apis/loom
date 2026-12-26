@@ -79,6 +79,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
+  `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
+  @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name
+  their version (`LookItemV2`), and `loom compat` reports a removed version, a changed
+  declaration that a carried version uses, and a first `@v` above 1. **Loom does not record the
+  version of an instance or a delivery yet**, so `New` refuses one that begins above 1: declare
+  `@v(1)` for now. Without `@v` the generated code is the same as before
+  ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 - Replay a captured workflow instance with no live call. `Client.CaptureFixture` reads one
   instance, `Client.LoadFixture` writes it into an empty store of either kind, and
   `loomtest.OpenReplay` runs a build on it. Effects, Mesh, resource drivers, the bus and hooks

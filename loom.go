@@ -389,6 +389,14 @@ type AggregateDef struct {
 	// LoopEvery and sooner when an event arrives for it (loop.go,
 	// looprun.go). Nil for an aggregate with no loop.
 	Look func(ctx context.Context) ([]Command, error)
+	// Version (@v) is the version of Look, at which new instances begin. 0 is a
+	// loop that declares none, which is version 1.
+	Version int
+	// Looks holds the look of every version that this build carries, Look too.
+	// Nil for a loop that declares no version.
+	Looks map[int]LookFunc
+	// Migrations are the registered moves of an instance between versions.
+	Migrations []LoopMigrationDef
 	// Deadlines are the waits a @loop aggregate declares on its own
 	// state, kept by loom (DeadlineDef).
 	Deadlines []DeadlineDef
@@ -428,6 +436,8 @@ type ResourceDef struct {
 	Driver       string
 	StartTimeout time.Duration
 	StopTimeout  time.Duration
+	// Versions (@in) are the loop's versions that it belongs to; nil is all.
+	Versions []int
 }
 
 type CommandDef struct {
@@ -595,6 +605,11 @@ type ReactorDef struct {
 	// instead of parking — see RetryPolicy.
 	Retry *RetryPolicy
 	React func(ctx context.Context, evt *Event) ([]Command, error)
+	// Version (@v) is the version of React, at which new deliveries to a process
+	// begin. 0 is a process that declares none, which is version 1.
+	Version int
+	// Carried are the reactions of the other versions that this build carries.
+	Carried []ReactionDef
 }
 
 // RetryPolicy is a process's `@retry(max, min..max)`: once a reaction

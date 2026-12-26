@@ -134,7 +134,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   next commands, deadlines and repair IDs on upgrade and rollback. If no handler
   is compatible, hold visibly rather than silently changing the plan.
   [ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
-  proposes the design and splits the work into V01–V10. It awaits the maintainer.
+  has the design, accepted on 2026-12-26, and splits the work into V01–V10.
 - [ ] **W10 — Signals and authorised start on signal** (W04). Route a durable
   observation to a running instance. Only explicitly authorised signal types
   may create an instance atomically with its first observation. Race two initial

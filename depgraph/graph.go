@@ -170,7 +170,13 @@ func (b *builder) dependencies(s *schema.Schema, services map[string]bool) error
 			if len(r.Subscriptions) == 0 {
 				b.node(kind, s.Service, r.Name)
 			}
-			for _, sub := range r.Subscriptions {
+			// a version that a process carries still dispatches, so its edges
+			// join those of the current one
+			subs := slices.Clone(r.Subscriptions)
+			for _, c := range r.Carried {
+				subs = append(subs, c.Subscriptions...)
+			}
+			for _, sub := range subs {
 				event := b.nodes[events[sub.Event]]
 				id := b.node(kind, s.Service, r.Name+" on "+event.Service+"."+sub.Event)
 				b.edge(event.ID, "triggers", id)

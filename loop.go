@@ -420,6 +420,8 @@ type DeadlineDef struct {
 	Name  string
 	After time.Duration
 	Holds func(AggregateState) bool
+	// Versions (@in) are the loop's versions that it belongs to; nil is all.
+	Versions []int
 }
 
 // DeadlineWait is the name of the wait a declared deadline keeps.

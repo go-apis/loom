@@ -212,8 +212,8 @@ var (
 			for i, v := range d.Values {
 				vals[i] = strconv.Quote(v)
 			}
-			fmt.Fprintf(&b, "\t\t\t{Name: %q, After: %d, Holds: func(s loom.AggregateState) bool { return loom.ValueIn(s.(*%s).%s, %s) }},\n",
-				d.Name, int64(after), o.name, exported(d.Field), strings.Join(vals, ", "))
+			fmt.Fprintf(&b, "\t\t\t{Name: %q, After: %d, Holds: func(s loom.AggregateState) bool { return loom.ValueIn(s.(*%s).%s, %s) }%s},\n",
+				d.Name, int64(after), o.name, exported(d.Field), strings.Join(vals, ", "), inVersions(d.In))
 		}
 		b.WriteString("\t\t},\n")
 	}
@@ -222,7 +222,7 @@ var (
 		b.WriteString("\t\tAgents: []loom.AgentDef{\n")
 		for _, a := range o.agg.Agents {
 			d, _ := a.Duration() // checked when the schema was read
-			fmt.Fprintf(&b, "\t\t\t{Name: %q, Kind: %q, Deadline: %d},\n", a.Name, a.Kind, int64(d))
+			fmt.Fprintf(&b, "\t\t\t{Name: %q, Kind: %q, Deadline: %d%s},\n", a.Name, a.Kind, int64(d), inVersions(a.In))
 		}
 		b.WriteString("\t\t},\n")
 	}
@@ -230,8 +230,8 @@ var (
 		b.WriteString("\t\tResources: []loom.ResourceDef{\n")
 		for _, r := range o.agg.Resources {
 			start, stop, _ := r.Timeouts() // checked by schema validation
-			fmt.Fprintf(&b, "\t\t\t{Name: %s, Driver: %q, StartTimeout: %d, StopTimeout: %d},\n",
-				resourceConstant(o.name, r.Name), r.Driver, start, stop)
+			fmt.Fprintf(&b, "\t\t\t{Name: %s, Driver: %q, StartTimeout: %d, StopTimeout: %d%s},\n",
+				resourceConstant(o.name, r.Name), r.Driver, start, stop, inVersions(r.In))
 		}
 		b.WriteString("\t\t},\n")
 	}
@@ -305,7 +305,8 @@ func (g *generator) ownerRegistration(b *strings.Builder, o owner) {
 		fmt.Fprintf(b, "\t\thandlers, _ := h.(%sHandlers) // nil under NewPartialRegistry when nothing is bound\n\t\tdef := %s(handlers)\n", o.name, o.defFunc())
 		if o.agg != nil && o.agg.Loop {
 			// the loop's look is one method of the service-wide Look
-			fmt.Fprintf(b, "\t\tdef.Look = impl.Look.%s\n", lookMethod(o.agg))
+			fmt.Fprintf(b, "\t\tdef.Look = impl.Look.%s\n", lookMethod(o.agg, o.agg.Version))
+			loopVersions(b, o.agg)
 		}
 		b.WriteString(strings.Join(cmdUps, ""))
 		fmt.Fprintf(b, "\t\tr.%s = append(r.%s, def)\n", field, field)

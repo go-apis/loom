@@ -60,7 +60,7 @@
     },
     "keyword": {
       "name": "keyword.control.loom",
-      "match": "\\b(on|state|effect|via|key|started|uploaded)\\b"
+      "match": "\\b(on|state|effect|look|react|migrate|via|key|started|uploaded)\\b"
     },
     "directive": {
       "name": "storage.modifier.directive.loom",

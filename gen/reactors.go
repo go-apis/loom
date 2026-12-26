@@ -142,8 +142,10 @@ var (
 	}
 	iface := exported(x.name) + "Reactions"
 	fmt.Fprintf(&b, "type %s interface {\n", iface)
-	for _, sub := range x.r.Subscriptions {
-		fmt.Fprintf(&b, "\tOn%s(ctx context.Context, evt *loom.Event, data *%s) (loom.Commands, error)\n", sub.Event, sub.Event)
+	for _, v := range reactionsOf(x.r) {
+		for _, sub := range v.Subscriptions {
+			fmt.Fprintf(&b, "\t%s(ctx context.Context, evt *loom.Event, data *%s) (loom.Commands, error)\n", reactMethod(sub.Event, v.Version), sub.Event)
+		}
 	}
 	b.WriteString("}\n\n")
 	field := "Policies"
@@ -162,22 +164,9 @@ var (
 // reactorDef renders a policy's or process's registry entry, its React
 // calling through reactions, the bound implementation.
 func (g *generator) reactorDef(b *strings.Builder, r *schema.Reactor) {
-	var events []string
-	for _, sub := range r.Subscriptions {
-		events = append(events, sub.Event)
-	}
-	fmt.Fprintf(b, "\t\t\t&loom.ReactorDef{\n\t\t\t\tName: %q,\n\t\t\t\tEvents: %s,\n", r.Name, stringSlice(events))
-	b.WriteString("\t\t\t\tSubs: []loom.SubscriptionDef{\n")
-	for _, sub := range r.Subscriptions {
-		fmt.Fprintf(b, "\t\t\t\t\t{Event: %q, Dispatches: %s},\n", sub.Event, stringSlice(sub.Dispatches))
-	}
-	b.WriteString("\t\t\t\t},\n")
-	if len(r.Effects) > 0 {
-		fmt.Fprintf(b, "\t\t\t\tEffects: %s,\n", stringSlice(r.Effects))
-	}
-	if len(r.Idempotent) > 0 {
-		fmt.Fprintf(b, "\t\t\t\tIdempotentEffects: %s,\n", stringSlice(r.Idempotent))
-	}
+	versions := reactionsOf(r)
+	fmt.Fprintf(b, "\t\t\t&loom.ReactorDef{\n\t\t\t\tName: %q,\n", r.Name)
+	reactionContract(b, versions[0])
 	if r.From != "" {
 		fmt.Fprintf(b, "\t\t\t\tFrom: %q,\n", r.From)
 	}
@@ -188,12 +177,52 @@ func (g *generator) reactorDef(b *strings.Builder, r *schema.Reactor) {
 		fmt.Fprintf(b, "\t\t\t\tRetry: &loom.RetryPolicy{Max: %d, Min: %d, MaxBackoff: %d}, // @retry(%d, %s..%s)\n",
 			r.Retry.Max, int64(lo), int64(hi), r.Retry.Max, r.Retry.Min, r.Retry.MaxBackoff)
 	}
-	fmt.Fprintf(b, "\t\t\t\tReact: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {\n\t\t\t\t\tswitch data := evt.Data.(type) {\n")
-	for _, sub := range r.Subscriptions {
-		fmt.Fprintf(b, "\t\t\t\t\tcase *%s:\n", sub.Event)
-		fmt.Fprintf(b, "\t\t\t\t\t\tcmds, err := reactions.On%s(ctx, evt, data)\n", sub.Event)
-		fmt.Fprintf(b, "\t\t\t\t\t\tif err != nil {\n\t\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t\t}\n")
-		fmt.Fprintf(b, "\t\t\t\t\t\treturn cmds, checkDispatches(%q, %q, %s, cmds)\n", r.Name, sub.Event, stringSlice(sub.Dispatches))
+	if r.Version > 0 {
+		fmt.Fprintf(b, "\t\t\t\tVersion: %d,\n", r.Version)
 	}
-	b.WriteString("\t\t\t\t\t}\n\t\t\t\t\treturn nil, fmt.Errorf(\"unroutable event %s\", evt.Type)\n\t\t\t\t},\n\t\t\t},\n")
+	if len(versions) > 1 {
+		b.WriteString("\t\t\t\tCarried: []loom.ReactionDef{\n")
+		for _, v := range versions[1:] {
+			fmt.Fprintf(b, "\t\t\t\t{\n\t\t\t\tVersion: %d,\n", v.Version)
+			reactionContract(b, v)
+			reactFunc(b, r.Name, v)
+			b.WriteString("\t\t\t\t},\n")
+		}
+		b.WriteString("\t\t\t\t},\n")
+	}
+	reactFunc(b, r.Name, versions[0])
+	b.WriteString("\t\t\t},\n")
+}
+
+// reactionContract renders what one version of a reactor may do: its events,
+// their dispatches and its effects.
+func reactionContract(b *strings.Builder, v *schema.Reaction) {
+	var events []string
+	for _, sub := range v.Subscriptions {
+		events = append(events, sub.Event)
+	}
+	fmt.Fprintf(b, "\t\t\t\tEvents: %s,\n", stringSlice(events))
+	b.WriteString("\t\t\t\tSubs: []loom.SubscriptionDef{\n")
+	for _, sub := range v.Subscriptions {
+		fmt.Fprintf(b, "\t\t\t\t\t{Event: %q, Dispatches: %s},\n", sub.Event, stringSlice(sub.Dispatches))
+	}
+	b.WriteString("\t\t\t\t},\n")
+	if len(v.Effects) > 0 {
+		fmt.Fprintf(b, "\t\t\t\tEffects: %s,\n", stringSlice(v.Effects))
+	}
+	if len(v.Idempotent) > 0 {
+		fmt.Fprintf(b, "\t\t\t\tIdempotentEffects: %s,\n", stringSlice(v.Idempotent))
+	}
+}
+
+// reactFunc renders one version's React, which calls the method of each event.
+func reactFunc(b *strings.Builder, name string, v *schema.Reaction) {
+	fmt.Fprintf(b, "\t\t\t\tReact: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {\n\t\t\t\t\tswitch data := evt.Data.(type) {\n")
+	for _, sub := range v.Subscriptions {
+		fmt.Fprintf(b, "\t\t\t\t\tcase *%s:\n", sub.Event)
+		fmt.Fprintf(b, "\t\t\t\t\t\tcmds, err := reactions.%s(ctx, evt, data)\n", reactMethod(sub.Event, v.Version))
+		fmt.Fprintf(b, "\t\t\t\t\t\tif err != nil {\n\t\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t\t}\n")
+		fmt.Fprintf(b, "\t\t\t\t\t\treturn cmds, checkDispatches(%q, %q, %s, cmds)\n", name, sub.Event, stringSlice(sub.Dispatches))
+	}
+	b.WriteString("\t\t\t\t\t}\n\t\t\t\t\treturn nil, fmt.Errorf(\"unroutable event %s\", evt.Type)\n\t\t\t\t},\n")
 }

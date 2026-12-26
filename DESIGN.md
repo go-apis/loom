@@ -29,7 +29,11 @@ upload      := "upload" IDENT "{" ("on" ("started"|"uploaded") "->" IDENT)* "}"
 consume     := "consume" IDENT "." IDENT fields?
 upcast      := "upcast" eventRef "@from" "(" NUM ("," NUM)* ")"   // an unqualified name may be a command
 policy      := "policy" IDENT "{" on* "}"
-process     := "process" IDENT directives? "{" (on | effect)* "}"
+process     := "process" IDENT directives? "{" (on | effect | react)* "}"
+react       := "react" "@v" "(" NUM ")" "{" (on | effect)* "}"   // another version's reaction
+look        := "look" "@v" "(" NUM ")"                 // @loop aggregate: another version it carries
+migrate     := "migrate" "@from" "(" NUM ")" "@to" "(" NUM ")"   // @loop aggregate
+in          := "@in" "(" NUM ("," NUM)* ")"            // after a loop's deadline, agent or resource
 effect      := "effect" IDENT "@idempotent"?
 projection  := "projection" IDENT "->" IDENT "@fold"? "{" projOn* "}"
 projOn      := "on" eventRef ("key" "(" IDENT ")")?
@@ -79,6 +83,20 @@ Rules enforced at parse/validate time:
   generated `ReactorDef.Retry` (`loom.RetryPolicy`, bounds emitted as
   nanoseconds). Without it a process keeps the fixed in-process attempts,
   then parks — opt-in, not a default change
+- `@v(n)` on a `@loop` aggregate or a process is the version that new work
+  begins at ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+  Without it the version is 1, and the generated names have no version.
+  `look @v(n)` and `react @v(n) { ... }` carry another version, which may be
+  higher. `migrate @from(a) @to(b)` registers a move of an instance to a
+  carried version. A deadline, agent or resource with `@in(n)` belongs to those
+  versions only, and without it to all. Its name stays unique in the loop, since
+  waits, requests and resources are kept by name. Any of these makes the
+  loop or process versioned: every method generated for it then names its
+  version (`LookItemV2`, `OnPaidV1`, `MigrateItemV1ToV2`), and none is without.
+  They land on `AggregateDef.Version`, `.Looks` and `.Migrations`, and on
+  `ReactorDef.Version` and `.Carried`. **The runtime does not pin versions yet**,
+  so `New` refuses a loop or a process that begins above 1, and a deadline that is
+  not for version 1 (`checkWorkflowVersions`)
 - effects are declared on processes only (a policy runs in the producing
   transaction and must not touch the outside world); `loom.Once` refuses
   undeclared keys — a typo'd key would be a fresh journal identity and a
