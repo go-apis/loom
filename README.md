@@ -1448,7 +1448,8 @@ input is ready. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-r
 
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
 for an exact namespace, and the reactions that wait there with `loom workflow retries`. `loom workflow versions`
-counts the open work at each version of the service's loops and processes. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
+counts the open work at each version of the service's loops and processes
+([rolling out, rolling back and dropping a version](docs/notes/workflow-versions.md)). See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.
 The default inspect view shows the managed wait, including a repair's own wait
 or recovery hold. Read a repair's findings and replacement link with

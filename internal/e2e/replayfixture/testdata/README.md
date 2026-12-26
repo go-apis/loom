@@ -33,6 +33,13 @@ equal content but not equal bytes. Commit both files together.
 `../scenario.go` must keep compiling against v0.223.0: use no newer API in it. A
 fixture of a later release belongs beside these, not in their place.
 
+## v0.223.0 against this checkout
+
+`sh internal/e2e/replayfixture/testdata/resume/resume.sh` resumes the store in v0.223.0 itself and in this
+checkout, and fails if what they leave differs
+([results](../../../../docs/measurements/workflow-versions/README.md)). It takes under a minute, and is not part of
+the tests, since it needs the tag.
+
 ## What is in them
 
 | | |

@@ -32,6 +32,8 @@ LOOM_TEST_STORE=sqlite sh docs/measurements/release-candidate/suite.sh OUT/sqlit
 LOOM_TEST_STORE=sqlite sh docs/measurements/release-candidate/suite.sh OUT/sqlite-race -race
 ```
 
+(`suite.sh` has since been changed to name the tree of the code that it tests, and to run before a commit.)
+
 `suite.sh` runs what `go test ./... -count=1` runs, but with the root package and `internal/e2e` in
 shards side by side, and checks that every listed test of those two gave a result. In one
 command they take more than the 10 minutes that a command could take here. The `-race`

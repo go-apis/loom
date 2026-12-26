@@ -1,0 +1,287 @@
+== from 2026-03-02T09:05:00Z
+agent review requested 29542140
+agent signoff requested 29542145
+approval ship open 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B unit succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer Note 1772571600
+timer loom:retry 1772463600
+wait Release []
+wait Release [{"name":"agent:review","owner":"mesh","deadline":"2026-03-03T09:00"},{"name":"approval:ship","owner":"role:reviewer","deadline":"2026-03-04T09:00"},{"name":"customer","owner":"sales","deadline":"2026-03-05T09:00"},{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-03T09:05"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines
+== from 2026-03-02T14:58:00Z
+agent review requested 29542140
+agent signoff requested 29542498
+approval ship open 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B unit succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer Note 1772571600
+timer loom:retry armed again
+wait Release []
+wait Release [{"name":"agent:review","owner":"mesh","deadline":"2026-03-03T09:00"},{"name":"approval:ship","owner":"role:reviewer","deadline":"2026-03-04T09:00"},{"name":"customer","owner":"sales","deadline":"2026-03-05T09:00"},{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-03T14:58"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines
+== from 2026-03-03T20:58:00Z
+agent review expired 29542140
+agent signoff requested 29544298
+approval ship open 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B unit succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=reminded text=the customer has not answered cause=timer:Note/north/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer loom:retry armed again
+wait Release []
+wait Release [{"name":"approval:ship","owner":"role:reviewer","deadline":"2026-03-04T09:00"},{"name":"customer","owner":"sales","deadline":"2026-03-05T09:00"},{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-04T20:58"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines
+== from 2026-03-04T08:58:00Z
+agent review expired 29542140
+agent signoff requested 29545018
+approval ship expired 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B unit succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=reminded text=the customer has not answered cause=timer:Note/north/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer loom:retry armed again
+wait Release []
+wait Release [{"name":"customer","owner":"sales","deadline":"2026-03-05T09:00"},{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-05T08:58"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines
+== from 2026-03-04T20:58:00Z
+agent review expired 29542140
+agent signoff requested 29545738
+approval ship expired 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B unit succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=reminded text=the customer has not answered cause=timer:Note/north/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer loom:retry armed again
+wait Release []
+wait Release [{"name":"customer","owner":"sales","deadline":"2026-03-05T09:00"},{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-05T20:58"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines
+== from 2026-03-05T08:58:00Z
+agent review expired 29542140
+agent signoff requested 29546458
+approval ship expired 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B unit succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=reminded text=the customer has not answered cause=timer:Note/north/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer loom:retry armed again
+wait Release []
+wait Release [{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-06T08:58"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines
+== from 2026-03-06T08:58:00Z
+agent review expired 29542140
+agent signoff requested 29547898
+approval ship expired 29543580
+child A compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A soak succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child A unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+child B compile succeeded attempt=1 deadline=2026-03-06T09:00 joined=1
+child B soak failed attempt=0 deadline=2026-03-06T09:00 joined=1
+child B unit failed attempt=1 deadline=2026-03-06T09:00 joined=1
+command Release Noted kind=answered text=yes cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=candidate text=B cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=charged text=r-1 cause=evt
+command Release Noted kind=check-start text=A/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/soak cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=A/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/compile cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-start text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=check-stop text=B/unit cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=opened text= cause=
+command Release Noted kind=opened text= cause=
+command Release Noted kind=reminded text=the customer has not answered cause=timer:Note/north/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=repair text=F1 cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+command Release Noted kind=visited text= cause=
+command Step StepNoted kind=opened text= cause=loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02
+effect process:announcing/replay:11 announce a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e running
+effect process:announcing/replay:new announce running
+effect process:auditing/replay:8 audit  running
+effect process:auditing/replay:8 hold  done {"receipt":"h-1"}
+effect process:charging/replay:1 charge  done {"receipt":"r-1"}
+effect process:charging/replay:new charge  done {"receipt":"r-1"}
+letter process:announcing loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:announcing loom: effect process:announcing/replay:new announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+letter process:auditing loom: effect process:auditing/replay:8 audit is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive
+repair {"operation_id":"A","input_digest":"sha256:A","findings":[{"id":"F1","evidence_ref":"log:unit/1"}],"replacement_id":"B","replacement_digest":"sha256:B"}
+timer loom:retry armed again
+wait Release []
+wait Release [{"name":"agent:signoff","owner":"mesh","deadline":"2026-03-07T08:58"}]
+wait Step [{"name":"bake","owner":"ci","deadline":"2026-03-04T21:00"}]
+39 lines

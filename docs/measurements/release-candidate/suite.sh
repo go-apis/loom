@@ -4,6 +4,7 @@
 # fails, or if a top-level test of those two packages gave no result.
 # Usage, from the repository root:
 #   [LOOM_TEST_STORE=sqlite] sh docs/measurements/release-candidate/suite.sh OUTDIR [-race]
+#   sh docs/measurements/release-candidate/suite.sh --code-tree
 # JOBS can name some of the shards, to spread them over calls with the same
 # OUTDIR where -race on all at once is too much for the machine. The last call's
 # counts are of all of them. A shard may open some 20 connections.
@@ -16,13 +17,24 @@ race=${2:-}
 # -race also has the compiler check unsafe pointers. The SQLite library, C
 # translated to Go, spends most of the time in that. Races are found without it.
 [ -z "$race" ] || race='-race -gcflags=all=-d=checkptr=0'
+# The code that is tested: HEAD, and the tree of all files but prose and results,
+# so that a run before the commit can be compared with the commit.
+code_tree() {
+	index=$(mktemp -u)
+	GIT_INDEX_FILE=$index git read-tree HEAD
+	GIT_INDEX_FILE=$index git add -A
+	GIT_INDEX_FILE=$index git rm -rq --cached -- '*.md' 'docs/measurements/*/results/*'
+	GIT_INDEX_FILE=$index git write-tree
+	rm -f "$index"
+}
+if [ "$out" = --code-tree ]; then code_tree; exit; fi
 : "${LOOM_TEST_PG:?provide an isolated PostgreSQL test database}"
-[ -z "$(git status --porcelain -- ':!docs' ':!CHANGELOG.md')" ] || { echo "the code differs from HEAD" >&2; exit 1; }
 jobs=${JOBS:-root-0 root-1 root-2 root-3 root-4 e2e-0 e2e-1 e2e-2 rest}
 mkdir -p "$out/json"
 for job in $jobs; do rm -f "$out/json/$job"; done
-[ "$(ls "$out/json" | wc -l)" = 0 ] || [ "$(cat "$out/commit")" = "$(git rev-parse HEAD)" ]
-git rev-parse HEAD | tee "$out/commit"
+code="$(git rev-parse HEAD), code tree $(code_tree)"
+[ "$(ls "$out/json" | wc -l)" = 0 ] || [ "$(cat "$out/commit")" = "$code" ] || { echo "the code differs from that of the other shards" >&2; exit 1; }
+echo "$code" | tee "$out/commit"
 go build $race -o /dev/null ./...
 module=$(go list -m)
 

@@ -26,6 +26,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   ([report](docs/measurements/release-candidate/README.md)). As before, **`Migrate` beside a running
   service can fail with a deadlock** (SQLSTATE 40P01), or make one of its dispatches fail: repeat the call.
 
+- **A workflow that v0.223.0 left open goes on after the upgrade as it would have**, on a build with new
+  versions too, and after a rollback: the same commands, deadlines, effects with their keys, and repairs. A service that
+  declares no version runs as fast as in v0.223.0 ([report](docs/measurements/workflow-versions/README.md)). To deploy
+  a new version, follow the [guide](docs/notes/workflow-versions.md): two deploys, so that a rollback holds nothing.
+
 ### Changed
 
 - Due timers, schedules, `Client.Every` functions and `@retry` reactions now fire side

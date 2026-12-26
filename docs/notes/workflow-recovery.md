@@ -1029,6 +1029,9 @@ receipt are separate work. Do not use retries as a substitute for reconciliation
 
 ## An instance that no handler fits
 
+[Upgrade, roll back and retire a workflow version](workflow-versions.md) is the guide to deploys. This and the
+next sections have the details of each hold and migration.
+
 A loop instance is looked at by the look of the version that it began with
 (`@v` in the schema). A build that has no such look **holds** the instance and runs no
 other. The same happens to the instances of a `@loop` that the build no longer

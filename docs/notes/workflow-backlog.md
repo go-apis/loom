@@ -128,13 +128,15 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 
 ## P1 — workflow evolution, messaging and operations
 
-- [ ] **W09 — Workflow definition versioning and migration** (G01, T04a). Record
+- [x] **W09 — Workflow definition versioning and migration** (G01, T04a). Record
   the decision version with the frozen plan. Resume a pre-upgrade fixture on
   compatible code, or require a versioned migration with an audit trail. Compare
   next commands, deadlines and repair IDs on upgrade and rollback. If no handler
   is compatible, hold visibly rather than silently changing the plan.
   [ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
-  has the design, accepted on 2026-12-26, and splits the work into V01–V10.
+  has the design, accepted on 2026-12-26. V01–V09 are built, and V10 is T04b.
+  See the [guide](workflow-versions.md) and the
+  [acceptance](../measurements/workflow-versions/README.md).
 - [ ] **W10 — Signals and authorised start on signal** (W04). Route a durable
   observation to a running instance. Only explicitly authorised signal types
   may create an instance atomically with its first observation. Race two initial
