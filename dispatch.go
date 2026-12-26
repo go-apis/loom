@@ -69,6 +69,9 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 		c.tel.count(ctx, c.tel.dispatches, 1)
 	}()
 
+	if err = c.keepVersionFloor(ctx); err != nil {
+		return err
+	}
 	for attempt := 0; attempt <= c.retries; attempt++ {
 		err = c.dispatchOnce(ctx, cmds, prepare, settle)
 		var stuck *LogLockError

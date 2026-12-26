@@ -149,6 +149,9 @@ func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, i
 		return fmt.Errorf("loom: %s declares no @loop: an approval belongs to a loop", aggregate)
 	}
 	a.Deadline = a.Deadline.UTC()
+	if err := c.keepVersionFloor(ctx); err != nil {
+		return err
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err

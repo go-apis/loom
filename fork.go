@@ -80,6 +80,9 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		return nil, errors.New("loom: fork: UpTo is a version, 0 for the whole stream")
 	}
 
+	if err := c.keepVersionFloor(ctx); err != nil {
+		return nil, err
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err

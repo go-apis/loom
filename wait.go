@@ -156,6 +156,11 @@ func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uu
 // create writes the row for an instance that has none. A parked
 // instance left without its LoopParkedWait is unparked and due at once.
 func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, id uuid.UUID, create bool, change func(LoopState) (LoopState, bool)) error {
+	if create {
+		if err := c.keepVersionFloor(ctx); err != nil {
+			return err
+		}
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -175,10 +180,10 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 	if create {
 		// due a minute on unless a wait or an event says sooner
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, looked_at)
-			VALUES ($1,$2,$3,$4, clock_timestamp() + $5 * interval '1 microsecond', clock_timestamp())
+			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, looked_at, definition_version)
+			VALUES ($1,$2,$3,$4, clock_timestamp() + $5 * interval '1 microsecond', clock_timestamp(), $6)
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, aggregate, namespace, id, LoopEvery.Microseconds()); err != nil {
+			c.reg.Service, aggregate, namespace, id, LoopEvery.Microseconds(), c.newLoopVersion(aggregate)); err != nil {
 			return err
 		}
 	}

@@ -220,9 +220,9 @@ func plant(t *testing.T, r rawStore) (tables []string) {
 			t.Fatalf("%s: %v", query, err)
 		}
 	}
-	at := `'2026-03-02 10:00:00.123456+00'`
+	at, policy := `'2026-03-02 10:00:00.123456+00'`, `'\x7b7d'`
 	if r.pg == nil {
-		at = `1772445600123456`
+		at, policy = `1772445600123456`, `X'7B7D'`
 	}
 	installation, incarnation := replayfixture.Installation.String(), "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1aff"
 	for i, in := range []loom.ChildRef{replayfixture.Release, replayfixture.Bystander} {
@@ -240,10 +240,19 @@ func plant(t *testing.T, r rawStore) (tables []string) {
 		exec(fmt.Sprintf(`INSERT INTO loom_dismissed_letters (service, id, runner, envelope, error, attempts, redrives, parked_at, retry_key, handled, actor, reason)
 			VALUES ('%s', %d, 'process:charging', '{"service":"replay","namespace":"%s","aggregate_type":"%s","aggregate_id":"%s","global_seq":1}', 'e', 3, 0, %s, 'k', true, 'operator', 'known')`,
 			replayfixture.Service, 900+i, in.Namespace, in.Aggregate, in.ID, at))
+		exec(`INSERT INTO loom_operation_migrations (service, aggregate_type, namespace, aggregate_id, operation_id, revision, from_revision, to_revision, from_digest, to_digest, policy, actor, reason, release, at)
+			VALUES (` + owner + `, 'B', 9, '1', '2', 'd1', 'd2', ` + policy + `, 'operator', 'format 2', 412, ` + at + `)`)
+		exec(`INSERT INTO loom_workflow_audit (service, action, outcome, aggregate_type, namespace, aggregate_id, from_version, to_version, actor, reason, release, generation, open_before, at)
+			VALUES ('` + replayfixture.Service + `', 'migrate', 'done', '` + in.Aggregate + `', '` + in.Namespace + `', '` + in.ID.String() + `', 1, 2, 'operator', 'format 2', 412, 7, '{}', ` + at + `)`)
+		// the event is named, and not its instance: event_key is that of loom_dedup
+		exec(fmt.Sprintf(`INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at)
+			SELECT '%[1]s', 'charging-%[2]d', '%[1]s:' || min(global_seq), 2, %[3]s FROM loom_events WHERE aggregate_id='%[4]s'`,
+			replayfixture.Service, i, at, in.ID))
 		// a key it shares with the stream it was forked from
 		exec(fmt.Sprintf(`INSERT INTO loom_key_aliases (service, namespace, stream_id, of_namespace) VALUES ('%s', '%s', '%s', 'south')`, replayfixture.Service, in.Namespace, in.ID))
 	}
-	return []string{"loom_resource_endings", "loom_resource_archive", "loom_resource_cleanups", "loom_resource_audit", "loom_dismissed_letters", "loom_key_aliases"}
+	return []string{"loom_resource_endings", "loom_resource_archive", "loom_resource_cleanups", "loom_resource_audit", "loom_dismissed_letters", "loom_key_aliases",
+		"loom_operation_migrations", "loom_workflow_audit", "loom_delivery_versions"}
 }
 
 // left is what of a table a fixture leaves out: the whole of it, or a column.
@@ -259,10 +268,11 @@ func left(table string) (whole bool, columns []string) {
 
 // partly are the tables that FixtureOmissions names for some of their rows.
 var partly = map[string]func(string) bool{
-	"loom_checkpoints":    func(row string) bool { return !strings.Contains(row, "projection:") },
-	"loom_effects":        func(string) bool { return true }, // all are of the release's events
-	"loom_batch_items":    func(string) bool { return true }, // the bystander's are gone already
-	"loom_resource_audit": func(row string) bool { return !strings.Contains(row, "aggregate_id=null") },
+	"loom_checkpoints":       func(row string) bool { return !strings.Contains(row, "projection:") },
+	"loom_effects":           func(string) bool { return true },                                    // all are of the release's events
+	"loom_delivery_versions": func(row string) bool { return strings.Contains(row, "charging-0") }, // not of the bystander
+	"loom_batch_items":       func(string) bool { return true },                                    // the bystander's are gone already
+	"loom_resource_audit":    func(row string) bool { return !strings.Contains(row, "aggregate_id=null") },
 }
 
 func TestReplayFixtureRoundTrip(t *testing.T) {

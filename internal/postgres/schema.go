@@ -202,6 +202,14 @@ ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS handoff_contention jsonb;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS lease_worker text;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS lease_worker_until timestamptz;
 
+-- versions of loops, deliveries and plans (ADR 0022). NULL means version 1,
+-- in every column: rows from before, and those that an older release writes.
+-- definition_version is written by the insert that creates the row, and
+-- version_hold holds a hold together with the failure state from before it
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS definition_version int;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS version_hold jsonb;
+CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
@@ -228,6 +236,9 @@ CREATE TABLE IF NOT EXISTS loom_operation_plans (
 	plan           bytea NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
+-- the version of the look that froze the plan. Not part of plan, whose bytes
+-- an exact replay compares. The row is never updated
+ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS definition_version int;
 
 CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	service        text NOT NULL,
@@ -240,6 +251,10 @@ CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	state          bytea NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
+-- the look's version and the policy revision in use, once a migration has
+-- changed them. NULL means those of the plan
+ALTER TABLE loom_operation_runs ADD COLUMN IF NOT EXISTS advanced_by int;
+ALTER TABLE loom_operation_runs ADD COLUMN IF NOT EXISTS policy_revision text;
 
 CREATE TABLE IF NOT EXISTS loom_operation_repairs (
 	service            text NOT NULL,
@@ -276,6 +291,63 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	delta          bytea NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
+
+-- the version of a delivery that is not finished, by process and event (the
+-- event_key of loom_dedup). Only for processes that declare @v
+CREATE TABLE IF NOT EXISTS loom_delivery_versions (
+	service   text NOT NULL,
+	process   text NOT NULL,
+	event_key text NOT NULL,
+	version   int NOT NULL,
+	began_at  timestamptz NOT NULL,
+	PRIMARY KEY (service, process, event_key)
+);
+
+-- one record for each migration of an operation's policy. revision is the
+-- run's after it, and policy the one in use from then on
+CREATE TABLE IF NOT EXISTS loom_operation_migrations (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	from_revision  text NOT NULL,
+	to_revision    text NOT NULL,
+	from_digest    text NOT NULL,
+	to_digest      text NOT NULL,
+	policy         bytea NOT NULL,
+	actor          text NOT NULL,
+	reason         text NOT NULL,
+	release        bigint NOT NULL,
+	at             timestamptz NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
+);
+
+-- append-only: holds, releases, migrations and refused migrations. A row about
+-- a delivery names its process and event_key, and the event's instance
+CREATE TABLE IF NOT EXISTS loom_workflow_audit (
+	id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service        text NOT NULL,
+	action         text NOT NULL,
+	outcome        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	process        text NOT NULL DEFAULT '',
+	event_key      text NOT NULL DEFAULT '',
+	from_version   int NOT NULL,
+	to_version     int,
+	actor          text NOT NULL DEFAULT '',
+	reason         text NOT NULL DEFAULT '',
+	error          text NOT NULL DEFAULT '',
+	release        bigint NOT NULL,
+	generation     bigint NOT NULL,
+	open_before    jsonb,
+	open_after     jsonb,
+	at             timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loom_workflow_audit_instance ON loom_workflow_audit (service, aggregate_type, namespace, aggregate_id, id);
 
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,

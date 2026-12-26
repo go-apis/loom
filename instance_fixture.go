@@ -88,6 +88,7 @@ var fixtureOmissions = []FixtureOmission{
 	{"loom_event_archive", "", "archived payloads are captured in their events' data"},
 	{"loom_checkpoints", "", "only the rows of projections are left out: a replay folds the captured events again"},
 	{"loom_effects", "", "only those of reactions to other events are left out: a journal entry names its event and no instance"},
+	{"loom_delivery_versions", "", "only those of deliveries of other events are left out: the row names its event and no instance"},
 	{"loom_batch_items", "", "only the items of other instances are left out: loom_batches still counts them"},
 	{"loom_resource_audit", "", "only the entries that name no instance are left out: who bound and trusted the installation"},
 	{"loom_entities", "", "projections write them, and fold them again from the captured events"},
@@ -120,6 +121,8 @@ var fixtureTables = []struct {
 	{"loom_operation_repairs", "input_digest", true},
 	{"loom_operation_interventions", "operation_id, revision", true},
 	{"loom_operation_history", "operation_id, revision", true},
+	{"loom_operation_migrations", "operation_id, revision", true},
+	{"loom_workflow_audit", "id", true},
 	{"loom_approvals", "name", true},
 	{"loom_agents", "name", true},
 	{"loom_resource_instances", "installation", true},
@@ -131,6 +134,7 @@ var fixtureTables = []struct {
 	{"loom_resource_bindings", "installation", false},
 	{"loom_resource_cleanups", "installation, driver, outside, backend_id", false},
 	{"loom_effects", "scope, key", false},
+	{"loom_delivery_versions", "process, event_key", false},
 	{"loom_timers", "fire_at, key", false},
 	{"loom_plans", "created_at, id", false},
 	{"loom_batches", "created_at, id", false},
@@ -219,7 +223,7 @@ func (r *fixtureCapture) capture(ctx context.Context, named []ChildRef) error {
 			return err
 		}
 	}
-	for _, step := range []func(context.Context) error{r.resources, r.effects, r.commands, r.letters} {
+	for _, step := range []func(context.Context) error{r.resources, r.effects, r.deliveries, r.commands, r.letters} {
 		if err := step(ctx); err != nil {
 			return err
 		}
@@ -376,6 +380,15 @@ func (r *fixtureCapture) effects(ctx context.Context) error {
 		var scope string
 		_ = json.Unmarshal(row["scope"], &scope)
 		rest, ok := strings.CutPrefix(scope[strings.LastIndexByte(scope, '/')+1:], r.c.reg.Service+":")
+		seq, err := strconv.ParseInt(rest, 10, 64)
+		return ok && err == nil && r.seqs[seq]
+	}, `service=$1`, r.c.reg.Service)
+}
+
+// deliveries takes the versions of unfinished deliveries of captured events.
+func (r *fixtureCapture) deliveries(ctx context.Context) error {
+	return r.addIf(ctx, "loom_delivery_versions", func(row FixtureRow) bool {
+		rest, ok := strings.CutPrefix(fixtureText(row["event_key"]), r.c.reg.Service+":")
 		seq, err := strconv.ParseInt(rest, 10, 64)
 		return ok && err == nil && r.seqs[seq]
 	}, `service=$1`, r.c.reg.Service)

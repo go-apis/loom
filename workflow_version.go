@@ -28,15 +28,32 @@ type ReactionDef struct {
 	React             func(ctx context.Context, evt *Event) ([]Command, error)
 }
 
+func (r *Registry) declaresVersions() bool {
+	return slices.ContainsFunc(r.Aggregates, func(a *AggregateDef) bool { return a.Version > 0 }) ||
+		slices.ContainsFunc(r.Processes, func(p *ReactorDef) bool { return p.Version > 0 })
+}
+
+// newLoopVersion is the definition_version of a loop row that is created now:
+// the current version of the schema, or nil if it declares none, which means 1
+// as in rows from before versions. Every insert into loom_loop_due that can
+// commit a new row passes it, and no update of an existing row does.
+func (c *Client) newLoopVersion(aggregate string) *int {
+	if def := c.looping(aggregate); def != nil && def.Version > 0 {
+		return &def.Version
+	}
+	return nil
+}
+
 // checkWorkflowVersions refuses a registry whose versions this release would
-// not keep apart. It records no version of an instance or a delivery yet, so
-// all of them are at version 1. To run a later version's code on them would be
-// the silent change that versions are to prevent (ADR 0022). V03 to V05 of that
-// record replace this check with pinned versions.
+// not keep apart. The version of an instance is recorded, but every instance
+// is still looked at with the one current look, whatever its version, and that
+// of a delivery is not recorded. To run a later version's code on work from
+// before would be the silent change that versions are to prevent (ADR 0022).
+// V04 and V05 of that record choose the handler, and replace this check.
 func checkWorkflowVersions(reg *Registry) error {
 	for _, a := range reg.Aggregates {
 		if a.Version > 1 {
-			return fmt.Errorf("loom: aggregate %s begins at @v(%d), but this release does not keep the version of an instance yet: declare @v(1)", a.Name, a.Version)
+			return fmt.Errorf("loom: aggregate %s begins at @v(%d), but this release does not choose the look by an instance's version yet: declare @v(1)", a.Name, a.Version)
 		}
 		for _, d := range a.Deadlines {
 			if len(d.Versions) > 0 && !slices.Contains(d.Versions, 1) {

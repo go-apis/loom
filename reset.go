@@ -154,6 +154,11 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
+	// the floors are gone too: each is written again when it is next needed
+	c.floors.mu.Lock()
+	c.floors.seen = nil
+	c.floors.mu.Unlock()
+
 	// the key rows are gone; a cached unwrapped key must not outlive them
 	c.dekMu.Lock()
 	c.dekEpoch++

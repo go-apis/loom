@@ -83,10 +83,22 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name
   their version (`LookItemV2`), and `loom compat` reports a removed version, a changed
-  declaration that a carried version uses, and a first `@v` above 1. **Loom does not record the
-  version of an instance or a delivery yet**, so `New` refuses one that begins above 1: declare
+  declaration that a carried version uses, and a first `@v` above 1. **Loom does not choose the
+  handler by version yet**, so `New` refuses a loop or a process that begins above 1: declare
   `@v(1)` for now. Without `@v` the generated code is the same as before
   ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+- The store records versions. A loop instance keeps the version that was current when its
+  row was created, and an operation plan that of the look that froze it. No version means 1,
+  as for all rows from before. `Migrate` adds five nullable columns, to `loom_loop_due`,
+  `loom_operation_plans` and `loom_operation_runs`, one partial index and three empty tables:
+  `loom_delivery_versions`, `loom_operation_migrations` and `loom_workflow_audit`. Run it before
+  the new build starts. `v0.223.0` can go on running beside it on PostgreSQL. A service that
+  declares no version sends no more statements than before.
+  **The first release that declares a version cannot be rolled back past**: it writes a floor, and an
+  older build that states a release refuses to start with a `*loom.FloorError`. A build
+  with no release (`Config.Release` or `LOOM_RELEASE`) is not protected
+  ([README](README.md#execution-semantics-there-are-exactly-three),
+  [ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 - Replay a captured workflow instance with no live call. `Client.CaptureFixture` reads one
   instance, `Client.LoadFixture` writes it into an empty store of either kind, and
   `loomtest.OpenReplay` runs a build on it. Effects, Mesh, resource drivers, the bus and hooks

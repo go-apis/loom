@@ -70,10 +70,18 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_effects", "provider_key", sqlitedialect.EffectProviderKeyDDL},
 			{"loom_effects", "intent", sqlitedialect.EffectIntentDDL},
 			{"loom_effects", "submit_until", sqlitedialect.EffectSubmitUntilDDL},
+			{"loom_loop_due", "definition_version", sqlitedialect.LoopVersionColumnDDL},
+			{"loom_loop_due", "version_hold", sqlitedialect.LoopHoldColumnDDL},
+			{"loom_operation_plans", "definition_version", sqlitedialect.PlanVersionColumnDDL},
+			{"loom_operation_runs", "advanced_by", sqlitedialect.RunAdvancedByColumnDDL},
+			{"loom_operation_runs", "policy_revision", sqlitedialect.RunPolicyColumnDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err
 			}
+		}
+		if _, err := c.db.Exec(ctx, sqlitedialect.LoopHeldIndexDDL); err != nil {
+			return err
 		}
 	}
 	if err := c.migrateArchive(ctx); err != nil {

@@ -94,7 +94,11 @@ Rules enforced at parse/validate time:
   loop or process versioned: every method generated for it then names its
   version (`LookItemV2`, `OnPaidV1`, `MigrateItemV1ToV2`), and none is without.
   They land on `AggregateDef.Version`, `.Looks` and `.Migrations`, and on
-  `ReactorDef.Version` and `.Carried`. **The runtime does not pin versions yet**,
+  `ReactorDef.Version` and `.Carried`. The insert that creates a loop's row
+  pins the current version (`loom_loop_due.definition_version`,
+  `newLoopVersion`), and a plan takes that of the look that froze it
+  (`loom_operation_plans.definition_version`). No update changes either. Null
+  means version 1. **The runtime does not choose a handler by version yet**,
   so `New` refuses a loop or a process that begins above 1, and a deadline that is
   not for version 1 (`checkWorkflowVersions`)
 - effects are declared on processes only (a policy runs in the producing
@@ -672,7 +676,11 @@ generated switches, folds from generated assignments.
   build; a generation is the deploy's, and a rollback gets a new one. A
   build that states no release writes floors of zero and is never
   refused; so are the types a log held before floors were kept, seeded
-  at zero by the first `Migrate` (`floor.go`, ADR 0013).
+  at zero by the first `Migrate` (`floor.go`, ADR 0013). The first release
+  that declares a workflow version writes a floor named `workflow versions
+  (@v)`, on its own and before any work that has a version
+  (`keepVersionFloor`, ADR 0022). A build with no release writes none, not a
+  zero, which a later release could not replace.
 - **The log can be exported, signed.** `Client.ExportEvents` writes a
   service's events in log order as lines of JSON — a header, one line an
   event, a footer — each event line carrying a SHA-256 chain over the

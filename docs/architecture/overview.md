@@ -19,6 +19,8 @@ the symbol alongside its path when moving code.
 | Loop and process versions | [schema](../../schema/version.go) | `Migration` |
 | Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
 | Versions that this release refuses to run | [check](../../workflow_version.go) | `checkWorkflowVersions` |
+| Version of a new loop instance | [pin](../../workflow_version.go) | `newLoopVersion` |
+| Floor against a Loom that does not read versions | [floor](../../floor.go) | `keepVersionFloor` |
 | Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
 | Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |
@@ -154,6 +156,10 @@ runbook commands are run by `TestResourceRunbook` on SQLite, so change the two
 together. The local drivers are
 [process groups](../../providers/proc/README.md) and
 [Podman](../../providers/podman/README.md); the runtime imports neither.
+
+Pass `newLoopVersion` in every insert that can create a row of `loom_loop_due`, never
+in the update of an existing one, and call `keepVersionFloor` before the transaction.
+A plan's row is never updated.
 
 Resource storage and look settlement call no driver. Pass
 `trustedResourceBinding` in the same transaction before opening or claiming

@@ -404,6 +404,15 @@ that states none is never refused, and the floors it writes are zero,
 which hold no build back. `Client.EventFloors` lists them. See
 [ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md).
 
+The first release that declares a [workflow version](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
+(`@v` on a loop or a process) leaves a floor too, under the name `workflow
+versions (@v)`, when it starts or first creates work. An older Loom does not
+read versions, and would run all work with its one handler. **A build with no
+release is not protected**: if the build that declares the version states
+none, no floor is written, and if the older build states none, it starts.
+Such a service must finish its work, or migrate it, before it goes back past
+its first `@v`. So state a release in the deploy before that one, at the latest.
+
 **On Cloud Run:** background runners need instance-based CPU allocation
 and a live instance; Pub/Sub push alone does not wake local timers or an
 unpublished outbox. See [the deployment and watch checklist](docs/cloud-run.md)

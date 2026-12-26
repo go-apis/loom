@@ -123,15 +123,15 @@ func (c *Client) noteLoopEvents(ctx context.Context, tx Tx, evts []*Event) error
 			}
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, event_version, outside_version)
-			VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END, 1, CASE WHEN $6 THEN 1 ELSE 0 END)
+			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, event_version, outside_version, definition_version)
+			VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END, 1, CASE WHEN $6 THEN 1 ELSE 0 END, $7)
 			ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
 			SET event_at = clock_timestamp(),
 			    event_version = COALESCE(loom_loop_due.event_version, 1) + 1,
 			    outside_at = CASE WHEN $6 THEN clock_timestamp() ELSE loom_loop_due.outside_at END,
 			    outside_version = CASE WHEN $6 THEN COALESCE(loom_loop_due.outside_version, 1) + 1 ELSE loom_loop_due.outside_version END,
 			    next_look = LEAST(loom_loop_due.next_look, clock_timestamp() + $5 * interval '1 microsecond')`,
-			c.reg.Service, e.AggregateType, e.Namespace, e.AggregateID, LoopSoon.Microseconds(), outside)
+			c.reg.Service, e.AggregateType, e.Namespace, e.AggregateID, LoopSoon.Microseconds(), outside, c.newLoopVersion(e.AggregateType))
 		if bounded {
 			if err != nil {
 				return handoffError(ref, err)
@@ -244,6 +244,9 @@ type dueLook struct {
 	inboxThrough  int64 // last cursor exposed to the callback, zero for an empty batch
 	inboxMore     bool
 	contention    *HandoffContention
+	// version is the definition_version of the row: the look's version, which
+	// a plan frozen by it takes over. Nil means 1.
+	version *int
 }
 
 // lookDue claims up to limit due looks and makes each. It answers how
@@ -273,7 +276,7 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 			FROM due
 			WHERE d.service=$1 AND d.aggregate_type=due.aggregate_type AND d.namespace=due.namespace AND d.aggregate_id=due.aggregate_id
 			RETURNING d.aggregate_type, d.namespace, d.aggregate_id, d.leased_until, d.looked_at, d.event_at, d.waits, d.deadlines_fired, d.child_notes, d.wake_version,
-			          d.outside_at, d.event_version, d.outside_version, d.event_observed_at, d.outside_observed_at, d.handoff_contention`,
+			          d.outside_at, d.event_version, d.outside_version, d.event_observed_at, d.outside_observed_at, d.handoff_contention, d.definition_version`,
 			c.reg.Service, limit, int(loopLease.Seconds()), c.loopWorker)
 		if err != nil {
 			return 0, err
@@ -377,7 +380,7 @@ func (c *Client) claimLook(ctx context.Context, in loopInstance, leaseTo time.Ti
 	}
 	row := c.db.QueryRow(ctx, `
 		SELECT looked_at, event_at, waits, deadlines_fired, child_notes, wake_version, outside_at, event_version, outside_version,
-		       event_observed_at, outside_observed_at, handoff_contention FROM loom_loop_due
+		       event_observed_at, outside_observed_at, handoff_contention, definition_version FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
 		c.reg.Service, in.aggregate, in.namespace, in.id)
 	return l, true, l.scanClaim(row)
@@ -391,7 +394,7 @@ func (l *dueLook) scanClaim(row ScanRow, prefix ...any) error {
 		eventVersion, outsideVersion    *int64
 	)
 	if err := row.Scan(append(prefix, &looked, &event, &waits, &fired, &notes, &l.wakeVersion, &outside, &eventVersion, &outsideVersion,
-		&eventObserved, &outsideObserved, &contention)...); err != nil {
+		&eventObserved, &outsideObserved, &contention, &l.version)...); err != nil {
 		return err
 	}
 	if looked != nil {

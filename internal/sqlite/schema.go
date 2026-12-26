@@ -246,6 +246,63 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
 
+-- the version of a delivery that is not finished, by process and event (the
+-- event_key of loom_dedup). Only for processes that declare @v
+CREATE TABLE IF NOT EXISTS loom_delivery_versions (
+	service   text NOT NULL,
+	process   text NOT NULL,
+	event_key text NOT NULL,
+	version   int NOT NULL,
+	began_at  timestamp NOT NULL,
+	PRIMARY KEY (service, process, event_key)
+);
+
+-- one record for each migration of an operation's policy. revision is the
+-- run's after it, and policy the one in use from then on
+CREATE TABLE IF NOT EXISTS loom_operation_migrations (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	from_revision  text NOT NULL,
+	to_revision    text NOT NULL,
+	from_digest    text NOT NULL,
+	to_digest      text NOT NULL,
+	policy         blob NOT NULL,
+	actor          text NOT NULL,
+	reason         text NOT NULL,
+	release        bigint NOT NULL,
+	at             timestamp NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
+);
+
+-- append-only: holds, releases, migrations and refused migrations. A row about
+-- a delivery names its process and event_key, and the event's instance
+CREATE TABLE IF NOT EXISTS loom_workflow_audit (
+	id             integer PRIMARY KEY AUTOINCREMENT,
+	service        text NOT NULL,
+	action         text NOT NULL,
+	outcome        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	process        text NOT NULL DEFAULT '',
+	event_key      text NOT NULL DEFAULT '',
+	from_version   int NOT NULL,
+	to_version     int,
+	actor          text NOT NULL DEFAULT '',
+	reason         text NOT NULL DEFAULT '',
+	error          text NOT NULL DEFAULT '',
+	release        bigint NOT NULL,
+	generation     bigint NOT NULL,
+	open_before    text,
+	open_after     text,
+	at             timestamp NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loom_workflow_audit_instance ON loom_workflow_audit (service, aggregate_type, namespace, aggregate_id, id);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
@@ -601,3 +658,14 @@ const AgentOfferRetryAtColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_ret
 const AgentTimingColumnDDL = `ALTER TABLE loom_agents ADD COLUMN timing text;`
 const LoopWorkerColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker text;`
 const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker_until timestamp;`
+
+// See the PostgreSQL schema: NULL means version 1, or what the plan says.
+// The index needs its column, so it is made after the columns are added.
+const (
+	LoopVersionColumnDDL   = `ALTER TABLE loom_loop_due ADD COLUMN definition_version int;`
+	LoopHoldColumnDDL      = `ALTER TABLE loom_loop_due ADD COLUMN version_hold text;`
+	LoopHeldIndexDDL       = `CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;`
+	PlanVersionColumnDDL   = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
+	RunAdvancedByColumnDDL = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
+	RunPolicyColumnDDL     = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
+)

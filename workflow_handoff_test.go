@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +65,7 @@ func (tx *handoffTx) Exec(ctx context.Context, q string, args ...any) (CommandTa
 		if len(tx.store.noteTimes) > 0 {
 			stamp := tx.store.noteTimes[0]
 			tx.store.noteTimes = tx.store.noteTimes[1:]
-			return tx.Tx.Exec(ctx, strings.ReplaceAll(q, "clock_timestamp()", "$7::timestamptz"), append(args, stamp)...)
+			return tx.Tx.Exec(ctx, strings.ReplaceAll(q, "clock_timestamp()", fmt.Sprintf("$%d::timestamptz", len(args)+1)), append(args, stamp)...)
 		}
 		if id := tx.store.expireAfterWrite; id != uuid.Nil {
 			tag, err := tx.Tx.Exec(ctx, q, args...)

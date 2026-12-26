@@ -118,6 +118,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.checkFloor(ctx); err != nil {
 		return err
 	}
+	if err := c.keepVersionFloor(ctx); err != nil {
+		return err
+	}
 
 	// The fan-out reader starts at the current head; anything older is
 	// served to lagging runners by their direct-read fallback.

@@ -149,9 +149,9 @@ func (c *Client) readOperationPlan(ctx context.Context, q querier, aggregate, na
 }
 
 func (c *Client) writeOperationPlan(ctx context.Context, tx Tx, l dueLook, plan *operationPlanDraft) error {
-	tag, err := tx.Exec(ctx, `INSERT INTO loom_operation_plans (service, aggregate_type, namespace, aggregate_id, operation_id, plan)
-		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id) DO NOTHING`,
-		c.reg.Service, l.aggregate, l.namespace, l.id, plan.id, plan.raw)
+	tag, err := tx.Exec(ctx, `INSERT INTO loom_operation_plans (service, aggregate_type, namespace, aggregate_id, operation_id, plan, definition_version)
+		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id) DO NOTHING`,
+		c.reg.Service, l.aggregate, l.namespace, l.id, plan.id, plan.raw, l.version)
 	if err != nil || tag.RowsAffected() != 0 {
 		return err
 	}

@@ -403,6 +403,22 @@ returns `loom.NotYet("what it waits for")` and is retried the same way.
 Makes unnecessary: retry loops with sleeps inside a reaction; a backoff
 ladder kept as fields on an aggregate; a timer armed to look again.
 
+### Versions of loops and plans
+
+**Since** unreleased · **adopt rule** none yet
+
+`@v(n)` on a `@loop` aggregate or a process declares its version. A loop instance keeps
+the version that it began with, and an operation plan that of the look that froze
+it. Rows from before have none, which means 1. The first release that declares a
+version writes a [release floor](../README.md#execution-semantics-there-are-exactly-three), so that an
+older build that states a release refuses to start. A build with no release is not
+protected. Loom does not choose the handler by version yet, so a loop or a process
+has to begin at `@v(1)`
+([ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+
+Makes unnecessary: a version field kept on an aggregate to know which rules it
+began under.
+
 ### The reactions that wait, and why
 
 **Since** unreleased · **adopt rule** none yet
