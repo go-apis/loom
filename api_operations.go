@@ -83,7 +83,12 @@ func (c *Client) apiRedrive(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	if err := c.RedriveDeadLetter(r.Context(), id); err != nil {
+	err = c.RedriveDeadLetter(r.Context(), id)
+	if errors.Is(err, ErrDeadLetterRedriving) || errors.Is(err, ErrDeadLetterDismissed) {
+		apiError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		apiError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}

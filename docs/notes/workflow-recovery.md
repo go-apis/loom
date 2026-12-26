@@ -558,7 +558,8 @@ return nil, &loom.WorkflowFailure{
   Inspect the retry time and last error with `Client.Retries` or on
   `/retries`, the classified failure on `/timers`, or the parked failure in
   `DeadLetters`. Classified failures stop at the declared budget. After
-  remedying the cause, an operator can redrive the letter. An unresolved
+  remedying the cause, an operator can redrive the letter, or
+  [dismiss it](../../README.md#dismissing-a-dead-letter) if nobody will. An unresolved
   `OnceReconciled` effect still requires provider reconciliation or verified
   resolution after a delivery parks.
 - Read `AgentRecord.Failure()` for provider observations and use `Result`

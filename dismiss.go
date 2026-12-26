@@ -1,0 +1,513 @@
+package loom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// A dismissed dead letter is one that an operator decided nobody will redrive.
+// It moves from loom_dead_letters to loom_dismissed_letters, with who, when and
+// why. So whatever reads the first (the list, the depth, the redrive ladder,
+// OnDeadLetter) is done with it, also in an older release.
+//
+// A redrive claims its letter for as long as it runs (redriveClaim), and a
+// dismissal refuses a claimed one. Both take the row, so one of the two happens.
+// A release from before this claims nothing when it redrives.
+
+var (
+	// ErrNoDeadLetter is an ID that names no dead letter: there never was one,
+	// or it was redriven with success.
+	ErrNoDeadLetter = errors.New("loom: no dead letter")
+	// ErrDeadLetterRedriving refuses a dismissal or a second redrive of a dead
+	// letter while a redrive of it runs.
+	ErrDeadLetterRedriving = errors.New("loom: a redrive of the dead letter is running; wait for its outcome")
+	// ErrDeadLetterDismissed refuses to redrive a dismissed dead letter.
+	ErrDeadLetterDismissed = errors.New("loom: the dead letter was dismissed")
+	// ErrDismissReason and ErrDismissActor are a dismissal that does not say why,
+	// or in whose name (Metadata.Actor, see WithMeta).
+	ErrDismissReason = errors.New("loom: a dead letter is dismissed with a reason: say why")
+	ErrDismissActor  = errors.New("loom: a dead letter is dismissed by somebody: name the actor")
+)
+
+// DismissedDeadLetter is the record of a dismissal. It is kept until Reset
+// empties the store: nothing else deletes it, and it does not expire.
+//
+// The letter is as it was, but for the values of @pii fields: they are sealed
+// in the envelope, and replaced in the error, so that Shred still makes them
+// unreadable. If they could no longer be read the error is withheld.
+type DismissedDeadLetter struct {
+	DeadLetter
+	DismissedBy string    `json:"dismissed_by"`
+	DismissedAt time.Time `json:"dismissed_at"`
+	Reason      string    `json:"reason"`
+	// Handled says that the delivery came from another service, and was marked
+	// as handled: if the bus delivers it again, the process does not run.
+	Handled bool `json:"handled"`
+}
+
+// Dismissal is what DismissDeadLetter answers.
+type Dismissal struct {
+	DismissedDeadLetter
+	// AlreadyDismissed says that the letter had been dismissed before. The
+	// record is the first one, and nothing was changed.
+	AlreadyDismissed bool `json:"already_dismissed"`
+	// EffectsInDoubt are the effects of the delivery whose outcome is unknown.
+	// The dismissal did not settle them: they stay as they were until
+	// ResolveEffect, and Note says so.
+	EffectsInDoubt []EffectInDoubt `json:"effects_in_doubt"`
+	Note           string          `json:"note,omitempty"`
+}
+
+// EffectInDoubt names an unsettled effect, as ResolveEffect takes it.
+type EffectInDoubt struct {
+	Scope string `json:"scope"`
+	Key   string `json:"key"`
+}
+
+const effectsLeftInDoubt = "The dismissal did not settle the effects in doubt: whether their calls were made is still unknown. Resolve each of them."
+
+// delivery is one event as it was handed to one process.
+type delivery struct {
+	process, service string
+	seq              int64
+	replay           bool
+}
+
+func (d delivery) key() string { return fmt.Sprintf("%s:%d", d.service, d.seq) }
+
+// letterDelivery finds which delivery a letter parked; nil for a timer's
+// command, a projection's event, and what an older release parked as "retry"
+// without its key.
+func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
+	if runner == "retry" {
+		if process, service, seq, ok := parseEffectScope(strings.TrimPrefix(retryKey, retryTimerType+":")); ok {
+			return &delivery{process: process, service: service, seq: seq}
+		}
+		return nil
+	}
+	process, ok := strings.CutPrefix(runner, "process:")
+	if !ok {
+		return nil
+	}
+	var evt struct {
+		Service   string `json:"service"`
+		GlobalSeq int64  `json:"global_seq"`
+	}
+	if err := json.Unmarshal(envelope, &evt); err != nil || evt.Service == "" {
+		return nil
+	}
+	process, replay := strings.CutSuffix(process, " (replay)")
+	return &delivery{process: process, service: evt.Service, seq: evt.GlobalSeq, replay: replay}
+}
+
+// DismissDeadLetter takes a dead letter that nobody will redrive off the list
+// for good, and keeps the record (DismissedDeadLetters). It needs a reason, and
+// an actor: ctx's Metadata.Actor (WithMeta). The letter leaves DeadLetters, the
+// loom.dead_letters.depth gauge, the redrive ladder and OnDeadLetter.
+//
+// It is refused with ErrDeadLetterRedriving while a redrive of the letter runs,
+// and with ErrNoDeadLetter if there is none. Dismissing a letter again answers
+// the first record, unchanged.
+//
+// A delivery from another service is marked as handled, so that a redelivery
+// does not run it. An effect in doubt is not settled: the answer names it. Like
+// RedriveDeadLetter it is for operators and authorizes nobody. The reason is
+// kept as it is given, so name nobody in it.
+func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string) (*Dismissal, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, ErrDismissReason
+	}
+	actor := strings.TrimSpace(MetaFrom(ctx).Actor)
+	if actor == "" {
+		return nil, ErrDismissActor
+	}
+	for {
+		letter, _, err := c.letter(ctx, c.db, id, "")
+		if err != nil && !errors.Is(err, ErrNoRows) {
+			return nil, err
+		}
+		var kept DeadLetter
+		if err == nil {
+			// Before the transaction, since it may ask a KMS for the key.
+			if kept, err = c.protectLetter(ctx, letter.DeadLetter); err != nil {
+				return nil, fmt.Errorf("loom: dead letter %d is not dismissed, since its @pii fields cannot be protected: %w", id, err)
+			}
+		}
+		out, again, err := c.dismiss(ctx, id, letter.DeadLetter, kept, actor, reason)
+		if err != nil || !again {
+			return out, err
+		}
+	}
+}
+
+// openLetter is a letter with what only the store needs to know of it.
+type openLetter struct {
+	DeadLetter
+	retryKey string
+}
+
+func (c *Client) letter(ctx context.Context, q querier, id int64, lock string) (l openLetter, redriving bool, err error) {
+	var failure []byte
+	err = q.QueryRow(ctx, `
+		SELECT id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure,
+		       COALESCE(retry_key, ''), COALESCE(redriving_until > now(), false)
+		FROM loom_dead_letters WHERE service=$1 AND id=$2 `+lock, c.reg.Service, id).
+		Scan(&l.ID, &l.Runner, &l.Envelope, &l.Error, &l.Attempts, &l.Redrives, &l.ParkedAt, &failure, &l.retryKey, &redriving)
+	if err == nil && len(failure) > 0 {
+		err = json.Unmarshal(failure, &l.Failure)
+	}
+	return l, redriving, err
+}
+
+// dismiss moves the letter in one transaction. seen is the letter that kept was
+// made from: if a redrive has failed since, its error is another one, and the
+// caller starts again.
+func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, actor, reason string) (out *Dismissal, again bool, err error) {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback(ctx)
+	now, redriving, err := c.letter(ctx, tx, id, "FOR UPDATE")
+	out = &Dismissal{EffectsInDoubt: []EffectInDoubt{}}
+	switch {
+	case errors.Is(err, ErrNoRows):
+		// It read the row under a lock, so a dismissal that was faster has
+		// committed by now.
+		out.AlreadyDismissed = true
+	case err != nil:
+		return nil, false, err
+	case redriving:
+		return nil, false, fmt.Errorf("%w (dead letter %d)", ErrDeadLetterRedriving, id)
+	case now.Error != seen.Error || now.Redrives != seen.Redrives:
+		return nil, true, nil
+	default:
+		failure, err := workflowFailureJSON(kept.Failure)
+		if err != nil {
+			return nil, false, err
+		}
+		from := letterDelivery(now.Runner, now.retryKey, now.Envelope)
+		foreign := from != nil && !from.replay && from.service != c.reg.Service
+		if foreign {
+			if err := c.markProcessedOn(ctx, tx, from.process, from.key()); err != nil {
+				return nil, false, err
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO loom_dismissed_letters (service, id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure, retry_key, handled, actor, reason)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			c.reg.Service, id, kept.Runner, []byte(kept.Envelope), kept.Error, kept.Attempts, kept.Redrives, kept.ParkedAt, failure,
+			now.retryKey, foreign, actor, reason); err != nil {
+			return nil, false, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2`, c.reg.Service, id); err != nil {
+			return nil, false, err
+		}
+		if out.EffectsInDoubt, err = c.effectsInDoubt(ctx, tx, from); err != nil {
+			return nil, false, err
+		}
+	}
+	rows, err := c.dismissedRows(ctx, tx, `id = $2`, id)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		return nil, false, fmt.Errorf("%w %d", ErrNoDeadLetter, id)
+	}
+	out.DismissedDeadLetter = rows[0].DismissedDeadLetter
+	if out.AlreadyDismissed {
+		from := letterDelivery(out.Runner, rows[0].retryKey, out.Envelope)
+		if out.EffectsInDoubt, err = c.effectsInDoubt(ctx, tx, from); err != nil {
+			return nil, false, err
+		}
+	}
+	if len(out.EffectsInDoubt) > 0 {
+		out.Note = effectsLeftInDoubt
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, err
+	}
+	if !out.AlreadyDismissed {
+		c.log.InfoContext(ctx, "dead letter dismissed", "id", id, "runner", out.Runner, "actor", actor, "effects_in_doubt", len(out.EffectsInDoubt))
+	}
+	return out, false, nil
+}
+
+// effectsInDoubt lists the unsettled effects of one delivery.
+func (c *Client) effectsInDoubt(ctx context.Context, q querier, d *delivery) ([]EffectInDoubt, error) {
+	out := []EffectInDoubt{}
+	if d == nil {
+		return out, nil
+	}
+	scope, match := "process:"+d.process+"/"+d.key(), `scope = $2`
+	if d.replay { // under an ID that the letter does not have
+		scope = "/" + scope
+		match = `scope LIKE 'replay:%' AND substr(scope, length(scope) - length($2::text) + 1) = $2`
+	}
+	rows, err := q.Query(ctx, `
+		SELECT scope, key FROM loom_effects WHERE service=$1 AND status='running' AND `+match+` ORDER BY scope, key`,
+		c.reg.Service, scope)
+	if err != nil {
+		return nil, err
+	}
+	found, err := collectRows(rows, func(r ScanRow) (e EffectInDoubt, err error) { return e, r.Scan(&e.Scope, &e.Key) })
+	return append(out, found...), err
+}
+
+// whyNoLetter is the error for an ID that names no letter to redrive.
+func (c *Client) whyNoLetter(ctx context.Context, id int64) error {
+	var open, dismissed bool
+	if err := c.db.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM loom_dead_letters WHERE service=$1 AND id=$2),
+		       EXISTS(SELECT 1 FROM loom_dismissed_letters WHERE service=$1 AND id=$2)`,
+		c.reg.Service, id).Scan(&open, &dismissed); err != nil {
+		return err
+	}
+	switch {
+	case dismissed:
+		return fmt.Errorf("%w (dead letter %d)", ErrDeadLetterDismissed, id)
+	case open:
+		return fmt.Errorf("%w (dead letter %d)", ErrDeadLetterRedriving, id)
+	}
+	return fmt.Errorf("%w %d", ErrNoDeadLetter, id)
+}
+
+const withheldError = "withheld: the letter's @pii fields could not be read to keep them out of it"
+
+// protectLetter is the letter as its record keeps it, for good and so also
+// after a Shred: every value of a @pii field is sealed in the envelope, and
+// replaced in the texts. The fields are the ones this build declares and those
+// that are sealed already.
+func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, error) {
+	var top map[string]json.RawMessage
+	var head struct {
+		Type        string    `json:"type"`
+		CommandType string    `json:"command_type"`
+		Namespace   string    `json:"namespace"`
+		AggregateID uuid.UUID `json:"aggregate_id"`
+	}
+	if json.Unmarshal(d.Envelope, &top) != nil || json.Unmarshal(d.Envelope, &head) != nil {
+		return d, nil // no event and no command
+	}
+	body := "data"
+	var fields []string
+	if d.Runner == "timer" {
+		body, fields = "command", c.reg.piiForCommand(head.CommandType)
+		_ = json.Unmarshal(top[body], &head) // the target is in the command
+	} else if def := c.reg.eventDef(head.Type); def != nil {
+		fields = def.PII
+	}
+	var doc map[string]json.RawMessage
+	_ = json.Unmarshal(top[body], &doc)
+	fields = append([]string(nil), fields...)
+	plain := false
+	for name, raw := range doc {
+		sealed, declared := isSealed(raw), contains(fields, name)
+		if sealed && !declared {
+			fields = append(fields, name)
+		}
+		plain = plain || declared && !sealed && string(raw) != "null"
+	}
+	if len(fields) == 0 {
+		return d, nil
+	}
+	if d.Failure != nil {
+		failure := *d.Failure
+		d.Failure = &failure
+	}
+	redact := func(protect func(string) (string, bool)) {
+		texts := []*string{&d.Error}
+		if d.Failure != nil {
+			texts = append(texts, &d.Failure.Remedy)
+		}
+		for _, text := range texts {
+			var ok bool
+			if *text, ok = protect(*text); !ok {
+				*text = withheldError
+			}
+		}
+	}
+	withhold := func(string) (string, bool) { return "", false }
+	if doc == nil { // it could not be decoded, and the error may quote it
+		redact(withhold)
+		return d, nil
+	}
+	opened, err := c.decryptFields(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields)
+	if err != nil {
+		return d, err
+	}
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(opened, &values); err != nil {
+		return d, err
+	}
+	shredded := false
+	for name := range doc {
+		_, readable := values[name]
+		shredded = shredded || !readable
+	}
+	if shredded {
+		redact(withhold)
+	} else {
+		redact(func(text string) (string, bool) { return protectText(text, values, fields) })
+	}
+	if !plain {
+		return d, nil
+	}
+	// It was parked unsealed, as when its key could not be had. Without a key
+	// now the stream may have been shredded: a new one would undo that.
+	key, err := c.dek(ctx, c.db, head.Namespace, head.AggregateID, false)
+	if err != nil {
+		return d, err
+	}
+	if key == nil {
+		for _, name := range fields {
+			delete(doc, name)
+		}
+		top[body], err = json.Marshal(doc)
+	} else {
+		top[body], err = c.encryptFields(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields)
+	}
+	if err != nil {
+		return d, err
+	}
+	d.Envelope, err = json.Marshal(top)
+	return d, err
+}
+
+// DismissedFilter pages DismissedDeadLetters.
+type DismissedFilter struct {
+	Limit int    // 100 if zero, at most 1000
+	After string // DismissedPage.Next of the page before
+}
+
+// DismissedPage is a page of dismissed letters. Next is empty on the last one.
+type DismissedPage struct {
+	Items []DismissedDeadLetter `json:"items"`
+	Next  string                `json:"next,omitempty"`
+}
+
+// DismissedDeadLetters lists the dead letters that were dismissed, the last one
+// first. Like DeadLetters it is for operators and authorizes nobody.
+func (c *Client) DismissedDeadLetters(ctx context.Context, f DismissedFilter) (DismissedPage, error) {
+	page := DismissedPage{Items: []DismissedDeadLetter{}}
+	if f.Limit < 0 || f.Limit > maxRetryLimit {
+		return page, retryRequestError("loom: the limit must be from 1 to " + strconv.Itoa(maxRetryLimit))
+	}
+	if f.Limit == 0 {
+		f.Limit = defaultRetryLimit
+	}
+	where, args := `true`, []any{}
+	if f.After != "" {
+		after, err := strconv.ParseInt(f.After, 10, 64)
+		if err != nil {
+			return page, retryRequestError("loom: not a cursor of this list")
+		}
+		where, args = `seq < $2`, append(args, after)
+	}
+	rows, err := c.dismissedRows(ctx, c.db, where+` ORDER BY seq DESC LIMIT `+strconv.Itoa(f.Limit+1), args...)
+	if err != nil {
+		return page, err
+	}
+	for i, row := range rows {
+		if i == f.Limit {
+			page.Next = strconv.FormatInt(rows[i-1].seq, 10)
+			break
+		}
+		page.Items = append(page.Items, row.DismissedDeadLetter)
+	}
+	return page, nil
+}
+
+type dismissedRow struct {
+	DismissedDeadLetter
+	seq      int64
+	retryKey string
+}
+
+func (c *Client) dismissedRows(ctx context.Context, q querier, where string, args ...any) ([]dismissedRow, error) {
+	rows, err := q.Query(ctx, `
+		SELECT seq, id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure, retry_key, handled, actor, reason, dismissed_at
+		FROM loom_dismissed_letters WHERE service=$1 AND `+where, append([]any{c.reg.Service}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(r ScanRow) (d dismissedRow, err error) {
+		var failure []byte
+		err = r.Scan(&d.seq, &d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure,
+			&d.retryKey, &d.Handled, &d.DismissedBy, &d.Reason, &d.DismissedAt)
+		if err == nil && len(failure) > 0 {
+			err = json.Unmarshal(failure, &d.Failure)
+		}
+		return d, err
+	})
+}
+
+// apiDismiss is POST /dead_letters/{id}/dismiss. The actor is the one that the
+// middleware around the handler put in the context's Metadata, or else X-Actor.
+func (c *Client) apiDismiss(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	meta := MetaFrom(r.Context())
+	if strings.TrimSpace(meta.Actor) == "" {
+		meta.Actor = r.Header.Get("X-Actor")
+	}
+	out, err := c.DismissDeadLetter(WithMeta(r.Context(), meta), id, body.Reason)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, out)
+	case errors.Is(err, ErrDismissActor):
+		// the console asks for a name, and tries again
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "missing": "actor"})
+	case errors.Is(err, ErrDismissReason):
+		apiError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrNoDeadLetter):
+		apiError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrDeadLetterRedriving):
+		apiError(w, http.StatusConflict, err.Error())
+	default:
+		apiError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// apiDismissedDeadLetters is GET /dead_letters/dismissed.
+func (c *Client) apiDismissedDeadLetters(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	f := DismissedFilter{After: q.Get("after")}
+	if text := q.Get("limit"); text != "" {
+		var err error
+		if f.Limit, err = strconv.Atoi(text); err != nil || f.Limit == 0 {
+			f.Limit = -1
+		}
+	}
+	page, err := c.DismissedDeadLetters(r.Context(), f)
+	if _, refused := err.(retryRequestError); refused {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}

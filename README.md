@@ -829,6 +829,50 @@ name nobody. The error of a dead letter, and the log, are not filtered.
 Whoever reaches `/dead_letters` reaches `/retries`: Loom authorizes neither, so
 put both behind your operators' access control.
 
+### Dismissing a dead letter
+
+A dead letter that nobody will redrive can be dismissed, with a reason and in
+somebody's name:
+
+```go
+ctx = loom.WithMeta(ctx, loom.Metadata{Actor: "ada"})
+out, err := cli.DismissDeadLetter(ctx, letter.ID, "refunded by hand")
+```
+
+It leaves `DeadLetters`, `loom.dead_letters.depth`, the redrive ladder and
+`OnDeadLetter`, and cannot be redriven afterwards. `Client.DismissedDeadLetters`
+lists the record, the last one first and paged: the letter, who dismissed it,
+when and why. The API serves both as `POST /dead_letters/{id}/dismiss` (body
+`{"reason": "..."}`) and `GET /dead_letters/dismissed`, and the console's Issues
+tab has them. The actor is the `Metadata.Actor` that your middleware put in the
+request's context, or else the `X-Actor` header; the console asks for a name only
+if there is neither. Access is as for a redrive: whoever reaches one reaches the
+other, Loom authorizes neither, and the GraphQL gateway serves neither.
+
+- **A redrive that runs is never dismissed.** It has the letter to itself: a
+  dismissal or another redrive is refused with `ErrDeadLetterRedriving` (HTTP 409).
+  If its process dies, that lasts for up to 2 minutes more. A redrive that cannot
+  renew its claim in the store for that long has its context canceled.
+- Dismissing a letter again answers the first record, with `AlreadyDismissed`.
+  An unknown ID, or one that was redriven with success, is `ErrNoDeadLetter` (404),
+  and redriving a dismissed letter is `ErrDeadLetterDismissed` (409).
+- **A delivery from another service is marked as handled**, so the process does not
+  run if the bus delivers it again. `Handled` says so. It is false for an event of
+  the service's own, which its process is past already.
+- **An effect in doubt stays in doubt.** The answer names it in `EffectsInDoubt`,
+  with a `Note`. Settle it with `ResolveEffect`, as before.
+- **The records are kept until `Reset` empties the store.** They do not expire, and
+  neither archiving nor `DeleteStreams` removes them.
+- `Shred` makes the `@pii` data of dismissed letters unreadable, as of every other
+  copy. For that the values of those fields are also replaced in the error that the
+  record keeps, [as in the reason of a retry](#seeing-why-a-reaction-waits) and with
+  the same limits. If they can no longer be read, or the event never could be, the
+  error is withheld. The reason you give is kept as it is: name nobody in it.
+
+A release from before this claims nothing when it redrives. During a deploy, wait
+until the last of its instances has gone before you dismiss a letter that one of
+them may be redriving.
+
 ### Reacting again to what is already behind
 
 A process reacts to an event once, as it passes. `ReplayProcess` hands
@@ -1173,6 +1217,8 @@ GET  /effects?status=running                   the effect journal
 POST /effects/resolve                          settle an in-doubt effect ("redrive": true re-runs its dead letter too)
 GET  /dead_letters                             parked deliveries
 POST /dead_letters/{id}/redrive                re-run one parked delivery
+POST /dead_letters/{id}/dismiss                take one off the list for good, and keep the record (body: reason; X-Actor)
+GET  /dead_letters/dismissed                   what was dismissed, by whom, when and why (limit, after)
 GET  /retries?namespace=&process=&aggregate=&id=   reactions that wait to run again, and why (limit, after)
 POST /uploads                                  open a resumable file-upload session
 GET  /files?key=...                            stream a stored file back
@@ -2021,7 +2067,8 @@ by id), **Events** (log browser: filter by type/aggregate/correlation,
 inspect payloads), **Resources** (held attempts, their next action and
 deadline, read only), **Issues** (runner lag against the log head, a stalled
 projection's failing event and error with skip, in-doubt
-effects with resolve, dead letters with redrive, waiting reactions with their
+effects with resolve, dead letters with redrive and dismiss, the
+dismissed ones, waiting reactions with their
 reason, overdue timers). One
 embedded self-contained page over the JSON endpoints — no build step, no
 external assets (the topology layout is ~80 lines of hand-rolled layered

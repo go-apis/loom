@@ -799,6 +799,17 @@ generated switches, folds from generated assignments.
     moves `redrive_at` to lease expiry without spending the step. A letter
     whose redrive succeeds is deleted. An empty ladder (the default)
     disables automatic redrive.
+  - **Dismissal** (`dismiss.go`, `Client.DismissDeadLetter`): an operator
+    gives a letter up, with a reason and an actor. One transaction moves it to
+    `loom_dismissed_letters`, so whatever reads `loom_dead_letters` is done
+    with it, and marks a foreign delivery in `loom_dedup`. A redrive claims
+    its letter first (`redrive_claim`, `redriving_until`), renews the claim
+    while it runs and is canceled if it cannot, and deletes the letter only
+    under that claim; a dismissal refuses a claimed letter. Both take the row,
+    so there is one outcome. Effects are left alone and named in the answer.
+    @pii values are sealed in the record's envelope and replaced in its error
+    before it is written, since a Shred cannot reach a text. The records are
+    kept until `Reset`.
   - **OnDeadLetter(ctx, DeadLetter)**: called once for each letter with
     `redrive_at IS NULL` (ladder spent, Persistent, no ladder, or a runner
     with no redrive such as a skipped projection event), marking

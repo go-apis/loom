@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -90,7 +91,8 @@ type DeadLetter struct {
 	ParkedAt time.Time `json:"parked_at"`
 }
 
-// DeadLetters lists parked deliveries, oldest first.
+// DeadLetters lists parked deliveries, oldest first. One that was redriven
+// with success or dismissed (DismissDeadLetter) is not among them.
 func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
@@ -123,28 +125,45 @@ func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, erro
 	return out, rows.Err()
 }
 
+// redriveLease is how long a redrive holds its letter without renewing the
+// claim. It renews it for as long as it runs, so this is only what a process
+// that died leaves behind: until then its letter can be neither redriven nor
+// dismissed.
+const redriveLease = 2 * time.Minute
+
+// errRedriveLost ends a redrive that could not renew its claim in time: from
+// then on the letter may be redriven or dismissed by another.
+var errRedriveLost = errors.New("loom: the redrive could not keep its claim on the dead letter")
+
 // RedriveDeadLetter re-runs one parked delivery: the process reacts to the
 // parked event again (journaled effects replay, resolved-as-failed ones
 // re-run), or a parked timer command re-dispatches. The row is deleted on
 // success and kept on failure.
+//
+// While it runs it has the letter to itself: another redrive or a dismissal is
+// refused with ErrDeadLetterRedriving.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
+	claim := redriveClaim{c: c, id: id, token: uuid.NewString(), until: time.Now().Add(c.redriveLease)}
 	var runner string
 	var raw []byte
 	err := c.db.QueryRow(ctx, `
-		SELECT runner, envelope FROM loom_dead_letters WHERE service=$1 AND id=$2`,
-		c.reg.Service, id).Scan(&runner, &raw)
+		UPDATE loom_dead_letters SET redrive_claim=$3, redriving_until=now() + make_interval(secs => $4)
+		WHERE service=$1 AND id=$2 AND (redriving_until IS NULL OR redriving_until <= now())
+		RETURNING runner, envelope`,
+		c.reg.Service, id, claim.token, c.redriveLease.Seconds()).Scan(&runner, &raw)
 	if errors.Is(err, ErrNoRows) {
-		return fmt.Errorf("loom: no dead letter %d", id)
+		return c.whyNoLetter(ctx, id)
 	}
 	if err != nil {
 		return err
 	}
+	running, end := claim.hold(ctx)
+	defer end()
 
+	var handled *delivery
 	switch {
 	case strings.HasPrefix(runner, "process:"):
-		if err := c.redriveProcess(ctx, strings.TrimPrefix(runner, "process:"), raw); err != nil {
-			return err
-		}
+		handled, err = c.redriveProcess(running, strings.TrimPrefix(runner, "process:"), raw)
 	case runner == "timer":
 		var parked struct {
 			Key         string          `json:"timer_key"`
@@ -152,38 +171,131 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
 			Command     json.RawMessage `json:"command"`
 		}
-		if err := json.Unmarshal(raw, &parked); err != nil {
-			return err
-		}
-		if err := c.fireTimer(ctx, parked.Key, parked.CommandType, parked.Version, parked.Command, nil); err != nil {
-			return err
+		if err = json.Unmarshal(raw, &parked); err == nil {
+			err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil)
 		}
 	default:
-		return fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)
+		err = fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)
 	}
-
-	_, err = c.db.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2`, c.reg.Service, id)
-	return err
+	if err != nil {
+		if context.Cause(running) == errRedriveLost {
+			return fmt.Errorf("%w: %w", errRedriveLost, err)
+		}
+		return err
+	}
+	return claim.settle(ctx, handled)
 }
 
-func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte) error {
-	p := c.process(process)
-	if p == nil {
-		return fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
+// redriveClaim is a running redrive's hold on its letter.
+type redriveClaim struct {
+	c     *Client
+	id    int64
+	token string
+	until time.Time // when it lapses, at the earliest
+}
+
+// hold keeps the claim until end, which gives it back. The context it answers
+// is canceled if the claim could lapse, so that the redrive stops before a
+// dismissal can take the letter. It is renewed also once ctx is canceled: what
+// runs may take a while to notice.
+func (r redriveClaim) hold(ctx context.Context) (running context.Context, end func()) {
+	running, cancel := context.WithCancelCause(ctx)
+	renewing, stop := context.WithCancel(context.WithoutCancel(ctx))
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		pause := r.c.redriveLease / 4
+		timer := time.NewTimer(pause)
+		defer timer.Stop()
+		for {
+			select {
+			case <-renewing.Done():
+				return
+			case <-timer.C:
+			}
+			asked := time.Now()
+			ctx, done := context.WithDeadline(renewing, r.until)
+			tag, err := r.c.db.Exec(ctx, `
+				UPDATE loom_dead_letters SET redriving_until=now() + make_interval(secs => $4)
+				WHERE service=$1 AND id=$2 AND redrive_claim=$3`,
+				r.c.reg.Service, r.id, r.token, r.c.redriveLease.Seconds())
+			done()
+			switch {
+			case renewing.Err() != nil:
+				return
+			case err == nil && tag.RowsAffected() == 1:
+				r.until = asked.Add(r.c.redriveLease)
+			case err == nil || !time.Now().Before(r.until):
+				cancel(errRedriveLost)
+				return
+			}
+			timer.Reset(min(pause, time.Until(r.until)))
+		}
+	}()
+	return running, func() {
+		stop()
+		<-stopped
+		cancel(nil)
+		ctx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer done()
+		// a settled letter is gone, and this finds nothing
+		if _, err := r.c.db.Exec(ctx, `
+			UPDATE loom_dead_letters SET redrive_claim=NULL, redriving_until=NULL
+			WHERE service=$1 AND id=$2 AND redrive_claim=$3`, r.c.reg.Service, r.id, r.token); err != nil {
+			r.c.log.WarnContext(ctx, "redrive claim not released; it will lapse", "id", r.id, "error", err)
+		}
 	}
-	evt, err := c.openEnvelope(ctx, c.db, raw)
+}
+
+// settle removes the letter of a redrive that succeeded. A delivery from
+// another service parked instead of being marked processed: it is marked now,
+// so a later redelivery no-ops. The redrive has happened, so this is recorded
+// even if ctx has been canceled.
+func (r redriveClaim) settle(ctx context.Context, handled *delivery) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	tx, err := r.c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if err := c.react(ctx, p, evt); err != nil {
+	defer tx.Rollback(ctx)
+	if handled != nil {
+		if err := r.c.markProcessedOn(ctx, tx, handled.process, handled.key()); err != nil {
+			return err
+		}
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2 AND redrive_claim=$3`,
+		r.c.reg.Service, r.id, r.token)
+	if err != nil {
 		return err
 	}
-	// foreign events parked instead of being marked processed; mark now so a
-	// later redelivery no-ops
-	if evt.Service != c.reg.Service {
-		return c.markProcessed(ctx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq))
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w; it ran to its end all the same: %w", errRedriveLost, r.c.whyNoLetter(ctx, r.id))
 	}
 	return nil
+}
+
+// redriveProcess reacts to a parked event again. It answers the delivery to
+// mark as processed, if the event is another service's.
+func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte) (*delivery, error) {
+	p := c.process(process)
+	if p == nil {
+		return nil, fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
+	}
+	evt, err := c.openEnvelope(ctx, c.db, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.react(ctx, p, evt); err != nil {
+		return nil, err
+	}
+	if evt.Service == c.reg.Service {
+		return nil, nil
+	}
+	return &delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}, nil
 }
 
 // process finds a registered process by name; nil when none.

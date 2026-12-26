@@ -230,6 +230,8 @@ tr.click.on td { background:var(--accent-soft); }
     <h2>Delivery receipts</h2><div id="receiptStats" class="flow"></div>
     <h2>Effects in doubt / failed</h2><div id="effects"></div>
     <h2>Dead letters</h2><div id="deadLetters"></div>
+    <h2>Dismissed dead letters <span class="flow">— nobody will redrive them; the record is kept until the store is reset</span></h2><div id="dismissed"></div>
+    <p><button class="act" id="dsFirst" hidden>first page</button> <button class="act" id="dsNext" hidden>next page</button></p>
     <h2>Waiting reactions <span class="flow">— to run again, and what the last attempt said</span></h2><div id="retries"></div>
     <p><button class="act" id="rtFirst" hidden>first page</button> <button class="act" id="rtNext" hidden>next page</button></p>
     <h2>Timers</h2><div id="timers"></div>
@@ -700,15 +702,17 @@ async function loadIssues() {
     "nothing unsettled");
 
   const dl = await get("dead_letters");
-  $("deadLetters").innerHTML = table(["id","runner","error","attempts","parked","",""],
+  $("deadLetters").innerHTML = table(["id","runner","error","attempts","parked","","",""],
     (dl.items||[]).map(d => `<tr><td class="mono">${d.id}</td><td class="mono">${esc(d.runner)}</td>
       <td>${esc(String(d.error).slice(0,140))}</td><td class="mono">${d.attempts}</td>
       <td>${ago(d.parked_at)}</td>
       <td><button class="act" onclick="showEnvelope(${d.id})">envelope</button></td>
-      <td><button class="act" onclick="redrive(${d.id})">redrive</button></td></tr>`),
+      <td><button class="act" onclick="redrive(${d.id})">redrive</button></td>
+      <td><button class="act" onclick="dismissLetter(${d.id})">dismiss…</button></td></tr>`),
     "nothing parked");
   window._letters = dl.items || [];
 
+  await loadDismissed();
   await loadRetries();
 
   const tm = await get("timers");
@@ -718,6 +722,21 @@ async function loadIssues() {
       <td>${t.overdue && t.command_type !== "loom:retry"?'<span class="bad">overdue</span>':""}</td></tr>`),
     "no pending timers");
 }
+let dismissedAfter = "";
+async function loadDismissed() {
+  const ds = await get("dead_letters/dismissed?" + new URLSearchParams({after: dismissedAfter}));
+  $("dismissed").innerHTML = table(["id","runner","error","dismissed","by","reason",""],
+    (ds.items||[]).map(d => `<tr><td class="mono">${d.id}</td><td class="mono">${esc(d.runner)}</td>
+      <td title="${esc(d.error)}">${esc(String(d.error).slice(0,140))}</td><td>${ago(d.dismissed_at)}</td>
+      <td>${esc(d.dismissed_by)}</td><td>${esc(d.reason)}</td>
+      <td><button class="act" onclick="showEnvelope(${d.id})">envelope</button></td></tr>`),
+    dismissedAfter ? "none left on this page" : "nothing dismissed");
+  window._dismissed = ds.items || [];
+  $("dsFirst").hidden = !dismissedAfter;
+  $("dsNext").hidden = !ds.next;
+  $("dsNext").onclick = () => { dismissedAfter = ds.next; loadDismissed(); };
+}
+$("dsFirst").onclick = () => { dismissedAfter = ""; loadDismissed(); };
 let retriesAfter = "";
 async function loadRetries() {
   const rt = await get("retries?" + new URLSearchParams({after: retriesAfter}));
@@ -738,6 +757,27 @@ $("rtFirst").onclick = () => { retriesAfter = ""; loadRetries(); };
 window.redrive = async (id) => {
   try { await post("dead_letters/" + id + "/redrive"); loadIssues(); }
   catch (e) { alert("redrive failed: " + e.message); }
+};
+// The access control in front of the service says who it is. Only where that
+// names nobody does the console ask.
+let dismissActor = "";
+window.dismissLetter = async (id) => {
+  const reason = prompt("Dismiss dead letter " + id + " for good? It cannot be redriven afterwards. Say why (kept with the record, so name nobody):");
+  if (reason === null) return;
+  const ask = () => fetch("dead_letters/" + id + "/dismiss", {method: "POST", body: JSON.stringify({reason}),
+    headers: dismissActor ? {"X-Actor": dismissActor} : {}});
+  try {
+    let r = await ask(), out = await r.json().catch(() => ({}));
+    if (out.missing === "actor") {
+      dismissActor = (prompt("Who dismisses it? Your name is kept with the record:") || "").trim();
+      if (!dismissActor) return;
+      r = await ask(); out = await r.json().catch(() => ({}));
+    }
+    if (!r.ok) throw new Error(out.error || r.status);
+    if (out.already_dismissed) alert("already dismissed by " + out.dismissed_by + ": " + out.reason);
+    if (out.note) alert(out.note + "\n\n" + out.effects_in_doubt.map(e => e.scope + " " + e.key).join("\n"));
+    loadIssues();
+  } catch (e) { alert("dismiss failed: " + e.message); }
 };
 window.skipStalled = async (runner) => {
   if (!confirm("Park the event " + runner + " is stalled on to dead letters and move past it? The read model never sees it.")) return;
@@ -808,7 +848,7 @@ $("resetBtn").onclick = async () => {
   } catch (e) { alert("reset failed: " + e.message); }
 };
 window.showEnvelope = (id) => {
-  const d = (window._letters||[]).find(x => x.id === id);
+  const d = [...(window._letters||[]), ...(window._dismissed||[])].find(x => x.id === id);
   if (d) { alert(JSON.stringify(d.envelope, null, 2)); }
 };
 window.resolveEffect = async (scope, key, withResult) => {

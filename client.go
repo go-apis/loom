@@ -373,6 +373,7 @@ type Client struct {
 
 	// background-work hooks (hooks.go)
 	onDeadLetter    func(context.Context, DeadLetter)
+	redriveLease    time.Duration
 	onRunnerLag     func(context.Context, RunnerLag)
 	onEffectInDoubt func(context.Context, EffectRecord)
 	onLoopActing    func(context.Context, LoopActing)
@@ -565,6 +566,7 @@ func New(cfg Config) (*Client, error) {
 		onEffectInDoubt:   cfg.OnEffectInDoubt,
 		onLoopActing:      cfg.OnLoopActing,
 		ladder:            cfg.RedriveLadder,
+		redriveLease:      redriveLease,
 		lagThreshold:      cfg.RunnerLagThreshold,
 		seriesAhead:       cfg.SeriesPartitionAhead,
 		gen:               generationFrom(cfg.Generation, cfg.Revision),

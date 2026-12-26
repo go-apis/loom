@@ -393,7 +393,8 @@ func (c *Client) ResolveEffect(ctx context.Context, scope, key string, result js
 // letter its reaction parked: the letter whose runner is the effect's
 // process and whose envelope is the event the effect's scope names. It
 // returns the redriven letter's id, or 0 when there was none to redrive (the
-// reaction had not parked yet; its next retry sees the resolution). The
+// reaction had not parked yet, and its next retry sees the resolution; or
+// the letter was dismissed, and nothing runs). The
 // resolve stands even if the redrive fails — the dead letter stays, and a
 // plain redrive retries it.
 func (c *Client) ResolveEffectRedrive(ctx context.Context, scope, key string, result json.RawMessage) (letterID int64, err error) {

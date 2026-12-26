@@ -64,6 +64,8 @@ projection that can lag the log.
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
+| Dismiss a dead letter | [dismissal](../../dismiss.go) | `DismissDeadLetter` |
+| Redrive a dead letter, and its claim | [dead letters](../../runner_deadletter.go) | `RedriveDeadLetter` |
 | Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |
 | Stalled projection delay | [delays](../../internal/retry/backoff.go) | `StallBackoff` |
 | Append rate from observed heads | [telemetry](../../internal/telemetry/rate.go) | `Rate` |

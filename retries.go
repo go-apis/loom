@@ -256,8 +256,18 @@ func (c *Client) retryReason(evt *Event, cause error) string {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return unsafe
 	}
+	text, ok := protectText(text, doc, def.PII)
+	if !ok {
+		return unsafe
+	}
+	return text
+}
+
+// protectText replaces the values that fields have in doc wherever text has
+// them. It is not ok if one of them cannot be read.
+func protectText(text string, doc map[string]json.RawMessage, fields []string) (_ string, ok bool) {
 	var values []string
-	for _, field := range def.PII {
+	for _, field := range fields {
 		if len(doc[field]) == 0 {
 			continue
 		}
@@ -265,7 +275,7 @@ func (c *Client) retryReason(evt *Event, cause error) string {
 		dec.UseNumber()
 		var value any
 		if err := dec.Decode(&value); err != nil {
-			return unsafe
+			return "", false
 		}
 		values = protectedTexts(values, value)
 	}
@@ -274,7 +284,7 @@ func (c *Client) retryReason(evt *Event, cause error) string {
 	for _, value := range slices.Compact(values) {
 		text = replaceProtected(text, value)
 	}
-	return text
+	return text, true
 }
 
 // protectedTexts appends how the strings and numbers in a JSON value may stand

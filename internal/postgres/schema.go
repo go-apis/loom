@@ -426,6 +426,33 @@ ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS notified_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+-- the redrive that runs now, which nothing may dismiss the letter under, and
+-- the key of the durable retry that a letter of runner 'retry' was
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_claim text;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redriving_until timestamptz;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS retry_key text;
+
+-- letters an operator dismissed (dismiss.go): moved here, so that everything
+-- that reads loom_dead_letters is done with them. Only Reset deletes them
+CREATE TABLE IF NOT EXISTS loom_dismissed_letters (
+	seq              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service          text NOT NULL,
+	id               bigint NOT NULL,
+	runner           text NOT NULL,
+	envelope         jsonb NOT NULL,
+	error            text NOT NULL,
+	attempts         int NOT NULL,
+	redrives         int NOT NULL,
+	parked_at        timestamptz NOT NULL,
+	workflow_failure jsonb,
+	retry_key        text NOT NULL,
+	handled          boolean NOT NULL,
+	actor            text NOT NULL,
+	reason           text NOT NULL,
+	dismissed_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_dismissed_letters_id ON loom_dismissed_letters (service, id);
+CREATE INDEX IF NOT EXISTS loom_dismissed_letters_seq ON loom_dismissed_letters (service, seq);
 
 -- A loop's held resources (specs/loom-held-resources.md, section 6.1).
 -- One binding row per service names the installation that owns the

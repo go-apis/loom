@@ -382,6 +382,26 @@ CREATE TABLE IF NOT EXISTS loom_dead_letters (
 );
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS loom_dismissed_letters (
+	seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+	service          text NOT NULL,
+	id               bigint NOT NULL,
+	runner           text NOT NULL,
+	envelope         text NOT NULL,
+	error            text NOT NULL,
+	attempts         int NOT NULL,
+	redrives         int NOT NULL,
+	parked_at        timestamp NOT NULL,
+	workflow_failure text,
+	retry_key        text NOT NULL,
+	handled          boolean NOT NULL,
+	actor            text NOT NULL,
+	reason           text NOT NULL,
+	dismissed_at     timestamp NOT NULL DEFAULT (now())
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_dismissed_letters_id ON loom_dismissed_letters (service, id);
+CREATE INDEX IF NOT EXISTS loom_dismissed_letters_seq ON loom_dismissed_letters (service, seq);
+
 CREATE TABLE IF NOT EXISTS loom_resource_bindings (
 	service      text NOT NULL,
 	installation text NOT NULL,
@@ -567,6 +587,9 @@ const LoopFailureColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN workflow_fail
 const LoopRetryAtColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN workflow_retry_at timestamp;`
 const LoopContentionColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN handoff_contention text;`
 const DeadLetterFailureColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN workflow_failure text;`
+const DeadLetterClaimColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redrive_claim text;`
+const DeadLetterRedrivingColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redriving_until timestamp;`
+const DeadLetterRetryKeyColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN retry_key text;`
 const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_attempts integer NOT NULL DEFAULT 0;`
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
 const AgentOfferFailureColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_failure text;`

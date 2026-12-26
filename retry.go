@@ -239,9 +239,9 @@ func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, 
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts)
-		VALUES ($1,'retry',$2,$3,0)`,
-		c.reg.Service, envelope, cause); err != nil {
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, retry_key)
+		VALUES ($1,'retry',$2,$3,0,$4)`,
+		c.reg.Service, envelope, cause, d.key); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {

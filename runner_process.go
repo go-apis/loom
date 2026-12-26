@@ -197,12 +197,8 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 				attribute.String("loom.source", env.Service), attribute.Int64("loom.global_seq", env.GlobalSeq))...)
 		defer func() { end(retErr) }()
 
-		evt, err := c.eventFromEnvelope(env)
-		if err != nil {
-			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", err)
-			return c.park(ctx, "process:"+p.Name, &Event{Type: env.Type, Service: env.Service, GlobalSeq: env.GlobalSeq}, err)
-		}
-
+		// before it is decoded: one that never could be is handled once its
+		// dead letter is dismissed, and must not park again
 		key := fmt.Sprintf("%s:%d", env.Service, env.GlobalSeq)
 		done, err := c.alreadyProcessed(ctx, p.Name, key)
 		if err != nil {
@@ -211,6 +207,12 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if done {
 			c.tel.count(ctx, c.tel.dedupHits, 1, attribute.String("loom.process", p.Name))
 			return nil
+		}
+
+		evt, err := c.eventFromEnvelope(env)
+		if err != nil {
+			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", err)
+			return c.park(ctx, "process:"+p.Name, &Event{Type: env.Type, Service: env.Service, GlobalSeq: env.GlobalSeq}, err)
 		}
 		if pending, err := c.retryPending(ctx, p, evt); err != nil || pending {
 			return err // a durable retry owns it, and marks it processed

@@ -18,7 +18,8 @@ import (
 //   - redrives the dead letters whose turn on Config.RedriveLadder has
 //     come, so a passing failure heals itself;
 //   - calls Config.OnDeadLetter once for each letter that is past its
-//     ladder (or was parked with a Persistent error, or has no redrive);
+//     ladder (or was parked with a Persistent error, or has no redrive),
+//     unless it was dismissed before;
 //   - calls Config.OnRunnerLag once when a projection or local-event
 //     process runner falls behind by more than Config.RunnerLagThreshold,
 //     and again only after it has caught up;
@@ -168,6 +169,9 @@ func (c *Client) redriveDue(ctx context.Context) error {
 	}
 	for _, d := range letters {
 		cause := c.RedriveDeadLetter(ctx, d.id)
+		if errors.Is(cause, ErrDeadLetterRedriving) || errors.Is(cause, ErrDeadLetterDismissed) || errors.Is(cause, ErrNoDeadLetter) {
+			continue // an operator was faster: no step of the ladder was taken
+		}
 		if cause == nil {
 			c.log.InfoContext(ctx, "dead letter healed on redrive", "id", d.id, "redrives", d.redrives+1)
 			continue
@@ -229,6 +233,13 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 		return err
 	}
 	for _, d := range letters {
+		// the hooks before this one may have taken long enough for it to be
+		// dismissed or redriven meanwhile
+		var open bool
+		if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM loom_dead_letters WHERE service=$1 AND id=$2)`,
+			c.reg.Service, d.ID).Scan(&open); err == nil && !open {
+			continue
+		}
 		c.callHook(ctx, "OnDeadLetter", func() { c.onDeadLetter(ctx, d) })
 	}
 	return nil

@@ -45,9 +45,25 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   cannot**, so every process that opens the file needs to read and write there. There is no change of the
   schema, and rows that an older release claimed fire when their lease ends, as they
   would have. PostgreSQL keeps its lease ([timers](README.md#timers)).
+- One redrive of a dead letter runs at a time. A second one is refused with
+  `loom.ErrDeadLetterRedriving` (HTTP 409); both ran before. After a process died in a
+  redrive its letter is free again within 2 minutes.
+- A foreign event that cannot be decoded is looked up among the handled deliveries
+  first, so it does not park again once its dead letter was dismissed.
 
 ### Added
 
+- `Client.DismissDeadLetter(ctx, id, reason)` takes a dead letter that nobody will
+  redrive off the list, `loom.dead_letters.depth`, the redrive ladder and
+  `OnDeadLetter`. `Client.DismissedDeadLetters` lists the records: the letter, who
+  dismissed it, when and why. They are kept until `Reset`. `POST
+  /dead_letters/{id}/dismiss` and `GET /dead_letters/dismissed` serve it with the
+  access of a redrive, and so does the console. A running redrive is never
+  dismissed. A delivery from another service is marked as handled. **An effect in doubt is
+  not settled**: the answer names it. `Migrate` adds the table
+  `loom_dismissed_letters` and three columns to `loom_dead_letters`. An older release
+  does not claim a letter that it redrives, so finish the deploy before you
+  dismiss one ([usage](README.md#dismissing-a-dead-letter)).
 - `Client.Retries` lists the process reactions that wait to run again, and why: the
   last `loom.NotYet` reason or error, the attempts made and allowed, and the next
   time, or that it is being run now. It is paged and filtered by namespace, process

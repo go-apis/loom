@@ -263,7 +263,7 @@ func TestResourceSurfaceRedaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, path := range []string{"/resources", "/resources?driver=fake&namespace=ns", "/console", "/registry", "/stats", "/runners",
-				"/timers", "/health", "/diagnostics", "/perf", "/dead_letters", "/retries", "/effects", "/events", "/retention", "/batches"} {
+				"/timers", "/health", "/diagnostics", "/perf", "/dead_letters", "/dead_letters/dismissed", "/retries", "/effects", "/events", "/retention", "/batches"} {
 				resp, err := http.Get(srv.URL + path)
 				if err != nil {
 					t.Fatal(err)

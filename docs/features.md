@@ -435,6 +435,20 @@ Makes unnecessary: a job that polls `/dead_letters` and redrives them by
 hand; a settle sweep over unsettled effects; an alert on runner lag
 built outside the service.
 
+### Dismissing a dead letter
+
+**Since** unreleased · **adopt rule** none yet
+
+`Client.DismissDeadLetter(ctx, id, reason)`, `POST /dead_letters/{id}/dismiss`
+and the console take a dead letter that nobody will redrive off the list, the
+depth gauge, the redrive ladder and `OnDeadLetter`. `DismissedDeadLetters` and
+`GET /dead_letters/dismissed` list who did it, when and why, until `Reset`. A
+delivery from another service counts as handled from then on; an effect in doubt
+stays in doubt ([rules](../README.md#dismissing-a-dead-letter)).
+
+Makes unnecessary: a `DELETE` on `loom_dead_letters`; a list of letters to
+ignore; an alert threshold above the letters nobody will redrive.
+
 ## Values people change
 
 ### Settings
