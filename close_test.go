@@ -498,6 +498,115 @@ func TestClientCloseTimeout(t *testing.T) {
 	})
 }
 
+// lateStop has Close's cancellation of the client's work wait at a gate, as it
+// can on a busy machine. Close itself goes on.
+func lateStop(t *testing.T, c *Client) *closeGate {
+	g, w := newCloseGate(t), &c.work
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.prepare()
+	stop := w.stop
+	w.stop = func() { go func() { g.wait(); stop() }() }
+	return g
+}
+
+// A Start that Close finds under way answers ErrClosed, wherever it is and
+// whenever the cancellation gets to it.
+func TestStartReportsClose(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		start := func(t *testing.T, ctx context.Context, c *Client) <-chan error {
+			started, labels := make(chan error, 1), goroutinesEnd(t)
+			go pprof.Do(ctx, labels, func(ctx context.Context) { started <- c.Start(ctx, closePoll) })
+			return started
+		}
+		// waits checks that Close waits for what a Start that lost has launched.
+		waits := func(t *testing.T, c *Client) {
+			t.Helper()
+			if running := closeRunning(t, c); !slices.Contains(running, "log reader") || slices.Contains(running, "start") {
+				t.Errorf("Close waits for %v", running)
+			}
+		}
+		ended := func(t *testing.T, c *Client) {
+			t.Helper()
+			if err := c.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(c.work.running) != 0 {
+				t.Errorf("left running: %v", c.work.running)
+			}
+		}
+
+		t.Run("the cancellation comes after Start", func(t *testing.T) {
+			c, g := openCloseTest(t, closeConfig(store.Another(t))), newCloseGate(t)
+			c.db = &heldStorage{c.db, map[string]*closeGate{"Start": g}}
+			late := lateStop(t, c)
+			started := start(t, context.Background(), c)
+			g.reached(t, "Start")
+			if running := closeRunning(t, c); !slices.Equal(running, []string{"start"}) {
+				t.Fatalf("Close waits for %v", running)
+			}
+			g.release()
+			if err := <-started; !errors.Is(err, ErrClosed) {
+				t.Errorf("Start answered %v", err)
+			}
+			waits(t, c)
+			late.release()
+			ended(t, c)
+		})
+
+		// Start is held where it has launched the first of its work, and looks
+		// at its context no more.
+		t.Run("Close comes after the last look", func(t *testing.T) {
+			c, g := openCloseTest(t, closeConfig(store.Another(t))), newCloseGate(t)
+			c.db = &heldStorage{c.db, map[string]*closeGate{"StartRelay": g}}
+			c.fan.mu.Lock()
+			unlock := sync.OnceFunc(c.fan.mu.Unlock)
+			t.Cleanup(unlock)
+			started := start(t, context.Background(), c)
+			g.reached(t, "the relay")
+			if running := closeRunning(t, c); !slices.Contains(running, "start") {
+				t.Fatalf("Close waits for %v", running)
+			}
+			unlock()
+			if err := <-started; !errors.Is(err, ErrClosed) {
+				t.Errorf("Start answered %v", err)
+			}
+			if running := closeRunning(t, c); !slices.Contains(running, "relay") {
+				t.Errorf("Close waits for %v", running)
+			}
+			g.release()
+			ended(t, c)
+		})
+
+		t.Run("its context is canceled as well", func(t *testing.T) {
+			c, g := openCloseTest(t, closeConfig(store.Another(t))), newCloseGate(t)
+			c.db = &heldStorage{c.db, map[string]*closeGate{"Start": g}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := start(t, ctx, c)
+			g.reached(t, "Start")
+			cancel()
+			closeRunning(t, c)
+			g.release()
+			if err := <-started; !errors.Is(err, ErrClosed) || !errors.Is(err, context.Canceled) {
+				t.Errorf("Start answered %v", err)
+			}
+			ended(t, c)
+		})
+
+		t.Run("Start had returned", func(t *testing.T) {
+			c := openCloseTest(t, closeConfig(store.Another(t)))
+			late := lateStop(t, c)
+			if err := <-start(t, context.Background(), c); err != nil {
+				t.Fatalf("Start answered %v", err)
+			}
+			waits(t, c)
+			late.release()
+			ended(t, c)
+		})
+	})
+}
+
 // mainFileEvents counts the events in a copy of the main database file alone.
 // It answers -1 if that cannot be read.
 func mainFileEvents(t *testing.T, path string) (n int) {
@@ -616,6 +725,35 @@ func TestClientCloseGivesUpTheControllerLock(t *testing.T) {
 		}
 		if n := c.sqlite.Stats().OpenConnections; n != 0 {
 			t.Errorf("%d connections are open", n)
+		}
+		if err := second(); err != nil {
+			t.Fatalf("a second controller after Close: %v", err)
+		}
+	})
+
+	// A Start that Close overtook has launched its work, so the lock is Close's
+	// to give up, not Start's.
+	t.Run("closed during Start", func(t *testing.T) {
+		c, g, second := setup(t)
+		held := newCloseGate(t)
+		c.db = &heldStorage{c.db, map[string]*closeGate{"Start": held}}
+		late := lateStop(t, c)
+		started := make(chan error, 1)
+		go func() { started <- c.Start(context.Background(), closePoll) }()
+		held.reached(t, "Start")
+		closeRunning(t, c)
+		held.release()
+		if err := <-started; !errors.Is(err, ErrClosed) {
+			t.Errorf("Start answered %v", err)
+		}
+		g.reached(t, "the timer")
+		if err := second(); !errors.Is(err, errResourceControllerBusy) {
+			t.Errorf("a second controller while a timer runs: %v", err)
+		}
+		late.release()
+		g.release()
+		if err := c.Close(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 		if err := second(); err != nil {
 			t.Fatalf("a second controller after Close: %v", err)

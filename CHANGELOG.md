@@ -121,7 +121,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   ended, closes the SQLite file that Loom opened, and then gives up the controller
   lock of a local resource driver. If `ctx` ends first it returns a
   `*loom.CloseError` that names what still runs, keeps the store and the lock, and
-  can be called again. `Dispatch` and `Start` then return `loom.ErrClosed`. A pool
+  can be called again. `Dispatch` and `Start` then return `loom.ErrClosed`, also a
+  `Start` that was under way when `Close` was called. A pool
   in `Config.DB` is never closed. Services that only cancel the context of `Start`
   behave as before. See [shutdown and backup](docs/notes/shutdown.md).
 - Storage for held resources ([spec](specs/loom-held-resources.md)):

@@ -7,7 +7,7 @@ was published, merged or tagged.
 **Result:** the last run of each suite passes on both stores, with and without `-race`,
 and no data race was reported. A v0.223.0 store migrates on both, and both builds work on one
 PostgreSQL database at the same time. No benchmark shows a loss. There are
-[two findings](#findings) for the maintainer, and neither is fixed here.
+[two findings](#findings) for the maintainer, and neither is fixed here. The first has been fixed since.
 
 ## Suites
 
@@ -164,6 +164,9 @@ it cancels the context of `Start`, for want of `Close`, after the time is taken.
    `TestClientCloseTimeout/sqlite/during_Start` then fails. It did in the first sharded PostgreSQL run, and in none of
    the later suites nor of 60 repeats. With a delay of 300 ms put before that cancellation, in a copy, it
    fails each time. `Close` still waits for all that `Start` launched, so nothing is left running.
+   **Fixed since:** `Start` looks once more in the same step in which `Close` stops waiting for it (`leaveStart`,
+   `close.go`), and `TestStartReportsClose` forces the losing order. With the fix `TestClientCloseTimeout`
+   passed 50 of 50 times with `-race` on both stores, at a load average of about 50 on 32 processors.
 2. **`Migrate` beside a running service can fail with a deadlock** (SQLSTATE 40P01), or make a dispatch of
    the service fail with one. It takes exclusive locks on many tables in one transaction. **v0.223.0 does the
    same**: beside a running v0.223.0, in three rounds of 20 calls each, 3 of its calls failed and 3 of the

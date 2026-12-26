@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -24,8 +25,8 @@ import (
 // with goClocked if its time is on the client's clock.
 
 // ErrClosed means Close was called on this client. Dispatch and Start return
-// it, and so does whatever needs the SQLite database once that is closed. Open
-// a new client to go on.
+// it, also a Start that was under way, and so does whatever needs the SQLite
+// database once that is closed. Open a new client to go on.
 var ErrClosed = errors.New("loom: client is closed")
 
 // CloseError is Close's answer when its context ended first. Nothing was given
@@ -101,14 +102,36 @@ func (w *clientWork) count(name string) (leave func()) {
 	return func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if w.running[name]--; w.running[name] == 0 {
-			delete(w.running, name)
-		}
-		if len(w.running) == 0 && w.idle != nil {
-			close(w.idle)
-			w.idle = nil
-		}
+		w.uncount(name)
 	}
+}
+
+// uncount needs the mutex.
+func (w *clientWork) uncount(name string) {
+	if w.running[name]--; w.running[name] == 0 {
+		delete(w.running, name)
+	}
+	if len(w.running) == 0 && w.idle != nil {
+		close(w.idle)
+		w.idle = nil
+	}
+}
+
+// leaveStart is leave for Start, and answers what Start does. Close cancels a
+// Start under way from another goroutine, so Start can get to its end without
+// notice of it. It therefore looks once more in the same step in which it stops
+// being counted: a Close finds it either under way, and it says so, or over.
+func (w *clientWork) leaveStart(err error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.uncount("start")
+	switch {
+	case !w.closing || errors.Is(err, ErrClosed):
+		return err
+	case err == nil:
+		return ErrClosed
+	}
+	return fmt.Errorf("%w: %w", ErrClosed, err)
 }
 
 // goWork is the go statement for the client's background work.
@@ -154,12 +177,6 @@ func (w *clientWork) begin() {
 	w.closing = true
 	w.prepare()
 	w.stop()
-}
-
-func (w *clientWork) isClosing() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.closing
 }
 
 // drain waits until nothing runs. It looks before it heeds ctx.

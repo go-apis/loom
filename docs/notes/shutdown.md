@@ -53,7 +53,8 @@ pool.Close()
 
 `Close` can be called more than once, by several goroutines, before `Start` and
 after a `Start` that failed. Once it was called, `Dispatch` and `Start` return
-`loom.ErrClosed`, also if it timed out. Work that had begun may still dispatch
+`loom.ErrClosed`, also if it timed out, and so does a `Start` that was under way.
+`Close` waits for whatever that one launched. Work that had begun may still dispatch
 what it decided. On SQLite everything else that needs the store returns
 `loom.ErrClosed` once the file is closed. On PostgreSQL reads go on working for as
 long as your pool is open.

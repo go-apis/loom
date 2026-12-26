@@ -3,7 +3,6 @@ package loom
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 )
@@ -36,15 +35,17 @@ var ErrStarted = errors.New("loom: client start in progress or already started")
 // Safe on every instance: advisory locks elect active workers per service.
 // Call once per client with an application-lifetime context, not a request
 // context. Close stops the work and says when it has ended. Canceling that
-// context stops it as well, without a word. Use a new client to restart.
+// context stops it as well, without a word. Use a new client to restart. A
+// Start that is under way when Close is called returns ErrClosed.
 func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// Counted, so a Close meanwhile waits for what this launches.
-	caller := ctx
-	ctx, leave, err := c.enter(ctx, "start")
+	ctx, _, err = c.enter(ctx, "start")
 	if err != nil {
 		return err
 	}
-	defer leave()
+	// Last of all: if Close overtook a Start that launched everything, that
+	// work and the controller lock are Close's to end, as after any Start.
+	defer func() { err = c.work.leaveStart(err) }()
 	if c.isolated != nil {
 		return errors.New("loom: a replay client is not started: its replay runs it")
 	}
@@ -60,12 +61,8 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// their lifetime on failure, even when the caller's context stays alive.
 	ctx, cancel := c.untilClose(ctx)
 	defer func() {
-		if err == nil {
-			return
-		}
-		cancel()
-		if caller.Err() == nil && c.work.isClosing() {
-			err = fmt.Errorf("%w: %w", ErrClosed, err)
+		if err != nil {
+			cancel()
 		}
 	}()
 	if err := ctx.Err(); err != nil {
