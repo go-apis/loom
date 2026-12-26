@@ -123,6 +123,49 @@ your code makes up on every run. A handler that calls `uuid.New` or `time.Now`
 gives a new value each time. In a look, `loom.LookingAt(ctx).At` is the replay's
 time.
 
+## Compare two policy revisions
+
+What would a finished [operation](workflow-recovery.md#migrating-the-policy-of-an-operation) have
+asked for under another policy revision? `CompareOperationPolicy` goes through its recorded history and
+lists each child whose commands differ, with both commands. It needs the migration to that
+revision in `Config.OperationMigrations`:
+
+```go
+got, err := r.Client.CompareOperationPolicy(ctx, parentRef, planID, loom.OperationPolicyTrial{
+    To:       "2",
+    Build:    commandFor, // func(loom.OperationPolicy, loom.OperationAction) (loom.Command, error)
+    Supports: supports,   // as the looks pass it to AdvanceOperation
+})
+for _, child := range got.Children {
+    for _, c := range child.Commands {
+        // child.Child, c.Action, c.Attempt, c.Recorded, c.Compared
+    }
+}
+```
+
+`r` is a replay as above. The service's own client works too: the comparison only reads.
+
+- **The history gives the actions**: every start, stop and hand-off, with its attempt. A policy cannot
+  change those, since order, deadlines and limits are frozen in the plan and the finishes are those that
+  were reported. A child that never got a command is not in the list.
+- **`Build` makes both commands**, since Loom does not store those of the past: one under the policy that was in use
+  then, also after a migration, and one under the policy tried. So the build must still read the old
+  policy. A change of the code of `Build` itself does not show here: use
+  [Compare two builds](#compare-two-builds) for that.
+- **Nothing is dispatched or written.** As in a replay, Loom cannot stop a `Build`, a `Supports` or a migration
+  that makes a call of its own. They must only compute.
+- `Unsupported` names every child that `Supports` refuses under the new policy. In a live run
+  one such child holds the whole operation while it is unfinished. Here only its own commands are missing.
+- `Ignore` takes paths as `Compare` does, such as `"commands.data.run_id"`. A command that contains the
+  policy's revision differs for every child unless you name that field.
+- Refused: an operation that has not finished, and one whose history does not go back to its first turn
+  (`ErrOperationHistoryGap`), as from a Loom before operation history. For an open operation, use the `DryRun` of
+  `MigrateOperation`.
+
+The report holds commands in plain text.
+
+## Loom's own fixtures
+
 The fixtures that Loom tests itself with, and how they were made, are in
 [testdata](../../internal/e2e/replayfixture/testdata/README.md).
 [ADR 0018](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md) describes a fork,

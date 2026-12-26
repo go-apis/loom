@@ -210,12 +210,7 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 		if opts.Dispatch.MaxConcurrent < 1 || opts.Dispatch.MaxAttempts < 1 || !operationPlanKey(opts.Dispatch.Owner) {
 			return OperationTurn{}, errors.New("loom: operation dispatch needs a positive concurrency limit, attempt budget and owner")
 		}
-		run.Dispatch = opts.Dispatch
-		for _, group := range plan.Groups {
-			for _, child := range group.Children {
-				run.Children = append(run.Children, OperationChildRun{ID: child.ID, Deadline: child.Deadline, Status: OperationQueued})
-			}
-		}
+		run.Dispatch, run.Children = opts.Dispatch, plan.queuedChildren()
 	} else if opts.Dispatch != (OperationDispatch{}) && opts.Dispatch != run.Dispatch {
 		return OperationTurn{}, errors.New("loom: operation dispatch settings are frozen")
 	}
@@ -288,6 +283,16 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 		said.waits = append(said.waits, wait)
 	}
 	return OperationTurn{Run: run.OperationRun, Joining: joining && run.Joined, Outcome: outcome, Held: run.Hold}, nil
+}
+
+// queuedChildren is the children of a run before its first turn.
+func (p OperationPlan) queuedChildren() (children []OperationChildRun) {
+	for _, group := range p.Groups {
+		for _, child := range group.Children {
+			children = append(children, OperationChildRun{ID: child.ID, Deadline: child.Deadline, Status: OperationQueued})
+		}
+	}
+	return children
 }
 
 // encode stages the run for settlement. A revision is checked even on a no-op

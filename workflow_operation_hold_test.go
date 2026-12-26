@@ -46,6 +46,7 @@ type operationRig struct {
 	turn     OperationTurn
 	asked    []string       // what the product was asked in the last look, in order
 	runs     map[string]int // how often each attempt's step was submitted
+	calls    map[string]int // and how often what each command asked for, as "run dns"
 	lose     bool           // the next submission is accepted, and its process dies
 	accepted map[string]bool
 }
@@ -54,7 +55,7 @@ const opKindsBuild = "dns person zone"
 
 func newOperationRig(t *testing.T, store e2e.ResourceStore, start time.Time, plan OperationPlan, opts OperationAdvance) *operationRig {
 	t.Helper()
-	r := &operationRig{plan: plan, opts: opts, runs: map[string]int{}, accepted: map[string]bool{},
+	r := &operationRig{plan: plan, opts: opts, runs: map[string]int{}, calls: map[string]int{}, accepted: map[string]bool{},
 		versionRig: &versionRig{t: t, store: store.Another(t), parent: uuid.New(), clock: faultschedule.NewClock(start)}}
 	r.say = r.look
 	return r
@@ -183,6 +184,7 @@ func (r *operationRig) react(ctx context.Context, evt *Event) ([]Command, error)
 	key := fmt.Sprintf("step/%s/%s/%s", evt.AggregateID, a.OperationID, opKey(a.Child.ID, a.Child.Attempt))
 	_, err := OnceReconciled(ctx, key, json.RawMessage(`{}`), func(_ context.Context, req EffectIntent) (string, error) {
 		r.runs[opKey(a.Child.ID, a.Child.Attempt)]++
+		r.calls[a.Reason]++
 		r.accepted[req.ProviderKey] = true
 		if r.lose {
 			r.lose = false

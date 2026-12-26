@@ -74,6 +74,12 @@ type operationChildHistory struct {
 }
 
 func (c *Client) readOperationHistory(ctx context.Context, parent ChildRef, id string, through int64) (operationHistory, error) {
+	return c.replayOperationHistory(ctx, parent, id, through, nil)
+}
+
+// replayOperationHistory calls each, unless it is nil, after every revision.
+// The rows are still open then, so it must not read the store.
+func (c *Client) replayOperationHistory(ctx context.Context, parent ChildRef, id string, through int64, each func(h *operationHistory, at time.Time)) (operationHistory, error) {
 	const scope = `service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`
 	// A baseline is independently replayable. Pick it within the same
 	// statement and revision fence so a concurrent recovery can't move the
@@ -98,6 +104,9 @@ func (c *Client) readOperationHistory(ctx context.Context, parent ChildRef, id s
 		}
 		if err := history.apply(revision, at, raw); err != nil {
 			return operationHistory{}, fmt.Errorf("loom: operation %q history revision %d: %w", id, revision, err)
+		}
+		if each != nil && at != nil { // a baseline is no turn
+			each(&history, at.UTC())
 		}
 	}
 	return history, rows.Err()

@@ -163,6 +163,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   are refused and counted, a settled effect returns its recorded result, and two records can be
   compared. **A fixture can hold customer data**, and Loom cannot stop a callback that opens
   its own connection ([guide](docs/notes/instance-replay.md)).
+- Try a policy revision on a finished operation. `Client.CompareOperationPolicy` replays its recorded
+  history under a revision that `Config.OperationMigrations` leads to, and lists each child whose
+  commands would differ, with both commands. It dispatches and writes nothing, on the service's client or on a
+  replayed fixture ([guide](docs/notes/instance-replay.md#compare-two-policy-revisions)).
 - `Client.BackfillSnapshots` and the command `backfill-snapshots`
   (`cli/snapshots`, mounted in the application's operator binary) find the streams
   whose snapshot is missing, too old or of another shape: after `@snapshot` was

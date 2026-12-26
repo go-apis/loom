@@ -544,6 +544,9 @@ live call that goes through Loom is refused and counted, and a settled effect
 returns its recorded result. Two records of what a build did can be compared. A
 fixture can hold customer data, and Loom cannot stop a callback that opens its
 own connection ([guide](notes/instance-replay.md)).
+`Client.CompareOperationPolicy` replays a finished operation under another policy
+revision and lists each child whose commands would differ, with both
+([guide](notes/instance-replay.md#compare-two-policy-revisions)).
 
 Makes unnecessary: a copy of production to try a build on; switching off
 providers by hand before a re-run.

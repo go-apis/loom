@@ -1206,7 +1206,8 @@ result, err := client.MigrateOperation(ctx, parentRef, planID, request)
 ```
 
 A dry run makes the same checks, answers the new policy and the children that `Supports` refuses under
-it (`Unsupported`), and writes nothing.
+it (`Unsupported`), and writes nothing. To see what the new policy would have changed in an operation that has
+finished, [compare the two revisions](instance-replay.md#compare-two-policy-revisions).
 
 - **The record** has the actor, reason, time, both revisions, a digest of both policies, the new policy, the
   run's version and the build's release. It commits with the change and a wake.

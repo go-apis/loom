@@ -134,7 +134,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   next commands, deadlines and repair IDs on upgrade and rollback. If no handler
   is compatible, hold visibly rather than silently changing the plan.
   [ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
-  has the design, accepted on 2026-12-26. V01–V09 are built, and V10 is T04b.
+  has the design, accepted on 2026-12-26. V01–V10 are built, and V10 is T04b.
   See the [guide](workflow-versions.md) and the
   [acceptance](../measurements/workflow-versions/README.md).
 - [ ] **W10 — Signals and authorised start on signal** (W04). Route a durable
@@ -174,9 +174,11 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   with explicit isolation for unrecorded calls. Load a recorded instance into an
   empty store and prove zero live submits, notifications or deployments.
   See [replay a captured instance](instance-replay.md).
-- [ ] **T04b — Compare policy revisions** (T04a, W09). The rest of T04. Replay a
-  finished operation with another policy revision on the same permitted fixture.
-  List each child whose next command differs, and dispatch nothing.
+- [x] **T04b — Compare policy revisions** (T04a, W09). The rest of T04, which is
+  done with it. Replay a finished operation with another policy revision on the
+  same permitted fixture. List each child whose next command differs, and
+  dispatch nothing. See
+  [compare two policy revisions](instance-replay.md#compare-two-policy-revisions).
 
 ## P2 — recurring workflows
 
