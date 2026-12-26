@@ -157,12 +157,12 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   with controlled time, competing claimants, restart points and dropped, delayed,
   duplicated or reordered messages. Print the seed and trace; replay a failing
   schedule with the same outcome. Run the existing single-stage cases first.
-- [ ] **T02 — Group and provider conformance** (G04, T01). Exercise crash before
+- [x] **T02 — Group and provider conformance** (G04, T01). Exercise crash before
   send, accepted-but-unacknowledged, stuck job, lost finish, conflicting finish,
   old lease, version skew and feed replay. Test multiple groups on both stores.
   Count expected vs executed cases. Assert no orphan, duplicate decision or
   cross-namespace effect. Keep real provider compatibility tests separate.
-- [ ] **T03 — Workflow scale baseline** (G05, T01). Measure 5/20/100 children,
+- [x] **T03 — Workflow scale baseline** (G05, T01). Measure 5/20/100 children,
   10,000 active instances, duplicate bursts, competing PostgreSQL workers,
   backlog drain after restart and status reads. Compare with the single-turn
   baseline. Report throughput, p50/p95/p99 wake latency, allocations, database
@@ -290,3 +290,11 @@ G05: [#291 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:T01 -->
 T01: [#295 — implementation, tests and review](https://github.com/go-apis/loom/pull/295).
+
+<!-- shipped:T02 -->
+T02: [#297 — implementation, tests and review](https://github.com/go-apis/loom/pull/297).
+
+<!-- shipped:T03 -->
+T03: [results](../measurements/workflow-scale.md), [tests](../../workflow_t03_test.go) and
+[benchmarks](../../workflow_t03_bench_test.go), with a plan of 300 children. Its target is met:
+p95 from a dependency finishing to the next child starting, when a slot is free, is under 1 s on PostgreSQL.

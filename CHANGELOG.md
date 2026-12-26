@@ -285,6 +285,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   change. The loop gets a note and a look when its resource exits, is gone,
   becomes `unknown` because a probe failed, or recovers. A failed probe keeps
   the last confirmed state and never starts anything.
+- [Workflow scale benchmarks](docs/notes/workflow-recovery.md#workflow-scale-baseline)
+  measure single turns, grouped operations, duplicate delivery, restart drain,
+  status reads and a plan of 300 children on SQLite and PostgreSQL. In that plan a child
+  started within 0.44 s (p95) of its last dependency on PostgreSQL when a slot was free
+  ([results](docs/measurements/workflow-scale.md)). Tests and docs only.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

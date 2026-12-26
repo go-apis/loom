@@ -1045,3 +1045,100 @@ tenant role checks through the existing gateway.
 against both stores. [Candidate rework](../../workflow_nft_test.go) exercises a
 synthetic product policy. These use a fake provider, not a live Mesh node or
 production verification service.
+
+## Workflow scale baseline
+
+Run the T03 benchmarks from the module root against file-backed SQLite or
+a disposable PostgreSQL test server.
+The two-worker case uses independent PostgreSQL clients and pools.
+SQLite measures one claimant in its supported single-process configuration.
+There is no application migration or runtime behavior change.
+[The results](../measurements/workflow-scale.md) are kept with their raw output.
+
+```sh
+LOOM_TEST_STORE=sqlite go test . -run '^TestWorkflowT03' -count=1 -v
+LOOM_TEST_STORE=sqlite go test . -run '^$' -bench '^BenchmarkWorkflowT03' -benchmem -benchtime=1x -count=1 -timeout=30m
+go test . -run '^TestWorkflowT03/^postgres$' -count=1 -v
+go test . -run '^$' -bench '^BenchmarkWorkflowT03/^postgres$' -benchmem -benchtime=1x -count=1 -timeout=30m -v
+```
+
+For the last two commands, unset `LOOM_TEST_STORE` and set `LOOM_TEST_PG`
+to the disposable server's DSN.
+Check for skips and the final `PASS`. Expect eleven SQLite results and twelve
+PostgreSQL results, including four status reads per store and the additional
+two-worker restart drain on PostgreSQL. Keep `-benchtime=1x` for the full run.
+Restart drain runs a second full drain to count writes outside the timed
+sample, so wall time can exceed twice the reported iteration time.
+For more wake samples from smaller workloads, select
+`^BenchmarkWorkflowT03(SingleTurn|DuplicateBurst|Grouped)$` and use
+`-benchtime=20x` or more. Compare cases on the same machine, engine and store
+settings. For each engine, use its `SingleTurn` line as the reference for
+transition rate, wake latency and writes per transition. Compare status
+reads separately in `reads/s` because they do not settle turns.
+
+| Synthetic workload | Before | After |
+| --- | --- | --- |
+| Single turn | One active loop waiting for a wake | One wake, one settlement and an empty backlog |
+| Grouped operations | Build and Quality have 5, 20 or 100 required children between them | Every child succeeds once. One parent join is recorded and grouped status remains readable after the loop closes. |
+| Duplicate delivery | One report and 999 copies share a delivery ID | One durable wake makes one inbox receipt available. In the failure test, the first turn records a failure and leaves the receipt pending. A reopened claimant handles it at the durable retry time. |
+| Restart drain | 10,000 loops are due. The first claimant settles one batch of 50 and closes. | Reopened claimants settle all 9,950 remaining loops exactly once. Status reports zero instances and no oldest due row. |
+| Competing PostgreSQL workers | The focused test seeds 151 due loops. Each worker holds a disjoint 50-loop batch while 51 loops remain ready. | Releasing both workers settles all 151 loops once and leaves an empty backlog. |
+| Plan of 300 children | 6 groups, chains of up to 10, 4 slots. 30 children fail once. | 330 attempts, 300 accepted successes and one join. No child starts before its dependencies finish and never more than 4 run. |
+| Status reads | 10,000 due loops or a joined group | Reads return the same backlog or grouped revision without advancing either. |
+
+`SingleTurn` is the storage-backed comparison point. It includes a public
+`WakeLoop` and closes the loop. The existing `BenchmarkWorkflowStore`
+single-look case re-arms and reschedules a reusable row. A transition is a
+settled loop in the single-turn, duplicate and restart cases. For a grouped
+operation the measured transitions are the dispatch revision, one revision
+per accepted finish, and the join revision. Compare `transitions/s` and
+`row_writes/transition` with that definition in mind. `children/s`,
+`deliveries/s` and `reads/s` use the workload's own units. The Go benchmark
+reports bytes and allocations per iteration, which is one full workload
+at the named size or one read.
+
+Wake p50, p95 and p99 measure from the persisted due timestamp to the
+start of its look, using store time. Grouped and duplicate wakes coalesce
+at the first due timestamp, so these samples include the time spent
+submitting the remaining results or copies. Restart samples include the age
+already accumulated before reopening. The backlog fixture seeds rows one
+second overdue and restarts between settled batches. `oldest_due_us`
+reports the maximum oldest due age observed before the measured polls or
+drains, or the age at the end of the backlog status benchmark.
+An observation earlier than the persisted due timestamp fails the workload.
+A zero due age means the observed store timestamp equals the due timestamp.
+At one iteration, the single-turn, duplicate and grouped percentiles
+describe one wake each. The restart iteration contains 9,950 wake samples.
+
+Fixture seeding, migrations, restart setup and the grouped loop's cleanup
+look are outside timed regions. The single-turn, duplicate and grouped
+benchmarks each run and verify an untimed warm-up. The grouped warm-up
+also records the fixture's first-use event floors.
+The timed wake workloads include inspection reads used to sample the
+durable schedule. A separate untimed pass counts committed row inserts,
+updates and deletes on the affected Loom tables. The count describes
+logical row mutations, independent of SQL batching, index writes and disk I/O.
+Except for the plan of 300 children, the benchmarks poll the embedded runtime
+directly, so the numbers exclude background poll intervals, provider calls and network delivery to the service.
+
+### A plan of 300 children
+
+`BenchmarkWorkflowT03RiggerPlan` runs on a started client, so its times include the
+runner's poll interval. It has no `SingleTurn` reference.
+
+```sh
+go test . -run '^$' -bench '^BenchmarkWorkflowT03RiggerPlan$' -benchtime=1x -count=1 -timeout=30m -v
+```
+
+| Metric | Meaning |
+| --- | --- |
+| `start_p50_us`, `p95`, `p99` | From a child's last dependency finishing to its start, for children that the next dispatching turn started: a slot was free. |
+| `slot_wait_p50_us`, `p95`, `p99` | The same interval for children that such a turn passed over, because others took every free slot. |
+| `row_writes/transition` | Rows written for each revision of the run. The log has them by table. |
+| `rows_left`, `row_bytes_left`, `disk_bytes_left`, `compacted_bytes_left` | What one finished plan adds to the store. The log has them by table, and needs `-v` to show all of them. |
+
+It checks the final counts first, and it does not fail on a slow time. Compare p95 with
+the 1 s target yourself. `TestWorkflowT03RiggerPlan` runs the same plan on an injected
+clock and replaces the process twice: by a clean close and reopen between turns, and by a
+simulated kill, which takes the store from the client in the middle of a turn and leaves
+its lease behind. Neither is a `SIGKILL` of a real process.
