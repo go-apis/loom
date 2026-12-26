@@ -81,7 +81,7 @@ func (c *Client) notifyLog() {
 		return
 	}
 	c.notifying = true
-	go c.runNotifier()
+	c.goWork(context.Background(), "log notifier", func(context.Context) { c.runNotifier() })
 }
 
 func (c *Client) runNotifier() {

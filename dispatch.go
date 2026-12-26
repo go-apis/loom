@@ -29,6 +29,7 @@ type Validator interface {
 	Validate() error
 }
 
+// After Close it returns ErrClosed.
 func (c *Client) Dispatch(ctx context.Context, cmds ...Command) error {
 	return c.dispatch(ctx, nil, nil, cmds...)
 }
@@ -40,6 +41,11 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	if Planning(ctx) {
 		return errors.New("loom: Dispatch while planning: a plan runs nothing — return the commands from the reaction")
 	}
+	ctx, leave, err := c.enter(ctx, "dispatch")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	names := make([]string, len(cmds))
 	for i, cmd := range cmds {
 		names[i] = cmd.LoomCommand()

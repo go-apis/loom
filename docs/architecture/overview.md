@@ -59,6 +59,7 @@ projection that can lag the log.
 | Change | Source | Symbol |
 | --- | --- | --- |
 | Startup | [runners](../../runner.go) | `Start` |
+| Background work and its end | [close](../../close.go) | `Close` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
@@ -69,6 +70,12 @@ projection that can lag the log.
 | In-memory position | [position](../../runner_checkpoint.go) | `runnerPos` |
 | Durable checkpoint | [store](../../runner_checkpoint_store.go) | `saveCheckpoint` |
 | Flush | [flush](../../runner_checkpoint_flush.go) | `flushCheckpoints` |
+
+Start a goroutine that outlives its caller with `goWork`, or `goClocked` if its
+time is on the client's clock, and name it: `Close` waits for what is counted there
+and for nothing else. Work that callers or a transport bring in goes through `enter`,
+which refuses it once the client is closed. The order for a server's shutdown and for
+a backup is in [shutdown and backup](../notes/shutdown.md).
 
 Distinguish committed projection writes from a runner advancing past unrelated
 events. An in-memory position can lead its durable checkpoint. Check restart,

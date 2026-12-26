@@ -129,6 +129,10 @@ func translateSQLiteErr(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return pgx.ErrNoRows
 	}
+	// database/sql does not export this error.
+	if err.Error() == "sql: database is closed" {
+		return fmt.Errorf("%w: %w", ErrClosed, err)
+	}
 	var se *modernsqlite.Error
 	if !errors.As(err, &se) || se.Code()&0xff != sqlite3.SQLITE_CONSTRAINT {
 		return err

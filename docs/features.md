@@ -513,3 +513,17 @@ leaves it, so a deploy never runs two builds' processes at once.
 
 Makes unnecessary: a leader lease of the service's own, and code that
 terminates older leaders by hand.
+
+### Closing a client: `Client.Close`
+
+**Since** unreleased · **adopt rule** none
+
+`client.Close(ctx)` cancels what `Start` runs and returns once all of it has
+ended. Then it closes the SQLite file and gives up the controller lock. If
+`ctx` ends first, the error names what still runs, and nothing is given up.
+A pool passed as `Config.DB` stays yours to close.
+
+Makes unnecessary: a sleep between canceling the context and closing the pool
+or exiting; counting reactions in flight; copying the `-wal` file along with a
+stopped SQLite store. [Shutdown and backup](notes/shutdown.md) has the order for
+both.

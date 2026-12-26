@@ -28,6 +28,11 @@ func (c *Client) subscribeProjectionInbox(lifetime context.Context, ready <-chan
 		if err := lifetime.Err(); err != nil {
 			return err
 		}
+		ctx, leave, err := c.enter(ctx, "subscription:projections")
+		if err != nil {
+			return err
+		}
+		defer leave()
 		select {
 		case <-ready:
 		default:

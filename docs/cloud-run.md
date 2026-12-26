@@ -57,19 +57,21 @@ watch delivery. Do not assume it is a transparent configuration switch.
   every projection is caught up. `Leading()` reports the process lease,
   not readiness for every kind of work. A healthy follower is not a
   failed instance just because it does not lead.
-- On SIGTERM, cancel the application context, stop accepting new work,
-  and allow active deliveries to drain before closing the bus/pool. Pub/Sub
-  rejects new deliveries immediately and gives active push/pull handlers
-  five seconds after subscription cancellation to finish and record dedup.
-  Use `pubsub.Bus.Shutdown(ctx)` to stop pulling/accepting and await that drain
+- On SIGTERM, stop accepting requests, then call `Client.Close(ctx)` and only
+  after it shut down the bus and close the pool
+  ([the order, with an example](notes/shutdown.md#order-for-a-server)). `Close`
+  cancels the client's work, waits for all of it, and names what still runs if
+  its context ends first. Pub/Sub rejects new deliveries once the client's
+  work is canceled, and gives active push/pull handlers
+  five seconds after that to finish and record dedup. `Close` waits for those too.
+  Then use `pubsub.Bus.Shutdown(ctx)` to stop pulling/accepting and await that drain
   (including active push handlers); a shorter shutdown-context deadline
-  aborts remaining deliveries. `Close` is an immediate abort, not the graceful
+  aborts remaining deliveries. The bus's own `Close` is an immediate abort, not the graceful
   path and waits for handlers to return, so an uncooperative handler can
-  block `Close`; `Shutdown(ctx)` still returns at its deadline. Request/transport failures still abort deliveries; local workers
-  continue to obey the cancelled application context. Give every
-  external API call its own deadline and pass its context through. The
-  Loom client does not currently expose a worker `Wait`/bounded-drain API;
-  `pgxpool.Close` itself has no timeout and waits for borrowed connections.
+  block it; `Shutdown(ctx)` still returns at its deadline. Request/transport failures still abort deliveries. Give every
+  external API call its own deadline and pass its context through: no
+  shutdown can end a call that ignores it. `pgxpool.Close` itself has no timeout
+  and waits for borrowed connections.
   Keep shutdown within Cloud Run's termination window.
 
 When generations are enabled, background work requires a successful

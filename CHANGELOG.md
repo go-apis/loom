@@ -20,6 +20,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.Close(ctx)` stops a client's background work, waits until all of it has
+  ended, closes the SQLite file that Loom opened, and then gives up the controller
+  lock of a local resource driver. If `ctx` ends first it returns a
+  `*loom.CloseError` that names what still runs, keeps the store and the lock, and
+  can be called again. `Dispatch` and `Start` then return `loom.ErrClosed`. A pool
+  in `Config.DB` is never closed. Services that only cancel the context of `Start`
+  behave as before. See [shutdown and backup](docs/notes/shutdown.md).
 - Storage for held resources ([spec](specs/loom-held-resources.md)):
   `Client.Migrate` adds `loom_resources` and seven `loom_resource_*` tables on
   PostgreSQL and SQLite. A service that declares resources must call

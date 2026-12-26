@@ -155,6 +155,11 @@ func (c *Client) registerGauges() {
 
 	svc := metric.WithAttributes(c.tel.service)
 	_, _ = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		ctx, leave, err := c.enter(ctx, "metrics")
+		if err != nil {
+			return nil
+		}
+		defer leave()
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 

@@ -3,6 +3,7 @@ package loom
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -293,6 +294,9 @@ type Client struct {
 	// session machinery (migrateLock) that must key and operate on the
 	// pool's own identity, shared as it is by every Client wrapping it.
 	pool *pgxpool.Pool
+	// sqlite is the database New opened, for Close; nil with Config.DB.
+	sqlite *sql.DB
+	work   clientWork // what runs in the background, for Close (close.go)
 	// seriesTimescale records what migrateSeries found: with the extension,
 	// retention is a hypertable policy and partition upkeep is a no-op.
 	seriesTimescale bool
@@ -493,11 +497,11 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	var db Storage
+	var sdb *sql.DB
 	if cfg.DB != nil {
 		db = &pgPool{pool: cfg.DB}
 	} else {
-		sdb, err := openSQLite(cfg.SQLitePath)
-		if err != nil {
+		if sdb, err = openSQLite(cfg.SQLitePath); err != nil {
 			return nil, fmt.Errorf("loom: open sqlite: %w", err)
 		}
 		db = &sqliteStorage{db: sdb}
@@ -507,6 +511,7 @@ func New(cfg Config) (*Client, error) {
 		archiveDisk:       disk,
 		db:                db,
 		pool:              cfg.DB,
+		sqlite:            sdb,
 		bus:               cfg.Bus,
 		reg:               cfg.Registry,
 		log:               cfg.Logger.With("service", cfg.Registry.Service),

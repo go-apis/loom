@@ -164,6 +164,11 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if err := lifetime.Err(); err != nil {
 			return err
 		}
+		ctx, leave, err := c.enter(ctx, "subscription:"+p.Name)
+		if err != nil {
+			return err
+		}
+		defer leave()
 		if ready != nil {
 			select {
 			case <-ready:

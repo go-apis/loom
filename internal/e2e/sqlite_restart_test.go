@@ -77,10 +77,10 @@ func TestAServiceRestartsOnItsSQLiteFile(t *testing.T) {
 		t.Fatalf("JobFinished appended %d times before the restart, want 1", len(entries))
 	}
 
-	// stop client 1 — no Client.Close exists; canceling its context is
-	// how every background runner's poll loop exits (confirmed in
-	// startTimerRunner, timers.go) — then let the scripted failure
-	// clear before client 2 picks the retry back up.
+	// stop client 1 as a service does that never calls Client.Close:
+	// canceling its context is how every background runner's poll loop
+	// exits — then let the scripted failure clear before client 2 picks
+	// the retry back up.
 	cancel1()
 	time.Sleep(100 * time.Millisecond)
 	solo.SetFailReactAfterRecord(0)

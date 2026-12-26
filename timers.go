@@ -107,7 +107,7 @@ func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error 
 // instance of the newest generation alive (every instance, with no
 // generations); SKIP LOCKED leases make concurrent runners safe.
 func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
-	go func() {
+	c.goWork(ctx, "timers", func(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
@@ -151,7 +151,7 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
 			case <-t.C:
 			}
 		}
-	}()
+	})
 }
 
 // timerLease is how long a claimed timer is hidden from other pollers

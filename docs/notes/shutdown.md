@@ -1,0 +1,97 @@
+# Shutdown and backup
+
+`Client.Close(ctx)` stops a client and says when it has stopped. It refuses new
+work, cancels what `Start` runs and waits until all of it has ended: loops,
+resource calls, timers, batches, the relay, projections, processes, bus
+deliveries, elections, the watchdog, the listener, retention and series
+maintenance. A `Dispatch` that a caller has under way is waited for too, and is
+not canceled. Then it closes the SQLite file that `Config.SQLitePath` named, and
+last gives up the controller lock of a local resource driver.
+
+## Order for a server
+
+1. Stop taking requests and wait for those under way: `http.Server.Shutdown`.
+   Streams (`/events/stream`, GraphQL subscriptions) end with their request, not
+   with `Shutdown`, so give their requests a context you can cancel.
+2. `client.Close(ctx)`, with a deadline shorter than what the platform allows.
+   Leave the context of `Start` alone until it returns.
+3. Shut down the bus, such as `pubsub.Bus.Shutdown(ctx)`. A delivery that arrives
+   after step 2 began is refused, so the bus delivers it again to another instance.
+4. Close the pool passed as `Config.DB`. Loom never does.
+5. Cancel the context of `Start`, and flush telemetry.
+
+```go
+appCtx, cancel := context.WithCancel(context.Background()) // not the signal's
+defer cancel()
+if err := client.Start(appCtx, 5*time.Second); err != nil {
+	return err
+}
+go server.ListenAndServe()
+
+<-signals.Done() // signal.NotifyContext(context.Background(), syscall.SIGTERM)
+ctx, stop := context.WithTimeout(context.Background(), 25*time.Second)
+defer stop()
+err := errors.Join(server.Shutdown(ctx), client.Close(ctx))
+var still *loom.CloseError
+if errors.As(err, &still) {
+	log.Error("not stopped in time", "running", still.Running)
+	return err // the process ends with that work under way, as in a crash
+}
+pool.Close()
+```
+
+## What Close answers
+
+- `nil`: nothing of the client runs any more, and its store is closed.
+- A `*loom.CloseError`: `ctx` ended first. `Running` names what still runs, such
+  as `timers`, `loops` or `process:billing`, and `errors.Is` finds the context's
+  error. The store is still open and the controller lock is held, so no second
+  controller with a local driver can start. Call `Close` again to go on waiting.
+- Any other error came from closing the SQLite file or the lock. The client is
+  closed all the same, and every later `Close` answers the same.
+
+`Close` can be called more than once, by several goroutines, before `Start` and
+after a `Start` that failed. Once it was called, `Dispatch` and `Start` return
+`loom.ErrClosed`, also if it timed out. Work that had begun may still dispatch
+what it decided. On SQLite everything else that needs the store returns
+`loom.ErrClosed` once the file is closed. On PostgreSQL reads go on working for as
+long as your pool is open.
+
+`Close` cannot end code that ignores its context. Pass the context of a look, a
+reaction or a `Client.Every` function on to whatever it calls. A bus delivery has
+the context of its transport, which `Close` does not cancel. Never call `Close`
+from the client's own work, such as a reaction or a hook: it would wait for itself.
+
+## Only canceling the context
+
+A service that cancels the context of `Start` and never calls `Close` behaves as it
+did before `Close` existed. Its work stops, but nothing says when, and the SQLite file
+stays open until the process exits. The controller lock is given up as soon as its
+loops and driver calls have ended, while a timer or a reaction may still run. `Close`
+after the cancellation still waits for all work, but it cannot hold a lock that
+is gone. That is why step 2 comes before step 5.
+
+## Back up a SQLite store
+
+With the service stopped:
+
+1. Stop everything else that has the file open: other clients, a `sqlite3` shell.
+   SQLite folds its log into the main file only when the last connection closes.
+2. Call `Close`, and go on only if it returned `nil`. After a `CloseError` the newest
+   events may be in `loom.db-wal` alone.
+3. Check that there is no `loom.db-wal` beside the file. If there is one, something
+   still has the file open, or did when it crashed.
+4. Copy `loom.db`. It alone holds every event up to the newest.
+5. Copy what is not in the file: the blob store, any remote archive, and the keys of
+   `@pii` fields, which belong somewhere else than the backup.
+6. Start a new client. A closed one cannot be started again.
+
+While the service runs, never copy `loom.db` by itself. Use SQLite's own backup, which
+includes the log: `sqlite3 loom.db "VACUUM INTO 'backup.db'"`.
+
+A service that holds resources also needs its
+[audit export](held-resources.md#audit-export) with each backup, and a
+[trust reset](held-resources.md#backup-restore-and-trust-reset) after a restore. The
+lock file in `ResourceStateDir` is not part of a backup. Do not delete it either.
+
+PostgreSQL is backed up with its own tools, and no client has to be closed for it.

@@ -172,7 +172,7 @@ func (c *Client) BatchFailures(ctx context.Context, id uuid.UUID) ([]BatchFailur
 }
 
 func (c *Client) startBatchRunner(ctx context.Context, poll time.Duration) {
-	go func() {
+	c.goWork(ctx, "batches", func(ctx context.Context) {
 		t := time.NewTicker(poll)
 		defer t.Stop()
 		for {
@@ -198,7 +198,7 @@ func (c *Client) startBatchRunner(ctx context.Context, poll time.Duration) {
 			case <-t.C:
 			}
 		}
-	}()
+	})
 }
 
 // batchStep claims one chunk of pending items and works it: dispatch each

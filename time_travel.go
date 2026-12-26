@@ -171,7 +171,7 @@ func (c *Client) beginHistory(ctx context.Context) (Tx, error) {
 	}
 	tx, err := store.(*sqliteStorage).db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, translateSQLiteErr(err)
 	}
 	return &sqliteTx{tx: tx, state: &sqliteTxState{}}, nil
 }

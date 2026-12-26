@@ -72,7 +72,7 @@ func (c *Client) startResourceRunner(ctx context.Context) <-chan struct{} {
 		return nil
 	}
 	done := make(chan struct{})
-	c.clock.Go(ctx, func(ctx context.Context) {
+	c.goClocked(ctx, "resource runner", func(ctx context.Context) {
 		defer close(done)
 		select {
 		case <-ctx.Done():
