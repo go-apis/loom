@@ -573,7 +573,7 @@ func (c *Client) WorkflowVersions(ctx context.Context) ([]WorkflowVersion, error
 				AND p.namespace=r.namespace AND p.aggregate_id=r.aggregate_id AND p.operation_id=r.operation_id
 			WHERE r.service=$1 AND NOT r.joined
 			UNION ALL
-			SELECT 'delivery', process, version, NULL FROM loom_delivery_versions WHERE service=$1
+			SELECT 'delivery', process, version, NULL FROM loom_delivery_versions WHERE service=$1 AND version > 0
 		) work GROUP BY kind, name, version ORDER BY kind, name, version`, c.reg.Service)
 	if err != nil {
 		return nil, err

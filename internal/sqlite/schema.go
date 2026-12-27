@@ -675,4 +675,5 @@ const (
 	PlanVersionColumnDDL   = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
 	RunAdvancedByColumnDDL = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
 	RunPolicyColumnDDL     = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
+	EffectVersionColumnDDL = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
 )

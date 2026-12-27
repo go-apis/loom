@@ -385,6 +385,9 @@ func (c *Client) redriveProcess(ctx context.Context, id int64, process string, r
 		if at == nil && version > 0 {
 			return nil, c.holdLetter(ctx, id, *of, version, raw)
 		}
+		if at == nil && p != nil {
+			return nil, fmt.Errorf("%w: it was another one of the same delivery", ErrDeadLetterDismissed)
+		}
 		p, of.recorded = at, version > 0
 	}
 	if p == nil {

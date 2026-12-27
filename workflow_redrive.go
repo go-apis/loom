@@ -127,6 +127,11 @@ func (c *Client) moveDeliveryTo(ctx context.Context, id int64, d delivery, raw [
 		c.reg.Service, d.process, d.key(), r.To, r.At); err != nil {
 		return err
 	}
+	// The effects of a delivery all have its version, for a fork of it.
+	if _, err := tx.Exec(ctx, `UPDATE loom_effects SET definition_version=$3 WHERE service=$1 AND scope=$2`,
+		c.reg.Service, "process:"+d.process+"/"+d.key(), r.To); err != nil {
+		return err
+	}
 	// What the letter says of a version without a handler is no longer so.
 	if _, err := tx.Exec(ctx, `UPDATE loom_dead_letters SET error=$3, workflow_failure=NULL
 		WHERE service=$1 AND id=$2 AND workflow_failure->>'code'=$4`,

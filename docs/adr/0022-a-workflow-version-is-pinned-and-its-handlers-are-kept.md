@@ -113,7 +113,8 @@ All of it is additive, and the same on PostgreSQL and SQLite.
 | --- | --- |
 | `loom_loop_due.definition_version` | The instance's version, written by the insert that creates the row. No later write but a migration changes it. |
 | `loom_loop_due.version_hold` | The hold, and the failure state from before it. A partial index covers held rows only. |
-| `loom_delivery_versions` (new) | The version of an unfinished delivery, by process and event. Written before the reaction, and deleted with the checkpoint, receipt, retry, redrive or dismissal that finishes it. Only for processes that declare `@v`. |
+| `loom_delivery_versions` (new) | The version of an unfinished delivery, by process and event. Written before the reaction, and deleted with the checkpoint, receipt, retry, redrive or dismissal that finishes it. Only for processes that declare `@v`. Version 0 is the mark of a [dismissal](#corrections-found-in-review) that came before the checkpoint. |
+| `loom_effects.definition_version` | The version of the delivery that the effect is of, if the process declares `@v`. A fork copies it with the effect. |
 | `loom_operation_plans.definition_version` | The look's version when it froze the plan, in the same insert. **The row is never updated.** It is a column because an exact replay compares the bytes of `plan`. |
 | `loom_operation_runs.advanced_by`, `.policy_revision` | The version and policy revision now in use, if a migration changed them. Null means those of the plan. |
 | `loom_operation_history.delta` | Two more optional fields: a hold set or cleared, and a policy migration. `RebuildOperationView` reads only this table and the plan. |
@@ -196,6 +197,34 @@ version, and may have been cut off by a crash. So declare `@v(1)` one deploy bef
 A new leader reads the open rows of `loom_delivery_versions` when it takes the lease.
 Those that no handler fits go to dead letters, even if the new version no longer
 subscribes to the event. `ReplayProcess` is a new pass, at the current version.
+
+### Corrections found in review
+
+Review of the finished work proved two cases, on both stores, in which an outside call
+could be repeated under another version's name. Both rules below correct this ADR.
+
+**A dismissed delivery stays finished.** A delivery can be held because its process is
+gone, and be dismissed while the checkpoint of that process is still before the event. The
+dismissal removed the version, so a later build that had the process again began the event
+anew, at its current version. Now the dismissal leaves a mark in its own transaction: version 0 in
+`loom_delivery_versions`. A build that has the process passes the event by, and the mark is
+removed once the checkpoint has passed the event: at the leader's next step, or when the next leader takes
+over. If the checkpoint is past the event already, there is no mark. It counts as no open work.
+
+**A fork keeps the version of its effects.** A fork copies the settled effects of the
+source, and its reactions ran at the current version. If the source settled `charge` at
+version 1 and version 2 calls it `capture`, the fork did not find it, and paid again. Now:
+
+- An effect records the version of its delivery, and a fork copies that. The fork's copy of the
+  event **runs at that version**, whichever is current. If the build has no reaction of it,
+  the copy is held as a dead letter, like any delivery.
+- **A process effect without a version is version 1**, also one that a fork copied. That is the
+  rule for the other deliveries that left a trace. It was not applied to forks before, on the ground that
+  a copied effect is no trace of a delivery. But it is the trace of a call.
+- A redrive as another version moves the effects of the delivery with it, so a fork
+  goes on where the source ended.
+- An event whose reaction settled no effect has nothing to repeat. The fork's copy of it
+  runs at the current version, as a fork's steps past the fork point do.
 
 ## Operations
 
@@ -440,7 +469,7 @@ These replace O09 once this ADR is accepted. Every test runs as `postgres` and
 | **V02** | V01 | `@v`, `look`, `react`, `migrate` and `@in` in SDL, generated names, `loom compat`. | `TestWorkflowVersionSchema`, `TestWorkflowVersionStubsNameTheirVersion`, `TestCompatReportsADroppedWorkflowVersion` (no store) |
 | **V03** | V02 | Columns, tables, pins on loops and plans, the floor row. | `TestWorkflowVersionMigration`, `TestWorkflowVersionLegacyInstanceIsVersionOne`, `TestWorkflowVersionFloorRefusesAnOlderLoom`, `TestWorkflowVersionUndeclaredAddsNoStatements` |
 | **V04** | V03 | Choice of handler, holds, release, inspection, supervision. | `TestAnIncompatibleWorkflowIsHeld`, `TestWorkflowVersionHoldIsReleasedByAFittingBuild`, `TestWorkflowVersionHoldKeepsInput`, `TestWorkflowVersionRemovedLoopIsHeld`, `TestWorkflowVersionParentAndChild`, `TestWorkflowVersionKeepsHeldResources`, `TestWorkflowVersionElectionIsUnchanged` (PostgreSQL), `TestAnOldBuildCannotLeaveAHold` (PostgreSQL) |
-| **V05** | V03 | Versions of deliveries, through retry, crash, dead letter and redrive. | `TestWorkflowVersionDeliveryKeepsItsVersion`, `TestWorkflowVersionEffectInDoubtIsNotRepeated`, `TestWorkflowVersionLegacyDelivery` |
+| **V05** | V03 | Versions of deliveries, through retry, crash, dead letter and redrive. | `TestWorkflowVersionDeliveryKeepsItsVersion`, `TestWorkflowVersionEffectInDoubtIsNotRepeated`, `TestWorkflowVersionLegacyDelivery`, `TestADismissedDeliveryStaysFinished`, `TestAForkKeepsTheVersionOfItsEffects` |
 | **V06** | V04 | `Supports`, `UnsupportedChild`, holds in history and view. | `TestWorkflowVersionOperationResumesOnACompatibleBuild` (Rigger 1), `TestWorkflowVersionUnsupportedChildHoldsTheOperation` (Rigger 2), `TestWorkflowVersionPersonAnswersAfterDeploys` (72h step, 7-day plan) |
 | **V07** | V06 | Policy migrations, their records, return to the frozen revision. | `TestWorkflowVersionPolicyMigrationIsRecorded` (Rigger 3), `TestWorkflowVersionPolicyMigrationRacesALook`, `TestWorkflowVersionOperationRollback` (Rigger 4), `TestWorkflowVersionRollbackAfterPolicyMigration` (Rigger 4, migrated) |
 | **V08** | V04, V05, V07 | `MigrateWorkflow`, redrive as another version, audit, CLI. | `TestWorkflowVersionMigrationIsAudited`, `TestWorkflowVersionMigrationNamesWhatIsOpen`, `TestWorkflowVersionMigrationLosesItsLease` |

@@ -145,6 +145,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   nothing for a reaction. **Declare `@v(1)` one deploy before `@v(2)`**: a delivery from before
   versions that left no effect, retry or dead letter runs at the current one
   ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
+  A delivery that was held because its process is gone, and then dismissed, stays finished when
+  a later build has the process again.
+- **`ForkStream` keeps the version of the effects that it copies**, and the reaction to the copied event runs
+  at that version, not at the current one. Before, a version that renames an effect did not find
+  the recorded one, and made the call again. An effect without a version counts as version 1. If the build
+  has no reaction of the version, the copy becomes a dead letter with the code `no_workflow_handler`
+  ([rules](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#corrections-found-in-review)).
 - **An operation with a child that this build cannot run is held**, where a look failed until it was parked.
   Say so in the new `OperationAdvance.Supports`, which each look asks about every unfinished child
   before it advances anything, or return `loom.UnsupportedChild(reason)` from the command builder.
@@ -182,8 +189,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   needs a generation. Without one they are still rescheduled, and logged.
 - The store records versions. A loop instance keeps the version that was current when its
   row was created, and an operation plan that of the look that froze it. No version means 1,
-  as for all rows from before. `Migrate` adds five nullable columns, to `loom_loop_due`,
-  `loom_operation_plans` and `loom_operation_runs`, one partial index and three empty tables:
+  as for all rows from before. `Migrate` adds six nullable columns, to `loom_loop_due`,
+  `loom_operation_plans`, `loom_operation_runs` and `loom_effects`, one partial index and three empty tables:
   `loom_delivery_versions`, `loom_operation_migrations` and `loom_workflow_audit`. Run it before
   the new build starts. `v0.223.0` can go on running beside it on PostgreSQL. A service that
   declares no version sends no more statements than before.

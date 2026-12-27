@@ -118,7 +118,10 @@ Rules enforced at parse/validate time:
   the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and
   effects of that version (`ReactorDef.reactionAt`). If the build has none, the delivery
   is a dead letter with the code `no_workflow_handler`. `Client.RedriveDeadLetterAs`
-  (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt
+  (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt.
+  A dismissal before the checkpoint has passed the event leaves version 0 there, and a later
+  build passes the event by (`endDismissed`). The effects have the version too
+  (`loom_effects.definition_version`), and a fork's copy of the event runs at it (`resumeForks`)
 - effects are declared on processes only (a policy runs in the producing
   transaction and must not touch the outside world); `loom.Once` refuses
   undeclared keys — a typo'd key would be a fresh journal identity and a
@@ -1077,6 +1080,7 @@ generated switches, folds from generated assignments.
   `appendEvents`, with the settled `loom_effects` of reactions to them
   re-keyed to the copies, so the service re-runs the instance from that
   step on today's code and `loom.Once` replays what the source recorded.
+  A reaction with copied effects runs at their version (ADR 0022).
   Copies are caused `fork:<ns>/<id>@<seq>` and are not put on the bus.
   `CompareFork` lines the two runs up by position after the fork point
   and lists the steps whose command (`loom_events.command`), event or

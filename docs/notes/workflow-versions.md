@@ -111,7 +111,7 @@ You may remove the code of a version when **all three** hold:
 - no line of that name has it: neither `loop`, nor `operation`, nor `delivery`;
 - you will not roll back to a build at which work would begin at it again.
 
-A `delivery` line counts dead letters too. Redrive or dismiss them first. A plan that may stay open for 7 days keeps its
+A `delivery` line counts dead letters too. Redrive or dismiss them first. A fork of an old instance begins work at the old version again. A plan that may stay open for 7 days keeps its
 version for at least 7 days after the last one began. Migrating the last instances is quicker.
 
 If you drop one too early, nothing is lost: the work is held, and the build that carries it releases it.
@@ -126,6 +126,17 @@ If you drop one too early, nothing is lost: the work is held, and the build that
 | [An operation](workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run) with a child that the build cannot run | `hold=unsupported_child` and the child, owner of the operation | Loom, at the next look of a build that supports it, or you, by migrating the policy |
 | [An operation](workflow-recovery.md#migrating-the-policy-of-an-operation) under a policy revision that the build does not list | `hold=policy_revision` | The same, or you, by going back to the frozen revision |
 | [A delivery](workflow-recovery.md#a-delivery-that-no-handler-fits) | a dead letter with the code `no_workflow_handler` | **You**: redrive it on a build that carries the version. Nothing does that by itself. |
+
+Two rules for deliveries were corrected in review, since an outside call could be repeated under the name that
+another version has for it ([ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#corrections-found-in-review)):
+
+- **A dismissed delivery stays finished.** If its process was gone and never passed the event, a later build that
+  has the process again does not run it. Loom keeps a mark until the process has passed the event.
+  `loom workflow versions` does not count it.
+- **A fork keeps the version of its effects.** `ForkStream` copies the settled effects of the source with their
+  version, and the reaction to the copied event runs at that version, so it finds them. An effect from before
+  versions counts as version 1. If the build carries no reaction of the version, the copy is held as a dead
+  letter, as in the table. So **to try a new version on a fork, fork before the event** whose reaction made the call.
 
 Meanwhile events, messages, answers and finishes are recorded, and held resources stay up. **Deadlines
 run on.** Act before the date that the hold shows. `EndWait` and `RestartChild` do not end a hold.

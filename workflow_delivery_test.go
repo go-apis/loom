@@ -916,14 +916,18 @@ func TestWorkflowVersionLegacyDelivery(t *testing.T) {
 			r.open()
 		})
 
-		t.Run("a fork's copy of an effect is no trace", func(t *testing.T) {
+		// This test once said that the copy is no trace, since a fork runs on
+		// today's code, and wanted Paid@2. But version 2 has another name for the
+		// call: it does not find the charge that was copied for it, and makes the
+		// call again. A fork must not repeat what its source has done.
+		t.Run("a fork's copy of an effect is a trace", func(t *testing.T) {
 			r := newDeliveryRig(t, store)
 			r.deploy(r.process(r.reaction(0, "Paid")))
 			seq := r.pay()
 			w05Exec(t, r.Client, `UPDATE loom_events SET causation_id='fork:ns/x:1' WHERE global_seq=$1`, seq)
 			w05Exec(t, r.Client, `INSERT INTO loom_effects (service, scope, key, status, result) VALUES ('shop', $1, 'charge', 'done', '1')`, fmt.Sprintf("process:notify/shop:%d", seq))
 			r.deploy(r.process(r.reaction(2, "Paid"), r.reaction(1, "Paid")))
-			r.step("Paid@2")
+			r.step("Paid@1")
 			r.open()
 		})
 

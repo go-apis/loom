@@ -57,6 +57,11 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			pos.forget()
 			return 0, err
 		}
+		if pos.known && pos.exists {
+			if err := c.dropDismissed(ctx, p.Name, pos.persisted); err != nil {
+				return 0, err
+			}
+		}
 		if ok, err := c.lookCheckpoint(ctx, pos, false); !ok || err != nil {
 			return 0, err
 		}
@@ -67,6 +72,10 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		}
 		if len(events) == 0 {
 			return 0, c.idle(ctx, pos)
+		}
+		if err := c.resumeForks(ctx, events); err != nil {
+			pos.forget()
+			return 0, err
 		}
 		ctx, end := c.tel.span(ctx, "loom.process.step",
 			attribute.String("loom.runner", runner), attribute.Int("loom.events", len(events)))
@@ -84,7 +93,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				d := delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}
 				open, known := c.deliveries.find(d)
 				if open.parked || !known && p.onlyCarried(evt.Type) {
-					return nil // its dead letter has it, or only another version reacts to it
+					return nil // its dead letter has or had it, or only another version reacts to it
 				}
 				end, ok, err := c.reactionShare(ctx)
 				if err != nil {
@@ -109,6 +118,10 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				at, version, err := c.beginDelivery(ctx, p, d, open.version)
 				if err != nil {
 					return err
+				}
+				if version == dismissedDelivery && p.Version > 0 {
+					finished = &d
+					return nil
 				}
 				if at == nil {
 					return c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, evt), 0)
@@ -135,7 +148,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				return c.passed(ctx, pos, to)
 			},
 			ahead: func(ctx context.Context, after int64) (int64, error) {
-				return c.ignoredAhead(ctx, c.db, after, local)
+				return c.ignoredBeforeFork(ctx, c.db, after, local)
 			},
 		}.walk(ctx, pos.seq, events, len(events) == logBatch)
 		if err != nil {

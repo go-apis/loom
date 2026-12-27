@@ -250,9 +250,9 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 		}
 	}
 	tag, err := e.c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until)
-		VALUES ($1,$2,$3,'running',$4,$5,now() + $6::bigint * interval '1 microsecond')
-		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds())
+		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, definition_version)
+		VALUES ($1,$2,$3,'running',$4,$5,now() + $6::bigint * interval '1 microsecond',$7)
+		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.p.effectVersion())
 	if err != nil {
 		return row, err
 	}

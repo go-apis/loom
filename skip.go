@@ -121,16 +121,27 @@ func (w processWalk) walk(ctx context.Context, seq int64, events []*Event, full 
 // snapshot does not see is later than every one it does, exactly as for
 // readLog: nothing subscribed can turn up behind the answer.
 func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subscribed []string) (int64, error) {
+	return c.ignoredUntil(ctx, q, after, subscribed, "")
+}
+
+// ignoredBeforeFork is ignoredAhead for a process. The run ends before a fork's
+// copy of an event too, whatever its type: a delivery of it may be open that the
+// process has yet to learn of (resumeForks).
+func (c *Client) ignoredBeforeFork(ctx context.Context, q querier, after int64, subscribed []string) (int64, error) {
+	return c.ignoredUntil(ctx, q, after, subscribed, ` OR causation_id LIKE '`+forkCause+`%'`)
+}
+
+func (c *Client) ignoredUntil(ctx context.Context, q querier, after int64, subscribed []string, or string) (int64, error) {
 	in, subscribedArg := c.typeIn("type", 3, subscribed)
 	var to int64
 	err := q.QueryRow(ctx, `
 		WITH w AS (
-			SELECT global_seq, type FROM loom_events
+			SELECT global_seq, type, causation_id FROM loom_events
 			WHERE service=$1 AND global_seq > $2
 			ORDER BY global_seq ASC
 			LIMIT $4
 		), n AS (
-			SELECT min(global_seq) AS seq FROM w WHERE `+in+`
+			SELECT min(global_seq) AS seq FROM w WHERE `+in+or+`
 		)
 		SELECT coalesce(max(w.global_seq), $2::bigint)
 		FROM w, n

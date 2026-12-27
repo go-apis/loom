@@ -96,6 +96,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_operation_plans", "definition_version", sqlitedialect.PlanVersionColumnDDL},
 			{"loom_operation_runs", "advanced_by", sqlitedialect.RunAdvancedByColumnDDL},
 			{"loom_operation_runs", "policy_revision", sqlitedialect.RunPolicyColumnDDL},
+			{"loom_effects", "definition_version", sqlitedialect.EffectVersionColumnDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err

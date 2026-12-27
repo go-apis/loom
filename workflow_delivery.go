@@ -24,6 +24,10 @@ import (
 //     reaction that the delivery began with, which finds the effects it left.
 //   - The write that finishes the delivery removes it: the checkpoint, the
 //     receipt of a foreign event, the end of a retry or a redrive, a dismissal.
+//     A dismissal before the checkpoint has passed the event leaves a mark in
+//     its place (endDismissed), since a later build would begin the event anew.
+//   - The effects of a delivery keep its version (loom_effects), so that a fork's
+//     copy of it is at that version too and finds them (ForkStream).
 //   - A version that no reaction of the build fits runs nothing. The delivery
 //     becomes a dead letter (holdDelivery) and keeps its row, for a redrive on
 //     a build that has the version, or as another one (workflow_redrive.go).
@@ -33,6 +37,19 @@ import (
 //
 // A process that declares no version writes no row, and is version 1 to the
 // rows that another build left.
+
+// dismissedDelivery is the version that a dismissed delivery is left with until
+// the checkpoint of its process has passed the event. No reaction has it.
+const dismissedDelivery = 0
+
+// effectVersion is the definition_version of the effects of a delivery to p, the
+// process as reactionAt has it: nil if no version was declared.
+func (p *ReactorDef) effectVersion() *int {
+	if p.Version == 0 {
+		return nil
+	}
+	return &p.Version
+}
 
 // reactionAt is the process as a delivery at that version has it, or nil if this
 // build carries no reaction of the version. Its Version is the delivery's, so
@@ -97,7 +114,7 @@ func (c *Client) noReaction(process string, version int) *WorkflowFailure {
 // beginDelivery answers the reaction that a delivery runs with, and records its
 // version first if the process declares any. The version is that of the row if
 // there is one, else begins, and 0 for that is a new delivery. at is nil if
-// no reaction fits.
+// no reaction fits, and with dismissedDelivery if it was dismissed.
 func (c *Client) beginDelivery(ctx context.Context, p *ReactorDef, d delivery, begins int) (at *ReactorDef, version int, err error) {
 	if p.Version == 0 {
 		if begins == 0 {
@@ -130,6 +147,53 @@ func (c *Client) endDelivery(ctx context.Context, q executor, d delivery) error 
 	return err
 }
 
+// endDismissed is endDelivery for a dismissal. Nobody finished the reaction, so
+// if the checkpoint is still before the event the row becomes the mark that a
+// later build passes the event by. It takes the checkpoint's row first: a leader
+// that passes the event meanwhile either has done so, and there is no mark, or
+// finds the mark (dropDismissed).
+func (c *Client) endDismissed(ctx context.Context, tx Tx, d delivery) error {
+	if d.service != c.reg.Service {
+		return c.endDelivery(ctx, tx, d) // it has a receipt
+	}
+	var passed int64
+	err := tx.QueryRow(ctx, `SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$2 FOR UPDATE`,
+		c.reg.Service, "process:"+d.process).Scan(&passed)
+	if err != nil && !errors.Is(err, ErrNoRows) {
+		return err
+	}
+	if d.seq <= passed {
+		return c.endDelivery(ctx, tx, d)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at) VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (service, process, event_key) DO UPDATE SET version = EXCLUDED.version`,
+		c.reg.Service, d.process, d.key(), dismissedDelivery, c.workflowNow())
+	return err
+}
+
+// dropDismissed removes the marks of dismissed deliveries that the checkpoint of
+// their process has passed. It asks the store once for each delivery that a dead
+// letter had when this leader read the rows, since that may be dismissed later.
+// What it cannot know of, the next leader removes (resumeDeliveries).
+func (c *Client) dropDismissed(ctx context.Context, process string, passed int64) error {
+	o := &c.deliveries
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for id, open := range o.local {
+		if !open.parked || open.dropped || open.process != process || open.seq > passed {
+			continue
+		}
+		if _, err := c.db.Exec(ctx, `DELETE FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 AND version=$4`,
+			c.reg.Service, process, open.key(), dismissedDelivery); err != nil {
+			return err
+		}
+		open.dropped = true
+		o.local[id] = open
+	}
+	return nil
+}
+
 // deliveryVersion is the recorded version of a delivery, or 0.
 func (c *Client) deliveryVersion(ctx context.Context, d delivery) (version int, err error) {
 	err = c.db.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3`,
@@ -141,8 +205,17 @@ func (c *Client) deliveryVersion(ctx context.Context, d delivery) (version int, 
 }
 
 // holdDelivery makes a delivery that no reaction fits a dead letter, unless it
-// is one. raw is its event as a dead letter keeps it.
+// is one. raw is its event as a dead letter keeps it. The row is locked, since
+// the client that made a fork may hold a copy at the time that the leader does.
 func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version int, raw []byte, attempts int) error {
+	recorded := version
+	if err := tx.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 FOR UPDATE`,
+		c.reg.Service, d.process, d.key()).Scan(&recorded); err != nil && !errors.Is(err, ErrNoRows) {
+		return err
+	}
+	if recorded == dismissedDelivery {
+		return nil // held by another, and dismissed since the caller read the row
+	}
 	var parked bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_dead_letters
 		WHERE service=$1 AND runner=$2 AND envelope->>'service'=$3 AND (envelope->>'global_seq')::bigint=$4)`,
@@ -233,6 +306,8 @@ type openDeliveries struct {
 	mu sync.Mutex
 	// term is the lease that local was read under, counted from 1 (leaderFlag.term)
 	term int64
+	// forked is the last fork's copy of an event that local is known to cover
+	forked int64
 	// local are the deliveries of this service's events that the checkpoint of
 	// their process has not passed. Only the leader has any.
 	local map[string]openDelivery
@@ -242,8 +317,10 @@ type openDeliveries struct {
 }
 
 type openDelivery struct {
+	delivery
 	version int
-	parked  bool // a dead letter has it, and the process passes it
+	parked  bool // a dead letter has it, or had it until it was dismissed: the process passes it
+	dropped bool // there is no mark of a dismissal, and will be none
 }
 
 func (o *openDeliveries) find(d delivery) (openDelivery, bool) {
@@ -279,7 +356,7 @@ func (o *openDeliveries) expectForeign(process string) {
 // only a leader sees to, and foreign names the processes that have one from
 // another service, which only a subscription gets back.
 func (c *Client) findOpenDeliveries(ctx context.Context) (local bool, foreign []string, err error) {
-	rows, err := c.db.Query(ctx, `SELECT process, event_key FROM loom_delivery_versions WHERE service=$1 ORDER BY process, event_key`, c.reg.Service)
+	rows, err := c.db.Query(ctx, `SELECT process, event_key FROM loom_delivery_versions WHERE service=$1 AND version > 0 ORDER BY process, event_key`, c.reg.Service)
 	if err != nil {
 		return false, nil, err
 	}
@@ -354,6 +431,40 @@ func (c *Client) resumeDeliveries(ctx context.Context) error {
 	if o.term == term {
 		return nil
 	}
+	if err := c.readDeliveries(ctx, o); err != nil {
+		return err
+	}
+	o.term = term
+	return nil
+}
+
+// resumeForks reads the open deliveries again if a fork's copy is among the
+// events that a process is about to walk. A fork can come at any time of a lease,
+// and its copies have open deliveries at the versions of their effects. The
+// events were read before, so the store has the rows of all of them by now.
+func (c *Client) resumeForks(ctx context.Context, events []*Event) error {
+	var last int64
+	for _, evt := range events {
+		if strings.HasPrefix(evt.Meta.CausationID, forkCause) {
+			last = evt.GlobalSeq
+		}
+	}
+	o := &c.deliveries
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if last <= o.forked {
+		return nil
+	}
+	if err := c.readDeliveries(ctx, o); err != nil {
+		return err
+	}
+	o.forked = last
+	return nil
+}
+
+// readDeliveries is resumeDeliveries without the question whether it is due. The
+// caller has the lock.
+func (c *Client) readDeliveries(ctx context.Context, o *openDeliveries) error {
 	if err := c.adoptDeliveries(ctx); err != nil {
 		return err
 	}
@@ -395,19 +506,21 @@ func (c *Client) resumeDeliveries(ctx context.Context) error {
 		switch {
 		case d.service != c.reg.Service:
 			foreign[d.process] = true
+		case d.version == dismissedDelivery && d.seq > d.passed:
+			local[id] = openDelivery{delivery: d.delivery, parked: true}
 		case d.waits:
 		case d.seq <= d.passed:
 			if !parked[id] {
 				// Finished by a leader that had lost the lease meanwhile, or
-				// by an older Loom, which knows no versions.
+				// by an older Loom, which knows no versions. Or dismissed.
 				if err := c.endDelivery(ctx, c.db, d.delivery); err != nil {
 					return err
 				}
 			}
 		case parked[id]:
-			local[id] = openDelivery{version: d.version, parked: true}
+			local[id] = openDelivery{delivery: d.delivery, version: d.version, parked: true}
 		case p != nil && p.reactionAt(d.version) != nil:
-			local[id] = openDelivery{version: d.version}
+			local[id] = openDelivery{delivery: d.delivery, version: d.version}
 		case p == nil && !c.holdsRemovedLoops():
 			c.log.WarnContext(ctx, "delivery to a process that this build does not have; without a generation a newer build may have it", "process", d.process, "event", d.key(), "version", d.version)
 		default:
@@ -416,14 +529,14 @@ func (c *Client) resumeDeliveries(ctx context.Context) error {
 				return err
 			}
 			if held {
-				local[id] = openDelivery{version: d.version, parked: true}
+				local[id] = openDelivery{delivery: d.delivery, version: d.version, parked: true}
 			}
 		}
 	}
 	for process := range o.foreign {
 		foreign[process] = true
 	}
-	o.local, o.foreign, o.term = local, foreign, term
+	o.local, o.foreign = local, foreign
 	return nil
 }
 
@@ -442,6 +555,29 @@ func (c *Client) holdLogged(ctx context.Context, d delivery, version int) (held 
 	return true, c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, events[0]), 0)
 }
 
+// holdForked holds the deliveries of a fork's copies that this build has no
+// reaction for. The leader does so when it comes to them, but a build without any
+// process has none that would. A client that does not run, or that a newer build
+// may be running beside, leaves it to those.
+func (c *Client) holdForked(ctx context.Context, open []delivery) error {
+	if len(open) == 0 || !c.started.Load() || !c.newest() || !c.holdsRemovedLoops() {
+		return nil
+	}
+	for _, d := range open {
+		version, err := c.deliveryVersion(ctx, d)
+		if err != nil {
+			return err
+		}
+		if p := c.process(d.process); version == 0 || p != nil && p.reactionAt(version) != nil {
+			continue
+		}
+		if _, err := c.holdLogged(ctx, d, version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // undecodedEnvelope is sealedEnvelope for an event as the log has it. The build
 // may not know its type, and then its @pii fields were never opened.
 func (c *Client) undecodedEnvelope(ctx context.Context, evt *Event) []byte {
@@ -454,14 +590,16 @@ func (c *Client) undecodedEnvelope(ctx context.Context, evt *Event) []byte {
 	return raw
 }
 
-// adoptDeliveries records version 1 for what was under way before versions were:
-// a delivery that the checkpoint has not passed, and that left an effect or a
-// dead letter. While version 1 is the current one that makes no difference.
+// adoptDeliveries records the version of what is under way without one: a delivery
+// that the checkpoint has not passed, and that left an effect or a dead letter.
+// It is the version of its effects, and 1 if they have none, as those from before
+// versions were.
 //
-// An effect of a fork's copy is itself a copy, and no trace of a delivery.
+// An effect of a fork's copy is a copy itself, and a trace all the same: the
+// reaction has to find it, or it makes the call that the source has made.
 func (c *Client) adoptDeliveries(ctx context.Context) error {
 	for _, p := range c.reg.Processes {
-		if p.Version <= 1 {
+		if p.Version == 0 {
 			continue
 		}
 		passed, err := c.readCheckpoint(ctx, "process:"+p.Name)
@@ -470,8 +608,11 @@ func (c *Client) adoptDeliveries(ctx context.Context) error {
 		}
 		if _, err := c.db.Exec(ctx, `
 			INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at)
-			SELECT e.service, $2::text, e.service || ':' || e.global_seq, 1, $4::timestamptz FROM loom_events e
-			WHERE e.service=$1 AND e.global_seq > $3 AND coalesce(e.causation_id, '') NOT LIKE 'fork:%' AND (
+			SELECT e.service, $2::text, e.service || ':' || e.global_seq,
+				coalesce((SELECT max(f.definition_version) FROM loom_effects f
+					WHERE f.service=$1 AND f.scope='process:' || $2::text || '/' || e.service || ':' || e.global_seq), 1), $4::timestamptz
+			FROM loom_events e
+			WHERE e.service=$1 AND e.global_seq > $3 AND (
 				EXISTS (SELECT 1 FROM loom_effects f WHERE f.service=$1 AND f.scope='process:' || $2::text || '/' || e.service || ':' || e.global_seq)
 				OR e.global_seq IN (SELECT (l.envelope->>'global_seq')::bigint FROM loom_dead_letters l
 					WHERE l.service=$1 AND l.runner='process:' || $2::text AND l.envelope->>'service'=$1))

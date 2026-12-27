@@ -247,10 +247,10 @@ func effectName(key string) string {
 // its own committed write so a crash mid-call leaves evidence.
 func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key string) (replay json.RawMessage, run bool, err error) {
 	tag, err := c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status)
-		VALUES ($1,$2,$3,'running')
+		INSERT INTO loom_effects (service, scope, key, status, definition_version)
+		VALUES ($1,$2,$3,'running',$4)
 		ON CONFLICT DO NOTHING`,
-		c.reg.Service, scope, key)
+		c.reg.Service, scope, key, p.effectVersion())
 	if err != nil {
 		return nil, false, err
 	}

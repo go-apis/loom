@@ -1251,7 +1251,10 @@ subscribes to the event, or no longer has the process.
   `ResolveEffect` first. **An effect that is done under a name that the new version does not use is
   not known to it either**: the record lists all of them (`Before.Effects`), so look before you do it.
   If the reaction then fails, the letter stays and the delivery is at the new version.
+- **Or dismiss it.** Then no later build runs it, also if its process was gone and had not passed the event yet.
 - An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
+- [A fork](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md) runs the reaction to a copied event at the
+  version of the effects that it copied, and is held in the same way.
 - A delivery that waits for a retry becomes a dead letter when its time comes. One from another
   service does when the bus delivers it again: only the bus has the event. Until then
   `loom workflow versions` counts it.
@@ -1261,7 +1264,7 @@ subscribes to the event, or no longer has the process.
 **Deliveries from before versions** have none recorded. One that left an effect, a retry or a dead
 letter is version 1. One that left nothing begins at the current version, also if a crash
 cut it off. So declare `@v(1)` one deploy before `@v(2)`. After that, do not set the checkpoint of a
-process back by hand: a delivery with an effect would count as one from before. Use
+process back by hand: a delivery with an effect would run again at the version of that effect. Use
 `Client.ReplayProcess`, which is a new pass at the current version.
 
 ## Example recovery timeline

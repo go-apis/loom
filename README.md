@@ -874,7 +874,8 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   and redriving a dismissed letter is `ErrDeadLetterDismissed` (409).
 - **A delivery from another service is marked as handled**, so the process does not
   run if the bus delivers it again. `Handled` says so. It is false for an event of
-  the service's own, which its process is past already.
+  the service's own. Its process is past that already, or passes it by: if it was held
+  because the process is gone, a later build that has the process does not run it.
 - **An effect in doubt stays in doubt.** The answer names it in `EffectsInDoubt`,
   with a `Note`. Settle it with `ResolveEffect`, as before.
 - **The records are kept until `Reset` empties the store.** They do not expire, and

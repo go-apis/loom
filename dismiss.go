@@ -120,7 +120,8 @@ func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 // the first record, unchanged.
 //
 // A delivery from another service is marked as handled, so that a redelivery
-// does not run it. An effect in doubt is not settled: the answer names it. Like
+// does not run it. One of the service's own that its process has not passed yet
+// is marked until it has, so that no later build runs it either. An effect in doubt is not settled: the answer names it. Like
 // RedriveDeadLetter it is for operators and authorizes nobody. The reason is
 // kept as it is given, so name nobody in it.
 func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string) (*Dismissal, error) {
@@ -210,7 +211,7 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 			}
 		}
 		if from != nil && !from.replay {
-			if err := c.endDelivery(ctx, tx, *from); err != nil {
+			if err := c.endDismissed(ctx, tx, *from); err != nil {
 				return nil, false, err
 			}
 		}

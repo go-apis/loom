@@ -22,6 +22,7 @@ var versionedStore = struct {
 		{"loom_loop_due", "definition_version"}, {"loom_loop_due", "version_hold"},
 		{"loom_operation_plans", "definition_version"},
 		{"loom_operation_runs", "advanced_by"}, {"loom_operation_runs", "policy_revision"},
+		{"loom_effects", "definition_version"},
 	},
 	[]string{"loom_delivery_versions", "loom_operation_migrations", "loom_workflow_audit"},
 }

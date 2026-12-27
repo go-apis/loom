@@ -297,7 +297,9 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 );
 
 -- the version of a delivery that is not finished, by process and event (the
--- event_key of loom_dedup). Only for processes that declare @v
+-- event_key of loom_dedup). Only for processes that declare @v. Version 0 is
+-- not one: the delivery was dismissed before its process had passed the event,
+-- and the row goes once it has
 CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	service   text NOT NULL,
 	process   text NOT NULL,
@@ -497,6 +499,9 @@ ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS doubt_notified_at timestamptz;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS provider_key text;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS intent text;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_until timestamptz;
+-- the version of the delivery that the effect is of, which a fork's copy of
+-- the delivery goes on at. NULL means version 1, as in loom_loop_due
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS definition_version int;
 
 CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
