@@ -20,8 +20,14 @@ import (
 //     notes are for the first look after the hold. Only the failure state is
 //     set aside, in version_hold.
 //   - EndWait and RestartChild do not end a hold. A build that carries the
-//     version does (checkVersionHolds): when it starts, when it becomes the
-//     newest again, and, if it declares any version, once a minute.
+//     version does (checkVersionHolds): when it takes over, which is when it
+//     starts or becomes the newest again, for holdWindow after that, and, if it
+//     declares any version, once a minute.
+//   - A build that a newer one has taken over from may be anywhere in a batch of
+//     looks. It holds nothing more: the statement that holds asks for a live newer
+//     generation (newerAlive). What that statement could not see yet is a hold
+//     that commits just after the takeover, and the server ends its transaction
+//     if it stalls for holdStall. So it is there before holdWindow is over.
 //   - An older Loom knows no version_hold, and can clear the park and look. So
 //     a hold stands only while the park that belongs to it does (heldBy).
 
@@ -32,6 +38,22 @@ const (
 	// ResolveVersion is the LoopAction.Kind of such an instance.
 	ResolveVersion = "resolve_version"
 )
+
+const (
+	// holdStall is how long a transaction that holds may do nothing before
+	// PostgreSQL ends it. So a build that stalls before its commit cannot commit
+	// the hold long after a newer one took over.
+	holdStall = 10 * time.Second
+	// holdWindow is how long after it took over a build goes on to look for what
+	// the older one held meanwhile, every holdAgain. It is far more than
+	// holdStall and the one statement before it.
+	holdWindow = 30 * time.Second
+	holdAgain  = 5 * time.Second
+)
+
+// errHoldSuperseded is holdLook's answer when a newer generation is alive: the
+// instance, and the rest of the batch, are that one's.
+var errHoldSuperseded = errors.New("loom: a newer generation has taken over: the workflow is not held")
 
 // ErrWorkflowHeld is EndWait's refusal to resume an instance that no handler
 // of the newest build fits. Deploy a build that carries its version: that
@@ -124,8 +146,18 @@ func (c *Client) carriedLooks(aggregate string) []int {
 // have the loop, and nothing says which of the two is the newer.
 func (c *Client) holdsRemovedLoops() bool { return c.pool == nil || c.gen.n > 0 }
 
+// newerAlive is an SQL condition: an instance of a newer generation is alive, by
+// the store's clock and the rule of runInstances. $1 is the service. It is for a
+// build that has a generation: without one, none is newer.
+func (c *Client) newerAlive() string {
+	alive := max(c.beatFreshFor, instanceAlive(0))
+	return fmt.Sprintf(`EXISTS (SELECT 1 FROM loom_instances
+		WHERE service=$1 AND generation > %d AND seen_at > clock_timestamp() - %d * interval '1 millisecond')`, c.gen.n, alive.Milliseconds())
+}
+
 // holdLook holds a claimed instance. It consumes nothing: what is recorded on
-// the row is told to the first look after the hold.
+// the row is told to the first look after the hold. If a newer generation is
+// alive it holds nothing, gives the claim back, and answers errHoldSuperseded.
 func (c *Client) holdLook(ctx context.Context, l dueLook, start time.Time) (err error) {
 	defer func() {
 		if busy := asHandoffBusy(err); busy != nil {
@@ -148,12 +180,17 @@ func (c *Client) holdLook(ctx context.Context, l dueLook, start time.Time) (err 
 		parentType              *string
 		parentID                *uuid.UUID
 	)
+	limit := `''`
+	if c.pool != nil {
+		limit = fmt.Sprintf(`set_config('idle_in_transaction_session_timeout', '%d', true)`, holdStall.Milliseconds())
+	}
+	var stall string // the limit as it is set
 	err = tx.QueryRow(ctx, `
-		SELECT waits, failures, last_error, parked, workflow_failure, workflow_retry_at, parent_type, parent_id, version_hold FROM loom_loop_due
+		SELECT waits, failures, last_error, parked, workflow_failure, workflow_retry_at, parent_type, parent_id, version_hold, `+limit+` FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND leased_until=$5
 		FOR UPDATE`,
 		c.reg.Service, l.aggregate, l.namespace, l.id, l.leaseTo).
-		Scan(&waitsRaw, &before.Failures, &before.LastError, &before.Parked, &prior, &before.RetryAt, &parentType, &parentID, &holdAt)
+		Scan(&waitsRaw, &before.Failures, &before.LastError, &before.Parked, &prior, &before.RetryAt, &parentType, &parentID, &holdAt, &stall)
 	if errors.Is(err, ErrNoRows) {
 		return nil // another runner has it
 	}
@@ -217,16 +254,36 @@ func (c *Client) holdLook(ctx context.Context, l dueLook, start time.Time) (err 
 	if parent != nil {
 		parentType, parentID = &parent.Aggregate, &parent.ID
 	}
-	// failures stays what it was: no look was made, so none has failed
+	// failures stays what it was: no look was made, so none has failed. Only the
+	// commit follows this statement, so a newer build that it does not see begins
+	// its holdWindow after it.
+	generations, unlessNewer := c.pool != nil && c.gen.n > 0, ``
+	if generations {
+		unlessNewer = ` AND NOT ` + c.newerAlive()
+	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE loom_loop_due SET parked=true, workflow_failure=$5, workflow_retry_at=NULL, last_error=$6, waits=$7, version_hold=$8, next_look=$9,
 		       parent_type=coalesce($10, parent_type), parent_id=coalesce($11, parent_id),
 		       leased_until=NULL, lease_worker=NULL, lease_worker_until=NULL, handoff_contention=NULL
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
-		AND leased_until >= clock_timestamp()`,
+		AND leased_until >= clock_timestamp()`+unlessNewer,
 		c.reg.Service, l.aggregate, l.namespace, l.id, failureRaw, failure.Error(), waitsRaw, holdRaw, review, parentType, parentID)
-	if err != nil || tag.RowsAffected() == 0 {
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if !generations {
+			return nil // the lease ran out
+		}
+		var newer bool
+		if err := tx.QueryRow(ctx, `SELECT `+c.newerAlive(), c.reg.Service).Scan(&newer); err != nil || !newer {
+			return err
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			return err
+		}
+		c.releaseLooks([]dueLook{l})
+		return errHoldSuperseded
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
@@ -265,21 +322,43 @@ func (c *Client) auditVersion(ctx context.Context, tx Tx, action string, in loop
 	return c.writeWorkflowRecord(ctx, tx, r)
 }
 
+// holdChecks is when the loop runner looks for held instances next.
+type holdChecks struct {
+	next time.Time
+	// until is when the holdWindow of the last takeover ends. It is zero once a
+	// check that began after it has succeeded.
+	until time.Time
+}
+
 // checkVersionHolds releases the held instances that this build fits, if it is
-// time to ask for them: askHolds is set, or a service with versions has come to
-// next.
-func (c *Client) checkVersionHolds(ctx context.Context, next *time.Time) {
+// time to ask for them: askHolds is set, the build has just taken over, or a
+// service with versions has come to its next check.
+func (c *Client) checkVersionHolds(ctx context.Context, at *holdChecks) {
 	now := c.clock.Now()
 	asked := c.askHolds.Swap(false)
-	if !asked && (!c.reg.declaresVersions() || now.Before(*next)) {
+	if asked {
+		at.next, at.until = now, now
+		if c.gen.n > 0 { // without one nobody takes over
+			at.until = now.Add(holdWindow)
+		}
+	}
+	window := !at.until.IsZero()
+	if now.Before(at.next) || !window && !c.reg.declaresVersions() {
 		return
 	}
-	*next = now.Add(LoopEvery)
-	if err := c.releaseVersionHolds(ctx, asked); err != nil {
-		c.askHolds.Store(asked)
+	if err := c.releaseVersionHolds(ctx, window); err != nil {
+		if asked {
+			c.askHolds.Store(true)
+		}
 		if ctx.Err() == nil {
 			c.log.ErrorContext(ctx, "releasing held workflows failed", "error", err)
 		}
+	} else if !now.Before(at.until) {
+		at.until = time.Time{}
+	}
+	at.next = now.Add(LoopEvery)
+	if !at.until.IsZero() {
+		at.next = now.Add(holdAgain)
 	}
 }
 

@@ -23,6 +23,7 @@ the symbol alongside its path when moving code.
 | Dead letter of a delivery that no reaction fits | [hold](../../workflow_delivery.go) | `holdDelivery` |
 | Loop handler of an instance's version | [choice](../../workflow_version.go) | `ForVersion` |
 | Hold of an instance that no handler fits | [hold](../../workflow_hold.go) | `holdLook` |
+| No hold by a build that a newer one has replaced | [refusal](../../workflow_hold.go) | `newerAlive` |
 | Release by a build that has the handler | [release](../../workflow_hold.go) | `checkVersionHolds` |
 | Hold of an operation with a child that the build cannot run | [hold](../../operation_hold.go) | `askSupports` |
 | Migration of an operation's policy | [migration](../../operation_migration.go) | `MigrateOperation` |

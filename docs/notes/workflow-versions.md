@@ -122,7 +122,7 @@ If you drop one too early, nothing is lost: the work is held, and the build that
 
 | What | How it shows | Who ends the hold |
 | --- | --- | --- |
-| [An instance](workflow-recovery.md#an-instance-that-no-handler-fits), its version or its loop is not in the build | `next_action=resolve_version`, owner `operators`, a review date | Loom, when a build that carries the version is the newest, or you, by [migrating](#migrate) it |
+| [An instance](workflow-recovery.md#an-instance-that-no-handler-fits), its version or its loop is not in the build | `next_action=resolve_version`, owner `operators`, a review date | Loom, within 30 seconds after a build that carries the version becomes the newest, or you, by [migrating](#migrate) it |
 | [An operation](workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run) with a child that the build cannot run | `hold=unsupported_child` and the child, owner of the operation | Loom, at the next look of a build that supports it, or you, by migrating the policy |
 | [An operation](workflow-recovery.md#migrating-the-policy-of-an-operation) under a policy revision that the build does not list | `hold=policy_revision` | The same, or you, by going back to the frozen revision |
 | [A delivery](workflow-recovery.md#a-delivery-that-no-handler-fits) | a dead letter with the code `no_workflow_handler` | **You**: redrive it on a build that carries the version. Nothing does that by itself. |
@@ -152,6 +152,8 @@ The two commands need your code, so they are in your own operator binary (`cli/w
    the same file. **Do not restore a backup**: that loses work, and the effects in it would be made again.
 3. Look at `loom workflow versions` and at the dead letters. What began at a version that this build lacks is held, and
    everything else goes on as if the newer build had never been there.
+   What this build can run is released within 30 seconds after it took over, also what the newer build held
+   while it was being replaced. It needs no restart. A batch of slow looks can add a minute.
 4. To go forward again, deploy the newer build. It releases the instances itself. Redrive the dead letters.
 
 A policy that was migrated is an exception to "migrate down first": the older build can go back to the frozen

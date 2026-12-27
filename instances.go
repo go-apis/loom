@@ -85,6 +85,9 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 		look, cancel := context.WithTimeout(ctx, instanceBeatTimeout)
 		defer cancel()
 		var newest int64
+		// kept is whether this instance's last beat still counted, for every
+		// other instance, until the end of this one.
+		var kept bool
 		err := c.db.QueryRow(look, `
 			WITH me AS (
 				INSERT INTO loom_instances (service, instance, generation, revision, seen_at)
@@ -93,9 +96,11 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 			), gone AS (
 				DELETE FROM loom_instances WHERE service=$1 AND seen_at < now() - make_interval(secs => 10 * $5::float8)
 			)
-			SELECT coalesce(max(generation), 0) FROM loom_instances
-			WHERE service=$1 AND instance <> $2 AND seen_at > now() - make_interval(secs => $5::float8)`,
-			c.reg.Service, id, c.gen.n, c.gen.revision, alive).Scan(&newest)
+			SELECT coalesce(max(generation) FILTER (WHERE instance <> $2), 0),
+			       coalesce(bool_or(instance = $2 AND seen_at > now() - make_interval(secs => $6::float8)), false)
+			FROM loom_instances
+			WHERE service=$1 AND seen_at > now() - make_interval(secs => $5::float8)`,
+			c.reg.Service, id, c.gen.n, c.gen.revision, alive, (c.beatFreshFor-instanceBeatTimeout).Seconds()).Scan(&newest, &kept)
 		if err != nil {
 			if ctx.Err() == nil {
 				// Keep the last answer, but newest stops trusting it once
@@ -108,7 +113,7 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 		// The answer describes the query's start, not when a paused process
 		// finally got CPU to receive it. Never renew freshness with an old answer.
 		priorBeat := c.beatAt.Swap(&checkedAt)
-		recovered := priorBeat == nil || checkedAt.Sub(*priorBeat) >= c.beatFreshFor || c.beatStale.Load()
+		recovered := priorBeat == nil || !kept || checkedAt.Sub(*priorBeat) >= c.beatFreshFor || c.beatStale.Load()
 		switch now := newest > c.gen.n; {
 		case now && !was:
 			c.log.InfoContext(ctx, "a newer generation is alive: this instance leaves timers, batches and projections to it",
@@ -124,7 +129,8 @@ func (c *Client) runInstances(ctx context.Context, poll time.Duration, ready cha
 			}
 		}
 		if newest <= c.gen.n && (was || recovered) {
-			// another build may have held what this one fits, or left what it lacks
+			// Another build may have held what this one fits, or left what it
+			// lacks. An older one may have been the newest while !kept.
 			c.askHolds.Store(true)
 			// A superseded or stale runner may be asleep on a long idle poll.
 			// The successful refresh restores its work now, not at that poll.

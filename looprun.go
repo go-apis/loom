@@ -209,7 +209,7 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 		}
 		t := c.clock.NewTicker(ctx, every)
 		defer t.Stop()
-		var nextHolds time.Time
+		var holds holdChecks
 		for {
 			// an instance a newer generation has superseded leaves the
 			// looks to it: they are the newest build's code to run
@@ -241,7 +241,7 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 					loops = true
 					c.askHolds.Store(true)
 				}
-				c.checkVersionHolds(ctx, &nextHolds)
+				c.checkVersionHolds(ctx, &holds)
 				n, err := c.lookDue(ctx, loopBatch)
 				if err != nil {
 					if ctx.Err() != nil {
@@ -334,6 +334,14 @@ func (c *Client) lookDue(ctx context.Context, limit int) (int, error) {
 	}
 	for i, l := range due {
 		if err := c.look(ctx, l); err != nil {
+			if errors.Is(err, errHoldSuperseded) {
+				c.releaseLooks(due[i+1:])
+				// The next beat says the same, or that it has gone again.
+				if !c.superseded.Swap(true) {
+					c.log.InfoContext(ctx, "a newer generation is alive: this instance holds no workflow, and leaves its looks to it", c.genAttrs()...)
+				}
+				return i, nil
+			}
 			if ctx.Err() != nil {
 				c.releaseLooks(due[i:])
 				return len(due), err

@@ -1047,8 +1047,11 @@ version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item
 
 - **To resolve it, deploy a build that carries the version**, roll back to one, or
   [migrate the instance](#migrating-an-instance-to-another-version). A build that carries it
-  releases the instance itself when it starts as the newest, or within a minute. The failure count,
-  retry time or park from before the hold are as they were.
+  releases the instance itself, within 30 seconds after it starts as the newest or becomes the newest again.
+  A batch of slow looks can add a minute. That includes what an older build was still holding
+  [when it was replaced](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#an-instance-in-progress).
+  Without a generation on PostgreSQL it looks when it starts, and once a minute only if it declares a
+  version. The failure count, retry time or park from before the hold are as they were.
 - `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
   instance held, and its parent is told once that it is parked.
 - Events, messages, answers of people and agents, and finishes of operation children are

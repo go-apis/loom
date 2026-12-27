@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -31,10 +32,21 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 				calls := 0
 				stopped = false
 				dying := openResourceTest(t, b.cfg)
+				// The tap runs in whatever goroutine calls the store, so it only
+				// notes what is wrong. This one reports it.
+				var (
+					mu    sync.Mutex
+					wrong []error
+				)
+				life := t.Context()
 				dying.db = &tappedStorage{dying.db, func() {
+					mu.Lock()
+					defer mu.Unlock()
 					// A service that is killed here leaves what is committed.
-					if got, open := b.read(t, id); open == 0 && got.Status != "completed" {
-						t.Errorf("killed before call %d, it leaves every item settled and the batch %s", calls, got.Status)
+					if got, open, err := b.progress(life, id); err != nil {
+						wrong = append(wrong, fmt.Errorf("reading the batch before call %d: %w", calls, err))
+					} else if open == 0 && got.Status != "completed" {
+						wrong = append(wrong, fmt.Errorf("killed before call %d, it leaves every item settled and the batch %s", calls, got.Status))
 					}
 					if calls++; calls > point {
 						stopped = true
@@ -43,6 +55,15 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 				}}
 				_, err := dying.batchStep(ctx)
 				stop()
+				// Close writes nothing, so the store stays as the killed service
+				// left it. It waits for the client's work, and from then on the
+				// client's gauges, which any later test may collect, do not read.
+				if err := dying.Close(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				for _, err := range wrong {
+					t.Error(err)
+				}
 				if stopped != (err != nil) {
 					t.Fatalf("stopped=%v at call %d: %v", stopped, point, err)
 				}
@@ -211,16 +232,22 @@ func (b *batchTest) enqueue(t *testing.T, n int) uuid.UUID {
 	return id
 }
 
-// read is a batch and how many of its items are not settled, at one moment.
-func (b *batchTest) read(t *testing.T, id uuid.UUID) (got Batch, open int) {
+func (b *batchTest) read(t *testing.T, id uuid.UUID) (Batch, int) {
 	t.Helper()
-	if err := b.db.QueryRow(t.Context(), `
-		SELECT status, total, done, failed,
-			(SELECT count(*) FROM loom_batch_items i WHERE i.batch_id=b.id AND i.status IN ('pending','working'))
-		FROM loom_batches b WHERE id=$1`, id).Scan(&got.Status, &got.Total, &got.Done, &got.Failed, &open); err != nil {
+	got, open, err := b.progress(t.Context(), id)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return got, open
+}
+
+// progress is a batch and how many of its items are not settled, at one moment.
+func (b *batchTest) progress(ctx context.Context, id uuid.UUID) (got Batch, open int, err error) {
+	err = b.db.QueryRow(ctx, `
+		SELECT status, total, done, failed,
+			(SELECT count(*) FROM loom_batch_items i WHERE i.batch_id=b.id AND i.status IN ('pending','working'))
+		FROM loom_batches b WHERE id=$1`, id).Scan(&got.Status, &got.Total, &got.Done, &got.Failed, &open)
+	return got, open, err
 }
 
 // expireClaims makes every claim as old as one that a killed service left.

@@ -129,7 +129,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `no_workflow_handler`, the owner `operators`, a review time and the next action
   `resolve_version`, which names its version, those that the build carries and the remedy. Events,
   answers, finishes and messages are still recorded. The hold ends by itself, with the
-  earlier failure count, when a build that carries the version is the newest. `Client.EndWait`
+  earlier failure count, within 30 seconds after a build that carries the version becomes the newest (slow looks
+  can add a minute). That build needs no `@v` and no restart, also if the build it replaced was still
+  holding instances: with generations, that one holds none once a newer one is alive. `Client.EndWait`
   answers `loom.ErrWorkflowHeld`, and `RestartChild` leaves it held. `Child.Version` tells a parent the
   version of a child. `loom workflow versions` and `Client.WorkflowVersions` count the open
   work at each version, so that you know when a build may drop one

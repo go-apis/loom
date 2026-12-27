@@ -129,7 +129,7 @@ func (r *versionRig) open(cfg Config) {
 	}
 	r.Client = c
 	c.askHolds.Store(true)
-	c.checkVersionHolds(r.t.Context(), new(time.Time))
+	c.checkVersionHolds(r.t.Context(), new(holdChecks))
 	if c.askHolds.Load() {
 		r.t.Fatalf("the check failed: %s", r.logs.String())
 	}
@@ -419,7 +419,7 @@ func TestWorkflowVersionHoldIsReleasedByAFittingBuild(t *testing.T) {
 			// a service with versions asks once a minute, whoever held the row
 			held := r.Client
 			r.open(r.config(both))
-			next := r.clock.Now().Add(LoopEvery)
+			next := holdChecks{next: r.clock.Now().Add(LoopEvery)}
 			r.free(ref)
 			w05Exec(t, r.Client, `UPDATE loom_loop_due SET next_look=clock_timestamp()`)
 			pollWorkflow(t, held, 10, 1)
@@ -429,7 +429,7 @@ func TestWorkflowVersionHoldIsReleasedByAFittingBuild(t *testing.T) {
 			r.checkVersionHolds(ctx, &next)
 			r.free(ref)
 
-			// one without versions asks only at Start, or when it is the newest again
+			// one without versions asks only when it takes over: at Start, or when it is the newest again
 			counted := &countedStorage{Storage: r.db}
 			r.db = counted
 			r.reg.Aggregates[0].Version = 0
@@ -438,10 +438,26 @@ func TestWorkflowVersionHoldIsReleasedByAFittingBuild(t *testing.T) {
 			if sent := counted.take(); len(sent) != 0 {
 				t.Errorf("it asked: %v", sent)
 			}
+			// It goes on for a while where an older build can be at work, and
+			// then never again. Each check is one query, of an empty index.
 			r.askHolds.Store(true)
-			r.checkVersionHolds(ctx, &next)
-			if sent := counted.take(); len(sent) != 1 {
-				t.Errorf("it sent %v, want one query", sent)
+			var asked []time.Duration
+			for began := r.clock.Now(); r.clock.Now().Sub(began) <= time.Hour; r.clock.Jump(time.Second) {
+				r.checkVersionHolds(ctx, &next)
+				if sent := counted.take(); len(sent) == 1 {
+					asked = append(asked, r.clock.Now().Sub(began))
+				} else if len(sent) > 1 {
+					t.Fatalf("it sent %v, want one query", sent)
+				}
+			}
+			want := []time.Duration{0}
+			if store.Postgres() {
+				for at := holdAgain; at <= holdWindow; at += holdAgain {
+					want = append(want, at)
+				}
+			}
+			if !slices.Equal(asked, want) || len(asked) > 7 {
+				t.Errorf("in the hour after a takeover it asked at %v, want %v", asked, want)
 			}
 			if len(raw()) != 0 {
 				t.Error("a released row keeps its hold")

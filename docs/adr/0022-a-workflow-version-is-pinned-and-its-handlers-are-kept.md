@@ -138,6 +138,21 @@ All of it is additive, and the same on PostgreSQL and SQLite.
 version 2 but still begins work at 1. The second makes 2 current and carries 1.
 Going back from the second to the first holds nothing.
 
+**An older build that is still at work when a newer one takes over** leaves no hold behind,
+wherever it was in a batch of up to 50 looks. With generations on PostgreSQL:
+
+- **It holds nothing more.** The statement that holds asks `loom_instances` for a live newer
+  generation, in the hold's own transaction. If there is one, the older build changes nothing, gives
+  its claims back and stops looking. So it does not matter how long it stalled before.
+- **A hold that it was just committing** cannot be seen yet by the newer build's first check. So that build
+  checks every 5 seconds for 30 seconds after it took over, whether or not it declares a version. PostgreSQL ends a
+  transaction that holds and then does nothing for 10 seconds, so none commits after that window.
+
+So every hold that the newest build fits is **released within 30 seconds** of its takeover, by itself. Between
+two checks a build may make a batch of looks, and slow ones can add up to a minute. "Takes over" means its first
+beat as the newest generation alive: at `Start`, after a newer one has gone, or after its own
+beats had stopped for so long that an older build could count as the newest.
+
 A build may drop a version when `loom workflow versions` counts none of it. For
 Rigger that is at least 7 days after the last plan began at it.
 
@@ -323,7 +338,8 @@ Loom releases since W06 already show and respect one.
 - `EndWait` and `RestartChild` refuse to clear it. An older Loom that does clear it
   meets the same check at the next look.
 - Events, inbox messages, answers and finishes are still recorded.
-- When a build that carries the version becomes the newest, it releases the row with
+- When a build that carries the version becomes the newest, it releases the row
+  [within 30 seconds](#an-instance-in-progress), with
   its earlier failure count, and records that. The version did not change.
 
 A **delivery** is held as a dead letter under its process, with the same code and
@@ -380,15 +396,18 @@ longest work lasts. B remains possible later: the recorded versions are what it 
 - **No more statements** for a dispatch, look, settlement, reaction, effect or operation
   turn. The new columns travel in statements that run already, as nulls, and a look
   compares one integer.
-- **One query** when an instance starts, or becomes the newest again, for held rows.
-  It reads an empty partial index.
+- **Seven queries** for held rows in the 30 seconds after an instance takes over: one at once, and one every
+  5 seconds. Then none until it takes over again. Each reads an empty partial index. It is **one query**
+  on SQLite, and on PostgreSQL without a generation, where no build takes over from another.
+  `TestWorkflowVersionHoldIsReleasedByAFittingBuild` counts them over an hour.
+- An instance's beat is one statement, as before. It now also reads how old its own last beat was.
 - **One migration**: nullable columns, which on PostgreSQL rewrite nothing but take a
   short exclusive lock, and three empty tables.
 - No generated code changes and no new setting. Only instances of a removed loop
   behave differently: they are held.
 
 A service that declares `@v` on a process pays one insert and one delete for each
-delivery. One that declares any version checks for held rows once a minute.
+delivery. One that declares any version checks for held rows once a minute, besides those after a takeover.
 
 ## T04: which part comes first
 
@@ -420,7 +439,7 @@ These replace O09 once this ADR is accepted. Every test runs as `postgres` and
 | **V01** (T04a) | — | Fixture capture and load, refusal of live calls, the comparable record. Commit fixtures made by the release **before** this work. | `TestReplayFixtureRoundTrip`, `TestReplayRefusesLiveCalls` |
 | **V02** | V01 | `@v`, `look`, `react`, `migrate` and `@in` in SDL, generated names, `loom compat`. | `TestWorkflowVersionSchema`, `TestWorkflowVersionStubsNameTheirVersion`, `TestCompatReportsADroppedWorkflowVersion` (no store) |
 | **V03** | V02 | Columns, tables, pins on loops and plans, the floor row. | `TestWorkflowVersionMigration`, `TestWorkflowVersionLegacyInstanceIsVersionOne`, `TestWorkflowVersionFloorRefusesAnOlderLoom`, `TestWorkflowVersionUndeclaredAddsNoStatements` |
-| **V04** | V03 | Choice of handler, holds, release, inspection, supervision. | `TestAnIncompatibleWorkflowIsHeld`, `TestWorkflowVersionHoldIsReleasedByAFittingBuild`, `TestWorkflowVersionHoldKeepsInput`, `TestWorkflowVersionRemovedLoopIsHeld`, `TestWorkflowVersionParentAndChild`, `TestWorkflowVersionKeepsHeldResources`, `TestWorkflowVersionElectionIsUnchanged` (PostgreSQL) |
+| **V04** | V03 | Choice of handler, holds, release, inspection, supervision. | `TestAnIncompatibleWorkflowIsHeld`, `TestWorkflowVersionHoldIsReleasedByAFittingBuild`, `TestWorkflowVersionHoldKeepsInput`, `TestWorkflowVersionRemovedLoopIsHeld`, `TestWorkflowVersionParentAndChild`, `TestWorkflowVersionKeepsHeldResources`, `TestWorkflowVersionElectionIsUnchanged` (PostgreSQL), `TestAnOldBuildCannotLeaveAHold` (PostgreSQL) |
 | **V05** | V03 | Versions of deliveries, through retry, crash, dead letter and redrive. | `TestWorkflowVersionDeliveryKeepsItsVersion`, `TestWorkflowVersionEffectInDoubtIsNotRepeated`, `TestWorkflowVersionLegacyDelivery` |
 | **V06** | V04 | `Supports`, `UnsupportedChild`, holds in history and view. | `TestWorkflowVersionOperationResumesOnACompatibleBuild` (Rigger 1), `TestWorkflowVersionUnsupportedChildHoldsTheOperation` (Rigger 2), `TestWorkflowVersionPersonAnswersAfterDeploys` (72h step, 7-day plan) |
 | **V07** | V06 | Policy migrations, their records, return to the frozen revision. | `TestWorkflowVersionPolicyMigrationIsRecorded` (Rigger 3), `TestWorkflowVersionPolicyMigrationRacesALook`, `TestWorkflowVersionOperationRollback` (Rigger 4), `TestWorkflowVersionRollbackAfterPolicyMigration` (Rigger 4, migrated) |
