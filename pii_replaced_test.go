@@ -616,19 +616,20 @@ func TestDamagedPIIStillFails(t *testing.T) {
 					s.tell(id, "d")
 					s.card(id, "c")
 					s.project(0)
+					// The key and its event are put two seconds back, so that what came
+					// after them looks later even if the clock steps back meanwhile. It is
+					// one transaction, as the one that made them: PostgreSQL knows it.
+					var minted, at time.Time
+					s.ok(s.db.QueryRow(ctx, `SELECT created_at FROM loom_keys WHERE stream_id=$1`, id).Scan(&minted))
+					s.ok(s.db.QueryRow(ctx, `SELECT at FROM loom_events WHERE aggregate_id=$1 AND version=$2`, id, first).Scan(&at))
+					tx, err := s.db.Begin(ctx)
+					s.ok(err)
+					pagingExec(t, tx, `UPDATE loom_events SET at=$1 WHERE aggregate_id=$2 AND version=$3`, at.Add(-2*time.Second), id, first)
+					pagingExec(t, tx, `UPDATE loom_keys SET created_at=$1 WHERE stream_id=$2`, minted.Add(-2*time.Second), id)
 					if v0223 {
-						// not through an UPDATE on PostgreSQL alone: that is another transaction
-						if s.pool != nil {
-							pagingExec(t, s.db, `ALTER TABLE loom_keys RENAME COLUMN minted_after TO was`)
-							pagingExec(t, s.db, `ALTER TABLE loom_keys ADD COLUMN minted_after bigint`)
-							defer func() {
-								pagingExec(t, s.db, `ALTER TABLE loom_keys DROP COLUMN minted_after`)
-								pagingExec(t, s.db, `ALTER TABLE loom_keys RENAME COLUMN was TO minted_after`)
-							}()
-						} else {
-							pagingExec(t, s.db, `UPDATE loom_keys SET minted_after=NULL WHERE stream_id=$1`, id)
-						}
+						pagingExec(t, tx, `UPDATE loom_keys SET minted_after=NULL WHERE stream_id=$1`, id)
 					}
+					s.ok(tx.Commit(ctx))
 					for _, version := range []int{first, first + 1} {
 						repair := s.damage("loom_events", "data", "aggregate_id=$1 AND version=$2", id, version)
 						fails(t, id, says)
