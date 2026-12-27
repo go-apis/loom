@@ -29,9 +29,11 @@ Until it is told, such an instance can still return an erased value that it open
 
 These values **fail to open**, although they were sealed with the erased key:
 
-- An event of a dispatch that was under way during the `Shred`, if it commits after the new key was made. The same goes for a dispatch on an instance that has not yet been told of the shred.
+- An event of a dispatch that was under way during the `Shred`, if it commits after the new key was made. The same goes for a dispatch on an instance that has not yet been told of the shred. A client that was never started is not told at all: it keeps the key that it has read for as long as it lives.
 - A row whose transaction began after the new key's did, but was sealed with the old one. A projection's row is right again after a rebuild.
 - Under a key of v0.223.0: an event of an application whose clock is ahead of the database's by more than the time between the event and the key. On SQLite, also one that is the stream's last event before the key and less than 5 seconds older.
+
+**An event that does not open stops every projection and process of the service**, for all streams, because they read one log. The `log reader failed` error names the event and its stream, and `Client.Status` shows the lag.
 
 **Shred the stream again** to make it readable. This also erases what came after the first shred. The next key is then made after all of it, with its position.
 

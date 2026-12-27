@@ -609,20 +609,38 @@ func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, er
 	}
 	n := 0
 	for _, kr := range all {
-		dek, err := from.Unwrap(ctx, kr.wrapped)
-		if err != nil {
-			return n, fmt.Errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", kr.service, kr.namespace, kr.id, err)
+		for {
+			dek, err := from.Unwrap(ctx, kr.wrapped)
+			if err != nil {
+				return n, fmt.Errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", kr.service, kr.namespace, kr.id, err)
+			}
+			w, err := to.Wrap(ctx, dek)
+			if err != nil {
+				return n, fmt.Errorf("loom: rewrap %s/%s/%s: wrap with new keys: %w", kr.service, kr.namespace, kr.id, err)
+			}
+			// Only over the key that was read: a Shred may have erased it since, and
+			// newer data may have made another one, which this would destroy.
+			tag, err := db.Exec(ctx, `
+				UPDATE loom_keys SET wrapped_dek=$4
+				WHERE service=$1 AND namespace=$2 AND stream_id=$3 AND wrapped_dek=$5`,
+				kr.service, kr.namespace, kr.id, w, kr.wrapped)
+			if err != nil {
+				return n, err
+			}
+			if tag.RowsAffected() > 0 {
+				n++
+				break
+			}
+			err = db.QueryRow(ctx, `
+				SELECT wrapped_dek FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
+				kr.service, kr.namespace, kr.id).Scan(&kr.wrapped)
+			if errors.Is(err, pgx.ErrNoRows) {
+				break // erased
+			}
+			if err != nil {
+				return n, err
+			}
 		}
-		w, err := to.Wrap(ctx, dek)
-		if err != nil {
-			return n, fmt.Errorf("loom: rewrap %s/%s/%s: wrap with new keys: %w", kr.service, kr.namespace, kr.id, err)
-		}
-		if _, err := db.Exec(ctx, `
-			UPDATE loom_keys SET wrapped_dek=$4 WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
-			kr.service, kr.namespace, kr.id, w); err != nil {
-			return n, err
-		}
-		n++
 	}
 	return n, nil
 }

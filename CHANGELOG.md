@@ -99,6 +99,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   streams that `v0.223.0` shredded. A rebuild keeps the newer values, and dead letters of such a stream can be
   dismissed. Damaged data and a missing key still fail. `Migrate` adds the column `minted_after` to
   `loom_keys` ([how it is told, and when it cannot be](docs/notes/shredded-streams.md)).
+- **`Rewrap` (`loom rewrap`) no longer brings back a key that was shredded while it ran.** If the stream had new
+  `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
+  could not be read any more. It now wraps the new key instead. `v0.223.0` and older releases do this: do not run
+  `Rewrap` there while streams are being shredded.
+- The `log reader failed` error names the event and the stream that does not open. It stops all projections and
+  processes of the service, and did not say which stream was to be repaired.
 - **`Migrate` beside a running service on PostgreSQL no longer fails with a deadlock** (SQLSTATE 40P01). It tries
   the step again by itself, up to 10 times, so a deploy need not repeat the call. It also locks one table
   at a time now, and leaves out what is there already, so that it no longer brings the service's dispatches into

@@ -124,7 +124,8 @@ func (c *Client) queryEventsOnce(ctx context.Context, q querier, sql string, arg
 	rows.Close()
 	for _, e := range out {
 		if e.raw, err = c.decryptEventData(ctx, q, e.Namespace, e.AggregateID, e.Type, e.raw, sealedWhen{seq: e.GlobalSeq, at: e.At}); err != nil {
-			return nil, err
+			// The runners stop here for all streams, so say which one it is.
+			return nil, fmt.Errorf("event %d, a %s of %s %s/%s: %w", e.GlobalSeq, e.Type, e.AggregateType, e.Namespace, e.AggregateID, err)
 		}
 		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
 			e.key = keyUseOf(ctx).key(e.Namespace, e.AggregateID)
