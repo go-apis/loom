@@ -158,7 +158,8 @@ keeps two connections and has eight processes:
 | 16 | 9 | 8 | 8 | 5 |
 
 With one share, a slow timer delays the other timers and every reaction, and a slow
-reaction delays every timer. `Start` then logs a warning that names the `MaxConns` at which they run side by
+reaction delays every timer. **A `Client.Every` function or a timer's command that waits for a reaction then
+waits for ever**, since the reaction cannot start before it ends: give it a deadline, or the pool one more connection. `Start` then logs a warning that names the `MaxConns` at which they run side by
 side, and it also warns if only one timer can fire at a time. These are the least at which nothing hangs,
 not recommended sizes.
 

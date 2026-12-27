@@ -60,7 +60,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   through the client in its transaction. With the default settings a pool of 4, 5 or 6 could stop for ever
   in `v0.223.0` under such handlers, and now does not. **On the least pool there is one share**: a timer
   and a reaction take turns, so a slow one delays all others, where `v0.223.0` ran up to two
-  reactions and a timer at once. `Start` logs a warning that names the `MaxConns` that ends this, one more.
+  reactions and a timer at once. **A `Client.Every` function or a timer's command that waits for a reaction then waits
+  for ever**, unless it has a deadline: the reaction cannot start before it ends. `Start` logs a warning that names the `MaxConns` that ends this, one more.
 
 - On SQLite, timers, schedules, `Client.Every` functions and `@retry` reactions that a
   killed process was firing are fired again at the next process's first poll, at their
@@ -111,6 +112,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   deadlocks: 23% of them before in a busy test, and none after ([measurements](docs/measurements/migrate-deadlocks.md)).
   Loom's own schema is therefore no longer applied in one transaction. If `Migrate` is stopped, the next call
   completes it. Loom does not repeat a dispatch that ends in a deadlock.
+- A service that stops no longer leaves a timer claimed that it did not fire. On PostgreSQL that one, and what waits behind
+  it for the same instance, then waited for the end of the claim, up to 5 minutes. `v0.223.0` could leave a whole batch.
 - **A batch now completes when the service was stopped in the middle of a chunk.** `v0.223.0` looked for
   completion only at the end of a chunk, so such a batch could stay `running` for ever with every item done. The last item
   now completes its batch in its own transaction. Batches that an older build left like that are

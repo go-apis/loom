@@ -356,7 +356,12 @@ const timerClaimMark = `((extract(epoch FROM fire_at) * 1000000)::bigint)::text`
 // pushed-out fire_at keeps other pollers off it afterwards, with no lock held.
 // hold is what holdTimer answered for the row. fired, on PostgreSQL, is the row
 // before it: the same statement deletes that one, as deleteClaimed does.
+//
+// A runner that stops does not cut the statement off: the claim could commit
+// all the same, and nobody would know that it is to be given back.
 func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, fired *dueTimer) (d dueTimer, ok bool, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	d = dueTimer{key: row.key, dueAt: row.at}
 	if c.pool == nil {
 		// one writer, so nothing to skip: the condition on fire_at is enough.
@@ -369,9 +374,13 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, 
 			c.reg.Service, row.key, row.at, d.leasedAt, d.leasedAt.UnixMicro(), hold.id).
 			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.storedAt)
 	} else {
-		with, args := "", []any{c.reg.Service, row.key, row.at, timerLease.Seconds()}
+		with, after, args := "", "", []any{c.reg.Service, row.key, row.at, timerLease.Seconds()}
 		if fired != nil {
-			with = `WITH fired AS (DELETE FROM loom_timers WHERE service = $1 AND key = $5 AND fire_at = $6 AND command = $7)`
+			with = `WITH fired AS (DELETE FROM loom_timers WHERE service = $1 AND key = $5 AND fire_at = $6 AND command = $7 RETURNING 1)`
+			// The next row is not locked before the fired one is. A transaction that
+			// cancels or arms both again can hold the fired one, and waits for the
+			// next: with that one locked here, each would wait for the other.
+			after = ` AND (SELECT count(*) FROM fired) >= 0`
 			args = append(args, fired.key, fired.leasedAt, fired.cmd)
 		}
 		err = c.db.QueryRow(ctx, with+`
@@ -379,7 +388,7 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, 
 			strings.ReplaceAll(timerClaimMark, "fire_at", "lease.fire_at")+`)
 			FROM (
 				SELECT service, key FROM loom_timers
-				WHERE service = $1 AND key = $2 AND fire_at = $3
+				WHERE service = $1 AND key = $2 AND fire_at = $3`+after+`
 				FOR UPDATE SKIP LOCKED
 			) due, (SELECT now() + make_interval(secs => $4) AS fire_at) lease
 			WHERE t.service = due.service AND t.key = due.key
