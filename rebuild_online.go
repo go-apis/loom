@@ -103,6 +103,11 @@ const (
 // failure, leaves the live view and checkpoint untouched and removes
 // the shadow rows. Rebuild's contract is unchanged.
 func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *RebuildOnlineOptions) error {
+	ctx, leave, err := c.enter(ctx, "rebuild online")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	var def *ProjectionDef
 	for _, p := range c.reg.Projections {
 		if p.Name == projection {

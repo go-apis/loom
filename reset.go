@@ -36,6 +36,11 @@ import (
 // reset: their unwrapped-key caches can hold a deleted stream's key,
 // and a re-created stream with the same id mints a fresh one.
 func (c *Client) Reset(ctx context.Context) ([]string, error) {
+	ctx, leave, err := c.enter(ctx, "reset")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err

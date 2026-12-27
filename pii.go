@@ -422,6 +422,11 @@ func (c *Client) decryptEventData(ctx context.Context, q querier, namespace stri
 // that event is redacted like the others; pii_replaced.go has what happens once
 // there is a new one.
 func (c *Client) Shred(ctx context.Context, namespace string, id uuid.UUID) error {
+	ctx, leave, err := c.enter(ctx, "shred")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if c.blobs != nil {
 		if err := c.blobs.DeletePrefix(ctx, c.shredPrefix(namespace, id)); err != nil {
 			return fmt.Errorf("loom: shred %s/%s files: %w", namespace, id, err)

@@ -112,5 +112,14 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /batches/{id}", c.apiGetBatch)
 	mux.HandleFunc("GET /batches/{id}/failures", c.apiBatchFailures)
 	mux.HandleFunc("GET /batches/{id}/stream", c.apiBatchStream)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Whatever writes is a POST. Another instance can take it.
+		if r.Method == http.MethodPost {
+			if err := c.refused(r.Context()); err != nil {
+				apiError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

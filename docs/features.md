@@ -621,7 +621,8 @@ terminates older leaders by hand.
 **Since** unreleased · **adopt rule** none
 
 `client.Close(ctx)` cancels what `Start` runs and returns once all of it has
-ended. Then it closes the SQLite file and gives up the controller lock. If
+ended, and every call that writes, such as a redrive, that is under way. New
+ones get `loom.ErrClosed`. Then it closes the SQLite file and gives up the controller lock. If
 `ctx` ends first, the error names what still runs, and nothing is given up.
 A pool passed as `Config.DB` stays yours to close.
 

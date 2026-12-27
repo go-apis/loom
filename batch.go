@@ -75,6 +75,11 @@ type BatchFailure struct {
 // EnqueueBatch persists a batch outside any unit of work (API-layer use)
 // and returns its id. The batch runner works it asynchronously.
 func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Command) (uuid.UUID, error) {
+	ctx, leave, err := c.enter(ctx, "enqueue batch")
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer leave()
 	if len(cmds) == 0 {
 		return uuid.Nil, fmt.Errorf("loom: empty batch")
 	}

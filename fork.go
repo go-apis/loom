@@ -68,6 +68,11 @@ type ForkResult struct {
 // correlation; its cause is fork:<namespace>/<id>@<seq> of the event it
 // copies.
 func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult, error) {
+	ctx, leave, err := c.enter(ctx, "fork stream")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	agg := c.reg.aggregateDef(opts.Aggregate)
 	switch {
 	case agg == nil:

@@ -61,6 +61,11 @@ func (c *Client) FinishOperationChild(ctx context.Context, parent ChildRef, oper
 // the accepted attempt. References must be non-blank UTF-8 strings without NUL.
 // Loom stores and displays them without resolving or verifying their content.
 func (c *Client) FinishOperationChildWithEvidence(ctx context.Context, parent ChildRef, operationID, childID string, attempt int, finish OperationFinish, refs []string) (bool, error) {
+	ctx, leave, err := c.enter(ctx, "finish operation child")
+	if err != nil {
+		return false, err
+	}
+	defer leave()
 	if attempt < 1 || !operationPlanKey(operationID) || !operationPlanKey(childID) {
 		return false, errors.New("loom: operation finish needs operation and child IDs and a positive attempt")
 	}

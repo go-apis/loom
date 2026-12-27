@@ -99,6 +99,11 @@ func (e *StalePlanError) Error() string {
 // everything its reactions read: what they decide at the run may differ
 // from what they decided here.
 func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Plan, error) {
+	ctx, leave, err := c.enter(ctx, "plan")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	if v, ok := cmd.(Validator); ok {
 		if err := v.Validate(); err != nil {
 			return nil, fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
@@ -115,7 +120,6 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 	var (
 		events  []PlannedEvent
 		version int
-		err     error
 	)
 	// a writer that lands on the same stream mid-plan is a conflict, as
 	// for a dispatch: plan again against what it wrote
@@ -477,6 +481,11 @@ func (c *Client) PlannedCommand(ctx context.Context, namespace string, id uuid.U
 // planned against (StalePlanError otherwise), so what runs is what the
 // plan showed.
 func (c *Client) RunPlan(ctx context.Context, namespace string, id uuid.UUID) error {
+	ctx, leave, err := c.enter(ctx, "run plan")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	ctx, _ = c.trackKeys(ctx) // of the command
 	tx, err := c.db.Begin(ctx)
 	if err != nil {

@@ -125,6 +125,11 @@ func settleWaits(held []Wait, told Looking, said *lookSaid) []Wait {
 // deadline passes and told the wait has expired. An instance with no
 // looks due — never created, or done — is given them.
 func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.UUID, w Wait) error {
+	ctx, leave, err := c.enter(ctx, "wait")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if err := w.check(); err != nil {
 		return err
 	}
@@ -144,6 +149,11 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 // authorize the target and action. Managed waits are refused, and so is the
 // LoopParkedWait of an instance that no handler fits (ErrWorkflowHeld).
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
+	ctx, leave, err := c.enter(ctx, "wait")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if ManagedWait(name) {
 		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)
 	}

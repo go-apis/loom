@@ -143,6 +143,15 @@ func (c *Client) openArchivePacked(seq int64, ref archiveRef, sealed []byte) ([]
 // by PreviewRetention. No hot or restored event is eligible. Each block
 // is verified independently. A retry skips all committed references.
 func (c *Client) OffloadArchives(ctx context.Context, aggregate string) (int, error) {
+	ctx, leave, err := c.enter(ctx, "offload archives")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+	return c.offloadArchives(ctx, aggregate)
+}
+
+func (c *Client) offloadArchives(ctx context.Context, aggregate string) (int, error) {
 	if c.retentionDryRun {
 		return 0, errors.New("loom: retention is in dry-run mode")
 	}

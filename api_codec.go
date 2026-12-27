@@ -51,6 +51,17 @@ func apiError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// apiEnter is enter for a handler that makes more than one call that writes, so
+// that Close cannot come between them.
+func (c *Client) apiEnter(w http.ResponseWriter, r *http.Request, name string) (_ *http.Request, leave func(), ok bool) {
+	ctx, leave, err := c.enter(r.Context(), name)
+	if err != nil {
+		apiError(w, http.StatusServiceUnavailable, err.Error())
+		return r, nil, false
+	}
+	return r.WithContext(ctx), leave, true
+}
+
 func orEmpty[T any](in []T) []T {
 	if in == nil {
 		return []T{}

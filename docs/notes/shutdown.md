@@ -4,8 +4,9 @@
 work, cancels what `Start` runs and waits until all of it has ended: loops,
 resource calls, timers, batches, the relay, projections, processes, bus
 deliveries, elections, the watchdog, the listener, retention and series
-maintenance. A `Dispatch` that a caller has under way is waited for too, and is
-not canceled. Then it closes the SQLite file that `Config.SQLitePath` named, and
+maintenance. A call that writes and that a caller has under way, such as `Dispatch`
+or `RedriveDeadLetter`, is waited for too, and is not canceled. So whatever it does
+outside is still recorded. Then it closes the SQLite file that `Config.SQLitePath` named, and
 last gives up the controller lock of a local resource driver.
 
 ## Order for a server
@@ -44,7 +45,7 @@ pool.Close()
 
 - `nil`: nothing of the client runs any more, and its store is closed.
 - A `*loom.CloseError`: `ctx` ended first. `Running` names what still runs, such
-  as `timers`, `loops` or `process:billing`, and `errors.Is` finds the context's
+  as `timers`, `loops`, `redrive` or `process:billing`, and `errors.Is` finds the context's
   error. The store is still open and the controller lock is held, so no second
   controller with a local driver can start. On SQLite no other client takes a timer
   that this one still fires. Call `Close` again to go on waiting.
@@ -52,17 +53,49 @@ pool.Close()
   closed all the same, and every later `Close` answers the same.
 
 `Close` can be called more than once, by several goroutines, before `Start` and
-after a `Start` that failed. Once it was called, `Dispatch` and `Start` return
-`loom.ErrClosed`, also if it timed out, and so does a `Start` that was under way.
-`Close` waits for whatever that one launched. Work that had begun may still dispatch
-what it decided. On SQLite everything else that needs the store returns
-`loom.ErrClosed` once the file is closed. On PostgreSQL reads go on working for as
-long as your pool is open.
+after a `Start` that failed. A `Start` that was under way returns `loom.ErrClosed`,
+and `Close` waits for whatever it launched.
 
 `Close` cannot end code that ignores its context. Pass the context of a look, a
 reaction or a `Client.Every` function on to whatever it calls. A bus delivery has
 the context of its transport, which `Close` does not cancel. Never call `Close`
-from the client's own work, such as a reaction or a hook: it would wait for itself.
+from the client's own work, such as a reaction, a hook or the `Progress` function of
+`RebuildOnline`: it would wait for itself.
+
+A long call, such as `RebuildOnline`, `ReplayProcess` or `ArchiveEvents`, holds up
+`Close` until it ends. Cancel the context you called it with to end it sooner. Only
+`BackfillSnapshots` stops by itself, between two streams: it returns `loom.ErrClosed`
+with its report so far, and what it had saved stays.
+
+## What a closed client refuses
+
+If it begins after `Close` was called, also if that timed out, each of these returns
+`loom.ErrClosed` before it has written anything or called anything outside:
+
+| For | Calls |
+| --- | --- |
+| Commands | `Dispatch`, `Schedule`, `EnqueueBatch`, `Plan`, `RunPlan` |
+| Reactions and dead letters | `RedriveDeadLetter`, `RedriveDeadLetterAs`, `DismissDeadLetter`, `ReplayProcess`, `ResolveEffect`, `ResolveEffectRedrive` |
+| Effects in a reaction | `Once`, `Do`, `OnceReconciled` |
+| Workflows | `Wait`, `EndWait`, `WakeLoop`, `DeliverWorkflowMessage`, `AskApproval`, `AnswerApproval`, `ObserveAgent`, `MigrateWorkflow` |
+| Operations | `FinishOperationChild`, `FinishOperationChildWithEvidence`, `InterveneOperationChild`, `MigrateOperation` |
+| Settings, series and files | `SetSetting`, `ResetSetting`, `AppendSeries`, `RetractSeries`, `MaintainSeries`, `CreateUpload`, `FinalizeUpload` |
+| Held resources | `BindResources`, `TrustResources`, `ResetResourceTrust`, `ReleaseResource`, `ReauthorizeResource`, `SettleResourceGrant`, `ResolveResource` |
+| Streams and archives | `DeleteStream`, `Shred`, `ForkStream`, `ArchiveEvents`, `OffloadArchives`, `RestoreStream`, `ClearArchiveDisk` |
+| Projections and upkeep | `Rebuild`, `RebuildOnline`, `SkipStalled`, `EnableProjectionPaging`, `BackfillSnapshots`, `CompactDedup` |
+| The store and the client | `Migrate`, `LoadFixture`, `Reset`, `Start` |
+
+These have no error to return. `StartRelay` does nothing. `HTTPHandler` answers every
+`POST` with status 503, and `MeshHook` each change of a job, which Mesh sends again.
+
+The client's own work is the exception: until it has ended it may still write what it
+decided, if it passes on the context it was given. A reaction that calls `Schedule`
+with another context is refused.
+
+Whatever only reads is not refused. On SQLite it returns `loom.ErrClosed` once the file
+is closed. On PostgreSQL it goes on working for as long as your pool is open. A read of
+archived events may still fill the cache in `Config.Cache.ArchiveDisk`. `Rewrap` takes
+a pool and not a client, so no `Close` concerns it.
 
 ## Only canceling the context
 

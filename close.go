@@ -17,16 +17,23 @@ import (
 // lock: another controller can start only once nothing of this one is left.
 //
 // Work that has begun may finish. A reaction that has called an outside system
-// must still be able to dispatch what came of it, so Dispatch refuses new
-// callers from the moment Close is called, but not the client's own work
-// (ownWorkKey) until all of that has ended.
+// must still be able to dispatch what came of it, so enter refuses new callers
+// from the moment Close is called, but not the client's own work (ownWorkKey)
+// until all of that has ended.
+//
+// Every exported call that writes begins with enter, before it looks at
+// anything else, and does the rest with the context that enter answers. Only
+// BackfillSnapshots enters for each of its steps instead.
+// TestCloseRefusesNewWork has all of them, and docs/notes/shutdown.md lists them.
 //
 // A goroutine that outlives its caller belongs here: start it with goWork, or
 // with goClocked if its time is on the client's clock.
 
-// ErrClosed means Close was called on this client. Dispatch and Start return
-// it, also a Start that was under way, and so does whatever needs the SQLite
-// database once that is closed. Open a new client to go on.
+// ErrClosed means Close was called on this client. Every call that writes and
+// that begins after it returns this, and has written nothing. So does a Start
+// that was under way, a BackfillSnapshots between two streams, which keeps what
+// it had saved, and whatever needs the SQLite database once that is closed. Open
+// a new client to go on.
 var ErrClosed = errors.New("loom: client is closed")
 
 // CloseError is Close's answer when its context ended first. Nothing was given
@@ -34,7 +41,7 @@ var ErrClosed = errors.New("loom: client is closed")
 // waiting.
 type CloseError struct {
 	// Running names what has not ended, sorted: "timers", "loops",
-	// "projection:<name>", "process:<name>", "dispatch" and so on.
+	// "projection:<name>", "process:<name>", "dispatch", "redrive" and so on.
 	Running []string
 	Err     error // why the wait ended: the context's error
 }
@@ -76,14 +83,29 @@ func (c *Client) ownWork(ctx context.Context) context.Context {
 // enter counts work that a caller asks for, unless the client is closed. Call
 // leave when it is over. The context answered is the one to do it with.
 func (c *Client) enter(ctx context.Context, name string) (own context.Context, leave func(), err error) {
-	owner, _ := ctx.Value(ownWorkKey{}).(*Client)
 	w := &c.work
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.drained || w.closing && owner != c {
+	if w.refuses(ctx, c) {
 		return ctx, nil, ErrClosed
 	}
 	return c.ownWork(ctx), w.count(name), nil
+}
+
+// refused is ErrClosed if enter would refuse work now.
+func (c *Client) refused(ctx context.Context) error {
+	c.work.mu.Lock()
+	defer c.work.mu.Unlock()
+	if c.work.refuses(ctx, c) {
+		return ErrClosed
+	}
+	return nil
+}
+
+// refuses needs the mutex.
+func (w *clientWork) refuses(ctx context.Context, c *Client) bool {
+	owner, _ := ctx.Value(ownWorkKey{}).(*Client)
+	return w.drained || w.closing && owner != c
 }
 
 // join counts work that belongs to work already counted, so it is not refused.
@@ -243,7 +265,9 @@ func (w *clientWork) dropLock() error {
 
 // Close ends the client and waits for its work. It refuses new work, cancels
 // what Start and StartRelay run, and returns once all of it has ended,
-// together with every Dispatch and bus delivery under way. Then it closes the
+// together with every bus delivery and every call that writes, such as Dispatch
+// and RedriveDeadLetter, that is under way. Those are not canceled: end the
+// context they were called with to have them stop sooner. Then it closes the
 // SQLite database that New opened, which folds the write-ahead log into the
 // main file if no other connection has it open, and last gives up the
 // controller lock of a local resource driver. A pool passed as Config.DB stays

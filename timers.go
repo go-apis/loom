@@ -306,6 +306,11 @@ func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
 
 // Schedule writes a timer outside any unit of work — for API-layer code.
 func (c *Client) Schedule(ctx context.Context, cmd Command) error {
+	ctx, leave, err := c.enter(ctx, "schedule")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	sc, ok := cmd.(*scheduledCommand)
 	if !ok {
 		return fmt.Errorf("loom: Schedule wants loom.At/loom.After")

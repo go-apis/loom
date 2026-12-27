@@ -60,6 +60,11 @@ func receiptBit(key string) (source string, block, mask int64) {
 // to repeat, including after cancellation: each batch commits atomically.
 // Nonstandard keys and negative legacy ordinals are intentionally retained.
 func (c *Client) CompactDedup(ctx context.Context, process, source string, through int64) (int64, error) {
+	ctx, leave, err := c.enter(ctx, "compact dedup")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if process == "" || source == "" || through < 1 {
 		return 0, fmt.Errorf("loom: compaction needs a process, source and positive watermark")
 	}

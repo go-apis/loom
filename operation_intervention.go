@@ -94,6 +94,11 @@ type OperationInterventionChild struct {
 // The caller authenticates the actor and authorizes the action and parent in
 // its namespace. This API makes no provider calls.
 func (c *Client) InterveneOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, action OperationIntervention) (OperationInterventionRecord, error) {
+	ctx, leave, err := c.enter(ctx, "intervene operation child")
+	if err != nil {
+		return OperationInterventionRecord{}, err
+	}
+	defer leave()
 	var record OperationInterventionRecord
 	if !operationPlanKey(operationID) || !operationPlanKey(childID) || !operationPlanKey(action.Actor) ||
 		!operationPlanKey(action.Reason) || action.ExpectedVersion < 1 {

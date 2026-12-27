@@ -129,6 +129,11 @@ func checkOperationMigrations(reg *Registry, migrations []OperationMigration) er
 // refused too while an attempt that began under another one can still finish.
 // The caller authenticates the actor and authorizes the parent in its namespace.
 func (c *Client) MigrateOperation(ctx context.Context, parent ChildRef, operationID string, req OperationMigrationRequest) (OperationMigrationResult, error) {
+	ctx, leave, err := c.enter(ctx, "migrate operation")
+	if err != nil {
+		return OperationMigrationResult{}, err
+	}
+	defer leave()
 	var none OperationMigrationResult
 	actor := MetaFrom(ctx).Actor
 	if !operationPlanKey(actor) {

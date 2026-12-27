@@ -36,6 +36,11 @@ type StreamDeletion struct {
 // stream, and its supervisor is not told. The resources' attempt numbers and
 // barriers stay, so a stream of the same id never repeats an outside name.
 func (c *Client) DeleteStream(ctx context.Context, namespace string, id uuid.UUID) (*StreamDeletion, error) {
+	ctx, leave, err := c.enter(ctx, "delete stream")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	return c.deleteStream(ctx, namespace, id, true)
 }
 

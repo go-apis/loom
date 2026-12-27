@@ -207,11 +207,17 @@ type SnapshotBackfill struct {
 // snapshots it keeps. When ctx ends it stops, also within a stream, and returns
 // the report so far with the error. What it saved stays. Go on with After, or
 // begin again: streams that are done are current then, and a repeat writes nothing.
+// Close stops it likewise, but only between two streams, with ErrClosed.
 //
 // After a rebuild run it once more: a command that had loaded the old snapshot
 // before the rebuild replaced it can still save a later one made from it.
 func (c *Client) BackfillSnapshots(ctx context.Context, o SnapshotBackfillOptions) (SnapshotBackfill, error) {
 	report := SnapshotBackfill{Apply: o.Apply, Rebuild: o.Rebuild, Next: o.After}
+	// Each step that uses the store enters by itself, so that Close can come
+	// between two. This is for a run that would have none.
+	if err := c.refused(ctx); err != nil {
+		return report, err
+	}
 	if o.Batch < 0 || o.Batch > snapshotBatchMax {
 		return report, fmt.Errorf("loom: a snapshot backfill takes 1 to %d streams a batch", snapshotBatchMax)
 	}
@@ -236,8 +242,7 @@ func (c *Client) BackfillSnapshots(ctx context.Context, o SnapshotBackfillOption
 		report.Aggregates = append(report.Aggregates, SnapshotCounts{Aggregate: a.Name})
 	}
 	if o.Apply && len(aggs) > 0 {
-		// The row that a shred and the save of a snapshot meet on.
-		if _, err := c.db.Exec(ctx, `INSERT INTO loom_shred_epochs(service,epoch) VALUES ($1,0) ON CONFLICT DO NOTHING`, c.reg.Service); err != nil {
+		if err := c.seedShredEpoch(ctx); err != nil {
 			return report, err
 		}
 	}
@@ -247,6 +252,17 @@ func (c *Client) BackfillSnapshots(ctx context.Context, o SnapshotBackfillOption
 	}
 	report.Done, report.Next = true, SnapshotCursor{}
 	return report, nil
+}
+
+// seedShredEpoch writes the row that a shred and the save of a snapshot meet on.
+func (c *Client) seedShredEpoch(ctx context.Context) error {
+	ctx, leave, err := c.enter(ctx, "snapshot backfill")
+	if err != nil {
+		return err
+	}
+	defer leave()
+	_, err = c.db.Exec(ctx, `INSERT INTO loom_shred_epochs(service,epoch) VALUES ($1,0) ON CONFLICT DO NOTHING`, c.reg.Service)
+	return err
 }
 
 type snapshotBackfill struct {

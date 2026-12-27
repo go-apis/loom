@@ -665,6 +665,11 @@ func fixtureJSON(raw json.RawMessage, into any) error {
 // uses. To run a build on it with no live call, use loomtest.OpenReplay: a
 // started client carries on from the fixture and calls the outside world.
 func (c *Client) LoadFixture(ctx context.Context, f *InstanceFixture) error {
+	ctx, leave, err := c.enter(ctx, "load fixture")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	switch {
 	case f == nil || f.Format != InstanceFixtureFormat:
 		return fmt.Errorf("loom: load fixture: not of format %d", InstanceFixtureFormat)

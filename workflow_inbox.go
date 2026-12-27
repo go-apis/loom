@@ -35,6 +35,11 @@ const workflowInboxBatch = 100
 // WakeLoop makes an existing loop due now. Repeated wakes coalesce before a
 // claim, and a wake during that turn keeps the loop due for another turn.
 func (c *Client) WakeLoop(ctx context.Context, aggregate, namespace string, id uuid.UUID) error {
+	ctx, leave, err := c.enter(ctx, "wake loop")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	return c.wakeLoop(ctx, c.db, aggregate, namespace, id)
 }
 
@@ -57,6 +62,11 @@ func (c *Client) wakeLoop(ctx context.Context, q executor, aggregate, namespace 
 // payload and cursor. Retrying it returns that cursor, including after closure.
 // A new delivery requires an existing loop. A zero cursor accompanies errors.
 func (c *Client) DeliverWorkflowMessage(ctx context.Context, aggregate, namespace string, id uuid.UUID, msg WorkflowDelivery) (int64, error) {
+	ctx, leave, err := c.enter(ctx, "deliver workflow message")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if msg.Source == "" || msg.DeliveryID == "" || !json.Valid(msg.Payload) {
 		return 0, errors.New("loom: workflow delivery needs a source, delivery ID, and valid JSON payload")
 	}

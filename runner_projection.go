@@ -215,6 +215,11 @@ func (c *Client) haltProjection(ctx context.Context, p *ProjectionDef, from, per
 // (TableDef.Indexes), built CONCURRENTLY by Migrate — survive the rebuild,
 // and other services sharing the table keep their rows.
 func (c *Client) Rebuild(ctx context.Context, projection string) error {
+	ctx, leave, err := c.enter(ctx, "rebuild")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	var def *ProjectionDef
 	for _, p := range c.reg.Projections {
 		if p.Name == projection {
@@ -267,6 +272,11 @@ var ErrNotStalled = errors.New("loom: projection is not stalled")
 // runner is the projection's name, with or without the "projection:"
 // prefix. Returns the skipped event's global_seq.
 func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) {
+	ctx, leave, err := c.enter(ctx, "skip stalled")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	name := strings.TrimPrefix(runner, "projection:")
 	var def *ProjectionDef
 	for _, p := range c.reg.Projections {

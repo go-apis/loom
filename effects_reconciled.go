@@ -110,6 +110,11 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		return out, fmt.Errorf("loom: effect %s %s requires submit and lookup callbacks", es.scope, key)
 	}
 
+	ctx, leave, err := es.c.enter(ctx, "effect")
+	if err != nil {
+		return out, err
+	}
+	defer leave()
 	ctx, finish := es.startEffect(ctx, key)
 	var outcome string
 	defer func() { finish(outcome, err) }()

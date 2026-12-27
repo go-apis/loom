@@ -150,6 +150,12 @@ func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 	if err != nil {
 		return zero, err
 	}
+	// Counted by itself too: a reaction can leave a goroutine behind with it.
+	ctx, leave, err := es.c.enter(ctx, "effect")
+	if err != nil {
+		return zero, err
+	}
+	defer leave()
 	ctx, outcome := es.startEffect(ctx, key)
 
 	if es.c.isolated != nil {
@@ -389,6 +395,11 @@ type ResolveOptions struct {
 // happen), letting a redrive re-run it. With ResolveOptions{Redrive: true}
 // the parked reaction is redriven too (see ResolveEffectRedrive).
 func (c *Client) ResolveEffect(ctx context.Context, scope, key string, result json.RawMessage, opts ...ResolveOptions) error {
+	ctx, leave, err := c.enter(ctx, "resolve effect")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	var o ResolveOptions
 	for _, opt := range opts {
 		o.Redrive = o.Redrive || opt.Redrive
@@ -396,7 +407,7 @@ func (c *Client) ResolveEffect(ctx context.Context, scope, key string, result js
 	if !o.Redrive {
 		return c.resolveEffect(ctx, scope, key, result)
 	}
-	_, err := c.ResolveEffectRedrive(ctx, scope, key, result)
+	_, err = c.ResolveEffectRedrive(ctx, scope, key, result)
 	return err
 }
 
@@ -409,6 +420,11 @@ func (c *Client) ResolveEffect(ctx context.Context, scope, key string, result js
 // resolve stands even if the redrive fails — the dead letter stays, and a
 // plain redrive retries it.
 func (c *Client) ResolveEffectRedrive(ctx context.Context, scope, key string, result json.RawMessage) (letterID int64, err error) {
+	ctx, leave, err := c.enter(ctx, "resolve effect")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if err := c.resolveEffect(ctx, scope, key, result); err != nil {
 		return 0, err
 	}

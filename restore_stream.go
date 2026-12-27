@@ -41,6 +41,11 @@ func (r restoreRow) fingerprint(h hash.Hash) {
 // RestoreStream atomically returns this stream's archived events to hot SQL
 // and pins them. Newly appended versions remain subject to the age policy.
 func (c *Client) RestoreStream(ctx context.Context, aggregate, namespace string, id uuid.UUID) (int, error) {
+	ctx, leave, err := c.enter(ctx, "restore stream")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if c.retentionDryRun {
 		return 0, errors.New("loom: retention is in dry-run mode")
 	}

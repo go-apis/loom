@@ -202,6 +202,8 @@ var errRedriveLost = errors.New("loom: the redrive could not keep its claim on t
 // While it runs it has the letter to itself: another redrive or a dismissal is
 // refused with ErrDeadLetterRedriving.
 //
+// Close waits for it. After Close it returns ErrClosed and leaves the letter.
+//
 // The delivery keeps the version it began with. RedriveDeadLetterAs moves it to
 // another one.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
@@ -211,10 +213,15 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 // redriveLetter is RedriveDeadLetter. before runs first, under the claim on the
 // letter, and its error ends the redrive.
 func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, runner string, raw []byte) error) error {
+	ctx, leave, err := c.enter(ctx, "redrive")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	claim := redriveClaim{c: c, id: id, token: uuid.NewString(), until: time.Now().Add(c.redriveLease)}
 	var runner string
 	var raw []byte
-	err := c.db.QueryRow(ctx, `
+	err = c.db.QueryRow(ctx, `
 		UPDATE loom_dead_letters SET redrive_claim=$3, redriving_until=now() + make_interval(secs => $4)
 		WHERE service=$1 AND id=$2 AND (redriving_until IS NULL OR redriving_until <= now())
 		RETURNING runner, envelope`,

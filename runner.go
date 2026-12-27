@@ -249,7 +249,7 @@ func (c *Client) runSeriesMaintenance(ctx context.Context, every time.Duration) 
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		if err := c.MaintainSeries(ctx); err != nil && ctx.Err() == nil {
+		if err := c.maintainSeries(ctx); err != nil && ctx.Err() == nil {
 			c.log.ErrorContext(ctx, "series maintenance failed", "error", err)
 		}
 		select {

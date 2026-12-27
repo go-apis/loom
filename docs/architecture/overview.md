@@ -105,7 +105,9 @@ projection that can lag the log.
 Start a goroutine that outlives its caller with `goWork`, or `goClocked` if its
 time is on the client's clock, and name it: `Close` waits for what is counted there
 and for nothing else. Work that callers or a transport bring in goes through `enter`,
-which refuses it once the client is closed. The order for a server's shutdown and for
+which refuses it once the client is closed. Every exported call that writes begins with
+it: add a new one to `closeWrites` in [its test](../../close_work_test.go) and to the
+[list](../notes/shutdown.md#what-a-closed-client-refuses). The order for a server's shutdown and for
 a backup is in [shutdown and backup](../notes/shutdown.md).
 
 Distinguish committed projection writes from a runner advancing past unrelated

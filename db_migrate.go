@@ -27,6 +27,11 @@ import (
 // growing wait that ends with ctx. After the last try the error gives their
 // number and unwraps to the *pgconn.PgError. Any other error returns at once.
 func (c *Client) Migrate(ctx context.Context) error {
+	ctx, leave, err := c.enter(ctx, "migrate")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if _, fixture := c.db.(*workflowTestStorage); fixture {
 		// Schema defaults and database functions keep the store's native clock.
 		ctx = context.WithValue(ctx, workflowMigrationKey{}, true)

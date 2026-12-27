@@ -124,6 +124,11 @@ func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 // RedriveDeadLetter it is for operators and authorizes nobody. The reason is
 // kept as it is given, so name nobody in it.
 func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string) (*Dismissal, error) {
+	ctx, leave, err := c.enter(ctx, "dismiss dead letter")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return nil, ErrDismissReason

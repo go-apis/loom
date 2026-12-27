@@ -74,6 +74,11 @@ const replayBatch = 500
 // idempotent at the far end — replays safely. One that does not (it
 // sends an email) will do it again: narrow the replay to what needs it.
 func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayOptions) (*ReplayResult, error) {
+	ctx, leave, err := c.enter(ctx, "replay process")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	var p *ReactorDef
 	for _, def := range c.reg.Processes {
 		if def.Name == process {

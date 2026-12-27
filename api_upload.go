@@ -66,6 +66,11 @@ func (c *Client) apiUploadComplete(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	r, leave, ok := c.apiEnter(w, r, "finalize upload")
+	if !ok {
+		return
+	}
+	defer leave()
 	key, err := ms.CompleteUpload(r.Context(), r.PathValue("session"), body.Parts)
 	if err != nil {
 		apiError(w, http.StatusUnprocessableEntity, err.Error())
