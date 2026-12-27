@@ -104,6 +104,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
   could not be read any more. It now wraps the new key instead. `v0.223.0` and older releases do this: do not run
   `Rewrap` there while streams are being shredded.
+- After the store's clock steps back, a held resource that a look was busy with at that moment is probed or stopped a
+  second later. It waited another minute each time, in `v0.223.0` too.
 - `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
   wrapped already.
 - The `log reader failed` error names the event and the stream that does not open. It stops all projections and

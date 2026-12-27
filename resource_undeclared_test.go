@@ -679,6 +679,35 @@ func TestABackwardStoreClockDoesNotStallResources(t *testing.T) {
 			eventually(t, "the stop", func() bool { return f.now(t).status == ResourceReleased })
 		})
 
+		// A look holds the row for a moment, and may do so at each turn. So the
+		// next turn is not a minute away.
+		t.Run("a row that is locked", func(t *testing.T) {
+			if store.DB == nil {
+				t.Skip("SQLite has one writer")
+			}
+			f := newRunningFence(t, store)
+			late(t, f, "retry_at", "observed_at")
+			tx, err := f.other.db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM loom_resources WHERE outside=$1 FOR UPDATE`, f.a.outside); err != nil {
+				t.Fatal(err)
+			}
+			for _, locked := range []bool{true, false} {
+				if skipped, err := f.other.boundResourceTimes(ctx); err != nil || skipped != locked {
+					t.Fatalf("locked %t: skipped %t, %v", locked, skipped, err)
+				}
+				if waits := f.now(t).retryAt != nil; waits != locked {
+					t.Fatalf("locked %t: put off %t", locked, waits)
+				}
+				if err := tx.Rollback(ctx); err != nil && locked {
+					t.Fatal(err)
+				}
+			}
+		})
+
 		t.Run("every time is bounded", func(t *testing.T) {
 			h := newReleases(t, store)
 			h.running()
@@ -702,8 +731,8 @@ func TestABackwardStoreClockDoesNotStallResources(t *testing.T) {
 			// What is right is left alone.
 			bound := func() {
 				t.Helper()
-				if err := h.boundResourceTimes(ctx); err != nil {
-					t.Fatal(err)
+				if skipped, err := h.boundResourceTimes(ctx); err != nil || skipped {
+					t.Fatal(skipped, err)
 				}
 			}
 			pod, egress, ending := h.attempt("pod", 1), h.attempt("egress", 1), h.ending()

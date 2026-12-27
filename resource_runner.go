@@ -107,7 +107,7 @@ func (c *Client) runResources(ctx context.Context) {
 	defer watchers.Wait()
 	var unwatch func()    // set while this controller observes
 	var term int64        // the leadership under which it does
-	var bounded time.Time // when boundResourceTimes last ran in this term
+	var bounded time.Time // when boundResourceTimes last corrected all in this term
 	defer func() {
 		if unwatch != nil {
 			unwatch()
@@ -128,9 +128,9 @@ func (c *Client) runResources(ctx context.Context) {
 				bounded = time.Time{}
 			}
 			if at := c.clock.Now(); at.Sub(bounded) >= LoopEvery {
-				if err := c.boundResourceTimes(ctx); err == nil {
+				if skipped, err := c.boundResourceTimes(ctx); err == nil && !skipped {
 					bounded = at
-				} else if ctx.Err() == nil {
+				} else if err != nil && ctx.Err() == nil {
 					c.log.ErrorContext(ctx, "resource times left by a store clock that stepped back were not corrected", "error", err)
 				}
 			}
