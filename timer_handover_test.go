@@ -2,7 +2,11 @@ package loom
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,8 +116,127 @@ func TestAStopLeavesNoTimerClaimed(t *testing.T) {
 				t.Fatal(err)
 			}
 			if claimed > 0 {
-				t.Fatalf("stop %d left %d timers claimed", stop, claimed)
+				t.Errorf("stop %d left %d timers claimed", stop, claimed)
 			}
 		}
 	})
+}
+
+// refusedHandOver is a store that fails the next hand-over, with nothing done.
+type refusedHandOver struct {
+	Storage
+	once sync.Once
+}
+
+type refusedRow struct{}
+
+func (refusedRow) Scan(...any) error { return errors.New("the connection was lost") }
+
+func (s *refusedHandOver) QueryRow(ctx context.Context, sql string, args ...any) (row ScanRow) {
+	if strings.Contains(sql, "WITH fired AS") {
+		s.once.Do(func() { row = refusedRow{} })
+	}
+	if row != nil {
+		return row
+	}
+	return s.Storage.QueryRow(ctx, sql, args...)
+}
+
+// The timer that was handed over from has fired, whatever becomes of the next one.
+func TestAFailedHandOverFiresNothingTwice(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			t.Skip("SQLite hands nothing over")
+		}
+		c := openCloseTest(t, timerConfig(store))
+		refused := &refusedHandOver{Storage: c.db}
+		c.db = refused
+		var mu sync.Mutex
+		var ran []string
+		all := make(chan struct{})
+		note := timerNoteTo(t, func(name string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if ran = append(ran, name); name == "c" {
+				close(all)
+			}
+			return nil
+		})
+		past := nowUTC().Add(-time.Hour)
+		for i, name := range []string{"a", "b", "c"} {
+			timerSchedule(t, c, note(name), past.Add(time.Duration(i)*time.Second), name)
+		}
+		if err := c.Start(context.Background(), 20*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-all:
+		case <-time.After(30 * time.Second):
+			t.Error("not all have fired")
+		}
+		if err := c.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		refused.once.Do(func() { t.Error("nothing was handed over") })
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(ran, []string{"a", "b", "c"}) {
+			t.Errorf("ran %v", ran)
+		}
+	})
+}
+
+// A command that has committed as its runner stops is not to run again.
+func TestAFiredTimerIsRemovedAfterTheStop(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		c := openCloseTest(t, timerConfig(store))
+		note := timerNoteTo(t, func(string) error { return nil })
+		timerSchedule(t, c, note("a"), nowUTC().Add(-time.Hour), "a")
+		rows, err := c.timerRows(t.Context(), "fire_at <= now()")
+		if err != nil || len(rows) != 1 {
+			t.Fatal(rows, err)
+		}
+		hold, err := c.holdTimer(t.Context(), rows[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hold.end(true)
+		a, ok, err := c.claimTimer(t.Context(), rows[0], hold, nil)
+		if !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		stopped, stop := context.WithCancel(t.Context())
+		stop()
+		if err := c.settleFired(stopped, a, nil); err != nil {
+			t.Error(err)
+		}
+		if rows, err := c.timerRows(t.Context(), "true"); err != nil || len(rows) != 0 {
+			t.Errorf("left %+v, %v", rows, err)
+		}
+	})
+}
+
+// A statement that only waits has no limit while the runner runs.
+func TestPastStop(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	past, cancel := pastStop(ctx, time.Hour)
+	if _, limited := past.Deadline(); limited || past.Err() != nil {
+		t.Error("it has a limit before the stop")
+	}
+	stop()
+	if past.Err() != nil {
+		t.Error("the stop cut it off")
+	}
+	cancel()
+	if past.Err() == nil {
+		t.Error("it goes on after its end")
+	}
+
+	past, cancel = pastStop(ctx, time.Millisecond) // one that has stopped before
+	defer cancel()
+	select {
+	case <-past.Done():
+	case <-time.After(30 * time.Second):
+		t.Error("it goes on after the grace")
+	}
 }

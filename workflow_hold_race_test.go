@@ -258,20 +258,28 @@ func TestAnInstanceThatFellSilentLooksForHolds(t *testing.T) {
 	c.setBeatReady(ready)
 	c.beatNudge = make(chan struct{})
 	done := make(chan struct{})
-	go func() { defer close(done); c.runInstances(ctx, 100*time.Millisecond, ready) }()
+	go func() { defer close(done); c.runInstances(ctx, time.Minute, ready) }() // beats only when nudged, or after 5 s
 	defer func() { cancel(); <-done }()
 	<-ready
 	if !c.askHolds.Swap(false) {
 		t.Fatal("it does not look for holds when it starts")
 	}
-	// The second nudge is taken once the beat of the first has ended.
+	// The second nudge is taken once the beat of the first has ended. That of the
+	// second has written its row then, and does not do so after the UPDATE below.
 	beat := func() {
 		t.Helper()
 		for range 2 {
+			last := c.beatAt.Load()
 			select {
 			case c.beatNudge <- struct{}{}:
 			case <-ctx.Done():
 				t.Fatal("no beat")
+			}
+			for c.beatAt.Load() == last {
+				if ctx.Err() != nil {
+					t.Fatal("the beat does not end")
+				}
+				time.Sleep(time.Millisecond)
 			}
 		}
 	}

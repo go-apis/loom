@@ -182,6 +182,9 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 // settleFired records how the command of a leased timer ended.
 func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) error {
 	if fireErr == nil {
+		// Its command has committed, so it is removed also if the runner stops now.
+		ctx, cancel := pastStop(ctx, timerStopGrace)
+		defer cancel()
 		return c.deleteClaimed(ctx, c.db, d) // one statement, so no transaction around it
 	}
 	tx, err := c.db.Begin(ctx)
@@ -197,6 +200,27 @@ func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) err
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// timerStopGrace is how long the bookkeeping of a timer may go on after its runner
+// was told to stop.
+const timerStopGrace = 5 * time.Second
+
+// pastStop is ctx for a short statement that is not to be cut off when ctx ends: it
+// has grace from then on. While ctx lives there is no limit, as there is none on
+// ctx: a statement that waits for a lock has not failed.
+func pastStop(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	past, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	end := context.AfterFunc(ctx, func() {
+		late := time.NewTimer(grace)
+		defer late.Stop()
+		select {
+		case <-late.C:
+			cancel()
+		case <-past.Done():
+		}
+	})
+	return past, func() { end(); cancel() }
 }
 
 // deleteClaimed deletes a fired timer only if it is still the row the

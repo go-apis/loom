@@ -236,7 +236,10 @@ func (r *timerRunner) fireOn(ctx context.Context, fired *timerFired, d dueTimer,
 		before := fired.row
 		fired.row = *next
 		if err != nil {
-			c.releaseTimer(d)
+			// d has fired, so it is given back only if it cannot be removed either.
+			if c.settleFired(ctx, d, nil) != nil {
+				c.releaseTimer(d)
+			}
 			fired.lost, fired.err, fired.before = true, err, &before
 			return
 		}
@@ -357,10 +360,10 @@ const timerClaimMark = `((extract(epoch FROM fire_at) * 1000000)::bigint)::text`
 // hold is what holdTimer answered for the row. fired, on PostgreSQL, is the row
 // before it: the same statement deletes that one, as deleteClaimed does.
 //
-// A runner that stops does not cut the statement off: the claim could commit
-// all the same, and nobody would know that it is to be given back.
+// A runner that stops does not cut the statement off (pastStop): the claim could
+// commit all the same, and nobody would know that it is to be given back.
 func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, fired *dueTimer) (d dueTimer, ok bool, err error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := pastStop(ctx, timerStopGrace)
 	defer cancel()
 	d = dueTimer{key: row.key, dueAt: row.at}
 	if c.pool == nil {

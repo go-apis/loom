@@ -205,6 +205,9 @@ func TestOnRunnerLag(t *testing.T) {
 	for i := range clients {
 		cfg := loom.Config{RunnerLagThreshold: thresholds[i]}
 		cfg.OnRunnerLag = func(_ context.Context, lag loom.RunnerLag) {
+			if lag.Runner != "process:captureOnPaid" {
+				return // the projection, before it has read an event that payLate put back
+			}
 			mu.Lock()
 			calls = append(calls, call{lag, i, clients[i].Leading()})
 			mu.Unlock()

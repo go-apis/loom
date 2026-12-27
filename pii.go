@@ -640,6 +640,9 @@ func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, er
 			if err != nil {
 				return n, err
 			}
+			if _, err := to.Unwrap(ctx, kr.wrapped); err == nil {
+				break // another Rewrap was here
+			}
 		}
 	}
 	return n, nil

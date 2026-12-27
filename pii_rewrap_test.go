@@ -1,6 +1,7 @@
 package loom
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -39,7 +40,9 @@ func TestRewrapLeavesAShredAlone(t *testing.T) {
 			if again {
 				want = 1
 			}
-			to := &wrapHook{s.keys, func() {
+			master, err := LocalKeys(bytes.Repeat([]byte("n"), 32))
+			s.ok(err)
+			to := &wrapHook{master, func() {
 				s.ok(s.Shred(t.Context(), "default", id))
 				if again {
 					s.tell(id, "new")
@@ -53,6 +56,7 @@ func TestRewrapLeavesAShredAlone(t *testing.T) {
 			if keys := s.count(`SELECT count(*) FROM loom_keys WHERE stream_id=$1`, id); keys != want {
 				t.Errorf("new data %t: the stream has %d keys, want %d", again, keys, want)
 			}
+			s.keys.KeyWrapper = master
 			if again {
 				s.fresh().loads("default", id, "new", 2)
 			} else {
@@ -74,6 +78,36 @@ func TestAnUnreadableEventIsNamed(t *testing.T) {
 		_, err := s.readLog(t.Context(), s.db, 0, 10)
 		if err == nil || !strings.Contains(err.Error(), "event 1, a Told of Person default/"+id.String()) || !strings.Contains(err.Error(), "message authentication failed") {
 			t.Errorf("the log read says %v", err)
+		}
+	})
+}
+
+// Two at once do each key once between them.
+func TestTwoRewrapsAtOnce(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if store.DB == nil {
+			t.Skip("Rewrap is for PostgreSQL")
+		}
+		s := replacedClient(t, store, 100)
+		ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+		for _, id := range ids {
+			s.tell(id, "x")
+		}
+		to, err := LocalKeys(bytes.Repeat([]byte("n"), 32))
+		s.ok(err)
+		others := 0
+		first := &wrapHook{to, func() {
+			others, err = Rewrap(t.Context(), s.pool, s.keys, to)
+			s.ok(err)
+		}}
+		n, err := Rewrap(t.Context(), s.pool, s.keys, first)
+		s.ok(err)
+		if n != 0 || others != len(ids) {
+			t.Errorf("rewrapped %d and %d keys of %d", n, others, len(ids))
+		}
+		s.keys.KeyWrapper = to
+		for _, id := range ids {
+			s.fresh().loads("default", id, "x", 1)
 		}
 	})
 }

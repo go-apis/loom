@@ -114,6 +114,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   completes it. Loom does not repeat a dispatch that ends in a deadlock.
 - A service that stops no longer leaves a timer claimed that it did not fire. On PostgreSQL that one, and what waits behind
   it for the same instance, then waited for the end of the claim, up to 5 minutes. `v0.223.0` could leave a whole batch.
+  A timer whose command has committed is now removed also if the service stops at that moment. A stop in the middle
+  of the commit itself can still have the command run once more, as before.
 - **A batch now completes when the service was stopped in the middle of a chunk.** `v0.223.0` looked for
   completion only at the end of a chunk, so such a batch could stay `running` for ever with every item done. The last item
   now completes its batch in its own transaction. Batches that an older build left like that are
