@@ -145,8 +145,9 @@ leased `fire_at` and `command`:
 ### Audit of the other runners
 
 - **Batches** (`batch.go` `batchStep`): the step already claims items in a
-  transaction, commits, and then dispatches each one. Per-item outcomes are
-  single statements. No change.
+  transaction, commits, and then dispatches each one. An item's outcome is
+  a short transaction of its own after the dispatch (`markBatchItem`). It also
+  counts the item, and completes the batch with its last one. No change.
 - **Process runners** (`runner_process.go` `processStep` and `subscribeForeign`): no
   transaction surrounds a reaction. The checkpoint read, the dedup check,
   `markProcessed` and `writeCheckpoint` are single statements that run before

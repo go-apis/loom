@@ -292,6 +292,8 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 		switch pred {
 		case "status IN ('pending','working')":
 			pred = "(status = ANY (ARRAY['pending'::text, 'working'::text]))"
+		case "status='running'":
+			pred = "(status = 'running'::text)"
 		case "status <> 'done'":
 			pred = "(status <> 'done'::text)"
 		case "desired='hold' AND status='requested' AND NOT uncertain_start":

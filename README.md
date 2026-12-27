@@ -1230,7 +1230,9 @@ triggering event), `cli.EnqueueBatch`, or `POST /batches` fan out thousands
 of commands durably: chunked SKIP LOCKED claims, per-item outcomes, live
 progress on the batch row (`GET /batches/{id}`, streamable). Delivery is
 at-least-once per item — deterministic aggregate ids make redeliveries
-converge.
+converge. The batch becomes `completed` together with the outcome of its last
+item. If a service stops in the middle, another instance takes over what it had
+claimed after 2 minutes.
 
 ## The service is the API
 

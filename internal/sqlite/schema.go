@@ -379,6 +379,8 @@ CREATE TABLE IF NOT EXISTS loom_batches (
 	PRIMARY KEY (service, id)
 );
 
+CREATE INDEX IF NOT EXISTS loom_batches_running ON loom_batches (service) WHERE status='running';
+
 CREATE TABLE IF NOT EXISTS loom_batch_items (
 	service         text NOT NULL,
 	batch_id        text NOT NULL,

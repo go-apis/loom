@@ -105,8 +105,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   deadlocks: 23% of them before in a busy test, and none after ([measurements](docs/measurements/migrate-deadlocks.md)).
   Loom's own schema is therefore no longer applied in one transaction. If `Migrate` is stopped, the next call
   completes it. Loom does not repeat a dispatch that ends in a deadlock.
-- **A batch on SQLite now completes, and runs each command once.** Its items could not be
-  marked done there, so the runner failed and dispatched them again on every poll.
+- **A batch now completes when the service was stopped in the middle of a chunk.** `v0.223.0` looked for
+  completion only at the end of a chunk, so such a batch could stay `running` for ever with every item done. The last item
+  now completes its batch in its own transaction. Batches that an older build left like that are
+  completed after the upgrade, also those that a `v0.223.0` still running beside this release leaves.
+  `Migrate` adds an index to `loom_batches` for it.
+- **A batch on SQLite now runs all of its commands, and completes.** In `v0.223.0` no item could be marked done
+  there: each poll dispatched the first command of a chunk again and then failed, and the others never ran. Such a
+  batch goes on within about 2 minutes of the upgrade, and its first command runs once more. As on PostgreSQL, each command runs at
+  least once: again if the service stops after it and before its outcome is recorded.
 
 ### Added
 
