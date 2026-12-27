@@ -982,15 +982,22 @@ generated switches, folds from generated assignments.
 - **Timers** (`loom_timers`): durable scheduled commands, written in the
   scheduling unit's transaction. Keyed idempotently (default: command type
   + target) so redelivered reactions overwrite; `loom.CancelTimer` deletes
-  by the same key. The runner goes **claim -> commit -> fire**, and no
-  transaction is open while it dispatches (ADR 0002). The claim is one
-  autocommitted statement that leases a batch of due rows: `UPDATE …
-  SET fire_at = now() + 5m WHERE (service, key) IN (SELECT … FOR UPDATE
-  SKIP LOCKED LIMIT n) RETURNING …`. SKIP LOCKED separates concurrent
-  pollers only while that statement runs; after it, the pushed-out
-  `fire_at` keeps them apart. Each claimed timer then fires in its own
-  unit of work (three in-process attempts). A fire that still fails is
-  parked (runner `timer`). Either way the row is deleted afterwards,
+  by the same key. The runner (`timer_runner.go`) goes **claim -> commit ->
+  fire**, and no transaction is open while it dispatches (ADR 0002). It fires
+  up to `Config.TimerConcurrency` rows side by side, so one whose call hangs
+  holds only its own slot. A row is claimed by the goroutine that fires it,
+  once it has a slot and a share of the pool (`pool_shares.go`): one
+  autocommitted statement moves its `fire_at` 5 minutes on, if the row is
+  still as it was read (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
+  separates concurrent pollers only while that statement runs; after it, the
+  pushed-out `fire_at` keeps them apart. What waits for a slot is unclaimed
+  and spends no lease. Rows of one aggregate instance share a **lane**, which
+  fires one at a time in due order, also across processes; lanes take turns.
+  What is due is read a page at a time and a bounded part is remembered, so
+  the cost of a fire does not grow with the backlog (`timer_backlog.go`, which
+  also says what a row that is written late may wait for). Each claimed timer
+  fires in its own unit of work (three in-process attempts). A fire that still
+  fails is parked (runner `timer`). Either way the row is deleted afterwards,
   conditionally: `WHERE fire_at = <leased> AND command = <claimed>`. A
   reaction to the fired command that re-armed the same key has changed
   that row (`writeTimer`'s upsert) and has made the next firing, so the
@@ -999,9 +1006,9 @@ generated switches, folds from generated assignments.
   again when the lease expires. A fire that outlasts the lease may be
   repeated by another poller. On SQLite neither holds: a claim is a locked
   file as well (`timer_hold.go`), so it is given back as soon as its
-  process has gone, and not before. A runner stopping mid-batch hands its unfired
-  claims back at their original due time. Before this change the claim's
-  FOR UPDATE was held across the fires. A same-key re-arm then waited on
+  process has gone, and not before. A fire that a stopping runner cuts off
+  hands its claim back at the original due time. In the first design the
+  claim's FOR UPDATE was held across the fires. A same-key re-arm then waited on
   that lock while holding the namespace append lock, and the poller waited
   on the dispatch, which is a cycle Postgres cannot detect (runsheet,
   2026-09-25). A leased row shows on `GET /timers` with its lease expiry
