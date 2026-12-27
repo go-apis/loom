@@ -55,7 +55,8 @@ must refresh its own, and its ticker stays.
 
 One client fires up to `Config.TimerConcurrency` due timers, schedules,
 `Client.Every` functions and `@retry` reactions at a time: half the pool, at
-most 8, unless set. A call that hangs delays none of the others while a slot is
+most 8, unless set, and fewer on a small pool, which they share with the steps of
+processes. A call that hangs delays none of the others while a slot is
 free. Commands to the same aggregate instance keep their due order. On SQLite, what
 a killed process was firing is fired again at the next process's first poll.
 

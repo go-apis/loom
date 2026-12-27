@@ -82,7 +82,8 @@ projection that can lag the log.
 | --- | --- | --- |
 | Startup | [runners](../../runner.go) | `Start` |
 | Background work and its end | [close](../../close.go) | `Close` |
-| Due timers side by side, their order and the least pool | [timers](../../timer_runner.go) | `timerRunner` |
+| Due timers side by side, and their order | [timers](../../timer_runner.go) | `timerRunner` |
+| How timers and process steps share the pool, and the least one | [shares](../../pool_shares.go) | `planPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
@@ -116,7 +117,8 @@ On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)),
 is how others tell a claim of a dead process from that of a living client.
 Rows that must keep an order share a lane (`timerLane`). Anything new that a client
 keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`
-counts against the pool.
+counts against the pool. Anything new that may keep one while it waits for another, many
+at a time, takes a share first (`poolShares`), and holds no connection while it waits for it.
 
 ## Storage
 

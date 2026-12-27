@@ -734,7 +734,10 @@ generated switches, folds from generated assignments.
   `loom.Load`/`GetRecord`/`GetEntity` runs on the dispatch's own
   transaction for the same reason: that transaction holds the log lock,
   the dispatches queued on the lock hold the pool, and a policy read on
-  the pool hung mesh-api on 2026-10-30.
+  the pool hung mesh-api on 2026-10-30. A service's own handler can still
+  read through a client that it holds, and an `Every` function can open a
+  transaction, so timers and process reactions share a bounded part of the
+  pool that always leaves one connection (`pool_shares.go`).
 - **The log lock is waited for with a deadline** (`Config.LogLockWait`,
   default 15s). A unit holds it for milliseconds; one that holds it for
   longer is stuck on something outside its transaction, and unbounded,

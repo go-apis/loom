@@ -14,17 +14,33 @@ import (
 // BenchmarkTimers measures a started client on a backlog of due commands, each
 // to an instance of its own, and the most connections it had in use. With a
 // wait, each command waits that long before its transaction, as one does that
-// asks another service. The results are in docs/measurements/timers.md.
+// asks another service. With processes, each of them reacts to every command's
+// event meanwhile, and shares the pool with the timers. The results are in
+// docs/measurements/timers.md.
 //
 //	go test -run '^$' -bench '^BenchmarkTimers$' -benchtime 3x .
 func BenchmarkTimers(b *testing.B) {
 	const timers, conns = 500, 10
-	for _, store := range []string{"postgres", "sqlite"} {
+	for _, is := range []struct {
+		store     string
+		processes int
+	}{{"postgres", 0}, {"postgres", 8}, {"sqlite", 0}} {
+		store := is.store
 		for _, wait := range []time.Duration{0, 5 * time.Millisecond} {
-			b.Run(fmt.Sprintf("%s/wait=%s", store, wait), func(b *testing.B) {
+			name := fmt.Sprintf("%s/wait=%s", store, wait)
+			if is.processes > 0 {
+				name += fmt.Sprintf("/processes=%d", is.processes)
+			}
+			b.Run(name, func(b *testing.B) {
 				on := e2e.BenchmarkStore(b, store)
 				cfg := timerConfig(on)
 				cfg.DB = timerPool(b, on, conns)
+				for i := range is.processes {
+					cfg.Registry.Processes = append(cfg.Registry.Processes, &ReactorDef{
+						Name: fmt.Sprint("reacts", i), Events: []string{"LeaseNoted"},
+						React: func(context.Context, *Event) ([]Command, error) { return nil, nil },
+					})
+				}
 				cfg.Logger = slog.New(slog.DiscardHandler)
 				var most atomic.Int64
 				var spent time.Duration

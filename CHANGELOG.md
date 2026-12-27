@@ -22,8 +22,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 - Both suites pass on PostgreSQL and SQLite, with and without `-race`, a store of `v0.223.0` migrates
   on both, and both builds work on one PostgreSQL database at the same time. Dispatch and
-  snapshots cost what they did, and timers on PostgreSQL fire 2 to 4 times as fast
-  ([report](docs/measurements/release-candidate/README.md)).
+  snapshots cost what they did ([report](docs/measurements/release-candidate/README.md)). With a
+  pool of 10, timers on PostgreSQL fire 2.2 times as fast as in `v0.223.0`, and 5.3 times with a 5 ms wait
+  in each. Beside 8 busy processes it is 1.9 and 4.9 times ([measurements](docs/measurements/timers.md)).
 
 - **A workflow that v0.223.0 left open goes on after the upgrade as it would have**, on a build with new
   versions too, and after a rollback: the same commands, deadlines, effects with their keys, and repairs. A service that
@@ -34,19 +35,28 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 - Due timers, schedules, `Client.Every` functions and `@retry` reactions now fire side
   by side, up to the new `Config.TimerConcurrency` at a time: half the pool, at most 8,
-  unless set, and 5 on SQLite. One call that hung held up all of them before. A row is
+  unless set, or fewer if a small pool has no room for them beside the process steps, and 5 on SQLite. One call that hung held up all of them before. A row is
   claimed only once it can start, so one that waits no longer uses up its lease and
   is not fired twice for it. Commands to the same aggregate instance keep their due
   order. **Functions and reactions that share memory now have to guard it**, or set
   `TimerConcurrency: 1` to fire everything in turn as before
   ([timers](README.md#timers), [measurements](docs/measurements/timers.md)).
-- **`Start` refuses a PostgreSQL pool in which timers could block each other or a
-  lease for ever**, for every client and not only with `Config.ResourceRunner`. With one
-  timer at a time the least `MaxConns` is 3, 4 for a client that can take the
+- **`Start` refuses a PostgreSQL pool in which timers and process steps could block each
+  other or a lease for ever**, for every client and not only with `Config.ResourceRunner`. With the
+  default settings the least `MaxConns` is 3, 4 for a client that can take the
   process lease or the resource lease, and 5 for one that can take both (it was 4).
   pgx's default is 4 on a host with up to four CPUs, so set it for the last of
-  these before you upgrade. The error names the number
+  these before you upgrade. If you set `TimerConcurrency` or `StepConcurrency` above 1, the least is
+  the connections that the client keeps (1 to 3) + timers + process steps + 1. One that is
+  not set counts as 1, and process steps count up to the number of processes of
+  the service's own events. The error names the number
   ([the count](docs/cloud-run.md#postgres-connections)).
+- **Timers and process steps share the pool.** Each takes one of a bounded number of shares
+  before its first connection, so one connection is always left for a handler that reads
+  through the client in its transaction. With the default settings a pool of 4, 5 or 6 could stop for ever
+  in `v0.223.0` under such handlers, and now does not. **On the least pool there is one share**: a timer
+  and a reaction take turns, so a slow one delays all others, where `v0.223.0` ran up to two
+  reactions and a timer at once. `Start` logs a warning that names the `MaxConns` that ends this, one more.
 
 - On SQLite, timers, schedules, `Client.Every` functions and `@retry` reactions that a
   killed process was firing are fired again at the next process's first poll, at their

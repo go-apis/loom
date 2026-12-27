@@ -396,8 +396,8 @@ func TestTimerConcurrencyIsBounded(t *testing.T) {
 			if !store.Postgres() {
 				for asked, want := range map[int]int{0: 5, 1: 1, 40: 40} {
 					cfg.TimerConcurrency = asked
-					if got, err := openResourceTest(t, cfg).timerSlots(t.Context(), true); err != nil || got != want {
-						t.Errorf("asked for %d: %d, %v", asked, got, err)
+					if got, err := openResourceTest(t, cfg).planPool(t.Context(), true); err != nil || got.timers != want {
+						t.Errorf("asked for %d: %+v, %v", asked, got, err)
 					}
 				}
 				return
@@ -426,7 +426,8 @@ func TestTimerConcurrencyIsBounded(t *testing.T) {
 				cfg.Logger = slog.New(slog.NewTextHandler(&out, nil))
 				c := openResourceTest(t, cfg)
 				c.resourceRunner = is.runner
-				got, err := c.timerSlots(t.Context(), is.leads)
+				plan, err := c.planPool(t.Context(), is.leads)
+				got := plan.timers
 				if got != is.want || (err == nil) != (is.least == 0) ||
 					err != nil && !strings.Contains(err.Error(), fmt.Sprintf("set it to at least %d", is.least)) {
 					t.Errorf("%+v: %d, %v", is, got, err)

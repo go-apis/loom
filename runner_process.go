@@ -86,6 +86,14 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				if open.parked || !known && p.onlyCarried(evt.Type) {
 					return nil // its dead letter has it, or only another version reacts to it
 				}
+				end, ok, err := c.reactionShare(ctx)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errProcessGone
+				}
+				defer end()
 				// same as the projection: decode this process's own types
 				// only, and into a copy of the shared event
 				decoded, err := c.decodeEvent(evt)
@@ -133,9 +141,16 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		if err != nil {
 			pos.forget()
 		}
+		if errors.Is(err, errProcessGone) {
+			return 0, nil // a follower or stale generation, as above
+		}
 		return n, err
 	}
 }
+
+// errProcessGone ends a walk before an event that this instance waited too long
+// to react to: the process is another one's by now.
+var errProcessGone = errors.New("loom: the process went to another instance")
 
 // reactWithRetry counts reaction attempts that can proceed. A reaction
 // blocked by a live submission lease can resume without spending one.

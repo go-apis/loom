@@ -109,41 +109,68 @@ Each started client reserves:
 - one more while leading the work on
   [held resources](notes/held-resources.md#connections), only with
   `Config.ResourceRunner` and remote drivers;
-- one for each timer that fires, and working connections for runner steps,
-  instance beats, the relay, HTTP requests and notifications.
+- one for each timer that fires and each process that reacts, and working connections
+  for projection steps, instance beats, the relay, HTTP requests and notifications.
 
 So a client keeps up to three connections for as long as it runs or leads.
 
-Timers can keep more. Up to `Config.TimerConcurrency` of them fire at once. Loom
-uses one connection at a time for each, and one to look for due rows, but a timer
-may keep its connection for as long as it runs: a command's handler runs in its
-transaction, and a `Client.Every` function may open one on the pool. Such a
-function may also need a second one, to `Dispatch`. So the smallest pool that works is
+Timers and process steps can keep more, and need a second one meanwhile. A command's
+handler runs in its transaction, and may read through the client (`Client.Load`, where
+`loom.Load` reads in the transaction). A `Client.Every` function may open a transaction on
+the pool, then `Dispatch`. If as many do that at once as there are connections, each
+waits for the others for ever. So commands that are due, schedules, `Client.Every` functions, `@retry`
+reactions and the reactions of processes to the service's own events all **share the
+pool**: each takes a share before its first connection, and waits its turn for one while it
+holds none. The smallest pool for a number of them is
 
 ```
-MaxConns = kept (1 to 3) + TimerConcurrency + 1
+MaxConns = kept (1 to 3) + timers + process steps + 1
 ```
 
-With that, every lease gets its connection even while all timers hang, and of the
-timers that wait for a second connection one always gets it. With one less, as many
-functions as there are slots can wait for each other for ever. `Start` refuses such
-a pool, and names the smallest one that works:
+With that, every lease gets its connection even while all of them hang, and of those
+that wait for a second connection one always gets it. `timers` is `TimerConcurrency`, and
+`process steps` is `StepConcurrency` or the number of processes that react to the service's own events,
+whichever is less, since a process reacts to one event at a time. One that is not set
+counts as 1. Without such processes, only the timers count. **One timer and one process
+step can also take turns**, and then count as 1 together:
 
-| The client | Kept | With 1 timer at a time | With 2 | With 8 |
+| The client | Kept | 1 timer and 1 step in turn | 1 and 1 side by side | 4 timers, 3 steps |
 | --- | --- | --- | --- | --- |
-| has no local process, hook or resource runner | 1 | 3 | 4 | 10 |
-| can take the process lease, or the resource lease | 2 | 4 | 5 | 11 |
-| can take both | 3 | 5 | 6 | 12 |
+| has no local process, hook or resource runner | 1 | 3 (it has no steps) | no steps | no steps |
+| can take the process lease, or the resource lease | 2 | 4 | 5 | 10 |
+| can take both | 3 | 5 | 6 | 11 |
 
-If `TimerConcurrency` is not set it is half of `MaxConns`, at most 8, and never more
-than this leaves room for, so only a pool below the column for 1 is refused. At 1 a
-slow timer delays the others, and `Start` logs a warning that names the `MaxConns`
-for 2. These are the least at which nothing hangs, not recommended sizes: all other
-work then takes turns on one connection. The check knows of one client. If several
-share a pool, add up what each needs. It cannot know what your code does either: a
-timer that holds two connections and waits for a third needs more.
+`Start` refuses a pool that is too small for what is set, and names the smallest one that
+works. What is not set is made to fit, so with the default settings only a pool below the column "in turn"
+is refused. By default there are half of `MaxConns` + 1 shares, as many as timers and process
+steps could hold before timers fired side by side, or fewer if the pool has no
+room for them. Timers can take half of `MaxConns` of them, at most 8, and process
+steps half of `MaxConns`, but each leaves one for the other if there are two. For a client that
+keeps two connections and has eight processes:
 
-`StepConcurrency` limits projection/process steps only. It is not a
+| `MaxConns` | Shares | Timers at most | Process steps at most | Left for other work |
+| --- | --- | --- | --- | --- |
+| 4 | 1 | 1 | 1 | 1 |
+| 5 | 2 | 1 | 1 | 1 |
+| 6 | 3 | 2 | 2 | 1 |
+| 7 | 4 | 3 | 3 | 1 |
+| 10 | 6 | 5 | 5 | 2 |
+| 16 | 9 | 8 | 8 | 5 |
+
+With one share, a slow timer delays the other timers and every reaction, and a slow
+reaction delays every timer. `Start` then logs a warning that names the `MaxConns` at which they run side by
+side, and it also warns if only one timer can fire at a time. These are the least at which nothing hangs,
+not recommended sizes.
+
+**The count is of timers and process steps only.** A projection step needs one
+connection and no second one, so it ends by itself. What else dispatches takes from
+what is left, and is not bounded: your own requests, deliveries from the bus, the items of a batch
+and the looks of a loop. If their handlers also read through the client, add one connection for
+each that can run at the same time, or read with `loom.Load`, which needs no second one. The check knows of
+one client. If several share a pool, add up what each needs. It cannot know what your
+code does either: a timer that holds two connections and waits for a third needs more.
+
+`StepConcurrency` limits projection and process steps only. It is not a
 reservation for HTTP traffic and does not limit all background loops.
 The default pool size of `max(NumCPU, 4)` is often too small, above all for a
 client that keeps three of them, or for multiple clients sharing one pool. Conversely, allocating a large

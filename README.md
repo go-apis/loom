@@ -698,7 +698,8 @@ mechanism.
 
 Due timers, schedules, `Client.Every` functions and `@retry` reactions fire
 side by side, up to `Config.TimerConcurrency` at a time (half the pool, at
-most 8, unless set). One that hangs takes one of those and delays none of the
+most 8, unless set, and fewer if a small pool has to be
+[shared with process steps](docs/cloud-run.md#postgres-connections)). One that hangs takes one of those and delays none of the
 others, until as many hang as there are: give every outside call a deadline.
 What waits for a free slot is not claimed, so it spends none of its 5-minute
 lease and another instance may take it.

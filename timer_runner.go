@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -14,9 +13,10 @@ import (
 // nothing but its own slot. One goroutine decides (timerRunner, which only it
 // touches) and each fire has one of its own.
 //
-// A row is claimed by the goroutine that fires it, once it has its slot. Until
-// then it stays due in the store, for this process or another one: what waits
-// for a slot spends no lease, and so cannot be fired again for having waited.
+// A row is claimed by the goroutine that fires it, once it has its slot and its
+// share of the pool (pool_shares.go). Until then it stays due in the store, for
+// this process or another one: what waits for them spends no lease, and so
+// cannot be fired again for having waited.
 //
 // Some rows have to wait for others all the same. Each is in a lane
 // (timerLane): that of the aggregate instance its command goes to, that of the
@@ -33,8 +33,6 @@ const (
 	// timerLaneRows bounds what is remembered of one lane. The rest of it is
 	// read again when that is spent.
 	timerLaneRows = 1000
-	// timerConcurrencyMax is the most that Config.TimerConcurrency defaults to.
-	timerConcurrencyMax = 8
 )
 
 // timerRow is a due row as it was read, unclaimed.
@@ -143,6 +141,16 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 	r.c.goClocked(ctx, "timers", func(ctx context.Context) {
 		fired := timerFired{row: row}
 		defer func() { r.done <- fired }()
+		end, err := r.c.shares.forTimer(ctx, func() func() { return r.c.clock.Waits(ctx) })
+		if err != nil {
+			fired.lost = true // the runner is stopping
+			return
+		}
+		defer end()
+		if !r.c.newest() { // superseded while it waited: it is the newer build's
+			fired.lost = true
+			return
+		}
 		hold, err := r.c.holdTimer(ctx, row)
 		if err != nil {
 			fired.lost, fired.err = true, err
@@ -400,60 +408,4 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration, limit
 			}
 		}
 	})
-}
-
-// keptConnections is what this client keeps of its pool for as long as it runs
-// or leads. A client that may find resources later counts the lease for them.
-func (c *Client) keptConnections(stands bool) (n int, what string) {
-	var each []string
-	if c.pool != nil {
-		each = append(each, "one to LISTEN")
-	}
-	if stands {
-		each = append(each, "one for the process lease")
-	}
-	if c.pool != nil && c.runsResources() && !c.localResources() {
-		each = append(each, "one for the resource lease")
-	}
-	return len(each), strings.Join(each, ", ")
-}
-
-// timerSlots is how many timers may fire at once: Config.TimerConcurrency, or
-// half the pool up to timerConcurrencyMax, if that fits.
-//
-// A timer uses one connection at a time, but may keep it for as long as it
-// runs: a command's handler runs in its transaction, and an Every function may
-// open one of its own. That function, like a handler that reads through the
-// pool, then waits for a second one. So a pool has to have the connections
-// that are kept for good, one for each timer, and one more. With that every
-// lease gets its connection whatever the timers do, and of the timers that
-// wait for a second connection one always gets it. With one less, as many
-// functions as there are slots can wait for each other for ever.
-func (c *Client) timerSlots(ctx context.Context, stands bool) (int, error) {
-	kept, what := c.keptConnections(stands)
-	var have int
-	if c.pool != nil {
-		have = int(c.pool.Config().MaxConns)
-	} else {
-		have = c.sqlite.Stats().MaxOpenConnections
-	}
-	slots := c.timerConcurrency
-	if slots == 0 {
-		slots = max(1, min(timerConcurrencyMax, have/2, have-kept-1))
-	}
-	if least := kept + slots + 1; have < least {
-		return 0, fmt.Errorf("loom: this client may keep %d connections of its pool (%s), may fire %d at a time of its timers, each of which may hold one, and needs one more to work with: MaxConns is %d, set it to at least %d%s",
-			kept, what, slots, have, least, fewerTimers(slots, kept))
-	}
-	if slots == 1 && c.timerConcurrency == 0 {
-		c.log.WarnContext(ctx, "the pool leaves room for one timer at a time, so a slow one delays the rest: set MaxConns higher", "max_conns", have, "for_two", kept+3)
-	}
-	return slots, nil
-}
-
-func fewerTimers(slots, kept int) string {
-	if slots == 1 {
-		return ""
-	}
-	return fmt.Sprintf(", or Config.TimerConcurrency lower (with 1, a pool of %d is enough)", kept+2)
 }

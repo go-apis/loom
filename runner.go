@@ -109,10 +109,11 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	})
 	stands := c.watching() || openLocal || steps
 	c.resourcesBarred = c.resourceRunner && !c.usesResources() && c.registersLocalDriver()
-	timers, err := c.timerSlots(ctx, stands)
+	plan, err := c.planPool(ctx, stands)
 	if err != nil {
 		return err
 	}
+	c.shares = plan.open()
 	if err := c.refuseUnregisteredDrivers(ctx, held); err != nil {
 		return err
 	}
@@ -173,7 +174,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// to wait for", and raced with its write.
 	c.StartRelay(ctx, poll)
 	c.goWork(ctx, "instance beat", func(ctx context.Context) { c.runInstances(ctx, poll, c.beatReady()) })
-	c.startTimerRunner(ctx, poll, timers)
+	c.startTimerRunner(ctx, poll, plan.timers)
 	c.startBatchRunner(ctx, poll)
 	loopDone := c.startLoopRunner(ctx)
 	var resourcesDone <-chan struct{}

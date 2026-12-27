@@ -86,8 +86,13 @@ type Config struct {
 	// run at once. A NOTIFY wakes every runner simultaneously (one per
 	// read model + process — dozens on a wide schema), and unbounded
 	// they saturate small connection pools and starve Dispatch of a
-	// connection. Default: half the pool's MaxConns, floor 2, so
-	// dispatches always find headroom regardless of pool size.
+	// connection. Default: half the pool's MaxConns, floor 2.
+	//
+	// A process step that reacts may hold a connection and wait for another, as
+	// a timer may, so the two share the pool (TimerConcurrency, docs/cloud-run.md).
+	// By default fewer processes react at once than this if the pool is small. If
+	// it is set, Start refuses a pool without room for that many beside a timer.
+	// Only as many count as there are processes of the service's own events.
 	StepConcurrency int
 
 	// TimerConcurrency is how many due timers one client fires at a time:
@@ -99,10 +104,11 @@ type Config struct {
 	// whatever this says. 1 fires everything in turn.
 	//
 	// Each timer that fires may hold a connection, so Start refuses a pool
-	// with fewer than this many, one more to work with, and those the client
-	// keeps for as long as it runs (docs/cloud-run.md). Zero (the default)
-	// takes half the pool's MaxConns, at most 8, and no more than fit. On
-	// SQLite, where Loom opens the connections, that is 5.
+	// with fewer than this many, one for a process step, one more to work with,
+	// and those the client keeps for as long as it runs (docs/cloud-run.md). At
+	// 1 the timer and the process steps can take turns, and need one less. Zero
+	// (the default) takes half the pool's MaxConns, at most 8, and no more than
+	// fit. On SQLite, where Loom opens the connections, that is 5.
 	TimerConcurrency int
 
 	// RunnerIdlePoll is how long a projection or process runner with
@@ -328,6 +334,8 @@ type Client struct {
 	relayNudge       chan struct{} // outbox rows written: wake the relay
 	batchNudge       chan struct{} // batch enqueued: wake the batch runner
 	stepSem          chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
+	stepsAsked       bool          // Config.StepConcurrency was set, and not taken from the pool
+	shares           *poolShares   // what timers and reactions may take of the pool; nil until Start (pool_shares.go)
 	timerConcurrency int           // Config.TimerConcurrency; 0 for what fits the pool
 	runnerIdlePoll   time.Duration // Config.RunnerIdlePoll
 	checkpointEvery  time.Duration // Config.CheckpointEvery
@@ -501,7 +509,8 @@ func New(cfg Config) (*Client, error) {
 	if cfg.CheckpointEvery <= 0 {
 		cfg.CheckpointEvery = checkpointEvery
 	}
-	if cfg.StepConcurrency <= 0 {
+	stepsAsked := cfg.StepConcurrency > 0
+	if !stepsAsked {
 		cfg.StepConcurrency = 2
 		if cfg.DB != nil {
 			cfg.StepConcurrency = int(cfg.DB.Config().MaxConns) / 2
@@ -536,8 +545,9 @@ func New(cfg Config) (*Client, error) {
 		if sdb, err = openSQLite(cfg.SQLitePath); err != nil {
 			return nil, fmt.Errorf("loom: open sqlite: %w", err)
 		}
-		// room for them all, the process lease and one to work with
-		sdb.SetMaxOpenConns(max(sdb.Stats().MaxOpenConnections, cfg.TimerConcurrency+2))
+		// room for what was asked for, the process lease and one to work with
+		steps := min(cfg.StepConcurrency, len(cfg.Registry.Processes))
+		sdb.SetMaxOpenConns(max(sdb.Stats().MaxOpenConnections, max(1, cfg.TimerConcurrency)+steps+2))
 		db = &sqliteStorage{db: sdb}
 	}
 	c := &Client{
@@ -554,6 +564,7 @@ func New(cfg Config) (*Client, error) {
 		relayNudge:        make(chan struct{}, 1),
 		batchNudge:        make(chan struct{}, 1),
 		stepSem:           make(chan struct{}, cfg.StepConcurrency),
+		stepsAsked:        stepsAsked,
 		mesh:              cfg.Mesh,
 		meshTenant:        cfg.MeshTenant,
 		meshSecret:        cfg.MeshHookSecret,

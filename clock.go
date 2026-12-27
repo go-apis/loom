@@ -92,3 +92,12 @@ func (k runnerClock) Idle(ctx context.Context) {
 		k.simulated.Park(ctx, false)
 	}
 }
+
+// Waits is Idle for a wait that ends before the goroutine's next tick, or that no
+// tick follows. The returned function says that it goes on.
+func (k runnerClock) Waits(ctx context.Context) (goesOn func()) {
+	if k.simulated != nil {
+		return k.simulated.Park(ctx, false)
+	}
+	return func() {}
+}

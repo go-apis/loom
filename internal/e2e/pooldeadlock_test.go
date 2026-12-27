@@ -162,8 +162,8 @@ func TestSealedReadsHoldOneConnection(t *testing.T) {
 
 	t.Run("a runner catches up through readLog on a full pool", func(t *testing.T) {
 		// A started client parks two connections (LISTEN and the process
-		// lease), and Start wants one for a timer and one to work with. No
-		// timer is due here, and the test keeps the timer's connection, so
+		// lease), and Start wants one for a timer or a reaction and one to
+		// work with. Neither runs here, and the test keeps that connection, so
 		// that leaves the runners exactly one. A lagging
 		// projection reads the log directly (readLog) and opens each
 		// PayeeRegistered's TIN; holding that one connection while the key
