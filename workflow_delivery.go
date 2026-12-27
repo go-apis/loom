@@ -447,7 +447,11 @@ func (c *Client) holdLogged(ctx context.Context, d delivery, version int) (held 
 func (c *Client) undecodedEnvelope(ctx context.Context, evt *Event) []byte {
 	stored := *evt
 	stored.Data = json.RawMessage(evt.raw)
-	return c.sealedEnvelope(ctx, c.db, &stored)
+	raw := c.sealedEnvelope(ctx, c.db, &stored)
+	if c.reg.eventDef(evt.Type) == nil {
+		return markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At})
+	}
+	return raw
 }
 
 // adoptDeliveries records version 1 for what was under way before versions were:

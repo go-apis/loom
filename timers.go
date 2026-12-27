@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -100,7 +101,8 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at, command_version)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (service, key)
-		DO UPDATE SET command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version`,
+		DO UPDATE SET command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version,
+			created_at = now()`,
 		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, c.fireAt(sc), c.commandVersion(sc.LoomCommand()))
 	return err
 }
@@ -132,6 +134,7 @@ type dueTimer struct {
 	cmd, meta    []byte
 	leasedAt     time.Time
 	dueAt        time.Time
+	storedAt     time.Time // cmd, sealed as it is
 }
 
 // No transaction across a dispatch (docs/adr/0002). The audit, per
@@ -173,7 +176,7 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)
 		return c.fireSchedule(ctx, d)
 	}
-	fireErr := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta)
+	fireErr := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt})
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -181,7 +184,7 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	defer tx.Rollback(ctx)
 	if fireErr != nil {
 		c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
-		if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, fireErr); err != nil {
+		if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
 			return err
 		}
 	}
@@ -220,17 +223,22 @@ func (c *Client) releaseTimer(d dueTimer) (released bool) {
 	return true
 }
 
-func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte) (retErr error) {
+func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte, sealed sealedWhen) (retErr error) {
 	ctx, end := c.tel.span(ctx, "loom.timer.fire",
 		attribute.String("loom.timer", key), attribute.String("loom.command", cmdType))
 	defer func() { end(retErr) }()
 	c.tel.count(ctx, c.tel.timersFired, 1)
-	cmdRaw, err := c.openCommand(ctx, c.db, cmdType, cmdRaw)
-	if err != nil {
+	var cmd Command
+	opened := ctx // with the key of the command
+	open := func() error {
+		opened, _ = c.trackKeys(ctx)
+		raw, err := c.openCommand(opened, c.db, cmdType, cmdRaw, sealed)
+		if err == nil {
+			cmd, err = c.decodeStoredCommand(cmdType, cmdVersion, raw)
+		}
 		return err
 	}
-	cmd, err := c.decodeStoredCommand(cmdType, cmdVersion, cmdRaw)
-	if err != nil {
+	if err := open(); err != nil {
 		return err
 	}
 	var meta Metadata
@@ -241,7 +249,13 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		lastErr = c.Dispatch(WithMeta(ctx, meta), cmd)
+		lastErr = c.Dispatch(WithMeta(opened, meta), cmd)
+		for again := 1; errors.Is(lastErr, errKeyReplaced) && again < keyAttempts; again++ {
+			if err := open(); err != nil {
+				return err
+			}
+			lastErr = c.Dispatch(WithMeta(opened, meta), cmd)
+		}
 		if lastErr == nil {
 			return nil
 		}
@@ -255,8 +269,9 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 	return lastErr
 }
 
-func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string, cmdVersion int, cmdRaw []byte, cause error) error {
+func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string, cmdVersion int, cmdRaw []byte, stored time.Time, cause error) error {
 	envelope, _ := json.Marshal(map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": json.RawMessage(cmdRaw)})
+	envelope = markSealed(envelope, sealedWhen{at: stored})
 	_, err := q.Exec(ctx, `
 		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
 		VALUES ($1,'timer',$2,$3,$4,$5)`,

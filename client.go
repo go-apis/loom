@@ -362,8 +362,8 @@ type Client struct {
 	keys     KeyWrapper
 	blobs    BlobStore
 	dekMu    sync.Mutex
-	dekEpoch uint64            // prevents invalidated in-flight reads from refilling caches
-	deks     map[string][]byte // unwrapped per-stream data keys
+	dekEpoch uint64              // prevents invalidated in-flight reads from refilling caches
+	deks     map[string]*dataKey // unwrapped per-stream data keys
 	// keyHomes maps a stream to the namespace its data key lives in:
 	// its own, or a fork's source's (keyHome)
 	keyHomes map[string]string
@@ -563,7 +563,7 @@ func New(cfg Config) (*Client, error) {
 		watchers:          map[chan struct{}]bool{},
 		keys:              cfg.Keys,
 		blobs:             cfg.Blobs,
-		deks:              map[string][]byte{},
+		deks:              map[string]*dataKey{},
 		keyHomes:          map[string]string{},
 		tables:            buildTables(cfg.Registry, cfg.DB == nil),
 		series:            buildSeries(cfg.Registry),

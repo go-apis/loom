@@ -49,7 +49,7 @@ func TestListenerRefreshesOnConnectAndDiscardsSessionOnCancel(t *testing.T) {
 	}
 	defer listener.Close()
 	c := backgroundClient(t, listener, &Registry{Service: "listen_cleanup"}, nil)
-	c.deks["ns/id"] = []byte("stale plaintext key")
+	c.deks["ns/id"] = &dataKey{dek: []byte("stale plaintext key")}
 	c.keyHomes["ns/id"] = "old-home"
 	c.fan.ingest([]*Event{fanEvent(1, "T")})
 	c.beatNudge = make(chan struct{}, 1)
@@ -131,7 +131,7 @@ func TestListenerReconnectRefreshesMissedNotifications(t *testing.T) {
 	// in which Postgres cannot retain a NOTIFY for this listener.
 	awaitBackground(t, ctx, "listener disconnect", func() bool { return listener.Stat().AcquiredConns() == 0 })
 	c.dekMu.Lock()
-	c.deks["ns/id"] = []byte("key shredded while disconnected")
+	c.deks["ns/id"] = &dataKey{dek: []byte("key shredded while disconnected")}
 	c.keyHomes["ns/id"] = "stale-home"
 	c.dekMu.Unlock()
 	c.fan.ingest([]*Event{fanEvent(1, "T")})

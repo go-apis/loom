@@ -106,6 +106,9 @@ type Event struct {
 	// the shared *Event: the fan-out buffer hands the same pointer to
 	// every runner concurrently (see Client.decodeEvent).
 	raw []byte
+	// key is the one that raw or Data was opened with, if it has @pii fields:
+	// they must not be sealed under another one (pii_unit.go).
+	key *dataKey
 }
 
 // ConflictError is returned when an append loses an optimistic-concurrency

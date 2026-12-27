@@ -72,8 +72,13 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	if err = c.keepVersionFloor(ctx); err != nil {
 		return err
 	}
-	for attempt := 0; attempt <= c.retries; attempt++ {
+	stored := keyUseOf(ctx) != nil // the commands were opened, by a caller who can do it again
+	for attempt, replaced := 0, 0; attempt <= c.retries; attempt++ {
 		err = c.dispatchOnce(ctx, cmds, prepare, settle)
+		if replaced++; errors.Is(err, errKeyReplaced) && !stored && replaced < keyAttempts {
+			attempt--
+			continue
+		}
 		var stuck *LogLockError
 		if errors.As(err, &stuck) {
 			// the unit's transaction is rolled back and its connection
@@ -94,7 +99,14 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	return err
 }
 
-func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, settle func(context.Context, Tx) error) error {
+func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, settle func(context.Context, Tx) error) (err error) {
+	// What it opens and what it seals of a stream is under one key.
+	ctx, use := c.trackKeys(ctx)
+	defer func() {
+		if err != nil && use.lost() { // however the handler put it
+			err = errKeyReplaced
+		}
+	}()
 	meta := MetaFrom(ctx)
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
@@ -362,18 +374,19 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 	state := rec.NewState()
 	version := 0
 	var data []byte
+	var updated time.Time
 	err := tx.QueryRow(ctx, `
-		SELECT version, data FROM loom_records
+		SELECT version, data, updated_at FROM loom_records
 		WHERE service=$1 AND namespace=$2 AND record_type=$3 AND id=$4
 		FOR UPDATE`,
-		c.reg.Service, namespace, rec.Name, id).Scan(&version, &data)
+		c.reg.Service, namespace, rec.Name, id).Scan(&version, &data, &updated)
 	existed := true
 	if errors.Is(err, pgx.ErrNoRows) {
 		existed = false
 	} else if err != nil {
 		return nil, err
 	} else {
-		if data, err = c.decryptFields(ctx, tx, namespace, id, data, rec.StatePII); err != nil {
+		if data, err = c.decryptFields(ctx, tx, namespace, id, data, rec.StatePII, sealedWhen{at: updated}); err != nil {
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
 		if err := json.Unmarshal(data, state); err != nil {

@@ -1174,7 +1174,9 @@ log, snapshots, read models, records, dead letters — and open on folds and
 typed reads. `cli.Shred(ctx, ns, id)` (or `POST /shred`) deletes the key:
 every copy of that stream's PII is permanently unreadable, reads and
 rebuilds continue with the fields redacted to zero values. That's erasure
-for an append-only store. Published events can't carry `@pii` (the schema
+for an append-only store. The stream can go on: new `@pii` data gets a new
+key and opens, and the older data stays erased
+([shredded streams](docs/notes/shredded-streams.md)). Published events can't carry `@pii` (the schema
 rejects it) — keep PII on private events and publish a scrubbed pair.
 Filters can't match sealed fields; keep a plain derived field
 (`tin_last4`) for lookups.

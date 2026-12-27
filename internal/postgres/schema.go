@@ -455,6 +455,10 @@ CREATE TABLE IF NOT EXISTS loom_keys (
 	created_at  timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (service, namespace, stream_id)
 );
+-- the last event of the service that was committed when the key was made: a
+-- sealed field up to it had another key, which was shredded (pii_replaced.go).
+-- NULL for a key that a build from before this column made
+ALTER TABLE loom_keys ADD COLUMN IF NOT EXISTS minted_after bigint;
 
 -- a fork's stream seals under its source's data key (pii.go keyHome):
 -- of_namespace is where that key lives

@@ -120,7 +120,10 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 	// a writer that lands on the same stream mid-plan is a conflict, as
 	// for a dispatch: plan again against what it wrote
 	for attempt := 0; attempt <= c.retries; attempt++ {
-		events, version, err = c.planOnce(ctx, cmd)
+		err = c.withOneKey(ctx, func(ctx context.Context) (err error) {
+			events, version, err = c.planOnce(ctx, cmd)
+			return err
+		})
 		var conflict *ConflictError
 		if !errors.As(err, &conflict) {
 			break
@@ -474,6 +477,7 @@ func (c *Client) PlannedCommand(ctx context.Context, namespace string, id uuid.U
 // planned against (StalePlanError otherwise), so what runs is what the
 // plan showed.
 func (c *Client) RunPlan(ctx context.Context, namespace string, id uuid.UUID) error {
+	ctx, _ = c.trackKeys(ctx) // of the command
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -519,22 +523,23 @@ func (c *Client) heldPlan(ctx context.Context, q dbConn, namespace string, id uu
 		raw, metaRaw []byte
 		version      int
 		expires      time.Time
+		created      time.Time
 		meta         Metadata
 	)
 	sql := `
-		SELECT command_type, command_version, command, meta, version, expires_at FROM loom_plans
+		SELECT command_type, command_version, command, meta, version, expires_at, created_at FROM loom_plans
 		WHERE service=$1 AND namespace=$2 AND id=$3`
 	if lock {
 		sql += ` FOR UPDATE`
 	}
-	err := q.QueryRow(ctx, sql, c.reg.Service, namespace, id).Scan(&cmdType, &cmdVersion, &raw, &metaRaw, &version, &expires)
+	err := q.QueryRow(ctx, sql, c.reg.Service, namespace, id).Scan(&cmdType, &cmdVersion, &raw, &metaRaw, &version, &expires, &created)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !nowUTC().Before(expires)) {
 		return nil, 0, meta, ErrNoPlan
 	}
 	if err != nil {
 		return nil, 0, meta, err
 	}
-	if raw, err = c.openCommand(ctx, q, cmdType, raw); err != nil {
+	if raw, err = c.openCommand(ctx, q, cmdType, raw, sealedWhen{at: created}); err != nil {
 		return nil, 0, meta, err
 	}
 	cmd, err := c.decodeStoredCommand(cmdType, cmdVersion, raw)

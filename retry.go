@@ -173,7 +173,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		}
 		p, rec.Version = at, version
 	}
-	evt, err := c.openEnvelope(ctx, c.db, rec.Event)
+	evt, err := c.openEnvelope(ctx, c.db, rec.Event, envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
 	if err != nil {
 		return c.parkRetryRaw(ctx, d, rec.Event, err.Error())
 	}
@@ -263,7 +263,7 @@ func (c *Client) holdRetry(ctx context.Context, d dueTimer, rec retryRecord, of 
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err := c.holdDelivery(ctx, tx, of, version, rec.Event, rec.total()); err != nil {
+	if err := c.holdDelivery(ctx, tx, of, version, markSealed(rec.Event, sealedWhen{at: d.storedAt}), rec.total()); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {
@@ -293,6 +293,7 @@ func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, 
 	if !json.Valid(envelope) {
 		envelope, _ = json.Marshal(map[string]string{"retry_key": d.key})
 	}
+	envelope = markSealed(envelope, sealedWhen{at: d.storedAt})
 	c.log.ErrorContext(ctx, "parking unfireable durable retry", "key", d.key, "error", cause)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {

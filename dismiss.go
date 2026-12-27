@@ -348,7 +348,20 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, e
 		redact(withhold)
 		return d, nil
 	}
-	opened, err := c.decryptFields(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields)
+	opened, err := c.decryptFields(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields, c.letterSealed(d.ID, d.Envelope))
+	if unopened := (*unopenedError)(nil); errors.As(err, &unopened) && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil {
+		// An older release parked it, without saying since when the command had
+		// rested. If the stream's key was replaced this takes nothing from it:
+		// the record keeps the ciphertext.
+		replaced, asked := c.keyReplaced(ctx, c.db, head.Namespace, head.AggregateID)
+		if asked != nil {
+			return d, asked
+		}
+		if replaced {
+			redact(withhold)
+			return d, nil
+		}
+	}
 	if err != nil {
 		return d, err
 	}
@@ -374,6 +387,17 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, e
 	key, err := c.dek(ctx, c.db, head.Namespace, head.AggregateID, false)
 	if err != nil {
 		return d, err
+	}
+	if key != nil {
+		// Nor is it sealed under a key that was made after a shred: it is one of
+		// the values that were erased.
+		older, err := c.sealedBefore(ctx, c.db, head.AggregateID, key, c.letterSealed(d.ID, d.Envelope))
+		if err != nil {
+			return d, err
+		}
+		if older {
+			key = nil
+		}
 	}
 	if key == nil {
 		for _, name := range fields {

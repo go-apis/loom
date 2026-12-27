@@ -95,6 +95,19 @@ func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Comm
 }
 
 func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namespace string, cmds []Command) error {
+	// Sealed before the batch gets its row, whose time tells whether they are
+	// older than a key (pii_replaced.go): they can be what the key is made for.
+	rows := make([][]any, 0, len(cmds))
+	for i, cmd := range cmds {
+		raw, err := json.Marshal(cmd)
+		if err != nil {
+			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
+		}
+		if raw, err = c.sealCommand(ctx, tx, cmd, raw); err != nil {
+			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
+		}
+		rows = append(rows, []any{c.reg.Service, id, i, cmd.LoomCommand(), raw, c.commandVersion(cmd.LoomCommand())})
+	}
 	// keyed batches converge: a redelivered reaction re-enqueueing the same
 	// id is a no-op rather than a duplicate fan-out
 	tag, err := tx.Exec(ctx, `
@@ -107,17 +120,6 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	}
 	if tag.RowsAffected() == 0 {
 		return nil
-	}
-	rows := make([][]any, 0, len(cmds))
-	for i, cmd := range cmds {
-		raw, err := json.Marshal(cmd)
-		if err != nil {
-			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
-		}
-		if raw, err = c.sealCommand(ctx, tx, cmd, raw); err != nil {
-			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
-		}
-		rows = append(rows, []any{c.reg.Service, id, i, cmd.LoomCommand(), raw, c.commandVersion(cmd.LoomCommand())})
 	}
 	_, err = tx.CopyFrom(ctx,
 		pgx.Identifier{"loom_batch_items"},
@@ -265,15 +267,21 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 	for _, it := range chunk {
 		touched[it.batchID] = true
 		var dispatchErr error
-		raw, err := c.openCommand(ctx, c.db, it.cmdType, it.raw)
-		var cmd Command
-		if err == nil {
-			cmd, err = c.decodeStoredCommand(it.cmdType, it.version, raw)
-		}
-		if err != nil {
-			dispatchErr = err
-		} else {
-			dispatchErr = c.Dispatch(ctx, cmd)
+		for range keyAttempts { // more than one only if the stream is shredded meanwhile
+			ctx, _ := c.trackKeys(ctx)
+			raw, err := c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID))
+			var cmd Command
+			if err == nil {
+				cmd, err = c.decodeStoredCommand(it.cmdType, it.version, raw)
+			}
+			if err != nil {
+				dispatchErr = err
+			} else {
+				dispatchErr = c.Dispatch(ctx, cmd)
+			}
+			if !errors.Is(dispatchErr, errKeyReplaced) {
+				break
+			}
 		}
 		status, msg := "done", ""
 		counter := "done"

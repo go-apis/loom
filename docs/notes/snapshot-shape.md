@@ -75,4 +75,4 @@ FROM loom_snapshots s WHERE s.service = 'orders' ORDER BY s.version DESC LIMIT 2
 
 [`backfill-snapshots`](snapshot-backfill.md) saves the missing snapshots ahead of their next due write, beside the running service. Without `--apply` it only counts them.
 
-A fold from the first event also needs every event of the stream. If an archived one cannot be read, or an old one no longer decodes, the load fails with that error, where a snapshot used to hide it. After a shred, the sealed fields are empty, as in any replay.
+A fold from the first event also needs every event of the stream. If an archived one cannot be read, or an old one no longer decodes, the load fails with that error, where a snapshot used to hide it. After a shred, what was sealed before it is empty, as in any replay. If the stream got new `@pii` data since, [the newer values open](shredded-streams.md). v0.223.0 cannot fold such a stream from its first event, and reads it only through a snapshot from after the shred.

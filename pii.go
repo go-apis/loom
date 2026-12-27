@@ -6,12 +6,13 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -30,7 +31,9 @@ import (
 // and their GET endpoints) see plaintext; raw list queries and the log
 // browser return ciphertext as stored (filters can't match PII fields).
 // After a shred, decrypting yields the field's zero value — replays and
-// rebuilds keep working, redacted.
+// rebuilds keep working, redacted. New @pii data for the stream makes a new
+// key: what was sealed before that key reads as the zero value, and what was
+// sealed after it opens (pii_replaced.go).
 
 const piiPrefix = "pii:v1:"
 
@@ -101,6 +104,18 @@ func (c *Client) keyUncommittedSQL() string {
 	return `(xmin::text::bigint = txid_current_if_assigned() % 4294967296) IS TRUE`
 }
 
+// dataKey is a stream's data key, unwrapped, with what its row tells of when it
+// was made.
+type dataKey struct {
+	dek       []byte
+	namespace string // it is stored under, see keyHome
+	created   time.Time
+	// mintedAfter is the last event of the service that was committed when the
+	// key was made, 0 if there was none. It is -1 for a key that a release
+	// without that column made.
+	mintedAfter int64
+}
+
 // dek returns the stream's data key, minting one when create is set. A nil
 // key with no error means the stream was shredded (or never had PII).
 //
@@ -121,12 +136,39 @@ func (c *Client) keyUncommittedSQL() string {
 // Inside a transaction a minted key commits or rolls back with the writes
 // it seals, so it is cached only once it is known to be committed: a key
 // this transaction inserted (xmin is its own xid) is used but not cached,
-// and the next read after the commit caches it.
+// and the next read after the commit caches it. A key that was just minted is
+// not cached either way.
 //
 // A fork's stream has no key of its own: it reads and writes under the
 // key of the stream it was forked from (keyHome), so the key is cached,
 // minted and shredded at that home.
-func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.UUID, create bool) ([]byte, error) {
+//
+// In a unit of work it is the same key each time, or errKeyReplaced
+// (pii_unit.go). None is minted then: the unit has values of the erased one.
+func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.UUID, create bool) (*dataKey, error) {
+	use := keyUseOf(ctx)
+	was := use.key(namespace, id)
+	key, err := c.currentDEK(ctx, q, namespace, id, create && was == nil)
+	if err != nil {
+		return nil, err
+	}
+	if was != nil && !use.use(namespace, id, key) {
+		// Either of the two can be the one that was cached for too long.
+		c.dropStream(ctx, q, namespace, id)
+		return nil, errKeyReplaced
+	}
+	return key, nil
+}
+
+// dropStream forgets what is cached of a stream's key.
+func (c *Client) dropStream(ctx context.Context, q querier, namespace string, id uuid.UUID) {
+	if home, err := c.keyHome(ctx, q, namespace, id); err == nil {
+		c.dropDEK(home, id.String())
+	}
+	c.dropDEK(namespace, id.String())
+}
+
+func (c *Client) currentDEK(ctx context.Context, q querier, namespace string, id uuid.UUID, create bool) (*dataKey, error) {
 	namespace, err := c.keyHome(ctx, q, namespace, id)
 	if err != nil {
 		return nil, err
@@ -140,38 +182,42 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 	}
 	c.dekMu.Unlock()
 
+	key := &dataKey{namespace: namespace}
 	var wrapped []byte
 	var uncommitted bool // inserted by q's own still-open transaction
-	err = q.QueryRow(ctx, `
-		SELECT wrapped_dek, `+c.keyUncommittedSQL()+`
-		FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
-		c.reg.Service, namespace, id).Scan(&wrapped, &uncommitted)
+	read := func() error {
+		return q.QueryRow(ctx, `
+			SELECT wrapped_dek, created_at, COALESCE(minted_after, -1), `+c.keyUncommittedSQL()+`
+			FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
+			c.reg.Service, namespace, id).Scan(&wrapped, &key.created, &key.mintedAfter, &uncommitted)
+	}
+	err = read()
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		if !create {
 			return nil, nil
 		}
-		dek := make([]byte, 32)
-		if _, err := rand.Read(dek); err != nil {
+		fresh := make([]byte, 32)
+		if _, err := rand.Read(fresh); err != nil {
 			return nil, err
 		}
-		w, err := c.keys.Wrap(ctx, dek)
+		w, err := c.keys.Wrap(ctx, fresh)
 		if err != nil {
 			return nil, err
 		}
-		// a losing racer reads the winner's key back
+		// Appends commit in the order of global_seq (lockLog), so whatever has
+		// at most minted_after was sealed before this key was there to seal it.
+		// A losing racer reads the winner's key back.
 		err = q.QueryRow(ctx, `
-			INSERT INTO loom_keys (service, namespace, stream_id, wrapped_dek)
-			VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING
-			RETURNING wrapped_dek`,
-			c.reg.Service, namespace, id, w).Scan(&wrapped)
+			INSERT INTO loom_keys (service, namespace, stream_id, wrapped_dek, minted_after)
+			VALUES ($1,$2,$3,$4,(SELECT COALESCE(max(global_seq), 0) FROM loom_events WHERE service=$1)) ON CONFLICT DO NOTHING
+			RETURNING wrapped_dek, minted_after`,
+			c.reg.Service, namespace, id, w).Scan(&wrapped, &key.mintedAfter)
 		switch {
 		case err == nil:
-			_, uncommitted = q.(Tx)
+			uncommitted = true // or as good as: created is not read
 		case errors.Is(err, pgx.ErrNoRows):
-			if err := q.QueryRow(ctx, `
-				SELECT wrapped_dek FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
-				c.reg.Service, namespace, id).Scan(&wrapped); err != nil {
+			if err := read(); err != nil {
 				return nil, err
 			}
 		default:
@@ -181,22 +227,21 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 		return nil, err
 	}
 
-	dek, err := c.keys.Unwrap(ctx, wrapped)
-	if err != nil {
+	if key.dek, err = c.keys.Unwrap(ctx, wrapped); err != nil {
 		return nil, fmt.Errorf("loom: unwrap data key for %s/%s: %w", namespace, id, err)
 	}
 	if uncommitted {
-		return dek, nil
+		return key, nil
 	}
 	c.dekMu.Lock()
 	if len(c.deks) > 16384 { // crude cap; keys re-fetch cheaply
-		c.deks = map[string][]byte{}
+		c.deks = map[string]*dataKey{}
 	}
 	if epoch == c.dekEpoch {
-		c.deks[cacheKey] = dek
+		c.deks[cacheKey] = key
 	}
 	c.dekMu.Unlock()
-	return dek, nil
+	return key, nil
 }
 
 func (c *Client) dropDEK(namespace, id string) {
@@ -270,12 +315,20 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	var dek []byte
+	var key *dataKey
 	touched := false
 	redacted := rebuildRedacted(ctx, namespace, id)
+	if redacted {
+		// The rebuild found the stream without a key, and must not make one.
+		// If a dispatch has made one since, there are newer values to keep.
+		var err error
+		if key, err = c.dek(ctx, q, namespace, id, false); err != nil {
+			return nil, err
+		}
+	}
 	for _, f := range fields {
 		raw, ok := doc[f]
-		if redacted {
+		if redacted && key == nil {
 			delete(doc, f)
 			touched = true
 			continue
@@ -283,21 +336,19 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 		if !ok || string(raw) == "null" || isSealed(raw) {
 			continue
 		}
-		if dek == nil {
+		if key == nil {
 			var err error
-			if dek, err = c.dek(ctx, q, namespace, id, true); err != nil {
+			if key, err = c.dek(ctx, q, namespace, id, true); err != nil {
 				return nil, err
 			}
 		}
-		ct, err := seal(dek, raw)
-		if err != nil {
+		if !keyUseOf(ctx).use(namespace, id, key) {
+			return nil, errKeyReplaced
+		}
+		var err error
+		if doc[f], err = key.sealField(raw); err != nil {
 			return nil, err
 		}
-		enc, err := json.Marshal(piiPrefix + base64.StdEncoding.EncodeToString(ct))
-		if err != nil {
-			return nil, err
-		}
-		doc[f] = enc
 		touched = true
 	}
 	if !touched {
@@ -308,8 +359,9 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 
 // decryptFields opens the named fields. A shredded stream (no key) redacts:
 // the fields are dropped, decoding to zero values, so folds and rebuilds
-// keep working without the PII.
-func (c *Client) decryptFields(ctx context.Context, q querier, namespace string, id uuid.UUID, data []byte, fields []string) ([]byte, error) {
+// keep working without the PII. So does a field that was sealed before the
+// stream's present key was made, as when tells it.
+func (c *Client) decryptFields(ctx context.Context, q querier, namespace string, id uuid.UUID, data []byte, fields []string, when sealedWhen) ([]byte, error) {
 	if len(fields) == 0 {
 		return data, nil
 	}
@@ -327,39 +379,20 @@ func (c *Client) decryptFields(ctx context.Context, q querier, namespace string,
 	if !sealed {
 		return data, nil
 	}
-	dek, err := c.dek(ctx, q, namespace, id, false)
+	var opened map[string]json.RawMessage
+	err := c.withOneKey(ctx, func(ctx context.Context) error {
+		opened = maps.Clone(doc)
+		key, err := c.dek(ctx, q, namespace, id, false)
+		if err != nil {
+			return err
+		}
+		_, err = c.openPIIFields(ctx, q, namespace, id, opened, fields, key, when)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return openPIIFields(ctx, namespace, id, doc, fields, dek)
-}
-
-func openPIIFields(ctx context.Context, namespace string, id uuid.UUID, doc map[string]json.RawMessage, fields []string, dek []byte) ([]byte, error) {
-	for _, f := range fields {
-		raw, ok := doc[f]
-		if !ok || !isSealed(raw) {
-			continue
-		}
-		if dek == nil { // shredded: redact
-			if m, ok := ctx.Value(rebuildRedactions{}).(map[string]bool); ok {
-				m[namespace+"/"+id.String()] = true
-			}
-			delete(doc, f)
-			continue
-		}
-		var s string
-		_ = json.Unmarshal(raw, &s)
-		ct, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, piiPrefix))
-		if err != nil {
-			return nil, fmt.Errorf("loom: field %s: bad pii ciphertext: %w", f, err)
-		}
-		plain, err := open(dek, ct)
-		if err != nil {
-			return nil, fmt.Errorf("loom: field %s: %w", f, err)
-		}
-		doc[f] = plain
-	}
-	return json.Marshal(doc)
+	return json.Marshal(opened)
 }
 
 func isSealed(raw json.RawMessage) bool {
@@ -368,12 +401,12 @@ func isSealed(raw json.RawMessage) bool {
 }
 
 // decryptEventData opens an event payload's @pii fields before decoding.
-func (c *Client) decryptEventData(ctx context.Context, q querier, namespace string, id uuid.UUID, eventType string, data []byte) ([]byte, error) {
+func (c *Client) decryptEventData(ctx context.Context, q querier, namespace string, id uuid.UUID, eventType string, data []byte, when sealedWhen) ([]byte, error) {
 	def := c.reg.eventDef(eventType)
 	if def == nil || len(def.PII) == 0 {
 		return data, nil
 	}
-	return c.decryptFields(ctx, q, namespace, id, data, def.PII)
+	return c.decryptFields(ctx, q, namespace, id, data, def.PII, when)
 }
 
 // Shred deletes a stream's data key: every @pii field ever written for it —
@@ -382,6 +415,12 @@ func (c *Client) decryptEventData(ctx context.Context, q querier, namespace stri
 // files live outside the key's reach, so they are deleted outright (the
 // stream prefix scopes them). This is the erasure lever for an append-only
 // store; there is no unshred.
+//
+// The stream goes on: new @pii data makes a new key and is readable, and what
+// was sealed before stays erased. A dispatch that is under way during the shred
+// may still commit an event under the erased key. While the stream has no key
+// that event is redacted like the others; pii_replaced.go has what happens once
+// there is a new one.
 func (c *Client) Shred(ctx context.Context, namespace string, id uuid.UUID) error {
 	if c.blobs != nil {
 		if err := c.blobs.DeletePrefix(ctx, c.shredPrefix(namespace, id)); err != nil {
@@ -446,7 +485,7 @@ func (c *Client) sealCommand(ctx context.Context, q querier, cmd Command, raw []
 
 // openCommand decrypts a stored command's @pii fields; the target rides
 // plaintext inside the JSON.
-func (c *Client) openCommand(ctx context.Context, q querier, cmdType string, raw []byte) ([]byte, error) {
+func (c *Client) openCommand(ctx context.Context, q querier, cmdType string, raw []byte, when sealedWhen) ([]byte, error) {
 	fields := c.reg.piiForCommand(cmdType)
 	if len(fields) == 0 {
 		return raw, nil
@@ -458,7 +497,7 @@ func (c *Client) openCommand(ctx context.Context, q querier, cmdType string, raw
 	if err := json.Unmarshal(raw, &target); err != nil {
 		return nil, err
 	}
-	return c.decryptFields(ctx, q, target.Namespace, target.AggregateID, raw, fields)
+	return c.decryptFields(ctx, q, target.Namespace, target.AggregateID, raw, fields, when)
 }
 
 func (r *Registry) hasPII() bool {

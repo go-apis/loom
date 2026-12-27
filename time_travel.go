@@ -149,7 +149,7 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 func (c *Client) historyReader() *Client {
 	reader := &Client{
 		reg: c.reg, pool: c.pool, keys: c.keys, archiveStore: c.archiveStore,
-		deks: make(map[string][]byte), keyHomes: make(map[string]string),
+		deks: make(map[string]*dataKey), keyHomes: make(map[string]string),
 	}
 	if limit := c.ArchiveCacheStats().Limit; limit > 0 {
 		reader.archiveCache.init(limit, 0)

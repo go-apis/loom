@@ -185,7 +185,7 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 		err = c.runTick(WithMeta(ctx, Metadata{Actor: "schedule:" + def.Name}), def)
 	} else {
 		meta, _ := json.Marshal(Metadata{Actor: "schedule:" + def.Name})
-		err = c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, meta)
+		err = c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, meta, sealedWhen{at: d.storedAt})
 	}
 	if err != nil {
 		if ctx.Err() != nil {

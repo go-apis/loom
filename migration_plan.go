@@ -101,7 +101,7 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 	core := postgres.DDL + dedupDDL + shredEpochDDL + pgArchiveDDL
 	if sqlite {
 		p.Engine = "sqlite"
-		core = sqlitedialect.DDL + sqlitedialect.SnapshotShapeColumnDDL + sqlitedialect.SnapshotShapeVersionColumnDDL +
+		core = sqlitedialect.DDL + sqlitedialect.SnapshotShapeColumnDDL + sqlitedialect.SnapshotShapeVersionColumnDDL + sqlitedialect.KeyMintedAfterColumnDDL +
 			sqlitedialect.LoopWorkerColumnDDL + sqlitedialect.LoopWorkerUntilColumnDDL +
 			sqlitedialect.LoopWakeColumnDDL + sqlitedialect.LoopEventColumnDDL + sqlitedialect.LoopOutsideColumnDDL +
 			sqlitedialect.LoopEventObservedColumnDDL + sqlitedialect.LoopOutsideObservedColumnDDL +

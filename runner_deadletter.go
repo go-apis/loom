@@ -43,7 +43,17 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 	parked := evt
 	if def := c.reg.eventDef(evt.Type); def != nil && len(def.PII) > 0 && evt.Data != nil {
 		if dataRaw, err := json.Marshal(evt.Data); err == nil {
-			if dataRaw, err = c.encryptFields(ctx, q, evt.Namespace, evt.AggregateID, dataRaw, def.PII); err == nil {
+			if evt.key != nil {
+				// With the key it was opened with, also if that is shredded by now:
+				// under a new one an erased value would come back.
+				if dataRaw, err = evt.key.sealFields(dataRaw, def.PII); err == nil {
+					copied := *evt
+					copied.Data = json.RawMessage(dataRaw)
+					if raw, err := json.Marshal(copied); err == nil {
+						return markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At})
+					}
+				}
+			} else if dataRaw, err = c.encryptFields(ctx, q, evt.Namespace, evt.AggregateID, dataRaw, def.PII); err == nil {
 				copied := *evt
 				copied.Data = json.RawMessage(dataRaw)
 				parked = &copied
@@ -57,8 +67,55 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 	return raw
 }
 
+// envelopeSeal is what an envelope says of when its @pii fields were sealed. It
+// is absent from one that was sealed as its row was written, and from every one
+// of v0.223.0 or older.
+type envelopeSeal struct {
+	At  *time.Time `json:"sealed_at,omitempty"`
+	Seq int64      `json:"sealed_seq,omitempty"` // of the event, if it is as the log has it
+}
+
+// markSealed notes in an envelope when its fields were sealed, if it does not
+// say yet: they rested elsewhere before it was parked.
+func markSealed(raw []byte, when sealedWhen) []byte {
+	var doc map[string]json.RawMessage
+	if when.at.IsZero() || json.Unmarshal(raw, &doc) != nil || doc == nil || doc["sealed_at"] != nil {
+		return raw
+	}
+	doc["sealed_at"], _ = json.Marshal(when.at.UTC())
+	if when.seq > 0 {
+		doc["sealed_seq"], _ = json.Marshal(when.seq)
+	}
+	marked, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return marked
+}
+
+// envelopeSealed is when an envelope's fields were sealed. row is when it was
+// written, for one that does not say.
+func envelopeSealed(raw []byte, row sealedWhen) sealedWhen {
+	var seal envelopeSeal
+	if json.Unmarshal(raw, &seal) != nil || seal.At == nil {
+		return row
+	}
+	return sealedWhen{seq: seal.Seq, at: *seal.At}
+}
+
+// letterSealed is envelopeSealed of a dead letter.
+func (c *Client) letterSealed(id int64, raw []byte) sealedWhen {
+	return envelopeSealed(raw, sealedWhen{find: func(ctx context.Context, q querier) (when sealedWhen, err error) {
+		err = q.QueryRow(ctx, `SELECT parked_at FROM loom_dead_letters WHERE service=$1 AND id=$2`, c.reg.Service, id).Scan(&when.at)
+		if errors.Is(err, ErrNoRows) {
+			err = nil
+		}
+		return when, err
+	}})
+}
+
 // openEnvelope decodes a sealedEnvelope back into a typed event.
-func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte) (*Event, error) {
+func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when sealedWhen) (*Event, error) {
 	var parked struct {
 		Event
 		Data json.RawMessage `json:"data"`
@@ -67,10 +124,12 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte) (*Even
 		return nil, err
 	}
 	evt := parked.Event
-	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data)
+	ctx, _ = c.trackKeys(ctx)
+	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data, when)
 	if err != nil {
 		return nil, err
 	}
+	evt.key = keyUseOf(ctx).key(evt.Namespace, evt.AggregateID)
 	if evt.Data, err = c.decode(evt.Type, evt.SchemaVersion, data); err != nil {
 		return nil, err
 	}
@@ -186,7 +245,7 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 			Command     json.RawMessage `json:"command"`
 		}
 		if err = json.Unmarshal(raw, &parked); err == nil {
-			err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil)
+			err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil, c.letterSealed(id, raw))
 		}
 	default:
 		err = fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)
@@ -324,7 +383,7 @@ func (c *Client) redriveProcess(ctx context.Context, id int64, process string, r
 	if p == nil {
 		return nil, fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
 	}
-	evt, err := c.openEnvelope(ctx, c.db, raw)
+	evt, err := c.openEnvelope(ctx, c.db, raw, c.letterSealed(id, raw))
 	if err != nil {
 		return nil, err
 	}

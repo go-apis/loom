@@ -20,7 +20,7 @@ case "backfill-snapshots":
 ./orders-ops backfill-snapshots --aggregate Order --rebuild --apply
 ```
 
-Give it a context that ends on an interrupt. The client needs the keys and the archive store of the service, and `Migrate` must have run. The plan only reads. `--apply` writes `loom_snapshots`, a row in `loom_shred_epochs`, and a key in `loom_keys` if a state has a sealed field and its stream has never had a key.
+Give it a context that ends on an interrupt. The client needs the keys and the archive store of the service, and `Migrate` must have run. The plan only reads. `--apply` writes `loom_snapshots`, a row in `loom_shred_epochs`, and a key in `loom_keys` if a state has a sealed field and nothing of its stream was ever sealed.
 
 It prints a JSON line after each batch of streams (`--batch`, 100 unless set), with the streams it found and the counts so far, and a last line for the run:
 
@@ -64,7 +64,7 @@ A process that was killed prints no last line. Use the `next` of its last batch,
 - **It does not hold up dispatches.** Streams are folded one at a time, in a read-only transaction, 500 events in memory at once. The save is a short transaction of its own. Neither takes the service's append lock. On SQLite only the save needs the one writer. A long fold does keep one database snapshot open for as long as it takes.
 - **It never replaces a newer snapshot by an older one**, whichever build saved the newer one. If a dispatch was first, a backfill leaves its snapshot (`overtaken`), and a rebuild folds the stream again.
 - **It always folds from the first event**, never from a snapshot, so it needs every event of the stream. Archived events are read through a cache of its own and stay archived.
-- **`@pii` fields are sealed** as in any snapshot. In a shredded stream they are empty, and no new key is made: with one, the older events could not be read at all. After a shred during a fold, by any instance, that stream is folded again.
+- **`@pii` fields are sealed** as in any snapshot. In a shredded stream they are empty, and no new key is made. If the stream got new `@pii` data after the shred, the newer values are kept, under the key that was made for them, and [only the older ones are empty](shredded-streams.md). After a shred during a fold, by any instance, that stream is folded again.
 - **A stream that is deleted meanwhile** gets no snapshot (`gone`).
 
 ## Streams that get none
@@ -74,9 +74,9 @@ Such a stream is reported and the run goes on. Its snapshot stays as it was. Whe
 | Reason | What to do |
 | --- | --- |
 | `undecodable_event`, `fold_failed`, `panicked` | The build cannot fold the event at `event_version`. Loads without a snapshot fail there too. Correct the event's upcast or the fold. The error is not printed, since it can quote the event |
-| `unreadable` | An event, an archive block or the key cannot be read. See `detail`, and [archive verification](archive-verification.md). It is also the answer for a stream that got new `@pii` data after a shred: its new key does not open the older events |
+| `unreadable` | An event, an archive block or the key cannot be read. See `detail`, and [archive verification](archive-verification.md). A sealed event that does not open is among them, unless it is [known to be erased](shredded-streams.md) |
 | `incomplete_history` | The events do not start at version 1, or `event_version` is not there |
-| `unsealable` | The stream is shredded, and a sealed field of the state still gets a value, from an event field without `@pii` |
+| `unsealable` | The stream is shredded and has no key, and a sealed field of the state still gets a value, from an event field without `@pii` |
 | `not_saved` | The state could not be sealed or written. See `detail` |
 | `ahead` | The snapshot is of a later version than the last event, as after a partial restore. Find out why before you delete it |
 | `busy` | Dispatches or shreds overtook five attempts. Run it again |

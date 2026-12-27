@@ -632,6 +632,9 @@ CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace
 const SnapshotShapeColumnDDL = `ALTER TABLE loom_snapshots ADD COLUMN shape text;`
 const SnapshotShapeVersionColumnDDL = `ALTER TABLE loom_snapshots ADD COLUMN shape_version int;`
 
+// See the PostgreSQL schema.
+const KeyMintedAfterColumnDDL = `ALTER TABLE loom_keys ADD COLUMN minted_after bigint;`
+
 const LoopWakeColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN wake_version integer NOT NULL DEFAULT 0;`
 const LoopEventColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_version integer;`
 const LoopOutsideColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_version integer;`

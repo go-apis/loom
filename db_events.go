@@ -84,7 +84,17 @@ func (c *Client) readLog(ctx context.Context, q querier, afterSeq int64, limit i
 
 // queryEvents reads this service's events by a query that selects
 // readLog's columns in readLog's order, decrypted and not decoded.
-func (c *Client) queryEvents(ctx context.Context, q querier, sql string, args ...any) ([]*Event, error) {
+//
+// All of a stream's events are opened with one key.
+func (c *Client) queryEvents(ctx context.Context, q querier, sql string, args ...any) (out []*Event, err error) {
+	err = c.withOneKey(ctx, func(ctx context.Context) (err error) {
+		out, err = c.queryEventsOnce(ctx, q, sql, args...)
+		return err
+	})
+	return out, err
+}
+
+func (c *Client) queryEventsOnce(ctx context.Context, q querier, sql string, args ...any) ([]*Event, error) {
 	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
@@ -113,8 +123,11 @@ func (c *Client) queryEvents(ctx context.Context, q querier, sql string, args ..
 	// the pool deadlocks.
 	rows.Close()
 	for _, e := range out {
-		if e.raw, err = c.decryptEventData(ctx, q, e.Namespace, e.AggregateID, e.Type, e.raw); err != nil {
+		if e.raw, err = c.decryptEventData(ctx, q, e.Namespace, e.AggregateID, e.Type, e.raw, sealedWhen{seq: e.GlobalSeq, at: e.At}); err != nil {
 			return nil, err
+		}
+		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
+			e.key = keyUseOf(ctx).key(e.Namespace, e.AggregateID)
 		}
 	}
 	return out, nil

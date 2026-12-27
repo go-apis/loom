@@ -100,6 +100,12 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 			// start clean and commit only the events before the failure
 			tx.Rollback(ctx)
 			pos.forget()
+			if errors.Is(err, errKeyReplaced) {
+				// not the event's fault: read it again with the key there is
+				c.clearKeyCache()
+				c.fan.flush()
+				return 1, nil
+			}
 			return 0, c.haltProjection(ctx, p, from, pos.persisted, events[:i], events[i], err)
 		}
 

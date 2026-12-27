@@ -325,9 +325,9 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold) 
 		err = c.db.QueryRow(ctx, `
 			UPDATE loom_timers SET fire_at = $4, meta = json_set(meta, '$.`+timerClaimed+`', $5, '$.`+timerClaimedBy+`', $6)
 			WHERE service = $1 AND key = $2 AND fire_at = $3
-			RETURNING command_type, command_version, command, meta`,
+			RETURNING command_type, command_version, command, meta, created_at`,
 			c.reg.Service, row.key, row.at, d.leasedAt, d.leasedAt.UnixMicro(), hold.id).
-			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta)
+			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.storedAt)
 	} else {
 		err = c.db.QueryRow(ctx, `
 			UPDATE loom_timers t SET fire_at = lease.fire_at, meta = t.meta || jsonb_build_object('`+timerClaimed+`', `+
@@ -338,9 +338,9 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold) 
 				FOR UPDATE SKIP LOCKED
 			) due, (SELECT now() + make_interval(secs => $4) AS fire_at) lease
 			WHERE t.service = due.service AND t.key = due.key
-			RETURNING t.command_type, t.command_version, t.command, t.meta, t.fire_at`,
+			RETURNING t.command_type, t.command_version, t.command, t.meta, t.fire_at, t.created_at`,
 			c.reg.Service, row.key, row.at, timerLease.Seconds()).
-			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.leasedAt)
+			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.leasedAt, &d.storedAt)
 	}
 	if errors.Is(err, ErrNoRows) {
 		return d, false, nil

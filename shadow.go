@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -157,7 +158,7 @@ func (c *Client) compareShadow(ctx context.Context, tx Tx, reader *Client, p *Pr
 	// replay key found in the snapshot accounts for exactly one live row.
 	args := []any{c.reg.Service, o.Namespace}
 	countSQL := "SELECT count(*) FROM loom_entities WHERE service=$1 AND namespace=$2 AND entity_type=$3"
-	rowSQL := "SELECT data FROM loom_entities WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id=$4"
+	rowSQL := "SELECT data, updated_at FROM loom_entities WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id=$4"
 	if table := c.tables[p.Entity]; table != nil {
 		countSQL = "SELECT count(*) FROM " + quoteIdent(table.def.Name) + " WHERE service=$1 AND namespace=$2"
 		rowSQL = table.selectDoc
@@ -170,7 +171,12 @@ func (c *Client) compareShadow(ctx context.Context, tx Tx, reader *Client, p *Pr
 	report.Samples = []ShadowSample{}
 	for _, row := range ordered {
 		var data []byte
-		err := tx.QueryRow(ctx, rowSQL, append(args, row.id)...).Scan(&data)
+		var updated time.Time
+		into := []any{&data, &updated}
+		if c.tables[p.Entity] != nil { // no @pii, so nobody asks when
+			into = into[:1]
+		}
+		err := tx.QueryRow(ctx, rowSQL, append(args, row.id)...).Scan(into...)
 		exists := err == nil
 		if exists {
 			report.LiveOnly--
@@ -186,7 +192,7 @@ func (c *Client) compareShadow(ctx context.Context, tx Tx, reader *Client, p *Pr
 			report.CandidateOnly++
 			kind = "candidate_only"
 		default:
-			data, err = reader.decryptFields(ctx, tx, o.Namespace, row.id, data, p.PII)
+			data, err = reader.decryptFields(ctx, tx, o.Namespace, row.id, data, p.PII, sealedWhen{at: updated})
 			if err != nil {
 				return errShadowRead
 			}

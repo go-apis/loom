@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -19,6 +20,14 @@ func (c *Client) foldEvents(ctx context.Context, tx Tx, p *ProjectionDef, events
 // this service's own rows, or an online rebuild's shadow rows
 // (rebuild_online.go). Data keys stay this service's either way.
 func (c *Client) foldEventsAs(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event, service string) (int, error) {
+	// The rows are sealed with the key that the events were opened with, or not
+	// at all: buffered events can be older than a shred.
+	ctx, use := c.trackKeys(ctx)
+	for i, evt := range events {
+		if evt.key != nil && contains(p.Events, evt.Type) && !use.use(evt.Namespace, evt.AggregateID, evt.key) {
+			return i, errKeyReplaced
+		}
+	}
 	table := c.tables[p.Entity] // @table: typed columns, not the doc store
 	if table == nil {
 		return c.foldEventsBatched(ctx, tx, p, events, service)
@@ -79,7 +88,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 		rows, err = sqliteFoldKeys(ctx, tx, service, p.Entity, nss, ids)
 	} else {
 		rows, err = tx.Query(ctx, `
-		SELECT e.namespace, e.id, e.data FROM loom_entities e
+		SELECT e.namespace, e.id, e.data, e.updated_at FROM loom_entities e
 		JOIN unnest($3::text[], $4::uuid[]) AS want(namespace, id) USING (namespace, id)
 		WHERE e.service=$1 AND e.entity_type=$2
 		ORDER BY e.namespace, e.id
@@ -89,17 +98,19 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 	if err != nil {
 		return steps[0].i, err
 	}
-	stored := map[key][]byte{}
+	type row struct {
+		data    []byte
+		updated time.Time
+	}
+	stored := map[key]row{}
 	for rows.Next() {
-		var (
-			k    key
-			data []byte
-		)
-		if err := rows.Scan(&k.ns, &k.id, &data); err != nil {
+		var k key
+		var r row
+		if err := rows.Scan(&k.ns, &k.id, &r.data, &r.updated); err != nil {
 			rows.Close()
 			return steps[0].i, err
 		}
-		stored[k] = data
+		stored[k] = r
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -110,8 +121,9 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 		state, ok := states[st.k]
 		if !ok {
 			state = p.NewState()
-			if data, found := stored[st.k]; found {
-				if data, err = c.decryptFields(ctx, tx, st.k.ns, st.k.id, data, p.PII); err != nil {
+			if r, found := stored[st.k]; found {
+				data, err := c.decryptFields(ctx, tx, st.k.ns, st.k.id, r.data, p.PII, sealedWhen{at: r.updated})
+				if err != nil {
 					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
 				if err := json.Unmarshal(data, state); err != nil {

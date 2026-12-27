@@ -162,7 +162,7 @@ func (c *Client) verifyReplayStream(ctx context.Context, a *AggregateDef, o Repl
 	}
 	// Keys (including fork aliases) must reflect this transaction's view of
 	// shreds. Never populate the serving client's caches or disk archive cache.
-	r := &Client{reg: c.reg, pool: c.pool, keys: c.keys, archiveStore: c.archiveStore, deks: make(map[string][]byte), keyHomes: make(map[string]string)}
+	r := &Client{reg: c.reg, pool: c.pool, keys: c.keys, archiveStore: c.archiveStore, deks: make(map[string]*dataKey), keyHomes: make(map[string]string)}
 	if limit := c.ArchiveCacheStats().Limit; limit > 0 {
 		r.archiveCache.init(limit, 0)
 	}
@@ -177,7 +177,7 @@ func (c *Client) verifyReplayStream(ctx context.Context, a *AggregateDef, o Repl
 		case ob.SnapshotVersion <= 0:
 			return
 		default:
-			stored, err = r.decryptFields(ctx, tx, o.Namespace, id, stored, a.StatePII)
+			stored, err = r.decryptFields(ctx, tx, o.Namespace, id, stored, a.StatePII, r.snapshotSealed(a.Name, o.Namespace, id, ob.SnapshotVersion))
 			if err != nil {
 				return
 			}

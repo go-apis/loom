@@ -424,7 +424,7 @@ func (c *Client) docStream(w http.ResponseWriter, r *http.Request, load func(ns 
 func (c *Client) clearKeyCache() {
 	c.dekMu.Lock()
 	c.dekEpoch++
-	c.deks = map[string][]byte{}
+	c.deks = map[string]*dataKey{}
 	c.keyHomes = map[string]string{}
 	c.dekMu.Unlock()
 }

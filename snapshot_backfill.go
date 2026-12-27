@@ -27,7 +27,7 @@ import (
 //
 //   - a snapshot of a later version stays (the upsert's condition);
 //   - after a shred, whose epoch has changed, the stream is folded again, since
-//     sealing now could mint a key that the older events do not open with;
+//     the state could hold what was erased;
 //   - of a deleted stream nothing is saved, or a later stream of the same id
 //     would load it.
 
@@ -526,8 +526,8 @@ type foldedStream struct {
 
 // attempt has no outcome when something overtook it and it is to be repeated.
 func (b *snapshotBackfill) attempt(ctx context.Context, a *AggregateDef, s *SnapshotStream) (SnapshotOutcome, error) {
-	// Which streams the fold found shredded. encryptFields then leaves their
-	// fields out and mints no key.
+	// Which streams the fold found without a key. encryptFields then leaves
+	// their fields out, unless one was made since, and mints none.
 	ctx = context.WithValue(ctx, rebuildRedactions{}, make(map[string]bool))
 	clear(b.reader.deks)
 	clear(b.reader.keyHomes)
@@ -617,7 +617,7 @@ func (b *snapshotBackfill) fold(ctx context.Context, a *AggregateDef, s *Snapsho
 	}
 	if loaded && version == head {
 		// One that cannot be opened is replaced like one that differs.
-		if stored, err := b.reader.decryptFields(ctx, tx, s.Namespace, s.ID, stored, a.StatePII); err == nil && loadsAs(a, stored, f.doc) {
+		if stored, err := b.reader.decryptFields(ctx, tx, s.Namespace, s.ID, stored, a.StatePII, b.reader.snapshotSealed(a.Name, s.Namespace, s.ID, version)); err == nil && loadsAs(a, stored, f.doc) {
 			return f, SnapshotUnchanged, nil
 		}
 	}
@@ -672,8 +672,15 @@ func (b *snapshotBackfill) save(ctx context.Context, a *AggregateDef, s *Snapsho
 	if err != nil {
 		return "", notSaved(err)
 	}
-	if rebuildRedacted(ctx, s.Namespace, s.ID) && !loadsAs(a, data, f.doc) {
-		return "", &snapshotFailure{reason: SnapshotUnsealable}
+	if rebuildRedacted(ctx, s.Namespace, s.ID) {
+		// With a key that was made since the fold the fields are sealed all the same.
+		opened, err := b.reader.decryptFields(ctx, tx, s.Namespace, s.ID, data, a.StatePII, sealedWhen{})
+		if err != nil {
+			return "", notSaved(err)
+		}
+		if !loadsAs(a, opened, f.doc) {
+			return "", &snapshotFailure{reason: SnapshotUnsealable}
+		}
 	}
 	tag, err := tx.Exec(ctx, upsertSnapshotSQL+` WHERE loom_snapshots.version <= EXCLUDED.version`,
 		b.c.reg.Service, s.Namespace, a.Name, s.ID, f.version, data, snapshotShape(a, f.state))

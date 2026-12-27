@@ -31,21 +31,31 @@ const streamSnapshotSQL = `
 // snapshot of this shape. Filter by version before selecting any archived payload.
 const snapshotTailSQL = `
 	WITH snap AS (` + streamSnapshotSQL + `)
-	SELECT true AS is_snapshot, 0 AS global_seq, version, '' AS type, 0 AS schema_version, state, NULL AS packed FROM snap
+	SELECT true AS is_snapshot, 0 AS global_seq, version, '' AS type, 0 AS schema_version, timestamptz 'epoch' AS at, state, NULL AS packed FROM snap
 	UNION ALL
-	SELECT false, global_seq, version, type, schema_version, ` + eventPayloadSQL + ` FROM loom_events
+	SELECT false, global_seq, version, type, schema_version, at, ` + eventPayloadSQL + ` FROM loom_events
 	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
 	  AND version > COALESCE((SELECT version FROM snap), 0)
 	ORDER BY is_snapshot DESC, version ASC`
 
-func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (AggregateState, int, error) {
+// foldState folds with one key from the snapshot to the last event: what an
+// erased key opens is not mixed with what the next one does.
+func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (state AggregateState, version int, err error) {
+	err = c.withOneKey(ctx, func(ctx context.Context) (err error) {
+		state, version, err = c.foldStateOnce(ctx, q, agg, namespace, id, source)
+		return err
+	})
+	return state, version, err
+}
+
+func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (AggregateState, int, error) {
 	state := agg.NewState()
 	version := 0
 
 	var snap []byte
 	var snapVersion int
 	restore := func(snap []byte) error {
-		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII)
+		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII, c.snapshotSealed(agg.Name, namespace, id, snapVersion))
 		if err == nil {
 			err = json.Unmarshal(data, state)
 		}
@@ -76,7 +86,7 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id, snapshotShape(agg, state))
 	} else {
 		rows, err = q.Query(ctx, `
-			SELECT global_seq, version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
+			SELECT global_seq, version, type, schema_version, at, `+eventPayloadSQL+` FROM loom_events
 			WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
 			ORDER BY version ASC`,
 			c.reg.Service, namespace, agg.Name, id, version)
@@ -87,6 +97,8 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	defer rows.Close()
 	type stored struct {
 		v, sv int
+		seq   int64
+		at    time.Time
 		typ   string
 		data  []byte
 	}
@@ -100,13 +112,12 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	var hasSnapshot bool
 	for rows.Next() {
 		var e stored
-		var seq int64
 		var packed []byte
 		var isSnapshot bool
 		if combined {
-			err = rows.Scan(&isSnapshot, &seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+			err = rows.Scan(&isSnapshot, &e.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &packed)
 		} else {
-			err = rows.Scan(&seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+			err = rows.Scan(&e.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &packed)
 		}
 		if err != nil {
 			return nil, 0, err
@@ -116,13 +127,13 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 			continue
 		}
 		if source != nil {
-			source.last = seq
+			source.last = e.seq
 			if def := c.reg.eventDef(e.typ); def == nil || len(def.PII) != 0 {
 				source.protected = true
 			}
 		}
 		if e.data == nil {
-			archives = append(archives, archive{index: len(evts), seq: seq, packed: packed})
+			archives = append(archives, archive{index: len(evts), seq: e.seq, packed: packed})
 		}
 		evts = append(evts, e)
 	}
@@ -151,7 +162,7 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		start = time.Now()
 	}
 	for _, e := range evts {
-		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data)
+		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data, sealedWhen{seq: e.seq, at: e.at})
 		if err != nil {
 			return nil, 0, err
 		}

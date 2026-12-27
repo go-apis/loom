@@ -1052,7 +1052,13 @@ generated switches, folds from generated assignments.
   `tin_last4` for that). `Shred(ns, id)` deletes the key: every copy of
   that stream's PII becomes permanently unreadable and decodes as zero
   values, so replays and rebuilds keep working, redacted — erasure for an
-  append-only store. Cached keys are evicted cluster-wide via the LISTEN
+  append-only store. New PII for the stream mints a new key. What does not
+  open under it is redacted only if it is known to be older than the key:
+  `loom_keys.minted_after` is the log's head when the key was made
+  (`pii_replaced.go`, [note](docs/notes/shredded-streams.md)). A unit of work
+  opens and seals a stream under one key, and is done again if a shred
+  replaced it meanwhile (`pii_unit.go`).
+  Cached keys are evicted cluster-wide via the LISTEN
   channel. A fork's stream has no key of its own: a `loom_key_aliases`
   row points it at its source's namespace, so one person's stream has
   one key however many forks copied it, and shredding the source

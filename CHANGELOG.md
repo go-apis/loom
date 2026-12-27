@@ -78,6 +78,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- **A stream that was shredded and then got new `@pii` data can be read and dispatched to.** The new data
+  made a new key, and the older events failed under it (`message authentication failed`). `v0.223.0` hid this
+  while a snapshot from after the shred existed; this release does not load that snapshot. What was sealed before
+  the shred now reads as the zero value and what came after it opens, in every read and rebuild, also for
+  streams that `v0.223.0` shredded. A rebuild keeps the newer values, and dead letters of such a stream can be
+  dismissed. Damaged data and a missing key still fail. `Migrate` adds the column `minted_after` to
+  `loom_keys` ([how it is told, and when it cannot be](docs/notes/shredded-streams.md)).
 - **`Migrate` beside a running service on PostgreSQL no longer fails with a deadlock** (SQLSTATE 40P01). It tries
   the step again by itself, up to 10 times, so a deploy need not repeat the call. It also locks one table
   at a time now, and leaves out what is there already, so that it no longer brings the service's dispatches into
