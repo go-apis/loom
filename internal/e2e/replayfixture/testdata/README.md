@@ -1,13 +1,16 @@
 # The committed replay fixtures
 
-Both files were made by the code of **v0.223.0**, the release before replay
-existed, and hold the same moment of the same workflow:
+All three files were made by the code of **v0.223.0**, the release before replay
+existed. The first two hold the same moment of the same workflow:
 
 - `release.v0.223.0.sqlite.gz` is the whole SQLite store that v0.223.0 left.
 - `release.v0.223.0.json` is the instance fixture of `Release`, captured from
   that store. v0.223.0 cannot capture: this repository's `CaptureFixture` read
   it, without migrating the store. `TestReplayFixtureMadeByV0223` captures it
   again and fails if the file differs.
+- `release.v0.223.0.postgres.sql.gz` is a PostgreSQL store that v0.223.0 left
+  after another run of that workflow, as SQL: the DDL that its `Migrate` ran, then
+  every row. `TestReplayLeavesAUsedStoreAlone` uses it.
 
 The data is invented. There is no customer in it.
 
@@ -28,7 +31,15 @@ is set to 2026-03-02T09:00:00Z before the client is made, and the work is done a
 09:00:00.9. The capture is dated 09:05:00.
 
 Event IDs, tokens and the nonces of sealed fields are random, so a new run gives
-equal content but not equal bytes. Commit both files together.
+equal content but not equal bytes. Commit the first two files together.
+
+The PostgreSQL store is made on its own, on the server that `LOOM_TEST_PG` names:
+
+```sh
+sh internal/e2e/replayfixture/testdata/make/make.sh postgres
+```
+
+PostgreSQL has its own clock, so the times in it are those of the run.
 
 `../scenario.go` must keep compiling against v0.223.0: use no newer API in it. A
 fixture of a later release belongs beside these, not in their place.

@@ -37,7 +37,8 @@ type replayStep struct {
 }
 
 // newReplayClient migrates an empty store, loads the fixture into it, and
-// answers a client on it that makes no live call.
+// answers a client on it that makes no live call. A store with data is refused
+// before there is a client, and so before anything can write to it.
 func newReplayClient(ctx context.Context, cfg Config, f *InstanceFixture) (_ *Client, _ *replay.Driver, err error) {
 	if f == nil {
 		return nil, nil, errors.New("loom: replay: no fixture")
@@ -46,6 +47,9 @@ func newReplayClient(ctx context.Context, cfg Config, f *InstanceFixture) (_ *Cl
 	i := &isolation{refused: map[replay.Call]int{}, effects: map[[2]string]effectAsked{}, offered: map[string]bool{},
 		now: func() time.Time { return clock.Now().UTC().Truncate(time.Microsecond) }}
 	if cfg, err = isolatedConfig(cfg, i, f); err != nil {
+		return nil, nil, err
+	}
+	if err := refuseUsedStore(ctx, cfg); err != nil {
 		return nil, nil, err
 	}
 	c, err := newSimulatedClient(cfg, clock)

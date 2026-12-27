@@ -174,7 +174,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `loomtest.OpenReplay` runs a build on it. Effects, Mesh, resource drivers, the bus and hooks
   are refused and counted, a settled effect returns its recorded result, and two records can be
   compared. **A fixture can hold customer data**, and Loom cannot stop a callback that opens
-  its own connection ([guide](docs/notes/instance-replay.md)).
+  its own connection ([guide](docs/notes/instance-replay.md)). A store that has any Loom data is
+  refused before the replay writes or creates anything in it.
 - Try a policy revision on a finished operation. `Client.CompareOperationPolicy` replays its recorded
   history under a revision that `Config.OperationMigrations` leads to, and lists each child whose
   commands would differ, with both commands. It dispatches and writes nothing, on the service's client or on a

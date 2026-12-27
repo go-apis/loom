@@ -364,6 +364,8 @@ func TestReplayFixtureTableNames(t *testing.T) {
 const (
 	madeStore   = "replayfixture/testdata/release.v0.223.0.sqlite.gz"
 	madeFixture = "replayfixture/testdata/release.v0.223.0.json"
+	// madePostgres makes the PostgreSQL store that v0.223.0 left.
+	madePostgres = "replayfixture/testdata/release.v0.223.0.postgres.sql.gz"
 )
 
 // madeAt is the time of the capture: five minutes after the release was opened.
@@ -393,28 +395,31 @@ func compact(t *testing.T, f *loom.InstanceFixture) []byte {
 	return raw
 }
 
-// TestReplayFixtureMadeByV0223: the committed fixture is what this release
-// captures of the store that v0.223.0 left, without migrating it, and it holds
-// everything it is there for. testdata/README.md says how the store was made.
-func TestReplayFixtureMadeByV0223(t *testing.T) {
-	packed, err := os.Open(madeStore)
+// unpacked is the content of a committed file that is compressed.
+func unpacked(t *testing.T, name string) []byte {
+	t.Helper()
+	packed, err := os.Open(name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer packed.Close()
-	unpacked, err := gzip.NewReader(packed)
+	r, err := gzip.NewReader(packed)
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// TestReplayFixtureMadeByV0223: the committed fixture is what this release
+// captures of the store that v0.223.0 left, without migrating it, and it holds
+// everything it is there for. testdata/README.md says how the store was made.
+func TestReplayFixtureMadeByV0223(t *testing.T) {
 	store := e2e.ResourceStore{SQLitePath: t.TempDir() + "/made.db"}
-	file, err := os.Create(store.SQLitePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(file, unpacked); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
+	if err := os.WriteFile(store.SQLitePath, unpacked(t, madeStore), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if slices.Contains(openRaw(t, store).tables(t), "loom_dismissed_letters") {

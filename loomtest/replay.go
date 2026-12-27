@@ -44,10 +44,13 @@ type Replay struct {
 
 // OpenReplay loads f into the empty store that cfg names and opens cfg's
 // build on it. It migrates the store. Use a disposable store: a file of the
-// test's own, or a database made for it. cfg is the service's own
-// configuration. Whatever in it calls outside is never called, but it must
-// have the resource drivers and the keys that the registry needs, since a
-// driver checks specs and loom.LocalKeys opens @pii fields without a call.
+// test's own, or a database made for it. A store that has a row in any of
+// Loom's tables is refused before anything is written or created in it.
+//
+// cfg is the service's own configuration. Whatever in it calls outside is
+// never called, but it must have the resource drivers and the keys that the
+// registry needs, since a driver checks specs and loom.LocalKeys opens @pii
+// fields without a call.
 func OpenReplay(ctx context.Context, cfg loom.Config, f *loom.InstanceFixture) (*Replay, error) {
 	c, d, err := replay.Open[loom.Config, loom.InstanceFixture, loom.Client](ctx, cfg, f)
 	if err != nil {

@@ -36,6 +36,15 @@ import (
 // Postgres timestamptz column.
 func openSQLite(path string) (*sql.DB, error) {
 	registerSQLiteFuncs()
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(10)
+	return db, nil
+}
+
+func sqliteDSN(path string) string {
 	const encoding = "_time_integer_format=unix_micro&_inttotime=1"
 	const writable = "_journal_mode=WAL&_synchronous=FULL&_busy_timeout=5000&_txlock=immediate"
 	dsn := "file:" + path + "?" + writable + "&" + encoding
@@ -51,12 +60,7 @@ func openSQLite(path string) (*sql.DB, error) {
 			}
 		}
 	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(10)
-	return db, nil
+	return dsn
 }
 
 // registerSQLiteFuncs registers functions before the first connection opens.
