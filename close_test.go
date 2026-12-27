@@ -299,8 +299,15 @@ func TestClientClose(t *testing.T) {
 				for f, g := range gates {
 					g.reached(t, f)
 				}
+				// A flush keeps the positions of the runners that are in no step. One
+				// that begins a step meanwhile waits for it, and Close names it too.
+				left := func() []string {
+					return slices.DeleteFunc(closeRunning(t, c), func(running string) bool {
+						return held["checkpoints"] != "" && (running == "projection:notes" || running == "process:react")
+					})
+				}
 				deadline := time.Now().Add(20 * time.Second)
-				for running := closeRunning(t, c); !slices.Equal(running, want); running = closeRunning(t, c) {
+				for running := left(); !slices.Equal(running, want); running = left() {
 					if time.Now().After(deadline) {
 						t.Fatalf("Close waits for %v, want %v", running, want)
 					}

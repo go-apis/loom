@@ -82,32 +82,88 @@ func TestAnUnreadableEventIsNamed(t *testing.T) {
 	})
 }
 
-// Two at once do each key once between them.
-func TestTwoRewrapsAtOnce(t *testing.T) {
+// afterWrap runs then once, before the second key is unwrapped.
+type afterWrap struct {
+	KeyWrapper
+	calls int
+	then  func()
+}
+
+func (h *afterWrap) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
+	if h.calls++; h.calls == 2 {
+		h.then()
+	}
+	return h.KeyWrapper.Unwrap(ctx, wrapped)
+}
+
+// eitherKeys wraps with one master and opens what either has wrapped.
+type eitherKeys struct {
+	KeyWrapper
+	old KeyWrapper
+}
+
+func (k eitherKeys) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
+	if dek, err := k.KeyWrapper.Unwrap(ctx, wrapped); err == nil {
+		return dek, nil
+	}
+	return k.old.Unwrap(ctx, wrapped)
+}
+
+// A Rewrap that succeeds leaves no key under the old master, whether another runs
+// beside it, ran before it, or a service writes new keys with the old one.
+func TestRewrapLeavesNoKeyBehind(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		if store.DB == nil {
 			t.Skip("Rewrap is for PostgreSQL")
 		}
-		s := replacedClient(t, store, 100)
-		ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
-		for _, id := range ids {
-			s.tell(id, "x")
+		master, err := LocalKeys(bytes.Repeat([]byte("n"), 32))
+		if err != nil {
+			t.Fatal(err)
 		}
-		to, err := LocalKeys(bytes.Repeat([]byte("n"), 32))
-		s.ok(err)
-		others := 0
-		first := &wrapHook{to, func() {
-			others, err = Rewrap(t.Context(), s.pool, s.keys, to)
-			s.ok(err)
-		}}
-		n, err := Rewrap(t.Context(), s.pool, s.keys, first)
-		s.ok(err)
-		if n != 0 || others != len(ids) {
-			t.Errorf("rewrapped %d and %d keys of %d", n, others, len(ids))
+		rewrap := func(s replacedStore, from, to KeyWrapper) {
+			t.Helper()
+			if _, err := Rewrap(t.Context(), s.pool, from, to); err != nil {
+				t.Error(err)
+			}
 		}
-		s.keys.KeyWrapper = to
-		for _, id := range ids {
-			s.fresh().loads("default", id, "x", 1)
+		for name, run := range map[string]func(s replacedStore, old KeyWrapper, id uuid.UUID){
+			"another from the start": func(s replacedStore, old KeyWrapper, _ uuid.UUID) {
+				rewrap(s, old, &wrapHook{master, func() { rewrap(s, old, master) }})
+			},
+			"another after the first key": func(s replacedStore, old KeyWrapper, _ uuid.UUID) {
+				rewrap(s, &afterWrap{KeyWrapper: old, then: func() { rewrap(s, old, master) }}, master)
+			},
+			"again after one that stopped": func(s replacedStore, old KeyWrapper, _ uuid.UUID) {
+				ctx, stop := context.WithCancel(t.Context())
+				if _, err := Rewrap(ctx, s.pool, &afterWrap{KeyWrapper: old, then: stop}, master); err == nil {
+					t.Error("it did not stop")
+				}
+				rewrap(s, old, master)
+			},
+			"a new key under the old master": func(s replacedStore, old KeyWrapper, id uuid.UUID) {
+				rewrap(s, old, &wrapHook{eitherKeys{master, old}, func() {
+					s.ok(s.Shred(t.Context(), "default", id))
+					s.tell(id, "x")
+				}})
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s := replacedClient(t, e2e.ResourceStore{DB: store.Another(t).DB}, 100)
+				ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+				for _, id := range ids {
+					s.tell(id, "x")
+				}
+				var first uuid.UUID // in the order that Rewrap reads them
+				s.ok(s.pool.QueryRow(t.Context(), `SELECT stream_id FROM loom_keys LIMIT 1`).Scan(&first))
+				run(s, s.keys.KeyWrapper, first)
+				for _, id := range ids {
+					var wrapped []byte
+					s.ok(s.pool.QueryRow(t.Context(), `SELECT wrapped_dek FROM loom_keys WHERE stream_id=$1`, id).Scan(&wrapped))
+					if _, err := master.Unwrap(t.Context(), wrapped); err != nil {
+						t.Errorf("a key is not under the new master: %v", err)
+					}
+				}
+			})
 		}
 	})
 }

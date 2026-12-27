@@ -56,7 +56,8 @@ type timerFired struct {
 	// has to be answered: with the row to go on with, or with none, and then the
 	// fire ends as any other.
 	next chan *timerRow
-	// before is a row that was fired and is due again, since going on with row failed.
+	// before is a row that was fired, when going on with row failed. It is due again if
+	// it could not be deleted either.
 	before *timerRow
 }
 
@@ -185,14 +186,16 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 		}
 		settled := false
 		defer func() { hold.end(settled) }()
-		d, ok, err := r.c.claimTimer(ctx, row, hold, nil)
+		past, cancel := pastStop(ctx, timerStopGrace)
+		defer cancel()
+		d, ok, err := r.c.claimTimer(past, row, hold, nil)
 		if err != nil || !ok {
 			// After an error the row may be claimed all the same.
 			settled, fired.lost, fired.err = err == nil, true, err
 			return
 		}
 		if r.c.pool != nil && row.goesOn() {
-			r.fireOn(ctx, &fired, d, &end)
+			r.fireOn(ctx, past, &fired, d, &end)
 			return
 		}
 		if fired.err = r.c.fireClaimed(ctx, d); fired.err != nil {
@@ -208,7 +211,10 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 // deletes the row that was fired and claims the next, so a lane alone with its
 // backlog needs no more of them than if its rows were claimed together, and
 // still none is claimed before it can start.
-func (r *timerRunner) fireOn(ctx context.Context, fired *timerFired, d dueTimer, share *func()) {
+//
+// past is ctx for that statement, and for the one that follows if it fails: a stop
+// waits for both together no longer than for one.
+func (r *timerRunner) fireOn(ctx, past context.Context, fired *timerFired, d dueTimer, share *func()) {
 	c := r.c
 	for {
 		err := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt})
@@ -232,12 +238,12 @@ func (r *timerRunner) fireOn(ctx context.Context, fired *timerFired, d dueTimer,
 			}
 			return
 		}
-		claimed, ok, err := c.claimTimer(ctx, *next, nil, &d)
+		claimed, ok, err := c.claimTimer(past, *next, nil, &d)
 		before := fired.row
 		fired.row = *next
 		if err != nil {
 			// d has fired, so it is given back only if it cannot be removed either.
-			if c.settleFired(ctx, d, nil) != nil {
+			if c.deleteClaimed(past, c.db, d) != nil {
 				c.releaseTimer(d)
 			}
 			fired.lost, fired.err, fired.before = true, err, &before
@@ -360,11 +366,9 @@ const timerClaimMark = `((extract(epoch FROM fire_at) * 1000000)::bigint)::text`
 // hold is what holdTimer answered for the row. fired, on PostgreSQL, is the row
 // before it: the same statement deletes that one, as deleteClaimed does.
 //
-// A runner that stops does not cut the statement off (pastStop): the claim could
+// ctx is not to end at once when the runner stops (pastStop): the claim could
 // commit all the same, and nobody would know that it is to be given back.
 func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, fired *dueTimer) (d dueTimer, ok bool, err error) {
-	ctx, cancel := pastStop(ctx, timerStopGrace)
-	defer cancel()
 	d = dueTimer{key: row.key, dueAt: row.at}
 	if c.pool == nil {
 		// one writer, so nothing to skip: the condition on fire_at is enough.

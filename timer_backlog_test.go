@@ -200,11 +200,12 @@ func TestTimerBacklogKeepsFiring(t *testing.T) {
 	})
 }
 
-// failsOnce fails the first statement that goes on from one timer to the next,
-// as a lost connection does.
+// failsOnce fails the first statement that goes on from one timer to the next, as a
+// lost connection does, and if both is set the one after it, which deletes the first.
 type failsOnce struct {
 	dbConn
-	failed bool
+	both         bool
+	failed, kept bool
 }
 
 type failedRow struct{}
@@ -219,39 +220,54 @@ func (s *failsOnce) QueryRow(ctx context.Context, sql string, args ...any) ScanR
 	return s.dbConn.QueryRow(ctx, sql, args...)
 }
 
+func (s *failsOnce) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+	if s.both && s.failed && !s.kept && strings.HasPrefix(strings.TrimSpace(sql), "DELETE FROM loom_timers") {
+		s.kept = true
+		return nil, errors.New("scripted")
+	}
+	return s.dbConn.Exec(ctx, sql, args...)
+}
+
 // A fire on PostgreSQL deletes its row and claims the next one of its instance in one
-// statement. If that fails both are due, and the first one goes first.
+// statement. If that fails its row is deleted alone, and it does not fire again. If
+// that fails too both are due, and the first one goes first.
 func TestATimerThatCannotGoOnKeepsTheOrder(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		if !store.Postgres() {
 			return // each row is claimed alone there
 		}
-		var ran []string
-		cfg := timerConfig(store)
-		notes := cfg.Registry.Aggregates[0].Commands
-		notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
-			ran = append(ran, cmd.(*timerNote).Name) // one at a time
-			return []any{&intentEvent{}}, nil
-		}
-		c := openTimerTest(t, cfg, faultschedule.NewClock(timerTestStart))
-		timerBacklogOf(t, c, 5, 1, timerTestStart.Add(-time.Hour))
-		onClock := c.db.(*workflowTestStorage)
-		fails := &failsOnce{dbConn: onClock.db}
-		onClock.db = fails
-		r := timersOf(t, c, 4)
-		for countResource(t, c, `SELECT count(*) FROM loom_timers`) > 0 {
-			r.step()
-			for len(r.firing) > 0 {
-				f := <-r.done
-				r.finished(f)
-				if (f.err != nil) != (f.before != nil) {
-					t.Fatal(f.err)
-				}
-				r.refill()
+		for _, both := range []bool{false, true} {
+			var ran []string
+			cfg := timerConfig(store.Another(t))
+			notes := cfg.Registry.Aggregates[0].Commands
+			notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+				ran = append(ran, cmd.(*timerNote).Name) // one at a time
+				return []any{&intentEvent{}}, nil
 			}
-		}
-		if want := []string{"1", "1", "2", "3", "4", "5"}; !fails.failed || !slices.Equal(ran, want) {
-			t.Fatalf("ran %q, want %q", ran, want)
+			c := openTimerTest(t, cfg, faultschedule.NewClock(timerTestStart))
+			timerBacklogOf(t, c, 5, 1, timerTestStart.Add(-time.Hour))
+			onClock := c.db.(*workflowTestStorage)
+			fails := &failsOnce{dbConn: onClock.db, both: both}
+			onClock.db = fails
+			r := timersOf(t, c, 4)
+			for countResource(t, c, `SELECT count(*) FROM loom_timers`) > 0 {
+				r.step()
+				for len(r.firing) > 0 {
+					f := <-r.done
+					r.finished(f)
+					if (f.err != nil) != (f.before != nil) {
+						t.Fatal(f.err)
+					}
+					r.refill()
+				}
+			}
+			want := []string{"1", "2", "3", "4", "5"}
+			if both {
+				want = slices.Insert(want, 0, "1")
+			}
+			if !fails.failed || fails.kept != both || !slices.Equal(ran, want) {
+				t.Errorf("its row stays %t: ran %q, want %q", both, ran, want)
+			}
 		}
 	})
 }

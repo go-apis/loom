@@ -104,6 +104,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
   could not be read any more. It now wraps the new key instead. `v0.223.0` and older releases do this: do not run
   `Rewrap` there while streams are being shredded.
+- `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
+  wrapped already.
 - The `log reader failed` error names the event and the stream that does not open. It stops all projections and
   processes of the service, and did not say which stream was to be repaired.
 - **`Migrate` beside a running service on PostgreSQL no longer fails with a deadlock** (SQLSTATE 40P01). It tries

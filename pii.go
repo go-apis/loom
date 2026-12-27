@@ -582,8 +582,9 @@ func RedactSecrets(state any, fields []string) any {
 // rotation, or moving LocalKeys → KMS. Only the wrapping changes: streams
 // keep their DEKs and sealed fields are untouched, so it's safe while
 // services are running (readers unwrap with whichever wrapper they hold;
-// switch Config.Keys at the next deploy). Returns the number of keys
-// re-wrapped.
+// switch Config.Keys at the next deploy). It can run again after one that
+// stopped halfway, or beside another: each key it returns for is then wrapped by
+// to. Returns the number of keys re-wrapped.
 func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, error) {
 	rows, err := db.Query(ctx, `SELECT service, namespace, stream_id, wrapped_dek FROM loom_keys`)
 	if err != nil {
@@ -612,6 +613,13 @@ func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, er
 		for {
 			dek, err := from.Unwrap(ctx, kr.wrapped)
 			if err != nil {
+				// Another Rewrap was here. The key is wrapped once more and not passed
+				// over: to may open keys of the old master too.
+				if known, again := to.Unwrap(ctx, kr.wrapped); again == nil {
+					dek, err = known, nil
+				}
+			}
+			if err != nil {
 				return n, fmt.Errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", kr.service, kr.namespace, kr.id, err)
 			}
 			w, err := to.Wrap(ctx, dek)
@@ -639,9 +647,6 @@ func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, er
 			}
 			if err != nil {
 				return n, err
-			}
-			if _, err := to.Unwrap(ctx, kr.wrapped); err == nil {
-				break // another Rewrap was here
 			}
 		}
 	}
