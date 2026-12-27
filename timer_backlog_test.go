@@ -204,7 +204,9 @@ func TestTimerBacklogKeepsFiring(t *testing.T) {
 // lost connection does, and if both is set the one after it, which deletes the first.
 type failsOnce struct {
 	dbConn
-	both         bool
+	both bool
+
+	mu           sync.Mutex // the notifier has a goroutine of its own
 	failed, kept bool
 }
 
@@ -213,16 +215,22 @@ type failedRow struct{}
 func (failedRow) Scan(...any) error { return errors.New("scripted") }
 
 func (s *failsOnce) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	if strings.HasPrefix(sql, "WITH fired AS") && !s.failed {
-		s.failed = true
+	s.mu.Lock()
+	fails := strings.HasPrefix(sql, "WITH fired AS") && !s.failed
+	s.failed = s.failed || fails
+	s.mu.Unlock()
+	if fails {
 		return failedRow{}
 	}
 	return s.dbConn.QueryRow(ctx, sql, args...)
 }
 
 func (s *failsOnce) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
-	if s.both && s.failed && !s.kept && strings.HasPrefix(strings.TrimSpace(sql), "DELETE FROM loom_timers") {
-		s.kept = true
+	s.mu.Lock()
+	fails := s.both && s.failed && !s.kept && strings.HasPrefix(strings.TrimSpace(sql), "DELETE FROM loom_timers")
+	s.kept = s.kept || fails
+	s.mu.Unlock()
+	if fails {
 		return nil, errors.New("scripted")
 	}
 	return s.dbConn.Exec(ctx, sql, args...)
@@ -265,7 +273,10 @@ func TestATimerThatCannotGoOnKeepsTheOrder(t *testing.T) {
 			if both {
 				want = slices.Insert(want, 0, "1")
 			}
-			if !fails.failed || fails.kept != both || !slices.Equal(ran, want) {
+			fails.mu.Lock()
+			failed, kept := fails.failed, fails.kept
+			fails.mu.Unlock()
+			if !failed || kept != both || !slices.Equal(ran, want) {
 				t.Errorf("its row stays %t: ran %q, want %q", both, ran, want)
 			}
 		}
