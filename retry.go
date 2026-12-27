@@ -91,7 +91,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	requested, classified := workflowRetryAt(cause)
 	switch {
 	case IsPersistent(cause):
-		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
+		return c.parkOn(ctx, c.db, runner, evt, cause, attempts, p.Version)
 	case pending:
 		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
 	case p.Retry == nil || (classified && (requested.IsZero() || p.Retry.Max <= 0)):
@@ -99,7 +99,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 			// loud, and once: there is nothing to look again with
 			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
 		}
-		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
+		return c.parkOn(ctx, c.db, runner, evt, cause, attempts, p.Version)
 	case IsNotYet(cause):
 		at = c.workflowNow().Add(c.retryBackoff(p, 1))
 		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
@@ -161,9 +161,12 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	if of != nil && (rec.Version > 0 || p.Version > 0) {
 		var at *ReactorDef
-		version := max(rec.Version, 1) // one from before versions is 1
+		version, err := c.startedAt(ctx, *of, rec.Version)
+		if err != nil {
+			return err
+		}
+		version = max(version, 1) // one from before versions is 1
 		if p != nil {
-			var err error
 			if at, version, err = c.beginDelivery(ctx, p, *of, version); err != nil {
 				return err
 			}
@@ -225,7 +228,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		if IsNotYet(cause) {
 			cause = fmt.Errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
 		}
-		if err := c.parkOn(ctx, tx, runner, evt, cause, total); err != nil {
+		if err := c.parkOn(ctx, tx, runner, evt, cause, total, p.Version); err != nil {
 			return err
 		}
 		if err := c.deleteClaimed(ctx, tx, d); err != nil {

@@ -137,7 +137,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   answers, finishes and messages are still recorded. The hold ends by itself, with the
   earlier failure count, within 30 seconds after a build that carries the version becomes the newest (slow looks
   can add a minute). That build needs no `@v` and no restart, also if the build it replaced was still
-  holding instances: with generations, that one holds none once a newer one is alive. `Client.EndWait`
+  holding instances: with generations, that one holds none once a newer one is alive. **After a rollback to
+  `v0.223.0` or older, end each hold yourself** with `Client.EndWait`: that release does not know them, and leaves the instances parked. `Client.EndWait`
   answers `loom.ErrWorkflowHeld`, and `RestartChild` leaves it held. `Child.Version` tells a parent the
   version of a child. `loom workflow versions` and `Client.WorkflowVersions` count the open
   work at each version, so that you know when a build may drop one. Dead letters, waiting retries and cut off
@@ -153,7 +154,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   versions that left no effect, retry or dead letter runs at the current one
   ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
   A delivery that was held because its process is gone, and then dismissed, stays finished when
-  a later build has the process again.
+  a later build has the process again. A dead letter names the version too (`delivery_version` in its
+  envelope), so redriving one whose delivery has finished meanwhile, because the bus delivered it
+  again, makes no second call.
 - **`ForkStream` keeps the version of the effects that it copies**, and the reaction to the copied event runs
   at that version, not at the current one. Before, a version that renames an effect did not find
   the recorded one, and made the call again. An effect without a version counts as version 1. If the build

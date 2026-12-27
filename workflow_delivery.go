@@ -194,6 +194,31 @@ func (c *Client) dropDismissed(ctx context.Context, process string, passed int64
 	return nil
 }
 
+// markDelivery notes in the envelope of a dead letter which version its delivery
+// was at. The row in loom_delivery_versions goes when the delivery finishes, and
+// another letter of it may still be there (startedAt). An older Loom ignores it.
+func markDelivery(raw []byte, version int) []byte {
+	var doc map[string]json.RawMessage
+	if version == 0 || json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return raw
+	}
+	doc["delivery_version"], _ = json.Marshal(version)
+	marked, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return marked
+}
+
+// startedAt is the version of a delivery that may have no row any more, since
+// another run of it finished: that of its effects, which a move to another version
+// takes along, else what its letter or retry says, else 0.
+func (c *Client) startedAt(ctx context.Context, d delivery, said int) (version int, err error) {
+	err = c.db.QueryRow(ctx, `SELECT coalesce(max(definition_version), $3::int) FROM loom_effects WHERE service=$1 AND scope=$2`,
+		c.reg.Service, "process:"+d.process+"/"+d.key(), said).Scan(&version)
+	return version, err
+}
+
 // deliveryVersion is the recorded version of a delivery, or 0.
 func (c *Client) deliveryVersion(ctx context.Context, d delivery) (version int, err error) {
 	err = c.db.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3`,
@@ -208,9 +233,13 @@ func (c *Client) deliveryVersion(ctx context.Context, d delivery) (version int, 
 // is one. raw is its event as a dead letter keeps it. The row is locked, since
 // the client that made a fork may hold a copy at the time that the leader does.
 func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version int, raw []byte, attempts int) error {
-	recorded := version
-	if err := tx.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 FOR UPDATE`,
-		c.reg.Service, d.process, d.key()).Scan(&recorded); err != nil && !errors.Is(err, ErrNoRows) {
+	var recorded int
+	err := tx.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 FOR UPDATE`,
+		c.reg.Service, d.process, d.key()).Scan(&recorded)
+	if errors.Is(err, ErrNoRows) {
+		return nil // whoever asks has read the row, so another finished the delivery since
+	}
+	if err != nil {
 		return err
 	}
 	if recorded == dismissedDelivery {
@@ -229,7 +258,7 @@ func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version in
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, workflow_failure) VALUES ($1,$2,$3,$4,$5,$6)`,
-		c.reg.Service, "process:"+d.process, raw, failure.Error(), attempts, failureRaw); err != nil {
+		c.reg.Service, "process:"+d.process, markDelivery(raw, version), failure.Error(), attempts, failureRaw); err != nil {
 		return err
 	}
 	if err := c.auditDeliveryHold(ctx, tx, d, version, raw, failure); err != nil {
@@ -667,14 +696,15 @@ const unrecordedDeliveriesSQL = `
 	SELECT process, event_key, version FROM (
 		SELECT substr(scope, 9, strpos(scope, '/') - 9) AS process, substr(scope, strpos(scope, '/') + 1) AS event_key, max(version) AS version
 		FROM (
-			SELECT runner || '/' || (envelope->>'service') || ':' || coalesce(envelope->>'global_seq', '0') AS scope, 1 AS version
-			FROM loom_dead_letters
+			SELECT runner || '/' || (envelope->>'service') || ':' || coalesce(envelope->>'global_seq', '0') AS scope,
+				coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=l.runner || '/' || (l.envelope->>'service') || ':' || coalesce(l.envelope->>'global_seq', '0')), (envelope->>'delivery_version')::int, 1) AS version
+			FROM loom_dead_letters l
 			WHERE service=$1 AND runner LIKE 'process:%' AND runner NOT LIKE '% (replay)' AND envelope->>'service' <> ''
 			UNION ALL
 			SELECT substr(retry_key, 12), 1 FROM loom_dead_letters
 			WHERE service=$1 AND runner='retry' AND retry_key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
-			SELECT substr(key, 12), coalesce((command->>'version')::int, 1) FROM loom_timers
+			SELECT substr(key, 12), coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=substr(t.key, 12)), (command->>'version')::int, 1) FROM loom_timers t
 			WHERE service=$1 AND command_type='` + retryTimerType + `' AND key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
 			SELECT scope, version FROM (

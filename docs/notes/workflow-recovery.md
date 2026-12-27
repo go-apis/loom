@@ -1052,6 +1052,8 @@ version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item
   [when it was replaced](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#an-instance-in-progress).
   Without a generation on PostgreSQL it looks when it starts, and once a minute only if it declares a
   version. The failure count, retry time or park from before the hold are as they were.
+- **A rollback to `v0.223.0` or older releases nothing**, also for a loop without a version that the newer
+  build no longer had: that release sees a parked instance. Call `Client.EndWait` for each one there.
 - `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
   instance held, and its parent is told once that it is parked.
 - Events, messages, answers of people and agents, and finishes of operation children are
@@ -1276,6 +1278,9 @@ subscribes to the event, or no longer has the process.
   If the reaction then fails, the letter stays and the delivery is at the new version.
 - **Or dismiss it.** Then no later build runs it, also if its process was gone and had not passed the event yet.
 - An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
+- A delivery can finish while it has a dead letter, since a bus may deliver an event again. A redrive
+  of that letter goes on at the version of the delivery's effects, else at the one that the letter names, and
+  finds the calls that were made. Dismiss it instead if nothing is left to do.
 - [A fork](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md) runs the reaction to a copied event at the
   version of the effects that it copied, and is held in the same way.
 - A delivery that waits for a retry becomes a dead letter when its time comes. One from another

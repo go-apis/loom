@@ -325,7 +325,7 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		raw.Data = json.RawMessage(raw.raw)
 		evt = &raw
 	}
-	if err := c.parkOn(ctx, tx, runner, evt, errors.New(lastError), attempts); err != nil {
+	if err := c.parkOn(ctx, tx, runner, evt, errors.New(lastError), attempts, 0); err != nil {
 		return 0, err
 	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, runner, failingSeq); err != nil {

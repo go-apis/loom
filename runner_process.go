@@ -320,7 +320,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		}
 		if undecodable != nil {
 			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", undecodable)
-			return c.park(ctx, "process:"+p.Name, bare, undecodable)
+			return c.parkOn(ctx, c.db, "process:"+p.Name, bare, undecodable, processRetries, version)
 		}
 		if attempts, err := c.reactWithRetry(ctx, at, evt, processRetries); err != nil {
 			return c.exhausted(ctx, "process:"+p.Name, at, evt, err, attempts)

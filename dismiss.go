@@ -81,6 +81,7 @@ type delivery struct {
 	seq              int64
 	replay           bool
 	recorded         bool // its version is in the store (workflow_delivery.go)
+	parkedAt         int  // the version that its letter says, or 0
 }
 
 func (d delivery) key() string { return fmt.Sprintf("%s:%d", d.service, d.seq) }
@@ -102,12 +103,13 @@ func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 	var evt struct {
 		Service   string `json:"service"`
 		GlobalSeq int64  `json:"global_seq"`
+		Version   int    `json:"delivery_version"`
 	}
 	if err := json.Unmarshal(envelope, &evt); err != nil || evt.Service == "" {
 		return nil
 	}
 	process, replay := strings.CutSuffix(process, " (replay)")
-	return &delivery{process: process, service: evt.Service, seq: evt.GlobalSeq, replay: replay}
+	return &delivery{process: process, service: evt.Service, seq: evt.GlobalSeq, replay: replay, parkedAt: evt.Version}
 }
 
 // DismissDeadLetter takes a dead letter that nobody will redrive off the list

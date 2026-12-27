@@ -58,6 +58,11 @@ func (c *Client) moveDelivery(ctx context.Context, id int64, runner string, raw 
 	if r.From, err = c.deliveryVersion(ctx, *of); err != nil {
 		return r, err
 	}
+	if r.From == 0 {
+		if r.From, err = c.startedAt(ctx, *of, of.parkedAt); err != nil {
+			return r, err
+		}
+	}
 	r.From = max(r.From, 1) // one from before versions
 	if err := c.keepVersionFloor(ctx); err != nil {
 		return r, err
@@ -130,6 +135,10 @@ func (c *Client) moveDeliveryTo(ctx context.Context, id int64, d delivery, raw [
 	// The effects of a delivery all have its version, for a fork of it.
 	if _, err := tx.Exec(ctx, `UPDATE loom_effects SET definition_version=$3 WHERE service=$1 AND scope=$2`,
 		c.reg.Service, "process:"+d.process+"/"+d.key(), r.To); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE loom_dead_letters SET envelope=$3 WHERE service=$1 AND id=$2`,
+		c.reg.Service, id, markDelivery(raw, r.To)); err != nil {
 		return err
 	}
 	// What the letter says of a version without a handler is no longer so.

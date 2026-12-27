@@ -16,13 +16,13 @@ import (
 // via the console; parking is loud, dropping is impossible. @pii payload
 // fields are re-sealed — dead letters are at rest too.
 func (c *Client) park(ctx context.Context, runner string, evt *Event, cause error) error {
-	return c.parkOn(ctx, c.db, runner, evt, cause, processRetries)
+	return c.parkOn(ctx, c.db, runner, evt, cause, processRetries, 0)
 }
 
 // parkOn is park on a given connection or transaction, with the attempts
-// the runner actually made.
-func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event, cause error, attempts int) error {
-	raw := c.sealedEnvelope(ctx, q, evt)
+// the runner actually made, and the version of the delivery, 0 for none.
+func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event, cause error, attempts, version int) error {
+	raw := markDelivery(c.sealedEnvelope(ctx, q, evt), version)
 	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
 	c.tel.count(ctx, c.tel.parked, 1, attribute.String("loom.runner", runner))
 	failureData, err := workflowFailureJSON(reactionWorkflowFailure(cause))
@@ -371,9 +371,12 @@ func (c *Client) redriveProcess(ctx context.Context, id int64, process string, r
 	p := c.process(process)
 	of := letterDelivery("process:"+process, "", raw)
 	if of != nil && !of.replay {
-		version, err := 1, error(nil) // of one from before versions, which this letter is the trace of
-		if p == nil || p.Version == 0 {
-			version, err = c.deliveryVersion(ctx, *of)
+		version, err := c.deliveryVersion(ctx, *of)
+		if err == nil && version == 0 {
+			version, err = c.startedAt(ctx, *of, of.parkedAt)
+		}
+		if p != nil && p.Version > 0 {
+			version = max(version, 1) // one from before versions, which this letter is the trace of
 		}
 		at := p
 		if err == nil && p != nil {

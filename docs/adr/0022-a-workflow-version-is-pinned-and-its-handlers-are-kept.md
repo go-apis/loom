@@ -203,8 +203,8 @@ subscribes to the event. `ReplayProcess` is a new pass, at the current version.
 
 ### Corrections found in review
 
-Review of the finished work proved two cases, on both stores, in which an outside call
-could be repeated under another version's name. The first two rules below correct this ADR
+Review of the finished work proved three cases, on both stores, in which an outside call
+could be repeated under another version's name. The first three rules below correct this ADR
 for them. The other two close gaps in what protects a rollback and in what is counted.
 
 **A dismissed delivery stays finished.** A delivery can be held because its process is
@@ -229,6 +229,15 @@ version 1 and version 2 calls it `capture`, the fork did not find it, and paid a
   goes on where the source ended.
 - An event whose reaction settled no effect has nothing to repeat. The fork's copy of it
   runs at the current version, as a fork's steps past the fork point do.
+
+**A dead letter names the version of its delivery.** The version is removed when the delivery
+finishes, but a dead letter of it can be left: the bus delivered the event again, or the checkpoint
+was not written. A redrive then found no version, took the delivery for one from before versions, and
+ran version 1. Now a letter has the version in its envelope (`delivery_version`), which an older
+Loom ignores. The version of a delivery is that of its row, else of its effects, else what the letter or
+the retry says, else 1. The effects come before the letter, because a redrive as another version moves
+them, and not the other letters. For the same reason a build that holds a delivery writes no letter
+if the row is gone: another instance has finished it.
 
 **The first policy migration writes a floor.** The floor above needs a declared `@v`, but a policy can be
 migrated in a service that has none. An older Loom then started there, and ran later children under the frozen
