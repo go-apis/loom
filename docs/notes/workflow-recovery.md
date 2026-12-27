@@ -1071,8 +1071,10 @@ operation name="Item" version=1 open=1
 ```
 
 An `operation` is one that has not joined. A loop version that is not listed
-has no open work. A `delivery` line counts the unfinished deliveries of a process that declares `@v`, with
-those that are dead letters. `Client.WorkflowVersions` gives the same.
+has no open work. A `delivery` line counts the unfinished deliveries to a process, with those that are dead letters
+or wait for a retry. One from before versions, or of a process that declares no `@v`, counts at version 1 if it left
+a dead letter, a retry or an effect. `Client.WorkflowVersions` gives the same. Both read all recorded effects of the
+service: 2 to 3 seconds for a million, so do not poll them.
 
 ## Migrating an instance to another version
 
@@ -1229,8 +1231,29 @@ hold ends by itself, or return to the frozen revision: `MigrateOperation` with `
 needs no function, so the older build can do it. It is refused while an attempt that began
 under another revision can still finish: wait for it, or cancel the child. What has finished stays finished.
 
-**A Loom from before policy migrations ignores one**, and starts children under the frozen policy. Return to the
-frozen revision before you roll back that far.
+**A Loom from before policy migrations ignores one**, and would start children under the frozen policy. So the
+first migration to another revision writes a [release floor](../adr/0013-an-event-type-has-a-release-floor.md) named
+`operation policy migrations` in its transaction, also in a service that declares no `@v`. Such a Loom
+then refuses to start if it states an older release (`Config.Release` or `LOOM_RELEASE`), and names the release to start instead.
+A Loom that knows policy migrations is not refused, whatever its release: it holds the operation, as above.
+A build that states no release is not protected. It writes no floor when it migrates, and is not refused.
+
+**To roll back that far, return to the frozen revision, then lift the floor.** The return does not lift it.
+Return each open operation to its frozen revision, or let it join. This lists those that are left, here for the service `workflow`:
+
+```sql
+SELECT aggregate_type, namespace, aggregate_id, operation_id, policy_revision
+FROM loom_operation_runs WHERE service='workflow' AND NOT joined AND policy_revision IS NOT NULL;
+```
+
+When it lists none, and nobody migrates any more, remove the floor. The next migration writes it again:
+
+```sql
+DELETE FROM loom_event_floors
+WHERE service='workflow' AND event_type='operation policy migrations';
+```
+
+Leave the other rows of that table. A newer event type or a declared `@v` still keeps the older build from starting, for its own reason.
 
 ## A delivery that no handler fits
 

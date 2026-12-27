@@ -122,6 +122,13 @@ func checkOperationMigrations(reg *Registry, migrations []OperationMigration) er
 // child: a running attempt goes on under the revision it began with, and later
 // starts use the new one. A look in progress decides again.
 //
+// The first move to another revision also writes a release floor, in the same
+// transaction and whether or not the service declares a version: a Loom from
+// before policy migrations that states its release then refuses to start, where
+// it would run later children under the frozen policy. A build that states no
+// release (Config.Release) writes none. The way back does not lift it. An operator
+// can (docs/notes/workflow-recovery.md).
+//
 // It is refused, with ErrOperationMigrationRefused, without an actor or a
 // reason, for a run at another version (also ErrOperationVersionConflict), for
 // another revision in use than From, for a run that is closing or has joined,
@@ -224,6 +231,11 @@ func (c *Client) MigrateOperation(ctx context.Context, parent ChildRef, operatio
 	}
 	if err := c.wakeLoop(ctx, tx, parent.Aggregate, parent.Namespace, parent.ID); err != nil {
 		return none, err
+	}
+	if run.PolicyRevision != "" {
+		if err := c.keepPolicyFloor(ctx, tx); err != nil {
+			return none, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return none, err

@@ -118,7 +118,11 @@ func runWorkflow(ctx context.Context, args []string, out io.Writer) error {
 	}
 	waiting.Namespace, waiting.Aggregate, waiting.ID = *namespace, aggregate, id
 
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	limit := 15 * time.Second
+	if action == "versions" {
+		limit = time.Minute // it reads the whole journal of effects
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cfg := loom.Config{Registry: &loom.Registry{Service: *service}, Generation: -1}
 	if *postgres {

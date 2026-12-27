@@ -31,8 +31,10 @@ the symbol alongside its path when moving code.
 | Open work, token and records of an instance | [inspection](../../workflow_open.go) | `InspectWorkflow` |
 | Redrive of a dead letter as another version | [redrive](../../workflow_redrive.go) | `RedriveDeadLetterAs` |
 | Open work at each version | [counts](../../workflow_hold.go) | `WorkflowVersions` |
+| Deliveries without a recorded version that are still open | [traces](../../workflow_delivery.go) | `unrecordedDeliveriesSQL` |
 | Version of a new loop instance | [pin](../../workflow_version.go) | `newLoopVersion` |
 | Floor against a Loom that does not read versions | [floor](../../floor.go) | `keepVersionFloor` |
+| Floor against a Loom that does not read migrated policies | [floor](../../floor.go) | `keepPolicyFloor` |
 | Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
 | Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |

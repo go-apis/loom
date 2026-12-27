@@ -15,6 +15,7 @@ func TestDialectSQLite(t *testing.T) {
 		{"SELECT interval '1 microsecond', interval '1 second', interval '1 minute'", "SELECT 1, 1000000, 60000000"},
 		{"SELECT pg_try_advisory_xact_lock(hashtext($1)), pg_advisory_unlock(hashtext($1))", "SELECT 1, 1"},
 		{"SELECT to_regclass('loom_events')", "SELECT (SELECT 1 FROM sqlite_master WHERE type='table' AND name='loom_events')"},
+		{"SELECT strpos(scope, '/')", "SELECT instr(scope, '/')"},
 		{"CREATE INDEX CONCURRENTLY idx ON t (id)", "CREATE INDEX  idx ON t (id)"},
 	} {
 		if got := Rewrite(tc.src); got != tc.want {

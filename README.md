@@ -413,6 +413,11 @@ none, no floor is written, and if the older build states none, it starts.
 Such a service must finish its work, or migrate it, before it goes back past
 its first `@v`. So state a release in the deploy before that one, at the latest.
 
+The first `Client.MigrateOperation` to another policy revision leaves one as well, under `operation
+policy migrations`, also in a service without `@v`. It refuses only a Loom from before such
+migrations, which would go on under the frozen policy. [An operator can lift
+it](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation).
+
 **On Cloud Run:** background runners need instance-based CPU allocation
 and a live instance; Pub/Sub push alone does not wake local timers or an
 unpublished outbox. See [the deployment and watch checklist](docs/cloud-run.md)

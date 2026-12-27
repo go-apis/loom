@@ -650,6 +650,53 @@ func (c *Client) parkedDeliveries(ctx context.Context) (map[string]bool, error) 
 	return parked, err
 }
 
+// unrecordedDeliveriesSQL answers process, event_key and version of the unfinished
+// deliveries of the service $1 that have no row in loom_delivery_versions, since
+// they began before versions or with a process that declares none. They are those
+// that left a trace, as for adoptDeliveries and foreignDelivery:
+//
+//   - a dead letter. One of a ReplayProcess is a new pass, and has no version.
+//     One of a retry that could not be read names its delivery in retry_key.
+//   - a retry that waits.
+//   - an effect, if nothing finished the delivery: the checkpoint has not passed
+//     the event, or one from another service has no receipt (receiptBit).
+//
+// A delivery can have several, and counts once. All are read as an effect's scope,
+// "process:<name>/<service>:<global_seq>".
+const unrecordedDeliveriesSQL = `
+	SELECT process, event_key, version FROM (
+		SELECT substr(scope, 9, strpos(scope, '/') - 9) AS process, substr(scope, strpos(scope, '/') + 1) AS event_key, max(version) AS version
+		FROM (
+			SELECT runner || '/' || (envelope->>'service') || ':' || coalesce(envelope->>'global_seq', '0') AS scope, 1 AS version
+			FROM loom_dead_letters
+			WHERE service=$1 AND runner LIKE 'process:%' AND runner NOT LIKE '% (replay)' AND envelope->>'service' <> ''
+			UNION ALL
+			SELECT substr(retry_key, 12), 1 FROM loom_dead_letters
+			WHERE service=$1 AND runner='retry' AND retry_key LIKE '` + retryTimerType + `:process:%/%'
+			UNION ALL
+			SELECT substr(key, 12), coalesce((command->>'version')::int, 1) FROM loom_timers
+			WHERE service=$1 AND command_type='` + retryTimerType + `' AND key LIKE '` + retryTimerType + `:process:%/%'
+			UNION ALL
+			SELECT scope, version FROM (
+				SELECT scope, version, process, event_key, rtrim(source, ':') AS source,
+				       CAST('0' || substr(event_key, length(source) + 1) AS bigint) AS seq
+				FROM (
+					SELECT scope, coalesce(max(definition_version), 1) AS version, substr(scope, 9, strpos(scope, '/') - 9) AS process,
+					       substr(scope, strpos(scope, '/') + 1) AS event_key, rtrim(substr(scope, strpos(scope, '/') + 1), '0123456789') AS source
+					FROM loom_effects WHERE service=$1 AND scope LIKE 'process:%/%' GROUP BY scope
+				) keyed
+			) e
+			WHERE CASE WHEN source=$1
+				THEN seq > coalesce((SELECT global_seq FROM loom_checkpoints c WHERE c.service=$1 AND c.runner='process:' || e.process), 0)
+					AND EXISTS (SELECT 1 FROM loom_events v WHERE v.service=$1 AND v.global_seq=e.seq)
+				ELSE NOT EXISTS (SELECT 1 FROM loom_dedup d WHERE d.service=$1 AND d.process=e.process AND d.event_key=e.event_key)
+					AND NOT EXISTS (SELECT 1 FROM loom_dedup_blocks b WHERE b.service=$1 AND b.process=e.process AND b.source=e.source
+						AND e.seq > 0 AND b.block=(e.seq - 1) / 63 AND (b.mask & (1::bigint << ((e.seq - 1) % 63)::int)) <> 0)
+				END
+		) traces GROUP BY scope
+	) begun
+	WHERE NOT EXISTS (SELECT 1 FROM loom_delivery_versions r WHERE r.service=$1 AND r.process=begun.process AND r.event_key=begun.event_key)`
+
 // foreignDelivery is what the store knows of a delivery from another service.
 type foreignDelivery struct {
 	done    bool

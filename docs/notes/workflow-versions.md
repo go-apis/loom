@@ -111,7 +111,13 @@ You may remove the code of a version when **all three** hold:
 - no line of that name has it: neither `loop`, nor `operation`, nor `delivery`;
 - you will not roll back to a build at which work would begin at it again.
 
-A `delivery` line counts dead letters too. Redrive or dismiss them first. A fork of an old instance begins work at the old version again. A plan that may stay open for 7 days keeps its
+A `delivery` line counts dead letters and waiting retries too, also those from before the process declared `@v`: they have no
+recorded version, and are at 1. Redrive or dismiss the letters first, on a build that still carries the version, and wait for the retries.
+It also counts a call that a crash cut off, until the log or the bus hands its event to the process again. If a line
+stays although that name has no dead letter and no retry (`loom workflow retries`), the bus may have given up on
+the event. Then nothing needs the version, and if the event does come, it is held as a dead letter.
+
+A fork of an old instance begins work at the old version again. A plan that may stay open for 7 days keeps its
 version for at least 7 days after the last one began. Migrating the last instances is quicker.
 
 If you drop one too early, nothing is lost: the work is held, and the build that carries it releases it.
@@ -168,7 +174,10 @@ The two commands need your code, so they are in your own operator binary (`cli/w
 4. To go forward again, deploy the newer build. It releases the instances itself. Redrive the dead letters.
 
 A policy that was migrated is an exception to "migrate down first": the older build can go back to the frozen
-revision itself, once no attempt that began under the other one can still finish.
+revision itself, once no attempt that began under the other one can still finish. **That does not hold for a Loom from before
+policy migrations.** It would run on under the frozen policy, so the first migration leaves a release floor that refuses it, also in a
+service without `@v`. Go back to the frozen revision on the newer build, then
+[lift the floor](workflow-recovery.md#migrating-the-policy-of-an-operation).
 
 ## Before you deploy
 

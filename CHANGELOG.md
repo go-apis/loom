@@ -134,7 +134,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   holding instances: with generations, that one holds none once a newer one is alive. `Client.EndWait`
   answers `loom.ErrWorkflowHeld`, and `RestartChild` leaves it held. `Child.Version` tells a parent the
   version of a child. `loom workflow versions` and `Client.WorkflowVersions` count the open
-  work at each version, so that you know when a build may drop one
+  work at each version, so that you know when a build may drop one. Dead letters, waiting retries and cut off
+  calls from before versions count at version 1, also in a service that declares none
   ([guide](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits)).
 - A delivery to a process that declares `@v` keeps its version through a retry, a crash, a dead
   letter and a redrive. An effect in doubt is settled by the version that began it, under the
@@ -182,7 +183,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   the frozen revision, which needs no function. `Client.OperationMigrations` reads the
   records. `OperationView.PolicyRevision` and `loom workflow inspect --operation` show the revision in use,
   and each attempt the one that it began with. **An older Loom ignores a migration** and uses the
-  frozen policy, so migrate back before you roll back past this release
+  frozen policy, so the first migration writes a release floor in its transaction, also in a service without `@v`: an older Loom
+  that states a release then refuses to start. Before you roll back past this release, migrate back and
+  lift the floor. A build with no release is not protected
   ([guide](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation)).
 - **Instances of a `@loop` that the build no longer has are held too**, also in a service without
   versions. Before, they were rescheduled every minute unseen. On PostgreSQL this

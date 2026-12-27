@@ -701,7 +701,10 @@ generated switches, folds from generated assignments.
   that declares a workflow version writes a floor named `workflow versions
   (@v)`, on its own and before any work that has a version
   (`keepVersionFloor`, ADR 0022). A build with no release writes none, not a
-  zero, which a later release could not replace.
+  zero, which a later release could not replace. The first migration of an
+  operation's policy writes one named `operation policy migrations` in its
+  transaction (`keepPolicyFloor`). `checkFloor` passes that one by, since a
+  Loom that knows the name holds the operation instead.
 - **The log can be exported, signed.** `Client.ExportEvents` writes a
   service's events in log order as lines of JSON — a header, one line an
   event, a footer — each event line carrying a SHA-256 chain over the

@@ -48,6 +48,7 @@ func Rewrite(s string) string {
 	s = reConcurrently.ReplaceAllString(s, "")
 	s = reAdvisoryLock.ReplaceAllString(s, "1")
 	s = reLeast.ReplaceAllString(s, "MIN(")
+	s = reStrpos.ReplaceAllString(s, "instr(")
 	s = reMakeInterval.ReplaceAllString(s, "(CAST(($1) AS INTEGER) * 1000000)")
 	s = reIntervalMicro.ReplaceAllString(s, "1")
 	s = reIntervalSec.ReplaceAllString(s, "1000000")
@@ -76,6 +77,7 @@ var (
 	// process, nothing else ever holds the lock.
 	reAdvisoryLock = regexp.MustCompile(`(?i)pg_(?:try_)?advisory_(?:xact_)?(?:un)?lock\(hashtext\([^()]*\)\)`)
 	reLeast        = regexp.MustCompile(`(?i)\bLEAST\(`)
+	reStrpos       = regexp.MustCompile(`(?i)\bSTRPOS\(`)
 	// make_interval(secs => EXPR) -> EXPR microseconds, an integer so a
 	// stripped ::float8 upstream of it cannot turn the sum it feeds into
 	// a REAL and break a later time.Time Scan.

@@ -549,7 +549,8 @@ func (c *Client) hasLoops(ctx context.Context) (has bool, err error) {
 type WorkflowVersion struct {
 	// Kind is "loop" for instances of a @loop aggregate, "operation" for
 	// operations that have not joined, and "delivery" for unfinished deliveries
-	// to a process.
+	// to a process. Those are the ones with a recorded version, and also the dead
+	// letters, waiting retries and cut off calls that have none.
 	Kind string `json:"kind"`
 	// Name is the aggregate's, or the process's.
 	Name    string `json:"name"`
@@ -562,6 +563,8 @@ type WorkflowVersion struct {
 // WorkflowVersions counts this service's open work at each version, in every
 // namespace. Work without a recorded version is at 1. A build may drop a
 // version once nothing is counted at it.
+//
+// It reads the service's whole journal of effects, so do not poll it.
 func (c *Client) WorkflowVersions(ctx context.Context) ([]WorkflowVersion, error) {
 	rows, err := c.db.Query(ctx, `
 		SELECT kind, name, version, count(*) AS open, count(hold) AS held FROM (
@@ -574,6 +577,8 @@ func (c *Client) WorkflowVersions(ctx context.Context) ([]WorkflowVersion, error
 			WHERE r.service=$1 AND NOT r.joined
 			UNION ALL
 			SELECT 'delivery', process, version, NULL FROM loom_delivery_versions WHERE service=$1 AND version > 0
+			UNION ALL
+			SELECT 'delivery', process, version, NULL FROM (`+unrecordedDeliveriesSQL+`) unrecorded
 		) work GROUP BY kind, name, version ORDER BY kind, name, version`, c.reg.Service)
 	if err != nil {
 		return nil, err

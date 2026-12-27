@@ -154,7 +154,9 @@ two checks a build may make a batch of looks, and slow ones can add up to a minu
 beat as the newest generation alive: at `Start`, after a newer one has gone, or after its own
 beats had stopped for so long that an older build could count as the newest.
 
-A build may drop a version when `loom workflow versions` counts none of it. For
+A build may drop a version when `loom workflow versions` counts none of it. That
+includes the deliveries from before versioning that left a trace, at version 1
+([correction](#corrections-found-in-review)). For
 Rigger that is at least 7 days after the last plan began at it.
 
 **Without a generation**, PostgreSQL instances of two builds share the work, as
@@ -173,7 +175,8 @@ would run everything with its one handler. So the first build that declares a
 version writes a row to `loom_event_floors` under a name no event can have, with
 its release. An older build that states a release then refuses to start, with the
 existing `FloorError`. A service that states no release gets no such protection,
-and must finish or migrate its work first.
+and must finish or migrate its work first. The first migration of an operation's
+policy writes [a floor of its own](#corrections-found-in-review).
 
 ### What each part of an instance does
 
@@ -190,7 +193,7 @@ and must finish or migrate its work first.
 | **Open operations** | Continue: see below. | Finishes are accepted. Nothing starts. | Each must be named. Keeping one records `advanced_by`. |
 
 **Deliveries from before versioning** have no row. One that left a trace (an effect,
-a retry or a dead letter) is version 1. One without a trace runs at the current
+a retry or a dead letter) is version 1, and is counted there. One without a trace runs at the current
 version, and may have been cut off by a crash. So declare `@v(1)` one deploy before
 `@v(2)`. `loom compat` warns otherwise.
 
@@ -201,7 +204,8 @@ subscribes to the event. `ReplayProcess` is a new pass, at the current version.
 ### Corrections found in review
 
 Review of the finished work proved two cases, on both stores, in which an outside call
-could be repeated under another version's name. Both rules below correct this ADR.
+could be repeated under another version's name. The first two rules below correct this ADR
+for them. The other two close gaps in what protects a rollback and in what is counted.
 
 **A dismissed delivery stays finished.** A delivery can be held because its process is
 gone, and be dismissed while the checkpoint of that process is still before the event. The
@@ -225,6 +229,23 @@ version 1 and version 2 calls it `capture`, the fork did not find it, and paid a
   goes on where the source ended.
 - An event whose reaction settled no effect has nothing to repeat. The fork's copy of it
   runs at the current version, as a fork's steps past the fork point do.
+
+**The first policy migration writes a floor.** The floor above needs a declared `@v`, but a policy can be
+migrated in a service that has none. An older Loom then started there, and ran later children under the frozen
+policy. Now the first `MigrateOperation` to another revision writes a row named `operation policy migrations` in
+its own transaction, with its release, whether or not the service declares a version.
+
+- It is for a Loom from before policy migrations. One that knows the name passes it by, whatever its
+  release, since it [holds the operation](#rolling-back-from-b-to-a). So a rollback from B to A works as described there.
+- Returning every operation to its frozen revision does not lift it. Loom cannot tell when nobody will migrate again.
+  An operator [lifts it with a statement](../notes/workflow-recovery.md#migrating-the-policy-of-an-operation).
+- A build that states no release writes none, and is not refused.
+
+**What has no recorded version is counted.** `loom workflow versions` read only recorded versions
+of deliveries, so a dead letter or a retry from before versioning was not in it, and version 1
+could be dropped while they needed it. They count at version 1 now, and so does an effect of a delivery that
+nothing finished: whatever the rule above for deliveries from before versioning calls a trace. A service that declares no
+version sees its dead letters there too.
 
 ## Operations
 
@@ -469,9 +490,9 @@ These replace O09 once this ADR is accepted. Every test runs as `postgres` and
 | **V02** | V01 | `@v`, `look`, `react`, `migrate` and `@in` in SDL, generated names, `loom compat`. | `TestWorkflowVersionSchema`, `TestWorkflowVersionStubsNameTheirVersion`, `TestCompatReportsADroppedWorkflowVersion` (no store) |
 | **V03** | V02 | Columns, tables, pins on loops and plans, the floor row. | `TestWorkflowVersionMigration`, `TestWorkflowVersionLegacyInstanceIsVersionOne`, `TestWorkflowVersionFloorRefusesAnOlderLoom`, `TestWorkflowVersionUndeclaredAddsNoStatements` |
 | **V04** | V03 | Choice of handler, holds, release, inspection, supervision. | `TestAnIncompatibleWorkflowIsHeld`, `TestWorkflowVersionHoldIsReleasedByAFittingBuild`, `TestWorkflowVersionHoldKeepsInput`, `TestWorkflowVersionRemovedLoopIsHeld`, `TestWorkflowVersionParentAndChild`, `TestWorkflowVersionKeepsHeldResources`, `TestWorkflowVersionElectionIsUnchanged` (PostgreSQL), `TestAnOldBuildCannotLeaveAHold` (PostgreSQL) |
-| **V05** | V03 | Versions of deliveries, through retry, crash, dead letter and redrive. | `TestWorkflowVersionDeliveryKeepsItsVersion`, `TestWorkflowVersionEffectInDoubtIsNotRepeated`, `TestWorkflowVersionLegacyDelivery`, `TestADismissedDeliveryStaysFinished`, `TestAForkKeepsTheVersionOfItsEffects` |
+| **V05** | V03 | Versions of deliveries, through retry, crash, dead letter and redrive. | `TestWorkflowVersionDeliveryKeepsItsVersion`, `TestWorkflowVersionEffectInDoubtIsNotRepeated`, `TestWorkflowVersionLegacyDelivery`, `TestADismissedDeliveryStaysFinished`, `TestAForkKeepsTheVersionOfItsEffects`, `TestWorkflowVersionsCountsOldLetters` |
 | **V06** | V04 | `Supports`, `UnsupportedChild`, holds in history and view. | `TestWorkflowVersionOperationResumesOnACompatibleBuild` (Rigger 1), `TestWorkflowVersionUnsupportedChildHoldsTheOperation` (Rigger 2), `TestWorkflowVersionPersonAnswersAfterDeploys` (72h step, 7-day plan) |
-| **V07** | V06 | Policy migrations, their records, return to the frozen revision. | `TestWorkflowVersionPolicyMigrationIsRecorded` (Rigger 3), `TestWorkflowVersionPolicyMigrationRacesALook`, `TestWorkflowVersionOperationRollback` (Rigger 4), `TestWorkflowVersionRollbackAfterPolicyMigration` (Rigger 4, migrated) |
+| **V07** | V06 | Policy migrations, their records, return to the frozen revision. | `TestWorkflowVersionPolicyMigrationIsRecorded` (Rigger 3), `TestWorkflowVersionPolicyMigrationRacesALook`, `TestWorkflowVersionOperationRollback` (Rigger 4), `TestWorkflowVersionRollbackAfterPolicyMigration` (Rigger 4, migrated), `TestAPolicyMigrationWritesTheFloor` |
 | **V08** | V04, V05, V07 | `MigrateWorkflow`, redrive as another version, audit, CLI. | `TestWorkflowVersionMigrationIsAudited`, `TestWorkflowVersionMigrationNamesWhatIsOpen`, `TestWorkflowVersionMigrationLosesItsLease` |
 | **V09** | V05, V07, V08 | Acceptance on the fixtures, guide, cost benchmarks. | `TestWorkflowVersionUpgrade`, `TestWorkflowVersionRollback`, `BenchmarkWorkflowVersionUndeclared` |
 | **V10** (T04b) | V07 | Comparing policy revisions on a finished operation. | `TestReplayComparesPolicyRevisions`, `TestReplayComparisonDispatchesNothing` |
