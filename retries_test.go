@@ -271,7 +271,7 @@ func TestClientRetries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, ok, err := c.claimTimer(t.Context(), row[0], hold); !ok || err != nil {
+			if _, ok, err := c.claimTimer(t.Context(), row[0], hold, nil); !ok || err != nil {
 				t.Fatal(ok, err)
 			}
 			// As another process sees it, while the file is locked and after.

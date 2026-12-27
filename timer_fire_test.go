@@ -6,14 +6,16 @@ import "context"
 // them, for tests that drive the runner by hand.
 func (c *Client) fireDueTimers(ctx context.Context, limit int) (fired int, err error) {
 	r := c.newTimerRunner(limit)
-	if err := r.fill(ctx); err != nil {
+	if err := r.fillAll(ctx); err != nil {
 		return 0, err
 	}
-	r.more = false
+	r.stopped = true // nothing that comes due meanwhile
 	for started := len(r.firing); len(r.firing) > 0; {
 		f := <-r.done
-		delete(r.firing, f.row.key)
-		delete(r.busy, f.row.lane)
+		r.finished(f)
+		if f.next != nil {
+			continue
+		}
 		if f.err != nil {
 			return fired, f.err
 		}
@@ -21,7 +23,10 @@ func (c *Client) fireDueTimers(ctx context.Context, limit int) (fired int, err e
 			fired++
 		}
 		if started < limit {
-			if row, ok := r.next(); ok {
+			r.stopped = false
+			row, ok := r.next()
+			r.stopped = true
+			if ok {
 				r.start(ctx, row)
 				started++
 			}

@@ -44,6 +44,19 @@ func (s *poolShares) forTimer(ctx context.Context, waits func() (goesOn func()))
 	return takeSlots(ctx, waits, s.all)
 }
 
+// tryTimer is forTimer for who does not wait. end does nothing without ok.
+func (s *poolShares) tryTimer() (end func(), ok bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	select {
+	case s.all <- struct{}{}:
+		return func() { <-s.all }, true
+	default:
+		return func() {}, false
+	}
+}
+
 // forStep takes a share for one reaction of a process.
 func (s *poolShares) forStep(ctx context.Context, waits func() (goesOn func())) (end func(), err error) {
 	if s == nil {

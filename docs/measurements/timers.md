@@ -76,6 +76,42 @@ go test -run '^$' -bench '^BenchmarkTimers$/^postgres$' -benchtime 1x .
 go test -v -count=1 -run '^TestTimersAndStepsShareThePool$' .
 ```
 
+## With a large backlog, against v0.223.0
+
+`BenchmarkTimerBacklog` has 20,000 or 100,000 commands due when a client with a pool of 10
+starts, all to one aggregate instance or each to one of its own, and counts what
+fires in the first 5 s. Median (lowest to highest) of 3 rounds in which the builds took turns, and of 8
+for the row marked *:
+
+| Store | Due | Instances | v0.223.0, timers/s | Now, timers/s |
+| --- | --- | --- | --- | --- |
+| PostgreSQL | 20,000 | one | 600 (591 to 601) | 598 (595 to 603) |
+| PostgreSQL | 20,000 | 20,000 | 1,644 (1,642 to 1,656) | 3,892 (3,883 to 3,932) |
+| PostgreSQL | 100,000 | one * | 606 (600 to 620) | 608 (591 to 620) |
+| PostgreSQL | 100,000 | 100,000 | 1,629 (1,617 to 1,667) | 3,801 (3,781 to 3,843) |
+| SQLite | 20,000 | one | 104 (103 to 110) | 108 (106 to 109) |
+| SQLite | 20,000 | 20,000 | 105 (101 to 119) | 112 (106 to 112) |
+| SQLite | 100,000 | one | 102 (100 to 105) | 104 (102 to 105) |
+| SQLite | 100,000 | 100,000 | 108 (107 to 114) | 110 (109 to 112) |
+
+- Commands to one instance take turns, so more slots do not help there, and it is as fast
+  as v0.223.0. Nor do they on SQLite, which has one writer.
+- The commit before the change (`7716f6e`) gave, in one round and in the order of the table, 520, 3,735, 483, 3,723,
+  101, 104, 93 and 62. It read the whole backlog before it handled a fire that had
+  ended. How much that costs depends on how fast the store reads, so a test counts pages and not time:
+  `TestTimerBacklogKeepsFiring` lets a page be read only once enough timers have fired, and that commit
+  stops there after one.
+- 60 timers and 12 polls read about 15,500 rows of 10,000 due to one instance on PostgreSQL, and 45,000 of
+  40,000: each due row once, and as much again for either
+  (`TestTimerPollsReadNoBacklogAgain`).
+
+Measured on 2026-12-27 on the same machine, both stores side by side. The test server runs with `fsync` off. For
+v0.223.0 the test files were copied into its tree, as above.
+
+```sh
+go test -run '^$' -bench '^BenchmarkTimerBacklog$' -benchtime 1x .
+```
+
 ## The smallest pool
 
 A client without processes needs the connections it keeps for good, one for each timer that

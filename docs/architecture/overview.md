@@ -83,6 +83,7 @@ projection that can lag the log.
 | Startup | [runners](../../runner.go) | `Start` |
 | Background work and its end | [close](../../close.go) | `Close` |
 | Due timers side by side, and their order | [timers](../../timer_runner.go) | `timerRunner` |
+| Which due timer is next, whatever the backlog | [backlog](../../timer_backlog.go) | `timerBacklog` |
 | How timers and process steps share the pool, and the least one | [shares](../../pool_shares.go) | `planPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
@@ -115,7 +116,10 @@ Do not carry a database transaction across a process reaction's dispatch.
 A due timer is claimed by the goroutine that fires it, never before it has a slot.
 On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)), which
 is how others tell a claim of a dead process from that of a living client.
-Rows that must keep an order share a lane (`timerLane`). Anything new that a client
+Rows that must keep an order share a lane (`timerLane`). Only the runner's goroutine
+touches what it knows of the lanes. Pages are read beside it, and what happened meanwhile (`timerRead`) is
+weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane (`fireOn`),
+but a schedule's tick may not, since its row stays. Anything new that a client
 keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`
 counts against the pool. Anything new that may keep one while it waits for another, many
 at a time, takes a share first (`poolShares`), and holds no connection while it waits for it.

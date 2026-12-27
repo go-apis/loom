@@ -176,17 +176,22 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)
 		return c.fireSchedule(ctx, d)
 	}
-	fireErr := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt})
+	return c.settleFired(ctx, d, c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt}))
+}
+
+// settleFired records how the command of a leased timer ended.
+func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) error {
+	if fireErr == nil {
+		return c.deleteClaimed(ctx, c.db, d) // one statement, so no transaction around it
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if fireErr != nil {
-		c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
-		if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
-			return err
-		}
+	c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
+	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
+		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {
 		return err

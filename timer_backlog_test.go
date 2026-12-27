@@ -1,0 +1,367 @@
+package loom
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/internal/faultschedule"
+	"github.com/google/uuid"
+)
+
+// timerReads counts the pages of due rows that a client reads, and their rows.
+// With allow a page waits until it says that there may be so many.
+type timerReads struct {
+	Storage
+	mu          sync.Mutex
+	pages, rows int
+	allow       func(ctx context.Context, pages int)
+}
+
+type countedTimerRows struct {
+	Rows
+	reads *timerReads
+}
+
+func (r countedTimerRows) Next() bool {
+	ok := r.Rows.Next()
+	if ok {
+		r.reads.mu.Lock()
+		r.reads.rows++
+		r.reads.mu.Unlock()
+	}
+	return ok
+}
+
+func (s *timerReads) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	if !strings.Contains(sql, "FROM loom_timers WHERE service = $1 AND fire_at <= ") {
+		return s.Storage.Query(ctx, sql, args...)
+	}
+	s.mu.Lock()
+	s.pages++
+	pages := s.pages
+	s.mu.Unlock()
+	if s.allow != nil {
+		s.allow(ctx, pages)
+	}
+	rows, err := s.Storage.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	return countedTimerRows{rows, s}, nil
+}
+
+func (s *timerReads) counted() (pages, rows int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages, s.rows
+}
+
+// timerBacklogInstance is the nth instance of timerBacklogOf.
+func timerBacklogInstance(n int) uuid.UUID {
+	return uuid.MustParse(fmt.Sprintf("00000000-0000-4000-8000-%012x", n))
+}
+
+// timerBacklogOf has commands to so many instances due, in turn, a
+// millisecond apart from first on. Each is named by its place in the due order,
+// from 1 on.
+func timerBacklogOf(t testing.TB, c *Client, timers, instances int, first time.Time) {
+	t.Helper()
+	cmd := &timerNote{CommandBase: CommandBase{Namespace: "ns", AggregateID: timerBacklogInstance(0)}, Name: "0"}
+	if err := c.Schedule(t.Context(), WithKey(At(cmd, first), "0")); err != nil {
+		t.Fatal(err)
+	}
+	insert := `SELECT service, namespace, 'n' || x, command_type,
+			command || jsonb_build_object('Name', x::text, 'aggregate_id', '00000000-0000-4000-8000-' || lpad(to_hex(x % $2::int), 12, '0')),
+			meta, fire_at + x * interval '1 millisecond'
+		FROM loom_timers, generate_series(1, $1::int) x WHERE key='0'`
+	if c.pool == nil {
+		insert = `WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM s WHERE x < $1) SELECT service, namespace, 'n' || x, command_type,
+			CAST(json_set(command, '$.Name', CAST(x AS TEXT), '$.aggregate_id', printf('00000000-0000-4000-8000-%012x', x % $2)) AS BLOB), -- as it is stored
+			meta, fire_at + x * 1000
+		FROM loom_timers, s WHERE key='0'`
+	}
+	for _, sql := range []string{`INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at) ` + insert, `DELETE FROM loom_timers WHERE key='0'`} {
+		args := []any{timers, instances}
+		if strings.HasPrefix(sql, "DELETE") {
+			args = nil
+		}
+		if _, err := c.db.Exec(t.Context(), sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestTimerBacklogKeepsFiring has far more timers due than are read at a time,
+// and counts the pages that are read for each one that fires. No page after the
+// first ones is let through before another timer has fired, so a runner that
+// needs more of them to go on stops here for good, whatever the machine. What a
+// poll reads is counted by TestTimerPollsReadNoBacklogAgain.
+//
+// It runs in real time: nothing in it waits for the clock.
+func TestTimerBacklogKeepsFiring(t *testing.T) {
+	const timers, enough, ahead = 10_000, 60, 3
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for _, is := range []struct {
+			name      string
+			instances int
+		}{{"one instance", 1}, {"three instances", 3}, {"many instances", timers}} {
+			t.Run(is.name, func(t *testing.T) {
+				var mu sync.Mutex
+				changed := make(chan struct{})
+				fired, behind := 0, 0 // behind: how many had when the last one did
+				last := map[uuid.UUID]int{}
+				cfg := timerConfig(store.Another(t))
+				notes := cfg.Registry.Aggregates[0].Commands
+				notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+					note := cmd.(*timerNote)
+					n, err := strconv.Atoi(note.Name)
+					mu.Lock()
+					defer mu.Unlock()
+					if err != nil || n <= last[note.AggregateID] {
+						t.Errorf("%q to %s after %d: %v", note.Name, note.AggregateID, last[note.AggregateID], err)
+					}
+					last[note.AggregateID] = n
+					if fired++; note.AggregateID == timerBacklogInstance(timers) {
+						behind = fired
+					}
+					close(changed)
+					changed = make(chan struct{})
+					return []any{&intentEvent{}}, nil
+				}
+				// until waits for the fires to get somewhere, or for ctx.
+				until := func(ctx context.Context, there func() bool) bool {
+					for {
+						mu.Lock()
+						ok, next := there(), changed
+						mu.Unlock()
+						if ok {
+							return true
+						}
+						select {
+						case <-next:
+						case <-ctx.Done():
+							return false
+						}
+					}
+				}
+
+				c := openCloseTest(t, cfg)
+				// The last one is to an instance of its own.
+				timerBacklogOf(t, c, timers-1, is.instances, nowUTC().Add(-time.Hour))
+				if err := c.Schedule(t.Context(), WithKey(At(&timerNote{CommandBase: CommandBase{Namespace: "ns", AggregateID: timerBacklogInstance(timers)}, Name: strconv.Itoa(timers)},
+					nowUTC().Add(-time.Minute)), "last")); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				reads := &timerReads{Storage: c.db, allow: func(ctx context.Context, pages int) {
+					until(ctx, func() bool { return pages <= fired+ahead })
+				}}
+				c.db = reads
+				if err := c.Start(context.Background(), time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := c.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+				}()
+
+				there := until(ctx, func() bool { return fired >= enough })
+				pages, rows := reads.counted()
+				mu.Lock()
+				t.Logf("%d pages with %d rows for %d timers", pages, rows, fired)
+				mu.Unlock()
+				if !there {
+					t.Fatalf("no more fire until another page is read")
+				}
+				if is.instances == timers {
+					return // it is the last one's turn after all others
+				}
+				if !until(ctx, func() bool { return behind > 0 }) {
+					t.Fatal("the instance behind the backlog did not get its turn")
+				}
+				mu.Lock()
+				t.Logf("the instance behind the backlog had its turn after %d others", behind)
+				if behind > timers/10 {
+					t.Errorf("the instance behind the backlog had its turn after %d others", behind)
+				}
+				mu.Unlock()
+			})
+		}
+	})
+}
+
+// failsOnce fails the first statement that goes on from one timer to the next,
+// as a lost connection does.
+type failsOnce struct {
+	dbConn
+	failed bool
+}
+
+type failedRow struct{}
+
+func (failedRow) Scan(...any) error { return errors.New("scripted") }
+
+func (s *failsOnce) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	if strings.HasPrefix(sql, "WITH fired AS") && !s.failed {
+		s.failed = true
+		return failedRow{}
+	}
+	return s.dbConn.QueryRow(ctx, sql, args...)
+}
+
+// A fire on PostgreSQL deletes its row and claims the next one of its instance in one
+// statement. If that fails both are due, and the first one goes first.
+func TestATimerThatCannotGoOnKeepsTheOrder(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // each row is claimed alone there
+		}
+		var ran []string
+		cfg := timerConfig(store)
+		notes := cfg.Registry.Aggregates[0].Commands
+		notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+			ran = append(ran, cmd.(*timerNote).Name) // one at a time
+			return []any{&intentEvent{}}, nil
+		}
+		c := openTimerTest(t, cfg, faultschedule.NewClock(timerTestStart))
+		timerBacklogOf(t, c, 5, 1, timerTestStart.Add(-time.Hour))
+		onClock := c.db.(*workflowTestStorage)
+		fails := &failsOnce{dbConn: onClock.db}
+		onClock.db = fails
+		r := timersOf(t, c, 4)
+		for countResource(t, c, `SELECT count(*) FROM loom_timers`) > 0 {
+			r.step()
+			for len(r.firing) > 0 {
+				f := <-r.done
+				r.finished(f)
+				if (f.err != nil) != (f.before != nil) {
+					t.Fatal(f.err)
+				}
+				r.refill()
+			}
+		}
+		if want := []string{"1", "1", "2", "3", "4", "5"}; !fails.failed || !slices.Equal(ran, want) {
+			t.Fatalf("ran %q, want %q", ran, want)
+		}
+	})
+}
+
+// With every slot taken and more instances than slots, each of which has a
+// backlog, the instances still take turns: a fire goes on with its own only if
+// no other waits for the slot.
+func TestTimerBacklogsTakeTurnsForTheSlots(t *testing.T) {
+	const timers, instances, slots = 90, 3, 2
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		var mu sync.Mutex
+		ran := map[uuid.UUID]int{}
+		cfg := timerConfig(store)
+		notes := cfg.Registry.Aggregates[0].Commands
+		notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			ran[cmd.(*timerNote).AggregateID]++
+			least, most := timers, 0
+			for n := range instances {
+				least, most = min(least, ran[timerBacklogInstance(n)]), max(most, ran[timerBacklogInstance(n)])
+			}
+			if most-least > slots+1 {
+				t.Errorf("one instance had %d turns and another %d", most, least)
+			}
+			return []any{&intentEvent{}}, nil
+		}
+		c := openTimerTest(t, cfg, faultschedule.NewClock(timerTestStart))
+		timerBacklogOf(t, c, timers, instances, timerTestStart.Add(-time.Hour))
+		r := timersOf(t, c, slots)
+		r.step()
+		for len(r.firing) > 0 && !t.Failed() {
+			f := <-r.done
+			if f.err != nil {
+				t.Fatal(f.err)
+			}
+			r.finished(f)
+			r.refill()
+		}
+		if left := countResource(t, c, `SELECT count(*) FROM loom_timers`); left > 0 && !t.Failed() {
+			t.Fatalf("%d timers did not fire", left)
+		}
+	})
+}
+
+// A runner that stops reads no more of what its fires say, and Close waits for
+// them. So none may have to wait for a reader, though each may speak twice: once
+// its command has run, and at its end.
+func TestTimerFiresEndWithoutTheRunner(t *testing.T) {
+	const slots = 2
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // each speaks once there
+		}
+		c := openTimerTest(t, timerConfig(store), faultschedule.NewClock(timerTestStart))
+		timerBacklogOf(t, c, 10, slots, timerTestStart.Add(-time.Hour))
+		r := timersOf(t, c, slots)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := r.fillAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		said := func(n int) {
+			t.Helper()
+			for deadline := time.Now().Add(10 * time.Second); len(r.done) < n; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the fires said %d things of %d", len(r.done), n)
+				}
+			}
+		}
+		said(slots)
+		cancel()
+		said(2 * slots)
+	})
+}
+
+// A schedule's tick may be a command to an instance that has timers too. It is no timer
+// that is over once it has run: its row stays, and is due again.
+func TestAScheduleTicksOnAmongTimers(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		var ran []string
+		cfg := timerConfig(store)
+		notes := cfg.Registry.Aggregates[0].Commands
+		notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+			ran = append(ran, cmd.(*timerNote).Name) // one at a time
+			return []any{&intentEvent{}}, nil
+		}
+		cfg.Registry.Schedules = []*ScheduleDef{{Name: "tick", Command: "NoteTimer", Every: time.Hour, New: func() Command {
+			return &timerNote{CommandBase: CommandBase{Namespace: "ns", AggregateID: timerBacklogInstance(0)}, Name: "tick"}
+		}}}
+		clock := faultschedule.NewClock(timerTestStart)
+		c := openTimerTest(t, cfg, clock)
+		timerBacklogOf(t, c, 4, 1, timerTestStart.Add(-2*time.Millisecond)) // the tick is due among them
+		if err := c.ensureSchedules(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r := timersOf(t, c, 4)
+		for range 3 {
+			r.step()
+			for len(r.firing) > 0 {
+				r.ends()
+			}
+			timerAdvance(t, clock, time.Hour)
+		}
+		if left := countResource(t, c, `SELECT count(*) FROM loom_timers`); left != 1 {
+			t.Errorf("%d rows are left, want the schedule's", left)
+		}
+		slices.Sort(ran)
+		if want := []string{"1", "2", "3", "4", "tick", "tick", "tick"}; !slices.Equal(ran, want) {
+			t.Errorf("ran %q, want %q", ran, want)
+		}
+	})
+}

@@ -28,8 +28,9 @@ type timersByHand struct {
 func timersOf(t *testing.T, c *Client, limit int) timersByHand {
 	r := timersByHand{c.newTimerRunner(limit), t}
 	t.Cleanup(func() { // the gates are open by now
-		for range len(r.firing) {
-			<-r.done
+		r.stopped = true
+		for len(r.firing) > 0 {
+			r.finished(<-r.done)
 		}
 	})
 	return r
@@ -44,7 +45,7 @@ func (r timersByHand) step() {
 
 func (r timersByHand) refill() {
 	r.t.Helper()
-	if err := r.fill(r.t.Context()); err != nil {
+	if err := r.fillAll(r.t.Context()); err != nil {
 		r.t.Fatal(err)
 	}
 }
@@ -58,12 +59,29 @@ func (r timersByHand) ends() timerFired {
 			r.t.Fatal(f.err)
 		}
 		r.finished(f)
+		if f.next != nil && r.firing[f.row.key].key != "" {
+			return r.ends() // no other row was handed to it
+		}
 		r.refill()
 		return f
 	case <-time.After(30 * time.Second):
 		r.t.Fatal("no fire ended")
 		return timerFired{}
 	}
+}
+
+// readOne reads the only row that is due, and has the runner take it.
+func (r timersByHand) readOne() timerRow {
+	r.t.Helper()
+	r.read(r.t.Context())
+	if err := r.took(<-r.pages); err != nil {
+		r.t.Fatal(err)
+	}
+	row, ok := r.next()
+	if _, more := r.next(); !ok || more {
+		r.t.Fatalf("read %+v, %t, and more: %t", row, ok, more)
+	}
+	return row
 }
 
 func (r timersByHand) fires(want ...string) {
@@ -189,12 +207,16 @@ func TestTimersOfOneInstanceKeepTheirOrder(t *testing.T) {
 
 			log.gates["1"].release()
 			r.ends()
+			if !store.Postgres() { // it was the other instance's turn, whose row is gone
+				r.fires("other")
+				r.ends()
+			}
 			r.fires("b")                            // at once, without a poll
 			log.gates["2"].reached(t, "the second") // so it is claimed by now
 			second.step()
 			second.fires()
 			log.gates["2"].release()
-			for len(r.firing) > 0 { // on SQLite it also finds "other" gone
+			for len(r.firing) > 0 {
 				r.ends()
 			}
 			log.want(t, "1", "2", "3")
@@ -337,8 +359,12 @@ func TestTimersOfOneInstanceKeepTheirOrder(t *testing.T) {
 				t.Fatal("what is behind the backlog was not reached")
 			}
 			r.ends()
-			if waits := len(r.waiting); waits > timerLaneRows {
-				t.Fatalf("remembers %d rows of one instance", waits)
+			for _, b := range r.backlogs {
+				for lane, q := range b.lanes {
+					if len(q.rows) > timerLaneRows {
+						t.Fatalf("remembers %d rows of %s", len(q.rows), lane)
+					}
+				}
 			}
 			execResource(t, c, `DELETE FROM loom_timers`)
 			log.gates["0"].release()

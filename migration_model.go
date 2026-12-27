@@ -298,6 +298,8 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 			pred = "((desired = 'hold'::text) AND (status = 'requested'::text) AND (NOT uncertain_start))"
 		case "desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'))":
 			pred = "((desired = 'hold'::text) AND (uncertain_start OR (status = ANY (ARRAY['starting'::text, 'running'::text, 'unknown'::text]))))"
+		case "meta->>'claimed_until' IS NOT NULL":
+			pred = "((meta ->> 'claimed_until'::text) IS NOT NULL)"
 		case "desired='release' AND status<>'released'":
 			pred = "((desired = 'release'::text) AND (status <> 'released'::text))"
 		default:

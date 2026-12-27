@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -82,11 +83,17 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 
 	var rows Rows
 	var err error
+	// When an event was sealed matters only to what opens it. A long stream is
+	// loaded faster without.
+	at := ""
+	if slices.ContainsFunc(c.reg.Events, func(e *EventDef) bool { return len(e.PII) > 0 }) {
+		at = "at, "
+	}
 	if combined {
 		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id, snapshotShape(agg, state))
 	} else {
 		rows, err = q.Query(ctx, `
-			SELECT global_seq, version, type, schema_version, at, `+eventPayloadSQL+` FROM loom_events
+			SELECT global_seq, version, type, schema_version, `+at+eventPayloadSQL+` FROM loom_events
 			WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
 			ORDER BY version ASC`,
 			c.reg.Service, namespace, agg.Name, id, version)
@@ -114,9 +121,12 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 		var e stored
 		var packed []byte
 		var isSnapshot bool
-		if combined {
+		switch {
+		case combined:
 			err = rows.Scan(&isSnapshot, &e.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &packed)
-		} else {
+		case at == "":
+			err = rows.Scan(&e.seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+		default:
 			err = rows.Scan(&e.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &packed)
 		}
 		if err != nil {

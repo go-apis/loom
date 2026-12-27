@@ -434,7 +434,7 @@ func TestALiveClientKeepsItsTimers(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.poll()
-		if err := r.fill(t.Context()); err == nil || !strings.Contains(err.Error(), "cannot see which") {
+		if err := r.fillAll(t.Context()); err == nil || !strings.Contains(err.Error(), "cannot see which") {
 			t.Fatalf("without the directory: %v", err)
 		}
 		r.fires()
@@ -478,13 +478,10 @@ func TestALiveClientKeepsItsTimers(t *testing.T) {
 		log := &noteLog{}
 		timerSchedule(t, c, log.note(t)("1"), clock.Now(), "key")
 		r := timersOf(t, c, 4)
-		if err := r.read(t.Context()); err != nil || len(r.waiting) != 1 {
-			t.Fatalf("read %v, %v", r.waiting, err)
-		}
+		row := r.readOne()
 		if err := os.WriteFile(path+"-timers", nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		row, _ := r.next()
 		r.start(t.Context(), row)
 		f := <-r.done
 		r.finished(f)
@@ -575,14 +572,12 @@ func TestALiveClientKeepsItsTimers(t *testing.T) {
 		log := &noteLog{}
 		timerSchedule(t, c, log.note(t)("1"), clock.Now(), "key")
 		r := timersOf(t, c, 4)
-		if err := r.read(t.Context()); err != nil || len(r.waiting) != 1 {
-			t.Fatalf("read %v, %v", r.waiting, err)
-		}
-		hold, err := c.holdTimer(t.Context(), r.waiting[0])
+		row := timersOf(t, c, 4).readOne()
+		hold, err := c.holdTimer(t.Context(), row)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, ok, err := c.claimTimer(t.Context(), r.waiting[0], hold); err != nil || !ok {
+		if _, ok, err := c.claimTimer(t.Context(), row, hold, nil); err != nil || !ok {
 			t.Fatalf("claimed %t, %v", ok, err)
 		}
 		r.step()

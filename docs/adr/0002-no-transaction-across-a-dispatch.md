@@ -96,6 +96,11 @@ waits for a slot is not leased. The claim also writes the lease into the row's `
 in a few minutes, and leaves later commands to the same aggregate instance alone until
 it has fired. The rest of this decision stands.
 
+**Changed 2026-12-27, for PostgreSQL:** when a command has run and no other instance's timer
+waits for the slot, one statement deletes its row, on the same condition as above, and
+claims the next row of the same aggregate instance. It is autocommitted too, so no transaction is
+open during a fire. If it fails, both rows are due again, and the first goes first.
+
 **Changed 2026-12-26, for SQLite:** the lease is only the fallback there. All clients
 of a SQLite file are on one host, so the kernel can say whether the holder of a claim
 still exists. Each fire holds an exclusive `flock` on a file of its own in

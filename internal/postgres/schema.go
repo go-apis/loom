@@ -119,6 +119,10 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 	PRIMARY KEY (service, key)
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
+-- the due order, so that a page of a large backlog is read from its place,
+-- also where many rows are due at the same time; and the rows that fire
+CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
+CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_idempotency (
 	service text NOT NULL,

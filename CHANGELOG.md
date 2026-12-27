@@ -33,12 +33,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- A stream is loaded without the times of its events if no event has `@pii` data, which
+  alone needs them. That makes a long stream load faster.
 - Due timers, schedules, `Client.Every` functions and `@retry` reactions now fire side
   by side, up to the new `Config.TimerConcurrency` at a time: half the pool, at most 8,
   unless set, or fewer if a small pool has no room for them beside the process steps, and 5 on SQLite. One call that hung held up all of them before. A row is
   claimed only once it can start, so one that waits no longer uses up its lease and
   is not fired twice for it. Commands to the same aggregate instance keep their due
-  order. **Functions and reactions that share memory now have to guard it**, or set
+  order, and instances take turns. With 20,000 and 100,000 due, timers fire as fast as in
+  `v0.223.0` or faster, since due rows are read a page at a time beside the fires. `Migrate` adds two indexes to
+  `loom_timers` for it, and keeps the old one. **Functions and reactions that share memory now have to guard it**, or set
   `TimerConcurrency: 1` to fire everything in turn as before
   ([timers](README.md#timers), [measurements](docs/measurements/timers.md)).
 - **`Start` refuses a PostgreSQL pool in which timers and process steps could block each

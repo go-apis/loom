@@ -184,7 +184,7 @@ func (r *replayRun) settle(ctx context.Context) error {
 func (r *replayRun) fireTimer(ctx context.Context) (n int, err error) {
 	t := r.c.newTimerRunner(1)
 	for {
-		if err := t.fill(ctx); err != nil || len(t.firing) == 0 {
+		if err := t.fillAll(ctx); err != nil || len(t.firing) == 0 {
 			return n, err
 		}
 		select {
@@ -192,10 +192,10 @@ func (r *replayRun) fireTimer(ctx context.Context) (n int, err error) {
 			if f.err != nil {
 				return n, f.err
 			}
-			if !f.lost {
+			t.finished(f)
+			if _, still := t.firing[f.row.key]; !still && !f.lost {
 				n++
 			}
-			t.finished(f)
 		case <-ctx.Done():
 			return n, ctx.Err()
 		}

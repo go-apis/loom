@@ -57,7 +57,8 @@ One client fires up to `Config.TimerConcurrency` due timers, schedules,
 `Client.Every` functions and `@retry` reactions at a time: half the pool, at
 most 8, unless set, and fewer on a small pool, which they share with the steps of
 processes. A call that hangs delays none of the others while a slot is
-free. Commands to the same aggregate instance keep their due order. On SQLite, what
+free. Commands to the same aggregate instance keep their due order, and instances take
+turns, so a large backlog of one delays no other for long. On SQLite, what
 a killed process was firing is fired again at the next process's first poll.
 
 Makes unnecessary: a goroutine started inside an `Every` function so that a slow

@@ -710,6 +710,12 @@ aggregate instance that one process retries. (Another instance can tell only
 while all run this release, and on PostgreSQL only for the 5 minutes of the
 lease.) A key never overlaps itself in a process.
 
+Instances take turns, so one with a large backlog delays no other for long. However many
+timers are due, the runner reads them 500 at a time, remembers a bounded number, and
+goes on firing while it reads. An instance whose first timer is due behind n others
+is found after n/500 of those reads, among others. Only a timer that is written late, due
+before more than 500 that cannot start, may wait until the runner has saved up for going through all of them again.
+
 If a process dies, what it was firing is fired again: at least once, so what a
 timer does has to bear repeating. On PostgreSQL that, and later commands to the
 same aggregate instance, wait for the lease to end, since another instance may
