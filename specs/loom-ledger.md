@@ -70,11 +70,11 @@ ledger Payouts {
   account org(id: uuid)
   account payee(id: uuid)
   account fees
-  account paid_out
+  account provider(id: uuid)
 
   transfer Pay    { from org, to payee    fields { payment_id: uuid! } }
   transfer Fee    { from org, to fees     instant }
-  transfer PayOut { from payee, to paid_out  instant }
+  transfer PayOut { from payee, to provider }
 }
 
 ledger Credits {
@@ -218,16 +218,25 @@ What the ledger must be able to say, with the steps of section 1 alone:
 | In the service | In the ledger |
 |---|---|
 | Payment processed | `Pay` pending, `Fee` |
-| Batch finalized | `Pay` settles, `PayOut` |
+| Batch finalized (sent) | `Pay` settles, `PayOut` to the provider is pending |
+| The provider confirms it | `PayOut` settles |
+| Not claimed yet (a wallet) | nothing: `PayOut` stays pending |
 | Payment within the platform | `Pay` settles at once |
 | Refused before it was paid | nothing: `Pay` stays pending, since the money is still owed. A failure fee is a `Fee` of its own |
-| Refused after it was paid | together: `PayOut` returned, `Pay` returned, a new `Pay` pending that `replaces` it |
+| Refused after it was sent | together: `PayOut` fails, or is returned if it had settled; `Pay` returned, a new `Pay` pending that `replaces` it |
 | Cancelled or written off | `Pay` fails, or is returned if it had settled; `Fee` returned |
 | Replacement created, not released | nothing |
 | Replacement released | together: the old `Pay` fails, the new one is pending |
 | Covered by a payment that exists | the old `Pay` fails, and its `Fee` is returned |
 | Reopened | a new `Pay`, and a new `Fee`, only if the old ones were taken off |
 
+- **Each provider is an account**: a wallet provider, each bank account, checks. What it paid
+  out can then be compared with its own statement. The payee's balance is the same whether
+  `PayOut` is pending or settled, so it still agrees with the old ledger.
+- To send a payment again, also through another provider, is a new `PayOut` with its own id. It is posted only
+  after the one before failed or came back.
+- What a provider charges the service is not what the service charges its customer. It stays out of the ledger, as
+  today, until somebody wants it there.
 - Amounts: a fee in percent may be kept without rounding, with eight decimals. Hence
   `scale: 8`, which leaves room for 92 billion in one balance. An amount that does not fit exactly is an error.
 - Yearly earnings stay the service's own, by the year in which a payment was processed. They also decide whether a tax
