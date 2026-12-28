@@ -144,6 +144,20 @@ func mapField(key string) gql.FieldResolveFn {
 	}
 }
 
+// emptyListIfNull answers a required list's null as an empty list. A Go
+// nil slice is stored as JSON null, so a document written with no items
+// holds null where the schema promises a list; served as null it failed
+// the whole read ("Cannot return null for non-nullable field").
+func emptyListIfNull(next gql.FieldResolveFn) gql.FieldResolveFn {
+	return func(p gql.ResolveParams) (any, error) {
+		v, err := next(p)
+		if err == nil && v == nil {
+			return []any{}, nil
+		}
+		return v, err
+	}
+}
+
 // outputType maps a Go type to a GraphQL output, registering nested
 // object types (named payload types like Address) on the way.
 func (b *builder) outputType(t reflect.Type) (gql.Output, error) {
@@ -216,10 +230,14 @@ func (b *builder) nestedObject(t reflect.Type) (*gql.Object, error) {
 		if err != nil {
 			return nil, err
 		}
+		resolve := mapField(f.snake)
 		if !f.nullable {
 			out = gql.NewNonNull(out)
+			if _, isList := out.(*gql.NonNull).OfType.(*gql.List); isList {
+				resolve = emptyListIfNull(resolve)
+			}
 		}
-		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: mapField(f.snake), Description: b.docs[name+"."+f.snake]}
+		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: resolve, Description: b.docs[name+"."+f.snake]}
 	}
 	obj := gql.NewObject(gql.ObjectConfig{Name: name, Fields: gqlFields, Description: b.docs[name]})
 	b.types[name] = &typeEntry{obj: obj, fields: sig}

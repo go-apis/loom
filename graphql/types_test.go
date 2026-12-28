@@ -248,3 +248,40 @@ func TestNestedInputWithoutTypeDefKeepsPointerRule(t *testing.T) {
 		t.Error("pointer field line2 should stay nullable without a TypeDef")
 	}
 }
+
+type sampleWithList struct {
+	Place sampleListNested `json:"place"`
+}
+
+type sampleListNested struct {
+	Label   string   `json:"label"`
+	Suburbs []string `json:"suburbs"`
+}
+
+// A nested payload's list stored as null (a Go nil slice marshals to
+// null) is served as an empty list, not an error that empties the read.
+func TestNestedNullListServesEmpty(t *testing.T) {
+	b := &builder{types: map[string]*typeEntry{}}
+	obj, err := b.objectFor("SampleWithList", sampleWithList{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(`{"id":"00000000-0000-0000-0000-000000000001","place":{"label":"x","suburbs":null}}`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := gql.NewSchema(gql.SchemaConfig{Query: gql.NewObject(gql.ObjectConfig{Name: "Query", Fields: gql.Fields{
+		"row": {Type: obj, Resolve: func(gql.ResolveParams) (any, error) { return doc, nil }},
+	}})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { label suburbs } } }"})
+	if len(res.Errors) > 0 {
+		t.Fatalf("errors: %v", res.Errors)
+	}
+	got, _ := json.Marshal(res.Data)
+	if want := `{"row":{"place":{"label":"x","suburbs":[]}}}`; string(got) != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
