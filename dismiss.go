@@ -21,7 +21,11 @@ import (
 //
 // A redrive claims its letter for as long as it runs (redriveClaim), and a
 // dismissal refuses a claimed one. Both take the row, so one of the two happens.
-// A release from before this claims nothing when it redrives.
+// What a redrive writes after its claim has lapsed asks for the letter first
+// (redriveClaim.has, Client.ownsLetter). A release from before this claims nothing.
+//
+// No attempt starts a reaction to a dismissed delivery, and one that is running
+// makes no further call or dispatch and settles nothing (endDismissed, attempt.fence).
 
 var (
 	// ErrNoDeadLetter is an ID that names no dead letter: there never was one,
@@ -60,7 +64,9 @@ type Dismissal struct {
 	// AlreadyDismissed says that the letter had been dismissed before. The
 	// record is the first one, and nothing was changed.
 	AlreadyDismissed bool `json:"already_dismissed"`
-	// EffectsInDoubt are the effects of the delivery whose outcome is unknown.
+	// EffectsInDoubt are the effects of the delivery whose outcome is unknown. So
+	// is one that an attempt which is running already just makes: that attempt then
+	// gets ErrDeliveryLost, and does not finish the delivery.
 	// The dismissal did not settle them: they stay as they were until
 	// ResolveEffect, and Note says so.
 	EffectsInDoubt []EffectInDoubt `json:"effects_in_doubt"`
@@ -81,12 +87,27 @@ type delivery struct {
 	seq              int64
 	replay           bool
 	parkedAt         int // the version that its letter says, or 0
+
+	// itself is for an event from the bus whose envelope names this service as its source,
+	// though the log does not have it. The log can have an event with the same number,
+	// so it has no row: loom_delivery_versions has one name for both. Its receipt, which the
+	// log does not ask for, says that it is over, as in v0.223.0.
+	itself bool
 }
+
+// foreign says whether the bus brought the event of a delivery, and not the service's log.
+func (c *Client) foreign(d delivery) bool { return d.itself || d.service != c.reg.Service }
 
 // letterDelivery finds which delivery a letter parked; nil for a timer's
 // command, a projection's event, and what an older release parked as "retry"
-// without its key.
-func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
+// without its key. It does not know delivery.itself: see openLetterDelivery.
+func (c *Client) letterDelivery(runner, retryKey string, envelope []byte) *delivery {
+	var evt struct {
+		Service   *string `json:"service"` // empty if the publisher named none: a delivery all the same
+		GlobalSeq int64   `json:"global_seq"`
+		Version   int     `json:"delivery_version"`
+	}
+	unreadable := json.Unmarshal(envelope, &evt)
 	if runner == "retry" {
 		if process, service, seq, ok := parseEffectScope(strings.TrimPrefix(retryKey, retryTimerType+":")); ok {
 			return &delivery{process: process, service: service, seq: seq}
@@ -97,16 +118,55 @@ func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 	if !ok {
 		return nil
 	}
-	var evt struct {
-		Service   *string `json:"service"` // empty if the publisher named none: a delivery all the same
-		GlobalSeq int64   `json:"global_seq"`
-		Version   int     `json:"delivery_version"`
-	}
-	if err := json.Unmarshal(envelope, &evt); err != nil || evt.Service == nil {
+	if unreadable != nil || evt.Service == nil {
 		return nil
 	}
 	process, replay := strings.CutSuffix(process, " (replay)")
 	return &delivery{process: process, service: *evt.Service, seq: evt.GlobalSeq, replay: replay, parkedAt: evt.Version}
+}
+
+// openLetterDelivery is letterDelivery for a letter or a retry that is acted on.
+func (c *Client) openLetterDelivery(ctx context.Context, q querier, runner, retryKey string, envelope []byte) (*delivery, error) {
+	d := c.letterDelivery(runner, retryKey, envelope)
+	if d == nil || d.replay {
+		return d, nil
+	}
+	var evt letterEvent
+	_ = json.Unmarshal(envelope, &evt) // a retry that could not be read may name nothing
+	return d, c.askLog(ctx, q, d, evt)
+}
+
+// letterEvent is what tells the event of a letter from another one with the same number.
+type letterEvent struct {
+	Type        string `json:"type"`
+	AggregateID string `json:"aggregate_id"`
+	At          string `json:"at"`
+}
+
+// askLog sets delivery.itself of a letter or a retry whose envelope names this service. Whether the
+// event is one of the log is for the log to say, and not for what this build declares of its type,
+// since another build may declare it otherwise. If the event with that number is not the letter's, or
+// there is none, the bus brought it. A letter that names no type cannot be compared, and has the number alone.
+func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterEvent) error {
+	if d.service != c.reg.Service {
+		return nil
+	}
+	var typ string
+	var id uuid.UUID
+	var at time.Time
+	err := q.QueryRow(ctx, `SELECT type, aggregate_id, at FROM loom_events WHERE service=$1 AND global_seq=$2`, c.reg.Service, d.seq).Scan(&typ, &id, &at)
+	if errors.Is(err, ErrNoRows) {
+		d.itself = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	said, unreadable := time.Parse(time.RFC3339Nano, evt.At)
+	same := evt.Type == typ && strings.EqualFold(evt.AggregateID, id.String()) &&
+		unreadable == nil && said.Truncate(time.Microsecond).Equal(at.Truncate(time.Microsecond))
+	d.itself = evt.Type != "" && !same
+	return nil
 }
 
 // DismissDeadLetter takes a dead letter that nobody will redrive off the list
@@ -120,7 +180,9 @@ func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 //
 // A delivery from another service is marked as handled, so that a redelivery
 // does not run it. One of the service's own that its process has not passed yet
-// is marked until it has, so that no later build runs it either. An effect in doubt is not settled: the answer names it. Like
+// is marked until it has, so that no later build runs it either. Nothing starts the
+// reaction again. An attempt that is running already gets ErrDeliveryLost from its
+// next call or dispatch. An effect in doubt is not settled: the answer names it. Like
 // RedriveDeadLetter it is for operators and authorizes nobody. The reason is
 // kept as it is given, so name nobody in it.
 func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string) (*Dismissal, error) {
@@ -184,7 +246,9 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 		return nil, false, err
 	}
 	defer tx.Rollback(ctx)
-	now, redriving, err := c.letter(ctx, tx, id, "FOR UPDATE")
+	// This does not wait for a dispatch of a redrive that runs, but is refused. If that redrive
+	// has lost its claim, the DELETE waits, and what the delivery is by then is read after it.
+	now, redriving, err := c.letter(ctx, tx, id, "FOR NO KEY UPDATE")
 	out = &Dismissal{EffectsInDoubt: []EffectInDoubt{}}
 	switch {
 	case errors.Is(err, ErrNoRows):
@@ -202,13 +266,11 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 		if err != nil {
 			return nil, false, err
 		}
-		from := letterDelivery(now.Runner, now.retryKey, now.Envelope)
-		foreign := from != nil && !from.replay && from.service != c.reg.Service
-		if foreign {
-			if err := c.markProcessedOn(ctx, tx, from.process, from.key()); err != nil {
-				return nil, false, err
-			}
+		from, err := c.openLetterDelivery(ctx, tx, now.Runner, now.retryKey, now.Envelope)
+		if err != nil {
+			return nil, false, err
 		}
+		foreign := from != nil && !from.replay && c.foreign(*from)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO loom_dismissed_letters (service, id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure, retry_key, handled, actor, reason)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
@@ -237,7 +299,7 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 	}
 	out.DismissedDeadLetter = rows[0].DismissedDeadLetter
 	if out.AlreadyDismissed {
-		from := letterDelivery(out.Runner, rows[0].retryKey, out.Envelope)
+		from := c.letterDelivery(out.Runner, rows[0].retryKey, out.Envelope)
 		if out.EffectsInDoubt, err = c.effectsInDoubt(ctx, tx, from); err != nil {
 			return nil, false, err
 		}

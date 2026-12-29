@@ -36,8 +36,9 @@ type WorkflowRedrive struct {
 // call is resolved with the call's result. An event of the service's own log is refused for
 // a minute too, and the error says until when, if a process without versions has parked it, or
 // an instance that had taken over less than a minute before: another leader may be at it and have dispatched without a record. A letter of a
-// timer or of a ReplayProcess has no version, and one that is being redriven answers
-// ErrDeadLetterRedriving, both unrecorded.
+// timer or of a ReplayProcess has no version, nor has one of an event from the bus that names
+// this service as its source, and one that is being redriven answers
+// ErrDeadLetterRedriving, all unrecorded.
 //
 // If the record's Outcome is "done" the delivery is at the new version, also if
 // the reaction then failed and an error is answered: the letter stays, and a
@@ -63,9 +64,15 @@ func (c *Client) RedriveDeadLetterAs(ctx context.Context, id int64, req Workflow
 // moveDelivery changes the version of the delivery of a letter that the caller
 // has claimed.
 func (c *Client) moveDelivery(ctx context.Context, claim redriveClaim, runner string, raw []byte, req WorkflowRedrive) (WorkflowRecord, error) {
-	of := letterDelivery(runner, "", raw)
+	of, err := c.openLetterDelivery(ctx, c.db, runner, "", raw)
+	if err != nil {
+		return WorkflowRecord{}, err
+	}
 	if of == nil || of.replay {
 		return WorkflowRecord{}, fmt.Errorf("%w: dead letter %d belongs to %s, which has no version", ErrWorkflowMigrationRefused, claim.id, runner)
+	}
+	if of.itself {
+		return WorkflowRecord{}, fmt.Errorf("%w: the event of dead letter %d came from the bus and names this service as its source, so its delivery has no version of its own", ErrWorkflowMigrationRefused, claim.id)
 	}
 	r := WorkflowRecord{Action: workflowMigrate, Outcome: workflowDone, Instance: envelopeInstance(raw), Process: of.process, Event: of.key(),
 		To: req.To, Actor: MetaFrom(ctx).Actor, Reason: req.Reason, Release: c.release, Generation: max(c.gen.n, 0), At: c.workflowNow()}

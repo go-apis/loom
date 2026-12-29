@@ -559,6 +559,13 @@ A redrive or a retry of a settled delivery runs nothing and answers no error: it
 cannot be moved.
 All of this also holds for an event whose envelope names no source service, which the bus takes: its key is `:<global_seq>`.
 
+**An event from the bus can name the receiving service itself as its source**, though its type is another service's. The log can have an event with the same number, and
+`loom_delivery_versions` has one name for both. So such a delivery has no row there, also with a declared version. It has a receipt, as in `v0.223.0`, and that alone says that it is settled or
+dismissed. The log does not ask for receipts, and this delivery does not ask for the row or the checkpoint: neither ends the other
+(`TestAnEventFromTheBusThatNamesItsReceiver`).
+Which of the two a dead letter or a retry has is for the log to say, and not for what the build declares of the type, since another build may declare it otherwise. A dismissal, a redrive, a retry and a leader that takes over
+read the event with that number: if its type, its aggregate ID and its time are the letter's, the letter is of the log's event. If not, or if there is none, the bus brought it.
+
 **An attempt acts only while the delivery is its own.** The claim of an effect asks for the row at the
 attempt's version in its own statement, and a dispatch in its own transaction. For an event of another service both also ask
 that there is no receipt: an attempt without versions has no row, and settles with that alone. Both lock the row, and so does a move. So
@@ -580,6 +587,20 @@ renewal, and then the delivery can be moved. No redrive, by an operator or the l
 other attempts. A call in doubt has to be resolved besides. `ResolveEffect` with the call's result ends the wait for that call, if
 nobody else has claimed the effect. Without a result it does not, since a caller that only stalled could still make the call.
 An attempt that stalled for longer finds the delivery moved before its next effect.
+
+**A redrive acts only while it has the letter.** Each of its claims of an effect and each of its dispatches also asks that the letter is there
+with its claim, and so does the dispatch of the commands that a reaction returns, or of a timer's command. That locks the letter, before the row of
+the delivery, so a dismissal comes before all of it or waits for it. If the letter was dismissed or is another redrive's, the attempt has lost: it leaves the
+delivery, the receipt, the letter and the ladder as they are (`TestALostRedriveLeavesTheDismissal`). Three things are still written. The outcome of a call that it had
+claimed while the letter was its own is recorded, since the call was made. An attempt notes that it has ended: in the effects that it claimed (`loom_effects.ended`), and
+by taking away its own row in `loom_delivery_attempts`. And what it is just finding out about a call of an *earlier* attempt is recorded: that is a [known limit](#known-limits).
+A dispatch that began while the letter was the redrive's own goes through, also if the claim lapses meanwhile and another redrive takes the letter. If it had
+the commands that the reaction returned, the delivery is settled with it, and the other redrive cannot settle it a second time.
+If a redrive fails and the store cannot say whether the letter was still its own, the ladder counts no step, and takes the same one again once the claim has lapsed.
+
+**A dismissal ends every attempt.** Version 0 in the row, or the receipt for an event of another service, is what each attempt asks for, so none starts
+a reaction after it, and none that is running makes a further call or dispatch, or settles the delivery (`TestADismissedDeliveryNeverRuns`). The operator is told of
+a call that is being made: it is in `EffectsInDoubt`. If an attempt has settled the delivery just before, that stands, and the dismissal only takes the letter.
 
 **An attempt may write the row of a delivery only while it owns what it runs from**: the log runner while the checkpoint has not passed
 the event, a retry while its timer is as it claimed it, a redrive while it has the letter. A worker that stalled for longer
@@ -642,10 +663,49 @@ of the second list are to be closed before one does.
   thought dead has settled an event that was logged *after* the takeover, and the new leader comes there before the flusher has read the mark
   (`Config.CheckpointEvery`, a second by default), its reaction starts. **Loom refuses each call, each dispatch and the commands that it
   returns** (`TestDeliveryRowsHaveOneOwner`, "asks for nothing"). What the reaction does without Loom, as a call outside
-  `loom.Once`, Loom cannot refuse.
+  `loom.Once`, Loom cannot refuse. The same goes for an event that such a leader has parked and an operator has dismissed by then.
+- **A reaction can start in the moment in which its delivery is dismissed.** Each attempt asks the store last thing before its reaction. If it stalls
+  between that answer and the reaction, or the dismissal commits just then, the reaction starts. Loom refuses each call, each dispatch and
+  the returned commands of it, as above. `v0.223.0` refuses none of them.
+- **A dismissal does not wait for a statement that an attempt without versions has just sent.** Such an attempt has no row to lock. If its claim of an
+  effect, or its own `Dispatch`, began before the dismissal committed, it goes through, and the answer may not name it. So do the commands that the reaction
+  to an event of the service's own log returns. That takes a second
+  attempt at an event that is parked already: the bus brought it twice, or a leader that was only thought dead still has it. Its next step is refused. `v0.223.0` has the same two attempts, and refuses neither.
+- **An old letter can lack the name of its delivery.** `v0.223.0` parked a retry that it could not read, or whose process it did not have, without its key. Of an event that
+  could not be written as JSON, as one from the bus with a time zone of 24 hours, its letter has only the type. Dismissing such a
+  letter marks no delivery as handled, ends no attempt that is running, and names none of its calls. A letter that this release parks has the name. If the bus brings the event again to a build that has the process, or that has yet to pass it in the log, it runs, as with `v0.223.0`.
+- **An event from the bus that names the receiving service itself as its source shares two names with the event of the log that has the same number**: that of its
+  retry and those of its effects, as in `v0.223.0`. It takes a publisher that fills in the wrong name, or two services that share one. If a process reacts to both events, and one of the two waits for
+  its retry as the other comes, that other one is passed by without a reaction. And if both make a call under the same name in `loom.Once`, the second gets the result of the first.
+  `v0.223.0` does both too. Everything else is kept apart ([above](#one-attempt-at-a-delivery-acts)). A letter of such an event that names no type, as one of
+  a retry that could not be read, is taken for one of the log's event if there is one with the number. A dismissal then marks that event, and leaves no receipt: the event from the bus can run again, and an attempt at it that is running can finish.
+- **An event of the log that the bus brings back to its own service can run once more after a dismissal.** It takes a build that declares the type as another service's, though the log has the very event, as after the type
+  went from one service to another. The letter is then one of the log's event, and its dismissal leaves no receipt. If the bus brings the event again, or an attempt that the bus began is running, that reaction goes through. `v0.223.0` reacts to it each time (`runner_process.go:185-216` there).
+- **Once an event is gone from the log, Loom cannot tell where a letter of it came from.** `DeleteStream` removes the events of a stream and leaves their letters and retries. `Reset` and a
+  restore of an older backup replace the letters too, so there it takes an attempt without versions that was running and parks its event afterwards. Loom then takes such a letter, or a retry, for one of an event from
+  the bus: it goes by the receipt alone, and no longer by what the log's delivery had in its row. So **a redrive of a letter that is left, or a retry that still waits, runs the reaction again**, also if
+  the delivery was settled, or dismissed with another letter of it, before the event went. A call that `loom.Once` has on record as done is not made again, but the commands that the reaction returns are dispatched again.
+  A dismissal after the event went leaves a receipt, and its record says `handled`. That stops what begins later: a redrive of another letter of the delivery then runs nothing, removes that letter and
+  answers no error. **It may not stop an attempt that began before the event went**, such as a redrive of that other letter: the attempt can go on to make calls and dispatches, and to finish with the
+  commands that it returns. `EffectsInDoubt` names a call that is being made as the letter is dismissed, and none that the attempt makes after that. `v0.223.0` has no dismissal, and redrives a letter that is left
+  each time, whatever became of its delivery or its event. Dismiss or redrive all letters of an instance before its stream is deleted, and see that no retry of its events waits and no reaction to them runs. Stop the
+  service's instances before a `Reset` or a restore.
+- **An attempt that loses its delivery while it asks what became of an earlier call still records the answer.** `loom.Once` finds a call that an earlier attempt has
+  left running, and asks the hook in `Config.Reconcile`. If a redrive loses its letter meanwhile, as its claim lapses and the letter is dismissed or claimed by another redrive, and
+  the hook then says that the call was made, the effect becomes `done` with the hook's result. So an effect that the dismissal named in `EffectsInDoubt` can be settled just after. The statement asks
+  for nothing but the effect's name, so it also replaces what `ResolveEffect` or a newer attempt has recorded meanwhile. The same goes for any other attempt
+  whose delivery is dismissed, settled or moved while the hook runs. If the hook says that the call was not made, nothing is written, and the call is not made. `v0.223.0` writes
+  the hook's answer in the same way, and there the call is made again too if the hook says that it was not made. These are like it, also in `v0.223.0`:
+  - The result of a call that the attempt itself made with `loom.Once` replaces in the same way what was recorded while the call ran.
+  - If the hook fails or there is none, and `Config.OnEffectInDoubt` is set, the effect is marked as in doubt (`in_doubt_at`), if it is still running and has no mark.
+  - `loom.OnceReconciled` marks an earlier submission without an outcome as in doubt, and records what its lookup says: the receipt, or that the provider could not tell. It does so only
+    while the effect is still running at the same attempt, so it replaces neither an operator's answer nor a newer attempt.
+
+  The delivery, its receipt and the letter stay as they are in all of these, and the attempt's next call or dispatch gets `loom.ErrDeliveryLost`.
 - **`v0.223.0` knows none of this.** Beside it, or after a rollback to it, an event whose delivery was settled before the
   checkpoint passed it runs again there, as it always did. No event is lost, and the effects that it finds under the same name are
-  not repeated. The rows that it leaves are removed by the next leader that knows them.
+  not repeated. It does not see a dismissal either: it runs a dismissed event that its process has not passed, and a retry of a dismissed delivery that still
+  waits. It redrives without a claim, so a letter can be dismissed under it. Dismiss once its last instance has gone. The rows that it leaves are removed by the next leader that knows them.
 - **A success that the store takes no record of is known to nobody.** If it cannot be reached at all, or refuses the row of the
   delivery itself, the event runs again, at the same version. Effects and a dispatch with an idempotency key are not repeated.
 - `ReplayProcess` is a new pass on purpose, and is not held back. A dispatch into another service's store is checked
@@ -657,6 +717,8 @@ of the second list are to be closed before one does.
   one that the older build has under way, or whose dispatch or receipt is not committed yet. Deploy `@v(1)` first.
 - **`v0.223.0` does not see a move.** Beside it, or after a rollback to it, it reacts to a delivery that was moved, and its receipt
   ends the delivery.
+- **An event from the bus that names the receiving service itself has no version of its own.** It runs at the version of the effects that it left, or that its letter or retry
+  names, else at the current one. If it had only dispatched and the bus brings it again to a newer build, it begins at the current version. `RedriveDeadLetterAs` refuses to move it.
 - **A retry that is canceled while it runs can leave its delivery to another version.** The cancellation takes the version of another
   service's event along. If that retry had only dispatched, and the bus then brings the event again, it begins at the current version.
 - **A build without versions can pass by a delivery that an older build began late.** It looks for open rows of other services' events as it starts

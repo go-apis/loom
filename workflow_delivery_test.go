@@ -51,6 +51,7 @@ type deliveryRig struct {
 	ladder    []time.Duration
 	reconcile map[string]ReconcileFunc
 	retry     *RetryPolicy
+	ours      bool // the next build declares Billed as an event of its own
 }
 
 func newDeliveryRig(t *testing.T, store e2e.ResourceStore) *deliveryRig {
@@ -94,6 +95,9 @@ func (r *deliveryRig) config(processes ...*ReactorDef) Config {
 		record("RecordClose", &closedEvent{}, func() Command { return &recordClose{} }),
 	}}}}
 	reg.Aggregates[0].Commands[1].Emits = []string{"Closed"}
+	if r.ours {
+		reg.Events[2].Service = ""
+	}
 	r.release++
 	generation := r.release
 	if !r.store.Postgres() {

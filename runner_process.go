@@ -350,7 +350,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if !current && env.Service == c.reg.Service {
 			return nil // not ours; other services' events share the bus
 		}
-		d := delivery{process: p.Name, service: env.Service, seq: env.GlobalSeq}
+		d := delivery{process: p.Name, service: env.Service, seq: env.GlobalSeq, itself: env.Service == c.reg.Service}
 		var stored foreignDelivery
 		if !current {
 			// without versions that is no statement, unless the process has such a delivery open

@@ -891,7 +891,18 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
 - **A redrive that runs is never dismissed.** It has the letter to itself: a
   dismissal or another redrive is refused with `ErrDeadLetterRedriving` (HTTP 409).
   If its process dies, that lasts for up to 2 minutes more. A redrive that cannot
-  renew its claim in the store for that long has its context canceled.
+  renew its claim in the store for that long has its context canceled. If it goes on
+  all the same, it cannot make a call or a dispatch, settle the delivery or change the
+  letter once that was dismissed or is another redrive's, and it answers an error.
+- **Nothing starts the reaction again**: not the process, whichever instance leads, not
+  a retry that waits, not another letter of the delivery, and not the bus.
+- **A reaction that is running already is not stopped, and cannot finish the delivery.**
+  The bus may have brought an event twice, and one of the two parked it. From then on
+  each `loom.Once`, `loom.OnceReconciled` and `Dispatch` of the other gets
+  `loom.ErrDeliveryLost`, and the commands that it returns do not run. A call that it is
+  making is one of the `EffectsInDoubt` of the answer. What it does without Loom is not
+  known to Loom. The [few exceptions](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)
+  are listed.
 - Dismissing a letter again answers the first record, with `AlreadyDismissed`.
   An unknown ID, or one that was redriven with success, is `ErrNoDeadLetter` (404),
   and redriving a dismissed letter is `ErrDeadLetterDismissed` (409).
@@ -909,9 +920,9 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   the same limits. If they can no longer be read, or the event never could be, the
   error is withheld. The reason you give is kept as it is: name nobody in it.
 
-A release from before this claims nothing when it redrives. During a deploy, wait
-until the last of its instances has gone before you dismiss a letter that one of
-them may be redriving.
+A release from before this claims nothing when it redrives, and knows nothing of a
+dismissal: it runs a retry that still waits, and an event that its process has not passed.
+During a deploy, wait until the last of its instances has gone before you dismiss a letter.
 
 ### Reacting again to what is already behind
 

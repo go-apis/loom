@@ -62,8 +62,8 @@ import (
 
 // ErrDeliveryLost ends an attempt at a delivery that is no longer its own: the
 // delivery was moved to another version (RedriveDeadLetterAs), another attempt
-// settled it, its dead letter was dismissed, or another leader has passed its
-// event. The error says which. Once,
+// settled it, its dead letter was dismissed, another leader has passed its
+// event, or a redrive lost its claim on the dead letter. The error says which. Once,
 // OnceReconciled and Dispatch answer it to a reaction before they do anything.
 var ErrDeliveryLost = errors.New("loom: this attempt at a delivery is over")
 
@@ -75,6 +75,7 @@ type lostDelivery struct {
 	dismissed bool // and settled
 	gone      bool // and settled: nothing is left that says how
 	passed    bool // another leader has passed its event, and it is not known to be settled
+	unclaimed bool // the delivery is as it was, but the dead letter is no longer the redrive's
 }
 
 func (e *lostDelivery) Error() string {
@@ -92,6 +93,8 @@ func (e *lostDelivery) Error() string {
 		why = fmt.Sprintf("another attempt has settled it at version %d", e.now)
 	case e.settled:
 		why = "another attempt has settled it"
+	case e.unclaimed:
+		why = "the redrive that made it lost its claim on the dead letter"
 	}
 	at := ""
 	if e.ran > 0 {
@@ -116,13 +119,14 @@ func settledDelivery(err error) *lostDelivery {
 type attempt struct {
 	delivery
 	c       *Client
-	version int       // of its row; 0 has none
-	fresh   bool      // it wrote the row, and nobody can have begun before
-	began   time.Time // of that row, or without one when the attempt began
-	tried   bool      // another one may have begun it before, on this instance or another
-	logged  bool      // the log runner makes it, and not a retry, a redrive or the bus
-	settled bool      // the row or the receipt says so already
-	done    bool      // its reaction succeeded
+	version int           // of its row; 0 has none
+	fresh   bool          // it wrote the row, and nobody can have begun before
+	began   time.Time     // of that row, or without one when the attempt began
+	tried   bool          // another one may have begun it before, on this instance or another
+	logged  bool          // the log runner makes it, and not a retry, a redrive or the bus
+	settled bool          // the row or the receipt says so already
+	done    bool          // its reaction succeeded
+	redrive *redriveClaim // what a redrive runs under, else nil: without it the attempt has lost
 
 	mu     sync.Mutex
 	claims map[string]int // of its effects, by key, how often it has claimed them
@@ -452,9 +456,10 @@ func (c *Client) deliveryState(ctx context.Context, q querier, d delivery) (s de
 			EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$2 AND event_key=$3)
 			OR EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1 AND process=$2 AND source=$4 AND block=$5 AND (mask & $6::bigint)<>0)`,
 		c.reg.Service, d.process, d.key(), source, block, mask).Scan(&version, &s.done)
-	if version != nil {
+	if version != nil && !d.itself { // else it is that of the log's event of that number
 		s.version, s.kept = *version, true
 	}
+	s.done = s.done && c.foreign(d) // else it is that of an event from the bus of that number
 	return s, err
 }
 
@@ -464,13 +469,10 @@ func (c *Client) deliveryState(ctx context.Context, q querier, d delivery) (s de
 // It is one statement: a redrive that settles the delivery deletes the letter and leaves the
 // row settled in one transaction, and between two statements neither would be seen.
 func (c *Client) triedDelivery(ctx context.Context, d delivery) (s deliveryState, parked, passed bool, err error) {
-	source, block, mask := receiptBit(d.key())
 	var version *int
 	err = c.db.QueryRow(ctx, `SELECT (SELECT version FROM loom_delivery_versions WHERE service=$1::text AND process=$2::text AND event_key=$3::text),
-		EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1::text AND process=$2::text AND event_key=$3::text)
-			OR EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1::text AND process=$2::text AND source=$6 AND block=$7 AND (mask & $8::bigint)<>0),
 		`+letterNamesSQL+`, coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1::text AND runner='process:' || $2::text), 0) >= $5::bigint`,
-		c.reg.Service, d.process, d.key(), d.service, d.seq, source, block, mask).Scan(&version, &s.done, &parked, &passed)
+		c.reg.Service, d.process, d.key(), d.service, d.seq).Scan(&version, &parked, &passed)
 	if version != nil {
 		s.version, s.kept = *version, true
 	}
@@ -506,7 +508,7 @@ func (a *attempt) lost(ctx context.Context, q querier) error {
 		return err
 	}
 	lost := a.lostTo(s)
-	if a.version == 0 && a.service == a.c.reg.Service && (!s.kept || s.version == 1) {
+	if a.version == 0 && !a.c.foreign(a.delivery) && (!s.kept || s.version == 1) {
 		// Its fence asks for the checkpoint too, and nothing else says that this was it.
 		passed, err := checkpoint(ctx, q, a.c.reg.Service, "process:"+a.process)
 		if err != nil {
@@ -514,6 +516,10 @@ func (a *attempt) lost(ctx context.Context, q querier) error {
 		}
 		lost.passed = passed >= a.seq
 	}
+	if a.itself && a.redrive != nil && !s.done {
+		lost.settled, lost.gone = false, false // that it has no row says nothing
+	}
+	lost.unclaimed = a.redrive != nil && !lost.settled && lost.now == a.version
 	return lost
 }
 
@@ -543,13 +549,26 @@ func (a *attempt) lostTo(s deliveryState) *lostDelivery {
 // fence is the condition of a statement that only an attempt that has not lost may
 // complete, and the statement's arguments with those of the condition. $1 is the
 // service. It is always true for a call that belongs to no delivery, as in a
-// ReplayProcess.
+// ReplayProcess. A redrive has to have its letter too, and locks that first, as a
+// dismissal does.
 func (a *attempt) fence(args ...any) (cond string, all []any) {
 	if a == nil {
 		return "true", args
 	}
+	if a.redrive != nil {
+		has, held := a.redrive.has(len(args) + 1)
+		cond, all = a.fenceDelivery(append(args, held...))
+		return has + " AND " + cond, all
+	}
+	return a.fenceDelivery(args)
+}
+
+func (a *attempt) fenceDelivery(args []any) (cond string, all []any) {
 	n := len(args)
 	args = append(args, a.process, a.key())
+	if a.itself {
+		return a.unreceived("true", args, n)
+	}
 	row := fmt.Sprintf(`FROM loom_delivery_versions WHERE service=$1 AND process=$%d AND event_key=$%d`, n+1, n+2)
 	if a.version > 0 {
 		// It waits for a move or a settlement under way, and sees what that wrote. An
@@ -611,7 +630,7 @@ func (d *attemptDispatch) ask(ctx context.Context, q dbStore, locked string) err
 	if !holds {
 		return d.a.lost(ctx, q)
 	}
-	if !kept && d.a.service == d.a.c.reg.Service && d.a.c.workflowNow().Sub(d.a.began) < d.a.c.attemptLease/4 {
+	if !kept && !d.a.c.foreign(d.a.delivery) && d.a.c.workflowNow().Sub(d.a.began) < d.a.c.attemptLease/4 {
 		// Nobody else has the event but a leader that took this one for dead, and it has
 		// left nothing yet. That costs no statement: the attempt is listed if it goes on for
 		// a while from now, and until then what that leader leaves speaks for it (unlisted).
@@ -675,7 +694,7 @@ func (c *Client) fenceDispatch(ctx context.Context) (context.Context, error) {
 // runner writes next.
 func (c *Client) answer(ctx context.Context, cmds []Command) error {
 	es, _ := ctx.Value(effectScopeKey{}).(*effectScope)
-	if es == nil || es.a == nil || len(cmds) == 0 || es.a.version == 0 && es.a.service == c.reg.Service {
+	if es == nil || es.a == nil || len(cmds) == 0 || es.a.version == 0 && !c.foreign(es.a.delivery) {
 		return c.Dispatch(ctx, cmds...)
 	}
 	err := c.dispatch(ctx, es.a.settle, nil, cmds...)
@@ -735,10 +754,12 @@ func (a *attempt) settle(ctx context.Context, tx Tx) error {
 // service, unless one is there. One of this service has its checkpoint.
 func (a *attempt) receive(ctx context.Context, q dbConn) error {
 	service := a.c.reg.Service
-	if a.service == service {
+	if !a.c.foreign(a.delivery) {
 		return nil
 	}
-	cond, args := a.fence(service, a.process, a.key())
+	// Not whether a redrive has its letter: it has just deleted that in this transaction
+	// (redriveClaim.settle), or has asked as this began (ownsLetter).
+	cond, args := a.fenceDelivery([]any{service, a.process, a.key()})
 	tag, err := q.Exec(ctx, `
 		INSERT INTO loom_dedup (service, process, event_key) SELECT $1::text,$2::text,$3::text WHERE `+cond+`
 		ON CONFLICT DO NOTHING`, args...)
@@ -753,7 +774,7 @@ func (a *attempt) receive(ctx context.Context, q dbConn) error {
 // not, and drops the row if nobody needs it any more. It takes the checkpoint's row
 // first, as the process does when it passes the event.
 func (a *attempt) closeDelivery(ctx context.Context, tx Tx) error {
-	if a.service != a.c.reg.Service {
+	if a.c.foreign(a.delivery) {
 		if a.settled { // it has its receipt, but one that parked just then may have left a row
 			return a.c.dropDelivery(ctx, tx, a.delivery, false)
 		}
@@ -811,7 +832,7 @@ func (a *attempt) holds(ctx context.Context, tx dbStore) error {
 	if a == nil {
 		return nil
 	}
-	if a.version == 0 && a.service != a.c.reg.Service {
+	if a.version == 0 && a.c.foreign(a.delivery) {
 		return nil
 	}
 	if (a.logged || a.version == 0) && a.service == a.c.reg.Service { // before the row, as whoever settles it
@@ -974,6 +995,9 @@ func (c *Client) waitForUnversioned(ctx context.Context, tx Tx) error {
 //
 // may is what a new row takes: see mayBegin.
 func (c *Client) beginDelivery(ctx context.Context, p *ReactorDef, d delivery, begins int, may mayBegin) (at *ReactorDef, a *attempt, err error) {
+	if d.itself {
+		return c.beginItself(ctx, p, d, max(begins, p.Version))
+	}
 	if p.Version == 0 && begins == 0 {
 		return p, &attempt{delivery: d, c: c, began: c.workflowNow()}, nil
 	}
@@ -984,6 +1008,32 @@ func (c *Client) beginDelivery(ctx context.Context, p *ReactorDef, d delivery, b
 		return nil, nil, err
 	}
 	return p.reactionAt(a.version), a, nil
+}
+
+// beginItself is beginDelivery for one that has no row (delivery.itself). It runs with the version
+// of the effects that it left, else said. The attempt has no version, but if no reaction fits it says which.
+func (c *Client) beginItself(ctx context.Context, p *ReactorDef, d delivery, said int) (at *ReactorDef, a *attempt, err error) {
+	a = &attempt{delivery: d, c: c, began: c.workflowNow()}
+	if p != nil && said == 0 {
+		return p, a, nil
+	}
+	version, err := c.startedAt(ctx, d, said)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Last, since the delivery can be settled or dismissed until then.
+	if s, err := c.deliveryState(ctx, c.db, d); err != nil {
+		return nil, nil, err
+	} else if s.over() {
+		return nil, nil, a.lostTo(s)
+	}
+	if p != nil {
+		at = p.reactionAt(version)
+	}
+	if at == nil {
+		a.version = version
+	}
+	return at, a, nil
 }
 
 // mayBegin is the condition under which an attempt may write the row of its delivery,
@@ -1008,8 +1058,14 @@ func (d dueTimer) claimed(next int) (string, []any) {
 }
 
 // claimed is for a redrive: its letter is there, and it has the claim.
-func (r redriveClaim) claimed(next int) (string, []any) {
-	return fmt.Sprintf(`EXISTS (SELECT 1 FROM loom_dead_letters WHERE service=$1 AND id=$%d AND redrive_claim=$%d FOR SHARE)`, next, next+1),
+func (r redriveClaim) claimed(next int) (string, []any) { return r.locked(next, "FOR SHARE") }
+
+// has is claimed for what the reaction of the redrive does. A dispatch can be open for long,
+// so the lock keeps the letter from being dismissed, and not the redrive from renewing its claim.
+func (r redriveClaim) has(next int) (string, []any) { return r.locked(next, "FOR KEY SHARE") }
+
+func (r redriveClaim) locked(next int, lock string) (string, []any) {
+	return fmt.Sprintf(`EXISTS (SELECT 1 FROM loom_dead_letters WHERE service=$1 AND id=$%d AND redrive_claim=$%d %s)`, next, next+1, lock),
 		[]any{r.id, r.token}
 }
 
@@ -1080,6 +1136,11 @@ func (c *Client) resumeDelivery(ctx context.Context, p *ReactorDef, d delivery, 
 	switch {
 	case s.over():
 		return nil, nil, a.lostTo(s)
+	case d.itself:
+		if p != nil && p.Version > 0 {
+			said = max(said, 1)
+		}
+		return c.beginItself(ctx, p, d, said)
 	case !s.kept && p != nil:
 		return c.beginDelivery(ctx, p, d, max(said, 1), may)
 	case !s.kept:
@@ -1093,9 +1154,12 @@ func (c *Client) resumeDelivery(ctx context.Context, p *ReactorDef, d delivery, 
 	return p.reactionAt(a.version), a, nil
 }
 
-// eventDelivery is the delivery of an event to the process of a runner.
-func eventDelivery(runner string, evt *Event) delivery {
-	return delivery{process: strings.TrimPrefix(runner, "process:"), service: evt.Service, seq: evt.GlobalSeq}
+// eventDelivery is the delivery of an event to the process of a runner that has just been handed
+// it. So if its type is another service's, the bus brought it (delivery.itself).
+func (c *Client) eventDelivery(runner string, evt *Event) delivery {
+	def := c.reg.eventDef(evt.Type)
+	return delivery{process: strings.TrimPrefix(runner, "process:"), service: evt.Service, seq: evt.GlobalSeq,
+		itself: evt.Service == c.reg.Service && def != nil && def.Service != ""}
 }
 
 func (d delivery) key() string { return d.service + ":" + strconv.FormatInt(d.seq, 10) }

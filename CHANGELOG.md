@@ -283,10 +283,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   dismissed it, when and why. They are kept until `Reset`. `POST
   /dead_letters/{id}/dismiss` and `GET /dead_letters/dismissed` serve it with the
   access of a redrive, and so does the console. A running redrive is never
-  dismissed. A delivery from another service is marked as handled. **An effect in doubt is
+  dismissed. A delivery from another service is marked as handled. **Nothing starts the reaction
+  to a dismissed delivery again**, also not a retry that waits or another letter of it, and an attempt
+  that is running gets `loom.ErrDeliveryLost` from what it does next. A redrive that lost its claim on
+  the letter changes nothing any more ([limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)). **An effect in doubt is
   not settled**: the answer names it. `Migrate` adds the table
   `loom_dismissed_letters` and three columns to `loom_dead_letters`. An older release
-  does not claim a letter that it redrives, so finish the deploy before you
+  does not claim a letter that it redrives, and runs what was dismissed if a retry or its process comes to it, so finish the deploy before you
   dismiss one ([usage](README.md#dismissing-a-dead-letter)).
 - `Client.Retries` lists the process reactions that wait to run again, and why: the
   last `loom.NotYet` reason or error, the attempts made and allowed, and the next

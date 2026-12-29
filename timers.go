@@ -113,7 +113,7 @@ func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error 
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
-	if of := letterDelivery("retry", key, nil); of != nil {
+	if of := c.letterDelivery("retry", key, nil); of != nil {
 		return c.dropDelivery(ctx, tx, *of, true)
 	}
 	return nil

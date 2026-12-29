@@ -39,6 +39,27 @@ func parkOne(t *testing.T, c *Client, evt *Event, cause error) int64 {
 	return int64(countResource(t, c, `SELECT max(id) FROM loom_dead_letters`))
 }
 
+// loggedEvents adds n events of an instance to the log, and answers them as a process gets them.
+func loggedEvents(t *testing.T, c *Client, n int, aggregate uuid.UUID) (all []*Event) {
+	t.Helper()
+	for range n {
+		if err := c.Dispatch(t.Context(), &intentCommand{CommandBase: CommandBase{Namespace: "ns", AggregateID: aggregate}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := c.readLog(t.Context(), c.db, 0, n)
+	if err != nil || len(raw) != n {
+		t.Fatalf("%d events, %v", len(raw), err)
+	}
+	for _, evt := range raw {
+		if evt, err = c.decodeEvent(evt); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, evt)
+	}
+	return all
+}
+
 func openLetters(t *testing.T, c *Client) []int64 {
 	t.Helper()
 	letters, err := c.DeadLetters(t.Context(), 0)
@@ -80,7 +101,8 @@ func TestDismissDeadLetter(t *testing.T) {
 		})
 		ctx := operator(t.Context(), " ada ")
 		aggregate := uuid.New()
-		id := parkOne(t, c, retryEvent(1, "ns", aggregate), errors.New("the bank is closed"))
+		logged := loggedEvents(t, c, 5, aggregate)
+		id := parkOne(t, c, logged[0], errors.New("the bank is closed"))
 
 		t.Run("refusals", func(t *testing.T) {
 			for name, test := range map[string]struct {
@@ -150,7 +172,7 @@ func TestDismissDeadLetter(t *testing.T) {
 				t.Errorf("redriven: %v", err)
 			}
 			// The control is a letter that is due for the ladder as it was.
-			other := parkOne(t, c, retryEvent(2, "ns", aggregate), errors.New("x"))
+			other := parkOne(t, c, logged[1], errors.New("x"))
 			for _, sweep := range []func(context.Context) error{c.redriveDue, c.notifyDeadLetters} {
 				if err := sweep(t.Context()); err != nil {
 					t.Fatal(err)
@@ -163,7 +185,7 @@ func TestDismissDeadLetter(t *testing.T) {
 
 		t.Run("while OnDeadLetter is told of others", func(t *testing.T) {
 			c.ladder = nil
-			first, second := parkOne(t, c, retryEvent(3, "ns", aggregate), errors.New("x")), parkOne(t, c, retryEvent(4, "ns", aggregate), errors.New("x"))
+			first, second := parkOne(t, c, logged[2], errors.New("x")), parkOne(t, c, logged[3], errors.New("x"))
 			told = nil
 			onTold = func(l DeadLetter) {
 				if _, err := c.DismissDeadLetter(ctx, first+second-l.ID, "both at once"); err != nil {
@@ -178,7 +200,7 @@ func TestDismissDeadLetter(t *testing.T) {
 
 		t.Run("pages", func(t *testing.T) {
 			for range 3 {
-				if _, err := c.DismissDeadLetter(ctx, parkOne(t, c, retryEvent(5, "ns", aggregate), errors.New("x")), "x"); err != nil {
+				if _, err := c.DismissDeadLetter(ctx, parkOne(t, c, logged[4], errors.New("x")), "x"); err != nil {
 					t.Fatal(err)
 				}
 			}

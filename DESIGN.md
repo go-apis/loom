@@ -877,7 +877,10 @@ generated switches, folds from generated assignments.
     its letter first (`redrive_claim`, `redriving_until`), renews the claim
     while it runs and is canceled if it cannot, and deletes the letter only
     under that claim; a dismissal refuses a claimed letter. Both take the row,
-    so there is one outcome. Effects are left alone and named in the answer.
+    so there is one outcome. The effects and dispatches of a redrive ask for the
+    claim in their own statement or transaction (`attempt.fence`, `ownsLetter`),
+    so one that went on after its lease changes nothing. All lock the letter
+    first, then the delivery's row, then write its receipt. Effects are left alone and named in the answer.
     @pii values are sealed in the record's envelope and replaced in its error
     before it is written, since a Shred cannot reach a text. The records are
     kept until `Reset`.

@@ -185,7 +185,10 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	runner := "process:" + rec.Process
 	p := c.process(rec.Process)
-	of := letterDelivery(runner, "", rec.Event)
+	of, err := c.openLetterDelivery(ctx, c.db, runner, "", rec.Event)
+	if err != nil {
+		return err
+	}
 	if p == nil && (rec.Version == 0 || of == nil) {
 		return c.parkRetryRaw(ctx, d, rec.Event, "retry for unknown process "+rec.Process)
 	}
@@ -195,7 +198,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		if err := json.Unmarshal(rec.Event, &evt); err != nil {
 			return c.parkRetryRaw(ctx, d, rec.Event, err.Error())
 		}
-		of = ptr(eventDelivery(runner, &evt))
+		of = ptr(c.eventDelivery(runner, &evt))
 	}
 	// Before the store is asked about the delivery, since it can take long, and another
 	// attempt can settle the delivery meanwhile. That it fails counts only if there is a reaction to run.
@@ -212,7 +215,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	if at == nil {
 		return c.holdRetry(ctx, d, rec, *of, a.version)
 	}
-	p, rec.Version = at, a.version
+	p, rec.Version = at, at.Version
 	if undecodable != nil {
 		return c.parkRetryRaw(ctx, d, rec.Event, undecodable.Error())
 	}
@@ -292,7 +295,7 @@ func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec re
 			if err := a.closeDelivery(ctx, tx); err != nil {
 				return err
 			}
-		} else if evt.Service != c.reg.Service {
+		} else if c.foreign(a.delivery) {
 			if err := c.markProcessedOn(ctx, tx, a.process, a.key()); err != nil {
 				return err
 			}

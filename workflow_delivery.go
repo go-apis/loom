@@ -119,9 +119,19 @@ func (c *Client) noReaction(process string, version int) *WorkflowFailure {
 // letter of the delivery is not redriven. It takes the checkpoint's row first: a
 // leader that passes the event meanwhile either has done so, and there is no mark,
 // or finds the mark (dropDismissed). A delivery that was settled stays that.
+//
+// One of another service's event gets its receipt. The row is locked before that, as by
+// an attempt that settles the delivery.
 func (c *Client) endDismissed(ctx context.Context, tx Tx, d delivery) error {
-	if d.service != c.reg.Service {
-		return c.dropDelivery(ctx, tx, d, false) // it has a receipt
+	if c.foreign(d) {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 FOR UPDATE`,
+			c.reg.Service, d.process, d.key()); err != nil {
+			return err
+		}
+		if err := c.markProcessedOn(ctx, tx, d.process, d.key()); err != nil {
+			return err
+		}
+		return c.dropDelivery(ctx, tx, d, false)
 	}
 	passed, err := c.lockCheckpoint(ctx, tx, d.process)
 	if err != nil {
@@ -203,16 +213,22 @@ func (c *Client) deliveryVersion(ctx context.Context, d delivery) (version int, 
 // the client that made a fork may hold a copy at the time that the leader does.
 func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version int, raw []byte, attempts int) error {
 	var recorded int
-	err := tx.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 FOR UPDATE`,
-		c.reg.Service, d.process, d.key()).Scan(&recorded)
-	if errors.Is(err, ErrNoRows) {
-		return nil // whoever asks has read the row, so another finished the delivery since
-	}
-	if err != nil {
-		return err
-	}
-	if recorded <= 0 {
-		return nil // dismissed or settled since the caller read the row
+	if d.itself { // it has no row
+		if s, err := c.deliveryState(ctx, tx, d); err != nil || s.over() {
+			return err
+		}
+	} else {
+		err := tx.QueryRow(ctx, `SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3 FOR UPDATE`,
+			c.reg.Service, d.process, d.key()).Scan(&recorded)
+		if errors.Is(err, ErrNoRows) {
+			return nil // whoever asks has read the row, so another finished the delivery since
+		}
+		if err != nil {
+			return err
+		}
+		if recorded <= 0 {
+			return nil // dismissed or settled since the caller read the row
+		}
 	}
 	var parked bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_dead_letters
@@ -269,8 +285,8 @@ func (c *Client) holdLetter(ctx context.Context, claim redriveClaim, d delivery,
 	}
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `UPDATE loom_dead_letters SET error=$3, workflow_failure=$4
-		WHERE service=$1 AND id=$2 AND coalesce(workflow_failure->>'code', '') <> $5`,
-		c.reg.Service, claim.id, failure.Error(), failureRaw, NoWorkflowHandler)
+		WHERE service=$1 AND id=$2 AND redrive_claim=$6 AND coalesce(workflow_failure->>'code', '') <> $5`,
+		c.reg.Service, claim.id, failure.Error(), failureRaw, NoWorkflowHandler, claim.token)
 	if err != nil {
 		return err
 	}
@@ -545,7 +561,11 @@ func (c *Client) readDeliveries(ctx context.Context, o *openDeliveries) error {
 	local := map[string]openDelivery{}
 	var parked map[string]bool
 	if len(open) > 0 {
-		if parked, err = c.parkedDeliveries(ctx); err != nil {
+		ids := map[string]bool{}
+		for _, d := range open {
+			ids[d.process+"/"+d.key()] = true
+		}
+		if parked, err = c.parkedDeliveries(ctx, ids); err != nil {
 			return err
 		}
 	}
@@ -698,31 +718,51 @@ func (c *Client) adoptDeliveries(ctx context.Context) (adopted []delivery, err e
 	return adopted, nil
 }
 
-// parkedDeliveries are the deliveries that a dead letter has.
-func (c *Client) parkedDeliveries(ctx context.Context) (map[string]bool, error) {
+// parkedDeliveries are those of the open deliveries that a dead letter has.
+func (c *Client) parkedDeliveries(ctx context.Context, open map[string]bool) (map[string]bool, error) {
 	rows, err := c.db.Query(ctx, `
-		SELECT runner, coalesce(retry_key, ''), coalesce(envelope->>'service', ''), coalesce((envelope->>'global_seq')::bigint, 0)
+		SELECT runner, coalesce(retry_key, ''), coalesce(envelope->>'service', ''), coalesce((envelope->>'global_seq')::bigint, 0),
+			coalesce(envelope->>'type', ''), coalesce(envelope->>'aggregate_id', ''), coalesce(envelope->>'at', '')
 		FROM loom_dead_letters WHERE service=$1 AND (runner LIKE 'process:%' OR runner='retry')`, c.reg.Service)
 	if err != nil {
 		return nil, err
 	}
-	parked := map[string]bool{}
-	_, err = collectRows(rows, func(row ScanRow) (struct{}, error) {
+	type letter struct {
+		delivery
+		evt letterEvent
+	}
+	var letters []letter
+	if _, err = collectRows(rows, func(row ScanRow) (struct{}, error) {
 		var runner, retryKey string
-		var d delivery
-		if err := row.Scan(&runner, &retryKey, &d.service, &d.seq); err != nil {
+		var l letter
+		if err := row.Scan(&runner, &retryKey, &l.service, &l.seq, &l.evt.Type, &l.evt.AggregateID, &l.evt.At); err != nil {
 			return struct{}{}, err
 		}
+		l.process = strings.TrimPrefix(runner, "process:")
 		if runner == "retry" {
-			if of := letterDelivery(runner, retryKey, nil); of != nil {
-				parked[of.process+"/"+of.key()] = true
+			of := c.letterDelivery(runner, retryKey, nil)
+			if of == nil {
+				return struct{}{}, nil
 			}
-			return struct{}{}, nil
+			l.delivery = *of
 		}
-		parked[strings.TrimPrefix(runner, "process:")+"/"+d.key()] = true
+		if open[l.process+"/"+l.key()] {
+			letters = append(letters, l)
+		}
 		return struct{}{}, nil
-	})
-	return parked, err
+	}); err != nil {
+		return nil, err
+	}
+	parked := map[string]bool{}
+	for _, l := range letters {
+		if err := c.askLog(ctx, c.db, &l.delivery, l.evt); err != nil {
+			return nil, err
+		}
+		if !l.itself { // else the log's event of that number has no letter
+			parked[l.process+"/"+l.key()] = true
+		}
+	}
+	return parked, nil
 }
 
 // unrecordedDeliveriesSQL answers process, event_key and version of the unfinished
@@ -823,6 +863,9 @@ func (c *Client) readForeign(ctx context.Context, p *ReactorDef, d delivery, lef
 		coalesce((SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3), 0),
 		EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$7), `+traced+`, `+left, args...).
 		Scan(&f.done, &f.version, &f.armed, &f.traced, &f.left)
+	if d.itself {
+		f.version, f.traced = 0, false // of the log's event of that number
+	}
 	return f, err
 }
 

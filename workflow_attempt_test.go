@@ -626,7 +626,7 @@ func TestDeliveryKeepsItsVersionUntilPassed(t *testing.T) {
 								r.ran(at)
 							}
 							r.fires(2*time.Minute, at) // so that there is a row without versions too
-							r.open(fmt.Sprintf("notify %s@1", eventDelivery("notify", evt).key()))
+							r.open(fmt.Sprintf("notify %s@1", r.eventDelivery("notify", evt).key()))
 						}
 						cancel := func() {
 							r.ok(r.Dispatch(ctx, WithKey(CancelTimer(&recordClose{CommandBase{Namespace: "ns", AggregateID: uuid.New()}}), retryKey("notify", evt))))
@@ -2561,7 +2561,7 @@ func rowsHaveOneOwner(t *testing.T, store deliveryStore) {
 					case <-time.After(300 * time.Millisecond):
 					}
 				}}
-				parking := withAttempt(ctx, &attempt{delivery: eventDelivery("process:notify", evt), c: other, version: version})
+				parking := withAttempt(ctx, &attempt{delivery: other.eventDelivery("process:notify", evt), c: other, version: version})
 				r.ok(other.parkNow(parking, "process:notify", evt, errClosed, 1, version))
 				<-ended
 				r.letters(1)

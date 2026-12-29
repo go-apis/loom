@@ -125,6 +125,11 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if of == nil { // a dispatch that the reaction makes itself is asked with its attempt
+		if err := c.ownsLetter(ctx, tx); err != nil {
+			return err
+		}
+	}
 	// handlers and policies read on this transaction: it holds the log
 	// lock from its first append, so a read that waited for a pooled
 	// connection would wait on the dispatches queued behind that lock

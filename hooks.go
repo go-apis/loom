@@ -175,6 +175,9 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		if errors.Is(cause, ErrDeliveryLost) {
 			continue // moved while this ran: the next look goes on at that version
 		}
+		if errors.Is(cause, errRedriveLost) {
+			continue // the letter is another redrive's, or the next look takes the step again
+		}
 		if cause == nil {
 			c.log.InfoContext(ctx, "dead letter healed on redrive", "id", d.id, "redrives", d.redrives+1)
 			continue
@@ -199,7 +202,7 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		}
 		if _, err := c.db.Exec(ctx, `
 			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5, workflow_failure=$8
-			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7`,
+			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7 AND redrive_claim IS NULL`,
 			c.reg.Service, d.id, redrives, cause.Error(), next, d.redrives, d.at, failure); err != nil {
 			return err
 		}

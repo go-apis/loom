@@ -37,7 +37,7 @@ func (c *Client) parkNow(ctx context.Context, runner string, evt *Event, cause e
 func (c *Client) attemptAt(ctx context.Context, runner string, evt *Event, version int) *attempt {
 	a := attemptOf(ctx)
 	if a == nil && version > 0 {
-		a = &attempt{delivery: eventDelivery(runner, evt), c: c, version: version}
+		a = &attempt{delivery: c.eventDelivery(runner, evt), c: c, version: version}
 	}
 	return a
 }
@@ -101,7 +101,12 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 	}
 	raw, err := json.Marshal(parked)
 	if err != nil {
-		raw = []byte(fmt.Sprintf(`{"type":%q}`, evt.Type))
+		// It cannot be redriven, but a dismissal has to know which delivery it was (letterDelivery).
+		of := map[string]any{"type": evt.Type, "service": evt.Service, "global_seq": evt.GlobalSeq, "aggregate_id": evt.AggregateID}
+		if at, err := evt.At.MarshalJSON(); err == nil {
+			of["at"] = json.RawMessage(at)
+		}
+		raw, _ = json.Marshal(of)
 	}
 	return raw
 }
@@ -239,7 +244,9 @@ var errRedriveLost = errors.New("loom: the redrive could not keep its claim on t
 // success and kept on failure.
 //
 // While it runs it has the letter to itself: another redrive or a dismissal is
-// refused with ErrDeadLetterRedriving.
+// refused with ErrDeadLetterRedriving. If it stalls for so long that one of them
+// takes the letter, it makes no further call or dispatch, changes neither the
+// delivery nor the letter, and answers an error.
 //
 // Close waits for it. After Close it returns ErrClosed and leaves the letter.
 //
@@ -254,7 +261,7 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 
 // redriveLetter is RedriveDeadLetter. before runs first, under the claim on the
 // letter, and its error ends the redrive.
-func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, claim redriveClaim, runner string, raw []byte) error) error {
+func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, claim redriveClaim, runner string, raw []byte) error) (err error) {
 	ctx, leave, err := c.enter(ctx, "redrive")
 	if err != nil {
 		return err
@@ -275,7 +282,14 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 		return err
 	}
 	running, end := claim.hold(ctx)
-	defer end()
+	defer func() {
+		// It can fail without a look at the letter. Whoever asked is told that it was no
+		// longer the redrive's, or is not known to be: the ladder takes no step of it then (redriveDue).
+		if held := end(); !held && err != nil && !errors.Is(err, errRedriveLost) {
+			err = fmt.Errorf("%w: %w", errRedriveLost, err)
+		}
+	}()
+	running = context.WithValue(running, redriveKey{}, &claim)
 	if before != nil {
 		if err := before(running, claim, runner, raw); err != nil {
 			return err
@@ -303,7 +317,7 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 		handled, err = &attempt{delivery: lost.delivery, c: c, settled: true}, nil
 	}
 	if err != nil {
-		if context.Cause(running) == errRedriveLost {
+		if context.Cause(running) == errRedriveLost && !errors.Is(err, errRedriveLost) {
 			return fmt.Errorf("%w: %w", errRedriveLost, err)
 		}
 		return err
@@ -324,11 +338,33 @@ type redriveClaim struct {
 	until time.Time // when it lapses, at the earliest
 }
 
-// hold keeps the claim until end, which gives it back. The context it answers
+type redriveKey struct{}
+
+// ownsLetter ends a dispatch of a redrive that lost its claim, before it has written
+// anything: the commands of a reaction, which settle its delivery, or that of a timer. It
+// locks the letter first, so that a dismissal comes before tx or after it. ctx may be no redrive's.
+func (c *Client) ownsLetter(ctx context.Context, tx Tx) error {
+	r, _ := ctx.Value(redriveKey{}).(*redriveClaim)
+	if r == nil || r.c != c {
+		return nil
+	}
+	cond, args := r.has(2)
+	var owns bool
+	if err := tx.QueryRow(ctx, `SELECT `+cond, append([]any{c.reg.Service}, args...)...).Scan(&owns); err != nil || owns {
+		return err
+	}
+	if a := attemptOf(ctx); a != nil {
+		return a.lost(ctx, tx) // which may know more
+	}
+	return errRedriveLost
+}
+
+// hold keeps the claim until end, which gives it back and answers false if there was
+// none any more, or the store cannot say. The context it answers
 // is canceled if the claim could lapse, so that the redrive stops before a
 // dismissal can take the letter. It is renewed also once ctx is canceled: what
 // runs may take a while to notice.
-func (r redriveClaim) hold(ctx context.Context) (running context.Context, end func()) {
+func (r redriveClaim) hold(ctx context.Context) (running context.Context, end func() (held bool)) {
 	running, cancel := context.WithCancelCause(ctx)
 	renewing, stop := context.WithCancel(context.WithoutCancel(ctx))
 	stopped := make(chan struct{})
@@ -362,18 +398,20 @@ func (r redriveClaim) hold(ctx context.Context) (running context.Context, end fu
 			timer.Reset(min(pause, time.Until(r.until)))
 		}
 	}()
-	return running, func() {
+	return running, func() bool {
 		stop()
 		<-stopped
 		cancel(nil)
 		ctx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer done()
 		// a settled letter is gone, and this finds nothing
-		if _, err := r.c.db.Exec(ctx, `
+		tag, err := r.c.db.Exec(ctx, `
 			UPDATE loom_dead_letters SET redrive_claim=NULL, redriving_until=NULL
-			WHERE service=$1 AND id=$2 AND redrive_claim=$3`, r.c.reg.Service, r.id, r.token); err != nil {
+			WHERE service=$1 AND id=$2 AND redrive_claim=$3`, r.c.reg.Service, r.id, r.token)
+		if err != nil {
 			r.c.log.WarnContext(ctx, "redrive claim not released; it will lapse", "id", r.id, "error", err)
 		}
+		return err == nil && tag.RowsAffected() > 0
 	}
 }
 
@@ -421,7 +459,10 @@ func (r redriveClaim) settle(ctx context.Context, handled *attempt) error {
 // and answers the attempt, or nil for a letter that names no delivery.
 func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process string, raw []byte) (a *attempt, err error) {
 	p := c.process(process)
-	of := letterDelivery("process:"+process, "", raw)
+	of, err := c.openLetterDelivery(ctx, c.db, "process:"+process, "", raw)
+	if err != nil {
+		return nil, err
+	}
 	// Before the store is asked about the delivery, as in fireRetry.
 	evt, undecodable := c.openEnvelope(ctx, c.db, raw, c.letterSealed(claim.id, raw))
 	if of != nil && !of.replay {
@@ -436,6 +477,7 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 		if at == nil && a.version > 0 {
 			return nil, c.holdLetter(ctx, claim, *of, a.version, raw)
 		}
+		a.redrive = &claim
 		p, ctx = at, withAttempt(ctx, a)
 	}
 	if p == nil {
