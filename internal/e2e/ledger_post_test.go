@@ -96,6 +96,9 @@ func (b *ledgerBooks) lines(query string) []string {
 	add := func(vals []any) {
 		words := make([]string, len(vals))
 		for i, v := range vals {
+			if at, ok := v.(time.Time); ok {
+				v = at.UTC().Format(time.RFC3339Nano)
+			}
 			words[i] = fmt.Sprint(v)
 		}
 		out = append(out, strings.Join(words, " "))
@@ -1029,6 +1032,29 @@ func (s *statements) take() []string {
 
 func (*statements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// kindsOf says what each statement is for, and leaves out those that are none of a
+// ledger's.
+func kindsOf(sent []string) []string {
+	var got []string
+	for _, line := range sent {
+		for _, kind := range [][2]string{
+			{"pg_advisory_xact_lock", "lock"}, {"INSERT INTO loom_events", "append"},
+			{"INSERT INTO loom_ledger_balances", "zero"}, {"UPDATE loom_ledger_balances", "add"}, {"INSERT INTO loom_ledger_entries", "entry"},
+			{"FROM loom_events", "read the transfer"}, {"FROM loom_ledger_entries", "read its entries"}, {"FROM loom_ledger", "read the declaration"}, {" FROM ", "read something else"},
+		} {
+			if !strings.Contains(line, kind[0]) {
+				continue
+			}
+			if i := strings.LastIndex(line, "["); i >= 0 {
+				kind[1] += " " + line[i:]
+			}
+			got = append(got, kind[1])
+			break
+		}
+	}
+	return got
+}
+
 // testPostOrder: the log lock, then what is read, then the event, then the
 // balances in the order of their keys, whichever way the money goes.
 func testPostOrder(t *testing.T, b *ledgerBooks) {
@@ -1052,23 +1078,7 @@ func testPostOrder(t *testing.T, b *ledgerBooks) {
 			t.Fatal(err)
 		}
 		all := sent.take()
-		var got []string
-		for _, line := range all {
-			for _, kind := range [][2]string{
-				{"pg_advisory_xact_lock", "lock"}, {"INSERT INTO loom_events", "append"},
-				{"INSERT INTO loom_ledger_balances", "zero"}, {"UPDATE loom_ledger_balances", "add"}, {"INSERT INTO loom_ledger_entries", "entry"},
-				{"FROM loom_events", "read the transfer"}, {"FROM loom_ledger_entries", "read its entries"}, {"FROM loom_ledger", "read the declaration"}, {" FROM ", "read something else"},
-			} {
-				if !strings.Contains(line, kind[0]) {
-					continue
-				}
-				if i := strings.LastIndex(line, "["); i >= 0 {
-					kind[1] += " " + line[i:]
-				}
-				got = append(got, kind[1])
-				break
-			}
-		}
+		got := kindsOf(all)
 		// the append takes the lock again, which the transaction holds
 		want := []string{"lock", "read the declaration", "read the transfer", "read its entries", "read the declaration", "read the declaration", "lock", "append",
 			"zero [customer]", "add [customer]", "entry", "zero [sales]", "add [sales]", "entry"}

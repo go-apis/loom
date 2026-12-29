@@ -1,0 +1,394 @@
+package loom
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// TransferState is how far a transfer has come.
+type TransferState string
+
+const (
+	// TransferPending is a transfer that was posted and waits.
+	TransferPending TransferState = "pending"
+	// TransferSettled is one that arrived, also when a part of it came back since.
+	TransferSettled TransferState = "settled"
+	// TransferFailed is one that failed while it was pending.
+	TransferFailed TransferState = "failed"
+	// TransferReturned is one that settled and came back, all of it.
+	TransferReturned TransferState = "returned"
+)
+
+// TransferStateError refuses a step that a transfer cannot take from where it is, such as
+// to settle one that failed, and a return of more than is left. Nothing of its unit of
+// work is kept. The same step again is no error, and does nothing.
+type TransferStateError struct {
+	Ledger     string
+	TransferID uuid.UUID
+	// State is where the transfer is, empty if the ledger has none with this id.
+	State TransferState
+	// Asked is what it was to become: settled, failed, returned, or replaced for one
+	// that a new transfer names in Replaces.
+	Asked string
+	// Amount is what a return asked for, and Left what may still come back.
+	Amount, Left int64
+}
+
+func (e *TransferStateError) Error() string {
+	switch {
+	case e.State == "":
+		return fmt.Sprintf("ledger %s has no transfer %s that could be %s", e.Ledger, e.TransferID, e.Asked)
+	case e.State == TransferSettled && e.Asked == string(TransferReturned):
+		return fmt.Sprintf("transfer %s of ledger %s has %d left that can come back: %d is too much", e.TransferID, e.Ledger, e.Left, e.Amount)
+	}
+	return fmt.Sprintf("transfer %s of ledger %s is %s, so it cannot be %s", e.TransferID, e.Ledger, e.State, e.Asked)
+}
+
+// laterStep is a step of a transfer that was posted, as its command asks for it. The
+// fields have the names that the generated commands have in JSON.
+type laterStep struct {
+	Namespace  string    `json:"namespace"`
+	TransferID uuid.UUID `json:"transfer_id"`
+	Reason     string    `json:"reason"`
+	ReturnID   uuid.UUID `json:"return_id"`
+	Amount     int64     `json:"amount"`
+	At         time.Time `json:"at"`
+
+	ledger *LedgerDef
+	def    LedgerStepDef
+	to     TransferState // settled, failed, or returned for a part as well
+	// at is nil if the caller gave no date (posting.at)
+	at *time.Time
+}
+
+// readLaterStep takes the step out of its generated command. One that cannot be written
+// down is refused here, as a new transfer is (readPosting).
+func readLaterStep(l *LedgerDef, cmd Command) (*laterStep, error) {
+	s := &laterStep{ledger: l}
+	switch name := cmd.LoomCommand(); name {
+	case l.Settle.Command:
+		s.def, s.to = l.Settle, TransferSettled
+	case l.Fail.Command:
+		s.def, s.to = l.Fail, TransferFailed
+	case l.Return.Command:
+		s.def, s.to = l.Return, TransferReturned
+	default:
+		return nil, fmt.Errorf("ledger %s has no command %s", l.Name, name)
+	}
+	content, err := ledgerContent(cmd)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return nil, err
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(s); err != nil {
+		return nil, err
+	}
+	s.at = givenDate(s.At)
+	switch {
+	case s.Namespace == "":
+		return nil, errNoNamespace
+	case s.TransferID == uuid.Nil:
+		return nil, errNoTransferID
+	case s.to == TransferReturned && s.ReturnID == uuid.Nil:
+		return nil, errors.New("return_id is missing: it tells this return from another, and from the same one again")
+	}
+	return s, nil
+}
+
+// refusal is the error for a transfer that cannot take the step from where it is.
+func (s *laterStep) refusal(was *transferSoFar) error {
+	err := &TransferStateError{Ledger: s.ledger.Name, TransferID: s.TransferID, State: was.state, Asked: string(s.to)}
+	if s.to == TransferReturned {
+		err.Amount, err.Left = s.Amount, was.left()
+	}
+	return err
+}
+
+// before finds the step in the transfer if it was taken already, nil if not. A transfer
+// settles or fails once, and each return has its id. An instant transfer has settled
+// in its first step, which nobody asked for by itself.
+func (s *laterStep) before(was *transferSoFar) *transferStep {
+	for i := range was.steps {
+		step := &was.steps[i]
+		if step.evt.Type == s.def.Event && step.evt.Version > 1 && step.ReturnID == s.ReturnID {
+			return step
+		}
+	}
+	return nil
+}
+
+// differsFrom lists what the caller reports otherwise than the step that was taken.
+func (s *laterStep) differsFrom(step *transferStep) (out []string) {
+	if s.to == TransferReturned && s.Amount != step.Amount {
+		out = append(out, "amount")
+	}
+	if !sameDate(s.at, step.At, step.evt.At) {
+		out = append(out, "at")
+	}
+	if s.Reason != step.Reason {
+		out = append(out, "reason")
+	}
+	return out
+}
+
+// transferStep is a step of a transfer as the log has it.
+type transferStep struct {
+	Transfer   string    `json:"transfer"`
+	From       string    `json:"from"`
+	FromID     uuid.UUID `json:"from_id"`
+	To         string    `json:"to"`
+	ToID       uuid.UUID `json:"to_id"`
+	Unit       string    `json:"unit"`
+	Amount     int64     `json:"amount"`
+	At         time.Time `json:"at"`
+	CountsFrom time.Time `json:"counts_from"`
+	Reason     string    `json:"reason"`
+	ReturnID   uuid.UUID `json:"return_id"`
+
+	evt *Event
+}
+
+// transferSoFar is a transfer as its steps say it, in the order in which they were
+// recorded. It has none if there is no such transfer.
+type transferSoFar struct {
+	state    TransferState
+	returned int64
+	steps    []transferStep
+}
+
+// left is what of a settled transfer may still come back.
+func (was *transferSoFar) left() int64 {
+	if was.state != TransferSettled {
+		return 0
+	}
+	return was.steps[0].Amount - was.returned
+}
+
+// readTransfer reads a transfer from the log. Its state is worked out from the steps
+// and kept nowhere else. For a decision, the caller holds the log lock.
+func (c *Client) readTransfer(ctx context.Context, q querier, l *LedgerDef, namespace string, id uuid.UUID) (*transferSoFar, error) {
+	events, err := c.queryEvents(ctx, q, `
+		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, `+eventPayloadSQL+`
+		FROM loom_events
+		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+		ORDER BY version`, c.reg.Service, namespace, l.Name, id)
+	if err != nil {
+		return nil, err
+	}
+	was := &transferSoFar{steps: make([]transferStep, len(events))}
+	for i, evt := range events {
+		step := &was.steps[i]
+		if err := json.Unmarshal(evt.raw, step); err != nil {
+			return nil, fmt.Errorf("step %d of transfer %s: %w", evt.Version, id, err)
+		}
+		step.evt = evt
+		switch evt.Type {
+		case l.Pending:
+			was.state = TransferPending
+		case l.Settle.Event:
+			was.state = TransferSettled
+		case l.Fail.Event:
+			was.state = TransferFailed
+		case l.Return.Event:
+			if was.returned += step.Amount; was.returned == was.steps[0].Amount {
+				was.state = TransferReturned
+			}
+		default:
+			return nil, fmt.Errorf("step %d of transfer %s is a %s, which this build does not know", evt.Version, id, evt.Type)
+		}
+	}
+	return was, nil
+}
+
+// takeStep records that a transfer settled, failed or came back: its event, an entry
+// for each account and their balances, in the order that postTransfer has. The answer is
+// nil if the same step was taken already.
+//
+// What it does follows from the transfer as the log has it, and not from what this
+// build declares of it, which may have changed since.
+func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command, meta Metadata) (*Event, error) {
+	l := s.ledger
+	if err := c.lockLedger(ctx, tx, l); err != nil {
+		return nil, err
+	}
+	was, err := c.readTransfer(ctx, tx, l, s.Namespace, s.TransferID)
+	if err != nil {
+		return nil, err
+	}
+	if err := stalePlan(ctx, cmd, len(was.steps)); err != nil {
+		return nil, err
+	}
+	// a repeat gets its first answer, whatever has happened since
+	if step := s.before(was); step != nil {
+		if differs := s.differsFrom(step); len(differs) > 0 {
+			return nil, &TransferMismatchError{Ledger: l.Name, TransferID: s.TransferID, Step: s.to, ReturnID: s.ReturnID, Fields: differs}
+		}
+		return nil, nil
+	}
+	from := TransferPending
+	if s.to == TransferReturned {
+		from = TransferSettled
+	}
+	if was.state != from {
+		return nil, s.refusal(was)
+	}
+
+	first, last := was.steps[0], was.steps[len(was.steps)-1]
+	amount := first.Amount
+	var payer, receiver ledgerCounters // the table of section 1 of the spec
+	more := map[string]any{}
+	switch s.to {
+	case TransferSettled:
+		payer = ledgerCounters{PendingOut: -amount}
+		receiver = ledgerCounters{Available: amount, PendingIn: -amount}
+	case TransferFailed:
+		payer = ledgerCounters{Available: amount, Balance: amount, PendingOut: -amount, MovedOut: -amount}
+		receiver = ledgerCounters{Balance: -amount, PendingIn: -amount, MovedIn: -amount}
+		more["reason"] = s.Reason
+	case TransferReturned:
+		amount = s.Amount
+		if amount <= 0 {
+			return nil, fmt.Errorf("what comes back is above zero, not %d", amount)
+		}
+		if amount > was.left() {
+			return nil, s.refusal(was)
+		}
+		payer = ledgerCounters{Available: amount, Balance: amount, MovedOut: -amount}
+		receiver = ledgerCounters{Available: -amount, Balance: -amount, MovedIn: -amount}
+		more["reason"], more["return_id"] = s.Reason, s.ReturnID
+		more["returned"], more["left"] = was.returned+amount, was.left()-amount
+	}
+
+	at, recorded := c.stepDates(s.at)
+	countsFrom := at
+	if last.CountsFrom.After(at) {
+		countsFrom = last.CountsFrom
+	}
+	more["amount"], more["at"], more["counts_from"] = amount, at, countsFrom
+	evt := &Event{
+		Service: c.reg.Service, Namespace: s.Namespace, AggregateType: l.Name, AggregateID: s.TransferID, Version: last.evt.Version + 1,
+		At: recorded, Meta: meta, Command: cmd.LoomCommand(),
+	}
+	if err := c.appendStep(ctx, tx, evt, s.def.Event, first.evt.raw, more); err != nil {
+		return nil, err
+	}
+	err = c.writeLedgerStep(ctx, tx, ledgerEntry{evt: evt, step: string(s.to), unit: first.Unit, at: at, countsFrom: countsFrom, reported: true}, []ledgerChange{
+		{account: LedgerAccount{Ledger: l.Name, Name: first.From, ID: first.FromID}, by: payer},
+		{account: LedgerAccount{Ledger: l.Name, Name: first.To, ID: first.ToID}, by: receiver},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return evt, nil
+}
+
+// appendStep appends the event of a later step: all that the first one says, and more. A
+// field of the transfer that this build does not have is written all the same, so any
+// build can record what has happened, and nothing of the transfer is lost. Its policies
+// get the event as this build knows it.
+func (c *Client) appendStep(ctx context.Context, tx Tx, evt *Event, event string, first json.RawMessage, more map[string]any) error {
+	content := map[string]json.RawMessage{}
+	if err := json.Unmarshal(first, &content); err != nil {
+		return err
+	}
+	for _, field := range slices.Sorted(maps.Keys(more)) {
+		raw, err := json.Marshal(more[field])
+		if err != nil {
+			return err
+		}
+		content[field] = raw
+	}
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return err
+	}
+	def := c.reg.eventDef(event)
+	if def == nil {
+		return &UnknownEventError{Type: event}
+	}
+	payload := def.New()
+	if err := json.Unmarshal(raw, payload); err != nil {
+		return fmt.Errorf("the event %s of this build cannot say what the transfer says: %w", event, err)
+	}
+	if evt.Type, evt.SchemaVersion, err = c.eventNameOf(payload); err != nil {
+		return err
+	}
+	evt.Data = json.RawMessage(raw)
+	err = c.appendEvents(ctx, tx, []*Event{evt})
+	evt.Data = payload
+	return err
+}
+
+// refuseReplaces refuses a new transfer in place of one that is not over: both could
+// then be paid.
+func (c *Client) refuseReplaces(ctx context.Context, tx Tx, p *posting) error {
+	was, err := c.readTransfer(ctx, tx, p.ledger, p.namespace, p.replaces)
+	if err != nil || was.state == TransferFailed || was.state == TransferReturned {
+		return err
+	}
+	return fmt.Errorf("replaces must name a transfer that failed or came back in full: %w",
+		&TransferStateError{Ledger: p.ledger.Name, TransferID: p.replaces, State: was.state, Asked: "replaced"})
+}
+
+// lockLedger takes the log lock, before a command of the ledger reads anything that it
+// decides on, and refuses a build that counts in other amounts than the store.
+func (c *Client) lockLedger(ctx context.Context, tx Tx, l *LedgerDef) error {
+	if !Planning(ctx) { // see appendEvents
+		if err := c.lockLog(ctx, tx); err != nil {
+			return err
+		}
+	}
+	kept, err := c.keptLedger(ctx, tx, l)
+	if err == nil && !kept.counts(l) {
+		err = kept.differs(l)
+	}
+	if err != nil {
+		return fmt.Errorf("ledger %s: %w", l.Name, err)
+	}
+	return nil
+}
+
+// givenDate is what the store keeps of a date, so that a repeat compares equal, and nil
+// for none.
+func givenDate(at time.Time) *time.Time {
+	if at.IsZero() {
+		return nil
+	}
+	return new(at.Truncate(time.Microsecond))
+}
+
+// stepDates are the date of a step and that of recording it. Only a date that Loom
+// filled in is the date of recording: that is how sameDate tells it from one that was
+// given.
+func (c *Client) stepDates(given *time.Time) (at, recorded time.Time) {
+	recorded = c.workflowNow().UTC().Truncate(time.Microsecond)
+	if given == nil {
+		return recorded, recorded
+	}
+	if given.Equal(recorded) {
+		recorded = recorded.Add(time.Microsecond)
+	}
+	return *given, recorded
+}
+
+// sameDate reports whether a caller who gives this date, or none, asks for what a step
+// of that date is, which was recorded then.
+func sameDate(given *time.Time, at, recorded time.Time) bool {
+	if at.Equal(recorded) {
+		return given == nil
+	}
+	return given != nil && at.Equal(*given)
+}

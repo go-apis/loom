@@ -169,8 +169,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   account past 64 bits, a `*loom.LedgerRangeError`. `DeleteStream` refuses the id of a transfer with `loom.ErrTransferStays`, which the API
   answers with 409. **Run `Migrate` first**: it adds four tables for a service that declares a ledger, and
   writes each ledger's unit, scale and minimums, which every build then obeys. Once a transfer is posted, `Migrate` and `Start`
-  refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare. **A transfer
-  cannot be settled, failed or returned yet**: those three commands are an error, and so is `Replaces`.
+  refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare.
+- **A transfer settles, fails and comes back** with `Settle<Ledger>`, `Fail<Ledger>` and `Return<Ledger>`. Each step is an event, two
+  entries and both balances in one transaction. A step that the transfer cannot take from where it is, and a return of more than is left, is a
+  `*loom.TransferStateError`. The same step again does nothing, also after later steps, and one that was reported in another way is a
+  `*loom.TransferMismatchError`, which now says the `Step` and the `ReturnID`. No minimum refuses a step: `Client.OverdrawnAccounts` lists the accounts that have less
+  than theirs. `At` may lie before the step that came earlier. The event keeps it, and `counts_from` says from when it counts.
+  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full. **A `timeout` does nothing yet**: such a
+  transfer stays pending until it is settled or failed.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name

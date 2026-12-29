@@ -8,8 +8,8 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code and posting a transfer are built. **Settling, failing and returning are not yet: their
-commands are an error** and write nothing.
+in steps. The schema, the generated code, posting a transfer and its later steps are built. **A `timeout` is not yet**: such a transfer stays
+pending until a command settles or fails it.
 
 ## Context
 
@@ -78,6 +78,36 @@ its first transfer, and by `Migrate` and `Start` once a transfer is posted. `Sta
 `Migrate` may be called through the running service; it posts nothing until then. `Migrate` of a build with an older
 `Config.Release` leaves the minimums alone, so a rollback does not remove one. `Reset` keeps both tables.
 A service without a ledger gets none of the four tables.
+
+### The later steps
+
+`Settle`, `Fail` and `Return` read the whole stream of the transfer, under the log lock. Where it is follows from its steps and is kept nowhere
+else. A pending transfer settles or fails, and a settled one comes back, in as many parts as there are, until nothing is left. Anything
+else is a `TransferStateError` and leaves nothing. Of a settle and a fail at the same moment, the second to get the lock reads the
+step of the first. The unique version of an event in its stream guards the same a second time.
+
+**What a step does follows from the first event**, and not from what its build declares: the accounts, the unit and the amount are
+those that were posted, also if the declaration of the transfer has changed or is gone. A step's event says all that the first one says. A
+field that its build does not have is copied as it is in the log, so an older build can record what a bank reports and loses nothing. That
+differs from a new transfer, which such a build refuses: it can be asked for again, and what has happened cannot be undone.
+
+**The same step again** is looked for before the state is, so it gets its first answer after later steps too. A transfer settles or fails
+once, so for these the step alone says which it is; a return has its `ReturnID`, which is its own within the transfer. The date, the
+reason and the amount of a return are compared as they are for a transfer, and another one is a `TransferMismatchError` with the step. To settle an
+instant transfer is no repeat, since nobody asked for that step: it is a `TransferStateError`.
+
+**A step has two dates and that of recording.** `at` is as reported. `counts_from` is `at`, or the `counts_from` of the step before it if that is
+later, so the steps of a transfer count in the order in which they were recorded, whatever a bank says. The time of the event is when Loom
+recorded it.
+
+**`Replaces` is checked when the new transfer is posted**, after the lock: the old one is of the same ledger and namespace, and failed or came back in full.
+How many transfers may name the same one is not asked.
+
+**No minimum refuses a step.** An account may end below it, and `Client.OverdrawnAccounts` compares what is available, which is
+what a new transfer is measured by, with the minimum that the store keeps. Nothing is stored for the list, so it cannot be
+wrong, and an account leaves it with the step or transfer that brings it back. A step is bounded by the 64 bits alone. It
+always fits, as the section above says, unless something other than Loom has changed the balance: then it is refused, since SQLite
+would turn the sum into a float.
 
 ### The same transfer again
 

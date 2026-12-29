@@ -1,10 +1,13 @@
 package loom
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,11 +47,18 @@ type ledgerChange struct {
 	minimum *int64
 }
 
+// byKey is the order in which every transaction changes balances.
+func byKey(a, b ledgerChange) int {
+	return cmp.Or(cmp.Compare(a.account.Name, b.account.Name), bytes.Compare(a.account.ID[:], b.account.ID[:]))
+}
+
 // ledgerEntry is the step that changes belong to.
 type ledgerEntry struct {
 	evt            *Event
 	step, unit     string
 	at, countsFrom time.Time
+	// reported is a step that says what has happened already. No limit refuses it
+	reported bool
 }
 
 const ledgerBalanceKey = `service=$1 AND namespace=$2 AND ledger=$3 AND account=$4 AND account_id=$5 AND unit=$6`
@@ -66,11 +76,15 @@ const addToBalanceSQL = `
 	  AND pending_in BETWEEN $17 AND $18 AND pending_out BETWEEN $19 AND $20
 	  AND moved_in BETWEEN $21 AND $22 AND moved_out BETWEEN $23 AND $24`
 
-// writeLedgerStep writes the entries of a new transfer's step and adds them to
-// the balances. The caller holds the log lock and has appended the event.
-// changes are in the order of their keys, so two units of work that share accounts
-// lock them in one order.
+// writeLedgerStep writes the entries of a step and adds them to the balances. The caller
+// holds the log lock and has appended the event. The changes are made in the order of
+// their keys, so two units of work that share accounts lock them in one order.
+//
+// The limit of a new transfer leaves room for all that can come after it. So a step that
+// reports what has happened is bounded by the 64 bits alone, and only for a balance that
+// something else has changed.
 func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, changes []ledgerChange) error {
+	slices.SortFunc(changes, byKey)
 	for _, ch := range changes {
 		key := []any{c.reg.Service, e.evt.Namespace, ch.account.Ledger, ch.account.Name, ch.account.ID, e.unit}
 		// a row that is not there yet is put in at zero, so the first debit of
@@ -87,8 +101,8 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 		}
 		for i, by := range ch.by.list() {
 			limit := int64(ledgerLimit)
-			if i >= 4 {
-				limit = math.MaxInt64 // MovedIn and MovedOut
+			if i >= 4 || e.reported { // MovedIn and MovedOut may always use them all
+				limit = math.MaxInt64
 			}
 			low, high := ledgerRoom(by, limit)
 			if i == 0 && ch.minimum != nil {
@@ -106,7 +120,7 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 			return err
 		}
 		if tag.RowsAffected() != 1 {
-			return c.ledgerRefusal(ctx, tx, key, e.unit, ch)
+			return c.ledgerRefusal(ctx, tx, key, e, ch)
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
@@ -120,10 +134,9 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 	return nil
 }
 
-// ledgerRoom is between what a counter must be for by to be added by a new
-// transfer, so that the sum is not past the limit. Only the side that it moves to
-// counts: an account that steps from outside took past the limit may still be
-// brought back.
+// ledgerRoom is between what a counter must be for by to be added, so that the sum
+// is not past the limit. Only the side that it moves to counts: an account that steps
+// from outside took past the limit may still be brought back.
 func ledgerRoom(by, limit int64) (low, high int64) {
 	switch {
 	case by < 0:
@@ -136,16 +149,19 @@ func ledgerRoom(by, limit int64) (low, high int64) {
 
 // ledgerRefusal says why the row was not changed. The unit of work still holds
 // the log lock, so the row is as the statement found it.
-func (c *Client) ledgerRefusal(ctx context.Context, tx Tx, key []any, unit string, ch ledgerChange) error {
+func (c *Client) ledgerRefusal(ctx context.Context, tx Tx, key []any, e ledgerEntry, ch ledgerChange) error {
+	if e.reported {
+		return fmt.Errorf("the balance of %s has no room for a step that was reported: it is not the sum of its entries, as something other than Loom has changed it", ch.account)
+	}
 	var available int64
 	if err := tx.QueryRow(ctx, `SELECT available FROM loom_ledger_balances WHERE `+ledgerBalanceKey, key...).Scan(&available); err != nil {
 		return fmt.Errorf("the balance of %s was not changed: %w", ch.account, err)
 	}
 	// a minimum is zero or more, so what is above it is a number that fits
 	if ch.minimum != nil && (available < *ch.minimum || available-*ch.minimum < -ch.by.Available) {
-		return &InsufficientError{Account: ch.account, Unit: unit, Available: available, Asked: -ch.by.Available, Min: *ch.minimum}
+		return &InsufficientError{Account: ch.account, Unit: e.unit, Available: available, Asked: -ch.by.Available, Min: *ch.minimum}
 	}
-	return &LedgerRangeError{Account: ch.account, Unit: unit, Amount: max(ch.by.Balance, -ch.by.Balance)}
+	return &LedgerRangeError{Account: ch.account, Unit: e.unit, Amount: max(ch.by.Balance, -ch.by.Balance)}
 }
 
 // errNoLedger is a ledger that Migrate has not written to this store.

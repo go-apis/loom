@@ -606,8 +606,7 @@ ledger Payouts {
 
 A `ledger` declares accounts and the transfers between them
 ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
-**This version posts transfers. It does not settle, fail or return them yet**, and does not time them out: those commands are an
-error, and nothing is written.
+**This version does not time a transfer out yet**: one with a `timeout` stays pending until a command settles or fails it.
 
 - `unit credit` is one fixed unit. With `unit currency` each transfer gives its own, such as `USD`. `scale`
   is the number of decimals, 0 to 8 and 0 if unset. An amount is a whole number of the smallest part: 1250 at scale 2 is 12.50.
@@ -634,6 +633,17 @@ several transfers in one dispatch are all posted or none, and a refused transfer
   in a build that has the field.
 - **A field that the caller did not set is null in the events.** In a field without `?`, Go has one value for not set and for `0`, `false` or empty
   text, so these are null too, also with `!`: check for `nil` before you read one. Declare `int?` where a zero says something.
+- **Later steps report what has happened outside.** `SettlePayouts` and `FailPayouts` end a pending transfer, and `ReturnPayouts` gives back a
+  settled one, all of it or in parts, each with its own `ReturnID`. Any other order is a `*loom.TransferStateError`, which says where the
+  transfer is, and for a return how much is left. An instant transfer has settled already, so it can only come back.
+- **The same step again does nothing**, also after later steps. If its date, reason or amount is another, it is a
+  `*loom.TransferMismatchError` with the `Step`. A step whose date you left out is repeated without a date.
+- **`At` is when it happened, and may lie in the past**, also before the step that came earlier. The event keeps it as `at`, and `counts_from` is that
+  date, or the `counts_from` of the step before if that is later. The event's own time is when Loom recorded it.
+- **`Replaces`** names the transfer that a new one is posted in place of: one of the same ledger and namespace that failed or came back in full. The
+  step that ends the old one and the new transfer can go in one dispatch, in this order. Loom does not refuse a second transfer that replaces the same one.
+- **No minimum refuses a step**, so an account may end below its `min`. `Client.OverdrawnAccounts(ctx, after, limit)` lists the accounts that have less available than
+  the minimum that the store keeps, page by page, until they have it again.
 - **`*loom.InsufficientError`** has the account, what was available and what was asked. What is still pending on its way in cannot be spent.
 - **`*loom.LedgerRangeError`**: a new transfer takes no balance further than 2^62-1 from zero, half of what 64 bits hold. All
   that came into an account, or went out of it, has to fit 64 bits too, less what failed or came back: 92 billion for each unit at 8 decimals. So a

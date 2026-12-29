@@ -378,7 +378,7 @@ var closeOther = strings.Fields(`
 	HeldResources InspectHistory InspectResourceInventory InspectWorkflow Leading ListEntities ListRecords
 	ListResources Load LogStats LoopDue LoopsStatus MigrationPlan NamespaceLoopsStatus OperationInterventions
 	OperationMigrations OperationOutcome OperationPlan OperationRepair OperationRun OperationRunControl
-	OperationView OutboxDepth PlannedCommand PreviewArchive PreviewArchiveOrphans PreviewDeleteStream
+	OperationView OutboxDepth OverdrawnAccounts PlannedCommand PreviewArchive PreviewArchiveOrphans PreviewDeleteStream
 	PreviewRetention QueryEntities QueryEntityGroups QueryLog QueryRecords QuerySeries QuerySeriesBuckets
 	Reactions ReadProjectionPage ReadTrustedProjectionPage RebuildOperationView Record Registry
 	RehearseRestoreStream ResourceBarrier ResourceBinding ResourceControllerElsewhere Resources Retries

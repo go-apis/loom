@@ -2,7 +2,6 @@ package loom
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,17 +30,32 @@ func (e *InsufficientError) Error() string {
 	return fmt.Sprintf("%s has %d %s available and must keep %d: %d is too much", e.Account, e.Available, e.Unit, e.Min, e.Asked)
 }
 
-// TransferMismatchError refuses a transfer whose TransferID another one has. The
-// same transfer again is no error, and does nothing.
+// TransferMismatchError refuses a transfer whose TransferID another one has. It also
+// refuses a step that the transfer has taken already, if it was reported in another way:
+// with another date or reason, or a return of another amount under the same ReturnID. The
+// same transfer or step again is no error, and does nothing.
 type TransferMismatchError struct {
 	Ledger     string
 	TransferID uuid.UUID
+	// Step is the later step that is not the same: settled, failed or returned. It is
+	// empty for the transfer itself.
+	Step TransferState
+	// ReturnID is the return, if Step is one.
+	ReturnID uuid.UUID
 	// Fields are what is not the same, by their names in the ledger's events.
 	Fields []string
 }
 
 func (e *TransferMismatchError) Error() string {
-	return fmt.Sprintf("ledger %s has another transfer %s: it differs in %s", e.Ledger, e.TransferID, strings.Join(e.Fields, ", "))
+	fields := strings.Join(e.Fields, ", ")
+	switch e.Step {
+	case "":
+	case TransferReturned:
+		return fmt.Sprintf("transfer %s of ledger %s has another return %s: it differs in %s", e.TransferID, e.Ledger, e.ReturnID, fields)
+	default:
+		return fmt.Sprintf("transfer %s of ledger %s has %s already, and not in this way: it differs in %s", e.TransferID, e.Ledger, e.Step, fields)
+	}
+	return fmt.Sprintf("ledger %s has another transfer %s: it differs in %s", e.Ledger, e.TransferID, fields)
 }
 
 // LedgerRangeError refuses a new transfer that would take the balance of an
@@ -69,6 +83,8 @@ type posting struct {
 	from, to  LedgerAccount
 	amount    int64
 	unit      string
+	// replaces is the transfer that this one is posted in place of, uuid.Nil for none
+	replaces uuid.UUID
 	// at is nil if the caller gave no date. Whether they did is not asked of the
 	// date itself: what is kept of the earliest ones is the zero time
 	at *time.Time
@@ -77,19 +93,28 @@ type posting struct {
 	content map[string]json.RawMessage
 }
 
+var (
+	errNoNamespace  = errors.New("the command has no namespace")
+	errNoTransferID = errors.New("transfer_id is missing")
+)
+
 // handleLedgerCommand runs a command of a ledger. There is no handler: what a
 // transfer does follows from its declaration.
 func (c *Client) handleLedgerCommand(ctx context.Context, tx Tx, l *LedgerDef, cmd Command, meta Metadata) ([]*Event, error) {
 	name := cmd.LoomCommand()
-	t := l.transferFor(name)
-	if t == nil {
-		return nil, fmt.Errorf("loom: %s: this version of loom posts the transfers of ledger %s, and does not settle, fail or return them yet", name, l.Name)
+	var evt *Event
+	var err error
+	if t := l.transferFor(name); t != nil {
+		var p *posting
+		if p, err = readPosting(l, t, cmd); err == nil {
+			evt, err = c.postTransfer(ctx, tx, p, cmd, meta)
+		}
+	} else {
+		var s *laterStep
+		if s, err = readLaterStep(l, cmd); err == nil {
+			evt, err = c.takeStep(ctx, tx, s, cmd, meta)
+		}
 	}
-	p, err := readPosting(l, t, cmd)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
-	}
-	evt, err := c.postTransfer(ctx, tx, p, cmd, meta)
 	if err != nil {
 		var stuck *LogLockError
 		if errors.As(err, &stuck) {
@@ -123,15 +148,12 @@ func readPosting(l *LedgerDef, t *LedgerTransferDef, cmd Command) (*posting, err
 	from, to := l.accountFields(t)
 	p.from = LedgerAccount{Ledger: l.Name, Name: t.From}
 	p.to = LedgerAccount{Ledger: l.Name, Name: t.To}
-	var replaces uuid.UUID
 	var at time.Time
-	if take("at", &at); !at.IsZero() {
-		// what the store keeps of a date, so that a repeat compares equal
-		p.at = new(at.Truncate(time.Microsecond))
-	}
+	take("at", &at)
+	p.at = givenDate(at)
 	take("namespace", new(string))
 	take("transfer_id", new(uuid.UUID))
-	take("replaces", &replaces)
+	take("replaces", &p.replaces)
 	if from != "" {
 		take(from, &p.from.ID)
 	}
@@ -147,18 +169,18 @@ func readPosting(l *LedgerDef, t *LedgerTransferDef, cmd Command) (*posting, err
 		return nil, err
 	}
 	if p.namespace == "" {
-		return nil, errors.New("the command has no namespace")
+		return nil, errNoNamespace
 	}
 	if p.id == uuid.Nil {
-		return nil, errors.New("transfer_id is missing")
+		return nil, errNoTransferID
 	}
 	// what is left are the declared fields
 	said := map[string]any{
 		"transfer": t.Name, "from": p.from.Name, "from_id": p.from.ID, "to": p.to.Name, "to_id": p.to.ID,
 		"amount": p.amount, "unit": p.unit,
 	}
-	if replaces != uuid.Nil {
-		said["replaces"] = replaces
+	if p.replaces != uuid.Nil {
+		said["replaces"] = p.replaces
 	}
 	for field, v := range said {
 		if p.content[field], err = json.Marshal(v); err != nil {
@@ -186,8 +208,6 @@ func (p *posting) problem() error {
 		return fmt.Errorf("%s is missing: the id of the account to pay into", to)
 	case p.from == p.to:
 		return fmt.Errorf("it is from and to one account, %s, so nothing would move", p.from)
-	case p.content["replaces"] != nil:
-		return errors.New("replaces must name a transfer that failed or came back in full, and this version of loom records neither yet")
 	}
 	return nil
 }
@@ -202,17 +222,8 @@ func (p *posting) problem() error {
 // Then the event is appended, and the balances are changed by adding.
 func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Command, meta Metadata) (*Event, error) {
 	l := p.ledger
-	if !Planning(ctx) { // see appendEvents
-		if err := c.lockLog(ctx, tx); err != nil {
-			return nil, err
-		}
-	}
-	kept, err := c.keptLedger(ctx, tx, l)
-	if err == nil && !kept.counts(l) {
-		err = kept.differs(l)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("ledger %s: %w", l.Name, err)
+	if err := c.lockLedger(ctx, tx, l); err != nil {
+		return nil, err
 	}
 
 	first, err := c.queryEvents(ctx, tx, `
@@ -254,6 +265,11 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 	if err := c.refuseLostTransfer(ctx, tx, l, p.namespace, p.id); err != nil {
 		return nil, err
 	}
+	if p.replaces != uuid.Nil {
+		if err := c.refuseReplaces(ctx, tx, p); err != nil {
+			return nil, err
+		}
+	}
 	// an account that the store does not know may have a minimum that it does
 	// not know either
 	minimum, err := c.keptMinimum(ctx, tx, l.Name, p.from.Name)
@@ -264,14 +280,7 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 		return nil, fmt.Errorf("the accounts of transfer %s of ledger %s: %w", p.transfer.Name, l.Name, err)
 	}
 
-	now := c.workflowNow().UTC().Truncate(time.Microsecond)
-	at := now
-	if p.at != nil {
-		if at = *p.at; at.Equal(now) {
-			// only a date that Loom filled in is the date of recording (differsFrom)
-			now = now.Add(time.Microsecond)
-		}
-	}
+	at, recorded := c.stepDates(p.at)
 	event, step := l.Pending, "pending"
 	payer := ledgerCounters{Available: -p.amount, Balance: -p.amount, PendingOut: p.amount, MovedOut: p.amount}
 	receiver := ledgerCounters{Balance: p.amount, PendingIn: p.amount, MovedIn: p.amount}
@@ -290,16 +299,13 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 	}
 	evt := &Event{
 		Service: c.reg.Service, Namespace: p.namespace, AggregateType: l.Name, AggregateID: p.id, Version: 1,
-		Type: name, SchemaVersion: schemaVersion, At: now, Meta: meta, Data: payload, Command: cmd.LoomCommand(),
+		Type: name, SchemaVersion: schemaVersion, At: recorded, Meta: meta, Data: payload, Command: cmd.LoomCommand(),
 	}
 	if err := c.appendEvents(ctx, tx, []*Event{evt}); err != nil {
 		return nil, err
 	}
 
 	changes := []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}
-	slices.SortFunc(changes, func(a, b ledgerChange) int {
-		return cmp.Or(cmp.Compare(a.account.Name, b.account.Name), bytes.Compare(a.account.ID[:], b.account.ID[:]))
-	})
 	if err := c.writeLedgerStep(ctx, tx, ledgerEntry{evt: evt, step: step, unit: p.unit, at: at, countsFrom: at}, changes); err != nil {
 		return nil, err
 	}
@@ -351,8 +357,7 @@ func decodeExact(raw []byte) (content map[string]any, err error) {
 }
 
 // differsFrom lists what the caller asks for that the transfer's first event does
-// not say. A date that Loom filled in is not what a caller asked for: it is
-// the date of recording, and postTransfer sees to it that no other is.
+// not say. A date that Loom filled in is not what a caller asked for (sameDate).
 func (p *posting) differsFrom(first *Event) ([]string, error) {
 	was, err := decodeExact(first.raw)
 	if err != nil {
@@ -372,7 +377,7 @@ func (p *posting) differsFrom(first *Event) ([]string, error) {
 		return nil, fmt.Errorf("the date of its first step: %w", err)
 	}
 	var out []string
-	if filled := at.Equal(first.At); filled != (p.at == nil) || !filled && !at.Equal(*p.at) {
+	if !sameDate(p.at, at, first.At) {
 		out = append(out, "at")
 	}
 	delete(was, "at")

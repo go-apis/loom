@@ -352,8 +352,8 @@ return loom.Issue(&loomgen.PostPay{
 })
 ```
 
-**This version posts transfers, but does not settle, fail or return
-them yet:** those commands are an error, and nothing is written.
+**This version does not time a transfer out yet:** one with a `timeout`
+stays pending until a command settles or fails it.
 
 - Run `Migrate` before the first transfer, and after each change of a
   `min`: a transfer obeys the minimum that the store keeps.
@@ -363,6 +363,15 @@ them yet:** those commands are an error, and nothing is written.
 - `*loom.InsufficientError` says that the account has less than was
   asked. From a policy it also takes back the event that was answered.
 - Transfers that belong together go in one `Dispatch`: all or none.
+- `SettlePayouts` and `FailPayouts` end a pending transfer.
+  `ReturnPayouts` gives back a settled or instant one, all or a part: give
+  each return a `ReturnID` that a repeat has too. The same step again does
+  nothing. Any other order is a `*loom.TransferStateError`.
+- Give the date of the bank as `At`, also a late one. Never leave a step
+  out because an account would go below its `min`: no step is refused for
+  that, and `Client.OverdrawnAccounts` lists such accounts.
+- To pay again, post a new transfer with `Replaces`, once the old one
+  failed or came back in full.
 - Amounts are whole numbers of the smallest part: 1250 at scale 2 is
   12.50. Never pass a float.
 - `TransferID` names the transfer. Take an id that a repeat has too.

@@ -56,6 +56,8 @@ limits separate from normal project loading. For schema branches see
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
 | A transfer: lock, look up, append, add | [posting](../../ledger_post.go) | `postTransfer` |
+| A later step: settle, fail and return, and what a repeat is | [steps](../../ledger_step.go) | `takeStep` |
+| Accounts that have less than their minimum | [overdrawn](../../ledger_overdrawn.go) | `OverdrawnAccounts` |
 | Entries and balances, and the checks in the statement | [ledger store](../../ledger_store.go) | `writeLedgerStep` |
 | Unit, scale and minimums as the store keeps them | [ledger store](../../ledger_store.go) | `migrateLedgers` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |

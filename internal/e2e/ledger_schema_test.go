@@ -137,11 +137,11 @@ func TestLedgerSchema(t *testing.T) {
 			return stats
 		}
 
-		// a step after the first is not built yet: it is refused by name, and
+		// a step of a transfer that was not posted is refused by name, and
 		// nothing is written that no balance knows of
 		for _, cmd := range commands[1:4] {
 			err := cli.Dispatch(t.Context(), cmd)
-			if err == nil || !strings.Contains(err.Error(), cmd.LoomCommand()+": this version of loom posts the transfers of ledger Payouts") {
+			if err == nil || !strings.Contains(err.Error(), cmd.LoomCommand()+": ledger Payouts has no transfer") {
 				t.Fatalf("%s: got %v", cmd.LoomCommand(), err)
 			}
 		}
