@@ -1,6 +1,6 @@
 ---
 name: loom
-description: Working in a service built on go-apis/loom — editing `.loom` schema files (aggregates, records, events, commands, policies, processes, projections, entities, effects, timers), the generated `loomgen` package, the handler and reaction stubs, `loom.Once` effects, upcasts, or running `loom generate`. Use before changing a schema, adding an aggregate or process, regenerating, or writing a reaction that calls the outside world.
+description: Working in a service built on go-apis/loom — editing `.loom` schema files (aggregates, records, ledgers, events, commands, policies, processes, projections, entities, effects, timers), the generated `loomgen` package, the handler and reaction stubs, `loom.Once` effects, upcasts, or running `loom generate`. Use before changing a schema, adding an aggregate or process, regenerating, or writing a reaction that calls the outside world.
 metadata:
   loom-version: "{{LOOM_VERSION}}"
   written-by: "loom skill"
@@ -319,6 +319,57 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
 
 Limits, driver guarantees and the runbook are in the
 [held resources guide](https://github.com/go-apis/loom/blob/main/docs/notes/held-resources.md).
+
+## Money, credits and stock are a ledger
+
+What has a balance is declared, not kept as a number in a `record` or an
+aggregate. A `ledger` has accounts, and transfers that move an amount
+from one to another:
+
+```
+ledger Payouts {
+  unit currency { scale: 2 }   // each transfer says its unit (USD); `unit credit` is one fixed unit
+
+  account org(id: uuid)        // one for each id
+  account payee(id: uuid) { min: 0 }
+  account fees                 // one in each namespace
+
+  transfer Pay { from org, to payee  timeout: 7d  fields { payment_id: uuid! } }
+  transfer Fee { from org, to fees  instant }
+}
+```
+
+`loom generate` writes `loomgen/payouts_ledger_gen.go`: a type for each
+account, a command for each transfer (`Post<Transfer>`), and
+`SettlePayouts`, `FailPayouts` and `ReturnPayouts` for the later steps.
+There is no handler to write. A policy returns the command:
+
+```go
+return loom.Issue(&loomgen.PostPay{
+	Namespace: evt.Namespace, TransferID: evt.AggregateID,
+	Org: loomgen.PayoutsOrg(data.Org), Payee: loomgen.PayoutsPayee(data.Payee),
+	Amount: data.Amount, Unit: "USD", PaymentID: evt.AggregateID,
+})
+```
+
+**This version declares and generates a ledger, but does not post
+transfers yet:** dispatching one of its commands is an error, and nothing
+is written.
+
+- Amounts are whole numbers of the smallest part: 1250 at scale 2 is
+  12.50. Never pass a float.
+- `TransferID` names the transfer. Take an id that a repeat has too.
+- Processes, policies and projections subscribe to its events
+  `PayoutsPending`, `PayoutsSettled`, `PayoutsFailed` and
+  `PayoutsReturned`. No aggregate or record emits them. An instant
+  transfer has `PayoutsSettled` alone.
+- `fields` hold ids, never names: `@pii` and `@secret` are refused, as the
+  steps are permanent.
+- Do not change a ledger's unit or scale: the old numbers would mean
+  other amounts. Declare another ledger.
+
+`go tool loom adopt` finds the hand-written version: a `record` or an
+aggregate with a balance in its state (rule `hand-kept-balance`).
 
 ## Waiting for something is NotYet
 

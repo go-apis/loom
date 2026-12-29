@@ -165,6 +165,19 @@ func (b *builder) dependencies(s *schema.Schema, services map[string]bool) error
 			return err
 		}
 	}
+	for _, l := range s.Ledgers {
+		if err := addCommands(l.Name, l.Commands(), b.node("ledger", s.Service, l.Name)); err != nil {
+			return err
+		}
+		accounts := map[string]string{}
+		for _, a := range l.Accounts {
+			accounts[a.Name] = b.node("account", s.Service, l.Name+"."+a.Name)
+		}
+		for _, t := range l.Transfers {
+			b.edge(commands[t.Command()], "takes from", accounts[t.From])
+			b.edge(commands[t.Command()], "pays into", accounts[t.To])
+		}
+	}
 	reactors := func(kind string, rs []*schema.Reactor) {
 		for _, r := range rs {
 			if len(r.Subscriptions) == 0 {

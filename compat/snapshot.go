@@ -13,6 +13,7 @@ type declaration struct {
 	values             []string
 	emits              []string
 	published, retired bool
+	ledger             *schema.Ledger
 }
 
 type snapshot struct {
@@ -80,6 +81,10 @@ func index(services []*schema.Schema) (snapshot, error) {
 		for _, r := range s.Records {
 			add("record", r.Name, declaration{doc: r.Doc, payload: r.State})
 			commands(r.Name, r.Commands)
+		}
+		for _, l := range s.Ledgers {
+			add("ledger", l.Name, declaration{doc: l.Doc, ledger: l})
+			commands(l.Name, l.Commands())
 		}
 		for _, e := range s.Entities {
 			add("entity", e.Name, declaration{doc: e.Doc, payload: e.State})

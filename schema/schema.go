@@ -21,6 +21,7 @@ type Schema struct {
 	Service     string        `yaml:"service" json:"service"`
 	Aggregates  []*Aggregate  `yaml:"aggregates,omitempty" json:"aggregates,omitempty"`
 	Records     []*Record     `yaml:"records,omitempty" json:"records,omitempty"`
+	Ledgers     []*Ledger     `yaml:"ledgers,omitempty" json:"ledgers,omitempty"`
 	Entities    []*Entity     `yaml:"entities,omitempty" json:"entities,omitempty"`
 	Series      []*Series     `yaml:"series,omitempty" json:"series,omitempty"`
 	Events      []*Event      `yaml:"events,omitempty" json:"events,omitempty"`
@@ -961,6 +962,7 @@ func (s *Schema) Sort() {
 	// a series' dim/key order is meaningful (it is the primary-key column
 	// order), so only the declarations themselves sort
 	sort.Slice(s.Series, func(i, j int) bool { return s.Series[i].Name < s.Series[j].Name })
+	s.sortLedgers() // before the events: it adds the ledgers' own
 	sort.Slice(s.Events, func(i, j int) bool { return s.Events[i].Name < s.Events[j].Name })
 	for _, e := range s.Events {
 		sort.Ints(e.Upcasts)
@@ -1004,9 +1006,12 @@ func (s *Schema) Validate() error {
 		if _, c := s.FindCommand(name); c != nil {
 			return true
 		}
-		_, c := s.FindRecordCommand(name)
-		return c != nil
+		if _, c := s.FindRecordCommand(name); c != nil {
+			return true
+		}
+		return s.findLedgerCommand(name) != nil
 	}
+	s.validateLedgers(fail)
 
 	checkRoles := func(c *Command) {
 		seen := map[string]bool{}

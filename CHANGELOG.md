@@ -153,6 +153,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- **`ledger` in the schema** ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)), for money, credits or
+  stock: a unit, accounts, and transfers that move an amount from one account to another. `loom generate`
+  writes `<ledger>_ledger_gen.go` with a type for each account, a command for each transfer, the commands
+  to settle, fail and return one, and four events that processes, policies and projections can
+  subscribe to. `loom graph`, `loom compat`, `loom check` and the agent skill know ledgers, and `loom adopt` finds a
+  balance kept by hand (`hand-kept-balance`). **Transfers are not posted yet**: dispatching one of these commands is an
+  error, and nothing is written. A schema without a ledger generates the same files as before.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name

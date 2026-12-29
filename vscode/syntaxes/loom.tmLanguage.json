@@ -52,7 +52,7 @@
       }
     },
     "declaration": {
-      "match": "\\b(service|aggregate|record|entity|policy|process|projection|upload|upcast|consume|command|event|type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "match": "\\b(service|aggregate|record|ledger|account|transfer|unit|entity|policy|process|projection|upload|upcast|consume|command|event|type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "captures": {
         "1": { "name": "storage.type.loom" },
         "2": { "name": "entity.name.type.loom" }
@@ -60,7 +60,7 @@
     },
     "keyword": {
       "name": "keyword.control.loom",
-      "match": "\\b(on|state|effect|look|react|migrate|via|key|started|uploaded)\\b"
+      "match": "\\b(on|state|effect|look|react|migrate|via|key|started|uploaded)\\b|\\b(from|to|instant|fields)\\b(?!\\s*:)"
     },
     "directive": {
       "name": "storage.modifier.directive.loom",

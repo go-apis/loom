@@ -163,7 +163,11 @@ func loomRegisterAll(impl Impl, r *loom.Registry, partial bool) {
 	sort.Slice(r.Series, func(i, j int) bool { return r.Series[i].Name < r.Series[j].Name })
 	sort.Slice(r.Schedules, func(i, j int) bool { return r.Schedules[i].Name < r.Schedules[j].Name })
 	sort.Slice(r.Settings, func(i, j int) bool { return r.Settings[i].Name < r.Settings[j].Name })
-	sort.Slice(r.Tables, func(i, j int) bool { return r.Tables[i].Entity < r.Tables[j].Entity })
+`)
+	if len(g.s.Ledgers) > 0 {
+		b.WriteString("\tsort.Slice(r.Ledgers, func(i, j int) bool { return r.Ledgers[i].Name < r.Ledgers[j].Name })\n")
+	}
+	b.WriteString(`	sort.Slice(r.Tables, func(i, j int) bool { return r.Tables[i].Entity < r.Tables[j].Entity })
 	sort.Slice(r.Projections, func(i, j int) bool { return r.Projections[i].Name < r.Projections[j].Name })
 	sort.Slice(r.Joins, func(i, j int) bool {
 		if r.Joins[i].OnEntity != r.Joins[j].OnEntity {

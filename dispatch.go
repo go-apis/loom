@@ -267,6 +267,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		if rec, rdef := c.reg.recordForCommand(cmdName); rdef != nil {
 			return c.handleRecordCommand(ctx, tx, rec, rdef, cmd, meta)
 		}
+		if l := c.reg.ledgerForCommand(cmdName); l != nil {
+			return nil, refuseLedgerCommand(l, cmdName)
+		}
 		return nil, fmt.Errorf("loom: nothing handles command %s", cmdName)
 	}
 	namespace, id := cmd.CommandTarget()

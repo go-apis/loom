@@ -18,10 +18,15 @@ declaration must end in the file it starts in.
 schema      := file+                    // joined in path order, parsed once
 file        := header? decl*            // header required on the first file by path; decls never span files
 header      := "service" IDENT          // later files: omit, or repeat the same name
-decl        := aggregate | record | entity | series | event | consume
+decl        := aggregate | record | ledger | entity | series | event | consume
              | policy | process | projection | type | upcast | enum
 aggregate   := "aggregate" IDENT directives? "{" (state | command | event | upload)* "}"
 record      := "record" IDENT "{" (state | command | event | upload)* "}"
+ledger      := "ledger" IDENT "{" (unit | account | transfer)* "}"   // one unit, in any order
+unit        := "unit" IDENT ("{" "scale" ":" NUM "}")?   // "currency": each transfer gives its unit
+account     := "account" IDENT ("(" "id" ":" "uuid" ")")? ("{" "min" ":" NUM "}")?
+transfer    := "transfer" IDENT "{" (("from" IDENT | "to" IDENT | "instant"
+             | "timeout" ":" DUR | "fields" fields) ","?)* "}"   // each once, in any order
 state       := "state" fields
 command     := "command" IDENT fields? "->" identList
 event       := "event" IDENT directives? fields?
@@ -67,6 +72,11 @@ Rules enforced at parse/validate time:
   code flat and contracts referencable across languages)
 - foreign events (`consume`/qualified refs) are implicitly published
   contracts
+- a ledger's commands and events follow from it and are not declared
+  ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+  Refused with `path:line`: an account, transfer or field declared twice, an unknown account, `from` and `to` the same
+  account without an id, a `timeout` on `instant`, `@pii`, `@secret` or `@allow` in `fields`, and a name that
+  clashes with another declaration. Nothing else may emit a ledger's events
 - `@from` is a process's start position on its first run and belongs to
   processes only (a policy runs inside the producing transaction and has
   no start position): `@from(head)` — the default when omitted — means a
@@ -327,7 +337,8 @@ what it declares: its enums, its types' required fields and docs, its shared
 events, its entities' joins and `@table` definitions, and its series. A
 projection loom folds itself and a schedule each get a file holding their
 definition alone (`<snake name>_projection_gen.go`,
-`<snake name>_schedule_gen.go`). The fixed scaffolding is `loom_gen.go`:
+`<snake name>_schedule_gen.go`). A ledger gets `<snake name>_ledger_gen.go`: its account
+types, commands, events and definition. The fixed scaffolding is `loom_gen.go`:
 `Impl`, `NewRegistry`, and the two tables the other files add themselves to
 in `init` — declarations that need an implementation, and those that do
 not. It names nothing the schema declares but the service. The two

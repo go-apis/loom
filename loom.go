@@ -161,6 +161,7 @@ type Registry struct {
 	Service     string
 	Aggregates  []*AggregateDef
 	Records     []*RecordDef
+	Ledgers     []*LedgerDef
 	Series      []*SeriesDef
 	Events      []*EventDef
 	Policies    []*ReactorDef

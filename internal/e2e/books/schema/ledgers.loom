@@ -1,0 +1,20 @@
+ledger Payouts {
+  unit currency { scale: 8 }
+
+  account org(id: uuid)
+  account payee(id: uuid)
+  account fees
+  account provider(id: uuid)
+
+  transfer Pay    { from org, to payee    fields { payment_id: uuid! } }
+  transfer Fee    { from org, to fees     instant }
+  transfer PayOut { from payee, to provider }
+}
+
+ledger Credits {
+  unit credit
+  account customer(id: uuid) { min: 0 }
+  account sales
+  transfer Purchase { from sales, to customer  instant }
+  transfer Unlock   { from customer, to sales  instant }
+}

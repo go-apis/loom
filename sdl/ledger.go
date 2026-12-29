@@ -1,0 +1,245 @@
+package sdl
+
+import (
+	"strconv"
+
+	"github.com/go-apis/loom/schema"
+)
+
+// ledger parses a ledger (ADR 0023):
+//
+//	ledger Payouts {
+//	  unit currency { scale: 8 }
+//	  account org(id: uuid) { min: 0 }
+//	  account fees
+//	  transfer Fee { from org, to fees  instant  fields { payment_id: uuid! } }
+//	}
+//
+// What is wrong with it is said by schema.Ledger, which also checks schemas
+// that no parser read. The parser keeps where each part is, to show it there.
+func (p *parser) ledger() error {
+	at := p.next()
+	name, err := p.ident()
+	if err != nil {
+		return err
+	}
+	l := &schema.Ledger{Name: name, File: at.file, Doc: at.doc}
+	p.ledgerPart(l, "", at)
+	if err := p.expect("{"); err != nil {
+		return err
+	}
+	for !p.accept("}") {
+		t := p.peek()
+		switch t.text {
+		case "unit":
+			if l.Unit != nil {
+				return p.errf(t, "ledger %s: its unit is declared twice", name)
+			}
+			err = p.ledgerUnit(l)
+		case "account":
+			err = p.ledgerAccount(l)
+		case "transfer":
+			err = p.ledgerTransfer(l)
+		default:
+			err = p.errf(t, "unexpected %q in ledger %s", t.text, name)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	p.out.Ledgers = append(p.out.Ledgers, l)
+	return p.ledgerProblem(l.Problems())
+}
+
+func (p *parser) ledgerPart(of any, key string, at token) {
+	if p.ledgerParts == nil {
+		p.ledgerParts = map[schema.LedgerPart]token{}
+	}
+	p.ledgerParts[schema.LedgerPart{Of: of, Key: key}] = at
+}
+
+// ledgerProblem is the first problem as an error at its place.
+func (p *parser) ledgerProblem(problems []schema.LedgerProblem) error {
+	if len(problems) == 0 {
+		return nil
+	}
+	first := problems[0]
+	at, ok := p.ledgerParts[first.Part]
+	if !ok {
+		at = p.ledgerParts[schema.LedgerPart{Of: first.Part.Of}]
+	}
+	return p.errf(at, "%s", first.Text)
+}
+
+// checkLedgers compares the ledgers with the other declarations, once all are
+// read. No event is a ledger's own yet: Sort adds those.
+func (p *parser) checkLedgers() error {
+	return p.ledgerProblem(p.out.LedgerClashes(func(*schema.Event) bool { return false }))
+}
+
+func (p *parser) ledgerUnit(l *schema.Ledger) error {
+	p.ledgerPart(l, "unit", p.next())
+	name, err := p.ident()
+	if err != nil {
+		return err
+	}
+	l.Unit = &schema.LedgerUnit{Name: name}
+	return p.ledgerOptions("ledger "+l.Name+": unit "+name, func(key, value token) error {
+		if key.text != "scale" {
+			return p.errf(key, "ledger %s: unknown %q (a unit takes scale)", l.Name, key.text)
+		}
+		n, err := strconv.Atoi(value.text)
+		if value.kind != tNumber || err != nil {
+			return p.errf(value, "ledger %s: scale is 0 to %d decimals, not %q", l.Name, schema.MaxLedgerScale, value.text)
+		}
+		l.Unit.Scale = n
+		p.ledgerPart(l, "scale", value)
+		return nil
+	})
+}
+
+func (p *parser) ledgerAccount(l *schema.Ledger) error {
+	at := p.next()
+	name, err := p.ident()
+	if err != nil {
+		return err
+	}
+	a := &schema.LedgerAccount{Name: name, Doc: at.doc}
+	l.Accounts = append(l.Accounts, a)
+	p.ledgerPart(a, "", at)
+	if p.accept("(") {
+		if err := p.expect("id"); err != nil {
+			return err
+		}
+		if err := p.expect(":"); err != nil {
+			return err
+		}
+		t := p.peek()
+		if a.ID, err = p.ident(); err != nil {
+			return err
+		}
+		p.ledgerPart(a, "id", t)
+		if err := p.expect(")"); err != nil {
+			return err
+		}
+	}
+	return p.ledgerOptions("ledger "+l.Name+": account "+name, func(key, value token) error {
+		if key.text != "min" {
+			return p.errf(key, "ledger %s: account %s: unknown %q (an account takes min)", l.Name, name, key.text)
+		}
+		n, err := strconv.ParseInt(value.text, 10, 64)
+		if value.kind != tNumber || err != nil {
+			return p.errf(value, "ledger %s: account %s: min is a whole number of the smallest part of the unit, in 64 bits, not %q", l.Name, name, value.text)
+		}
+		a.Min = &n
+		p.ledgerPart(a, "min", value)
+		return nil
+	})
+}
+
+// ledgerOptions reads an optional `{ key: value, … }`, each key once and the
+// commas optional.
+func (p *parser) ledgerOptions(what string, set func(key, value token) error) error {
+	if !p.accept("{") {
+		return nil
+	}
+	seen := map[string]bool{}
+	for !p.accept("}") {
+		key := p.peek()
+		if _, err := p.ident(); err != nil {
+			return err
+		}
+		if err := p.expect(":"); err != nil {
+			return err
+		}
+		if seen[key.text] {
+			return p.errf(key, "%s: %s is given twice", what, key.text)
+		}
+		seen[key.text] = true
+		if err := set(key, p.next()); err != nil {
+			return err
+		}
+		p.accept(",")
+	}
+	return nil
+}
+
+func (p *parser) ledgerTransfer(l *schema.Ledger) error {
+	at := p.next()
+	name, err := p.ident()
+	if err != nil {
+		return err
+	}
+	tr := &schema.LedgerTransfer{Name: name, Doc: at.doc}
+	l.Transfers = append(l.Transfers, tr)
+	p.ledgerPart(tr, "", at)
+	if err := p.expect("{"); err != nil {
+		return err
+	}
+	what := "ledger " + l.Name + ": transfer " + name
+	seen := map[string]bool{}
+	for !p.accept("}") {
+		word := p.peek()
+		if _, err := p.ident(); err != nil {
+			return err
+		}
+		if seen[word.text] {
+			return p.errf(word, "%s: %s is given twice", what, word.text)
+		}
+		seen[word.text] = true
+		value := p.peek()
+		switch word.text {
+		case "from":
+			tr.From, err = p.ident()
+		case "to":
+			tr.To, err = p.ident()
+		case "instant":
+			tr.Instant = true
+		case "timeout":
+			if err = p.expect(":"); err == nil {
+				value = p.next()
+				if tr.Timeout = value.text; value.kind != tNumber {
+					err = p.errf(value, "%s: timeout wants a positive duration (30s, 5m, 1h, 1d), got %q", what, value.text)
+				}
+			}
+		case "fields":
+			if err = p.ledgerFields(tr, what); err == nil {
+				tr.Fields, err = p.fieldBlock()
+			}
+		default:
+			err = p.errf(word, "%s: unexpected %q (a transfer takes from, to, instant, timeout and fields)", what, word.text)
+		}
+		if err != nil {
+			return err
+		}
+		p.ledgerPart(tr, word.text, value)
+		p.accept(",")
+	}
+	return nil
+}
+
+// ledgerFields looks ahead at the block that follows, to keep where each field
+// is and to refuse one that is there twice, of which fieldBlock keeps the last.
+func (p *parser) ledgerFields(tr *schema.LedgerTransfer, what string) error {
+	depth := 0
+	seen := map[string]bool{}
+	for i := 0; ; i++ {
+		t := p.peekAt(i)
+		switch {
+		case t.kind == tEOF:
+			return nil // fieldBlock says so
+		case t.kind == tPunct && (t.text == "{" || t.text == "(" || t.text == "["):
+			depth++
+		case t.kind == tPunct && (t.text == "}" || t.text == ")" || t.text == "]"):
+			if depth--; depth <= 0 {
+				return nil
+			}
+		case depth == 1 && t.kind == tIdent && p.peekAt(i+1).text == ":":
+			if seen[t.text] {
+				return p.errf(t, "%s: field %s is declared twice", what, t.text)
+			}
+			seen[t.text] = true
+			p.ledgerPart(tr, "fields."+t.text, t)
+		}
+	}
+}

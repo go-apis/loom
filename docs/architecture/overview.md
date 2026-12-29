@@ -16,6 +16,9 @@ the symbol alongside its path when moving code.
 | Read-only changes, including missing stubs | [preview](../../gen/preview.go) | `Preview` |
 | Table SQL | [tables](../../gen/tables.go) | `tablesSQL` |
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
+| Ledger declarations, and the commands and events that follow | [schema](../../schema/ledger.go) | `Ledger` |
+| Ledger syntax, and the line of each refusal | [parser](../../sdl/ledger.go) | `ledgerProblem` |
+| Generated file of a ledger | [ledgers](../../gen/ledgers.go) | `ledgerFile` |
 | Loop and process versions | [schema](../../schema/version.go) | `Migration` |
 | Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
 | Version of a delivery, and the reaction it runs with | [pin](../../workflow_delivery.go) | `beginDelivery` |
@@ -52,6 +55,7 @@ limits separate from normal project loading. For schema branches see
 | Construction | [client](../../client.go) | `New` |
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
+| Commands of a ledger, refused until transfers are posted | [ledger](../../ledger.go) | `refuseLedgerCommand` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Snapshot backfill and rebuild | [backfill](../../snapshot_backfill.go) | `BackfillSnapshots` |
 | Operator snapshot command | [command](../../cli/snapshots/run.go) | `Run` |

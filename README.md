@@ -179,6 +179,7 @@ myservice/
     <aggregate>_gen.go  # one per aggregate and record: order_gen.go, …
     <name>_<kind>_gen.go  # one per policy, process, projection and
                         # schedule: ship_on_payment_process_gen.go, …
+    <name>_ledger_gen.go  # one per ledger: payouts_ledger_gen.go, …
     <schema file>_types_gen.go  # one per .loom file: its enums, types,
                         # shared events, entities and series
     models_gen.go       # only what no schema file declares
@@ -206,7 +207,8 @@ Each policy, process and `@fold` projection has its own file the same way
 (`shipOnPayment` → `ship_on_payment_process_gen.go`): its `Reactions` or
 `Folds` interface, its binding method and its definition. A projection
 loom folds itself and a schedule each have a file with their definition
-alone. Enums, types, shared events, `@table` entities and series are
+alone. A [ledger](#ledgers-money-credits-and-stock) has a file with its account types, commands and
+events, and needs no implementation. Enums, types, shared events, `@table` entities and series are
 registered by their schema file's `_types_gen.go`. No file lists the
 whole registry: `loom_gen.go` holds `Impl` and `NewRegistry`, and reads
 what each file registered for itself.
@@ -586,6 +588,39 @@ all readers and preview with `RetentionDryRun: true` before enabling it.
 See [rollout, dry runs and restore](docs/notes/retention.md) and the
 optional [private GCS archive and read cache](docs/notes/gcs-archive.md). This does
 not affect time-series expiration.
+
+## Ledgers: money, credits and stock
+
+```
+ledger Payouts {
+  unit currency { scale: 2 }
+
+  account org(id: uuid)
+  account payee(id: uuid) { min: 0 }
+  account fees
+
+  transfer Pay { from org, to payee  timeout: 7d  fields { payment_id: uuid! } }
+  transfer Fee { from org, to fees  instant }
+}
+```
+
+A `ledger` declares accounts and the transfers between them
+([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+**This version parses it and generates its code. It does not post transfers yet**: dispatching one of
+a ledger's commands is an error, and nothing is written.
+
+- `unit credit` is one fixed unit. With `unit currency` each transfer gives its own, such as `USD`. `scale`
+  is the number of decimals, 0 to 8 and 0 if unset. An amount is a whole number of the smallest part: 1250 at scale 2 is 12.50.
+- An account with `(id: uuid)` is one account for each id. Without it, a namespace has one. `min` is the balance
+  that no new transfer may take the account below.
+- A transfer waits as pending until it settles or fails. `timeout` makes it fail after that time, and
+  `instant` settles it at once. `fields` are what else its command and events carry. They are permanent, so
+  `@pii` and `@secret` are refused there.
+
+`loom generate` writes `loomgen/payouts_ledger_gen.go`: the account types `PayoutsOrg(id)`, `PayoutsPayee(id)` and
+`PayoutsFees{}`; the commands `PostPay`, `PostFee`, `SettlePayouts`, `FailPayouts` and `ReturnPayouts`; and the events
+`PayoutsPending`, `PayoutsSettled`, `PayoutsFailed` and `PayoutsReturned`. A policy dispatches the
+commands, and reactors and projections subscribe to the events, like any others. No aggregate or record may emit them.
 
 ## Series: time-series observations
 

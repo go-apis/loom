@@ -45,6 +45,9 @@ func (g *generator) owners() []owner {
 	for _, sc := range g.schedules() {
 		taken[strings.TrimSuffix(sc.file, "_gen.go")] = true
 	}
+	for _, l := range g.ledgers() {
+		taken[strings.TrimSuffix(l.file, "_gen.go")] = true
+	}
 	return g.ownersIn(taken)
 }
 
@@ -104,6 +107,11 @@ func (g *generator) eventOwnersOf(owners []owner) map[string]string {
 	for e, by := range emitters {
 		if len(by) == 1 {
 			out[e] = sortedKeys(by)[0]
+		}
+	}
+	for _, l := range g.s.Ledgers {
+		for _, e := range l.Events() {
+			out[e.Name] = l.Name // in the ledger's file; no owner has its name
 		}
 	}
 	return out

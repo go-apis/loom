@@ -517,6 +517,38 @@ included, and every instance drops its cached key.
 Makes unnecessary: a key-encryption package of the service's own; erasing
 personal data by rewriting events.
 
+### Ledgers: `ledger`, `account` and `transfer`
+
+**Since** unreleased · **adopt rule** `hand-kept-balance`
+
+A service that counts money, credits or stock declares a `ledger`: its unit, its
+accounts, and the transfers that move an amount from one account to
+another ([ADR 0023](adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+Loom generates a type for each account, a command for each transfer and for each later
+step, and the events of the steps. **This version declares and generates a ledger. It does not post
+transfers yet**: dispatching one of its commands is an error, and nothing is written.
+
+Makes unnecessary, once transfers are posted: a balance as a number in a `record` or an aggregate; code that
+changes the other side of a transfer; a list of the transfers that were counted already.
+
+```
+// before: one number, changed by hand
+record Wallet {
+  state { balance: int }
+  command Spend { amount: int! } -> WalletSpent
+}
+```
+
+```
+// after: what leaves one account arrives in another
+ledger Credits {
+  unit credit
+  account customer(id: uuid) { min: 0 }
+  account sales
+  transfer Unlock { from customer, to sales  instant }
+}
+```
+
 ### Forks: re-run an instance from a step
 
 **Since** the release after v0.128.0 · **adopt rule** none yet

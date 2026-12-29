@@ -55,6 +55,9 @@ func ParseFiles(files []File) (*schema.Schema, error) {
 	if err := p.resolveUpcasts(); err != nil {
 		return nil, err
 	}
+	if err := p.checkLedgers(); err != nil {
+		return nil, err
+	}
 	p.out.Sort()
 	if err := p.out.Validate(); err != nil {
 		return nil, err
@@ -83,6 +86,8 @@ type parser struct {
 	// directive again. The map keeps the last one only, so a site that
 	// must not lose the others looks here.
 	repeated map[string]token
+	// ledgerParts is where each part of the ledgers is declared
+	ledgerParts map[schema.LedgerPart]token
 }
 
 func (p *parser) peek() token { return p.toks[p.pos] }
@@ -162,6 +167,8 @@ func (p *parser) schema() error {
 			err = p.aggregate()
 		case "record":
 			err = p.record()
+		case "ledger":
+			err = p.ledger()
 		case "entity":
 			err = p.entity()
 		case "series":

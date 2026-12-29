@@ -133,6 +133,9 @@ func (g *generator) render() (map[string][]byte, error) {
 	for _, sc := range g.schedules() {
 		files[filepath.Join(genDir, sc.file)] = g.scheduleFile(sc)
 	}
+	for _, l := range g.ledgers() {
+		files[filepath.Join(genDir, l.file)] = g.ledgerFile(l.l)
+	}
 	sql, err := g.tablesSQL()
 	if err != nil {
 		return nil, err
@@ -147,6 +150,9 @@ func (g *generator) render() (map[string][]byte, error) {
 		files[path] = body
 	}
 	if err := addResourceConstants(genDir, files, owners); err != nil {
+		return nil, err
+	}
+	if err := g.checkLedgerNames(genDir, files); err != nil {
 		return nil, err
 	}
 	out := make(map[string][]byte, len(files))
