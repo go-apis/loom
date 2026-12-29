@@ -1,7 +1,6 @@
 package loom
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +13,13 @@ type LedgerAccount struct {
 	// ID tells the accounts of that name apart. It is uuid.Nil for an account
 	// that is declared without an id, of which a namespace has one.
 	ID uuid.UUID
+}
+
+func (a LedgerAccount) String() string {
+	if a.ID == uuid.Nil {
+		return a.Ledger + " " + a.Name
+	}
+	return a.Ledger + " " + a.Name + " " + a.ID.String()
 }
 
 // AccountRef is implemented by the generated references to accounts, one type
@@ -92,9 +98,59 @@ func (r *Registry) ledgerForCommand(cmdName string) *LedgerDef {
 	return nil
 }
 
-// refuseLedgerCommand is the answer to each command of a ledger until this
-// build can keep its balances: an event without them would be money that no
-// account has.
-func refuseLedgerCommand(l *LedgerDef, cmdName string) error {
-	return fmt.Errorf("loom: %s: ledger %s is declared, but this version of loom does not post transfers yet", cmdName, l.Name)
+// newLedgerCommand is an empty command of that name, nil if no ledger has it.
+func (r *Registry) newLedgerCommand(cmdName string) Command {
+	l := r.ledgerForCommand(cmdName)
+	if l == nil {
+		return nil
+	}
+	if t := l.transferFor(cmdName); t != nil {
+		return t.New()
+	}
+	for _, step := range []LedgerStepDef{l.Settle, l.Fail, l.Return} {
+		if step.Command == cmdName {
+			return step.New()
+		}
+	}
+	return nil
+}
+
+// transferFor is the transfer that the command posts, nil for a later step.
+func (l *LedgerDef) transferFor(cmdName string) *LedgerTransferDef {
+	for i := range l.Transfers {
+		if l.Transfers[i].Command == cmdName {
+			return &l.Transfers[i]
+		}
+	}
+	return nil
+}
+
+// validator is what checks the command before its unit of work begins. A command
+// that posts a transfer is checked in it (postTransfer): the ledger may have its
+// id already, and then the answer is whether it is the same transfer.
+func (r *Registry) validator(cmd Command) (Validator, bool) {
+	name := cmd.LoomCommand()
+	if l := r.ledgerForCommand(name); l != nil && l.transferFor(name) != nil {
+		return nil, false
+	}
+	v, ok := cmd.(Validator)
+	return v, ok
+}
+
+// accountFields names the fields of the transfer's command that hold the ids of
+// its accounts, as the generator does (schema.Ledger.AccountFields): empty for an
+// account without an id, and from_ and to_ between two accounts of one kind.
+func (l *LedgerDef) accountFields(t *LedgerTransferDef) (from, to string) {
+	for _, a := range l.Accounts {
+		if a.HasID && a.Name == t.From {
+			from = a.Name
+		}
+		if a.HasID && a.Name == t.To {
+			to = a.Name
+		}
+	}
+	if from != "" && from == to {
+		return "from_" + from, "to_" + to
+	}
+	return from, to
 }

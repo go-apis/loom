@@ -62,6 +62,13 @@ func TestLedgerSchema(t *testing.T) {
 		"pii inside a list": {func(s *Schema) {
 			s.Ledgers[0].Transfers[1].Fields.Properties["ref"] = &Payload{Type: "array", Items: &Payload{Type: "string", PII: true}}
 		}, "is @pii"},
+		"a map": {func(s *Schema) {
+			s.Ledgers[0].Transfers[1].Fields.Properties["ref"] = &Payload{Type: "object"}
+		}, "field ref is map, which does not compare exactly"},
+		"a type that is no enum": {func(s *Schema) {
+			s.Types = []*NamedType{{Name: "Place", Payload: &Payload{Type: "object"}}}
+			s.Ledgers[0].Transfers[1].Fields.Properties["ref"] = &Payload{Ref: "Place"}
+		}, "field ref is Place, which is no declared enum"},
 		"a schema that was not sorted":  {func(s *Schema) { s.Events = nil }, "call Schema.Sort"},
 		"an event that was changed":     {func(s *Schema) { delete(s.Events[0].Payload.Properties, "at") }, "clashes with event"},
 		"an event with its own version": {func(s *Schema) { s.Events[0].Version = 2 }, "clashes with event"},

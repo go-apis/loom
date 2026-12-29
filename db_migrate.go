@@ -42,13 +42,20 @@ func (c *Client) Migrate(ctx context.Context) error {
 	}
 	defer unlock()
 	if c.pool != nil {
-		if err := c.migratePostgresDDL(ctx, postgres.DDL+dedupDDL+shredEpochDDL); err != nil {
+		ddl := postgres.DDL + dedupDDL + shredEpochDDL
+		if len(c.reg.Ledgers) > 0 {
+			ddl += postgres.LedgerDDL
+		}
+		if err := c.migratePostgresDDL(ctx, ddl); err != nil {
 			return err
 		}
 	} else {
 		schema := sqlitedialect.DDL
 		if c.sqliteListIndexes {
 			schema += sqlitedialect.ListIndexDDL
+		}
+		if len(c.reg.Ledgers) > 0 {
+			schema += sqlitedialect.LedgerDDL
 		}
 		if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
 			return err
@@ -62,6 +69,9 @@ func (c *Client) Migrate(ctx context.Context) error {
 		}
 	}
 	if err := whole(c.migrateOperationHistory)(ctx); err != nil {
+		return err
+	}
+	if err := whole(c.migrateLedgers)(ctx); err != nil {
 		return err
 	}
 	if c.pool == nil {

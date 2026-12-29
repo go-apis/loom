@@ -1,0 +1,396 @@
+package loom
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// InsufficientError refuses a new transfer that would take the account it is
+// paid from below its minimum. Nothing of its unit of work is kept.
+type InsufficientError struct {
+	Account LedgerAccount
+	Unit    string
+	// Available is what the account had, Asked the amount of the transfer and
+	// Min what it must leave, all in the smallest part of the unit.
+	Available, Asked, Min int64
+}
+
+func (e *InsufficientError) Error() string {
+	return fmt.Sprintf("%s has %d %s available and must keep %d: %d is too much", e.Account, e.Available, e.Unit, e.Min, e.Asked)
+}
+
+// TransferMismatchError refuses a transfer whose TransferID another one has. The
+// same transfer again is no error, and does nothing.
+type TransferMismatchError struct {
+	Ledger     string
+	TransferID uuid.UUID
+	// Fields are what is not the same, by their names in the ledger's events.
+	Fields []string
+}
+
+func (e *TransferMismatchError) Error() string {
+	return fmt.Sprintf("ledger %s has another transfer %s: it differs in %s", e.Ledger, e.TransferID, strings.Join(e.Fields, ", "))
+}
+
+// LedgerRangeError refuses a new transfer that would take the balance of an
+// account, or what is available, pending in or pending out, past half of what 64
+// bits hold (2^62-1 of the smallest part). It also refuses one with which all that ever
+// came into the account, or went out of it, no longer fits 64 bits: what failed or came
+// back does not count there. So a transfer that fails or comes back always fits.
+type LedgerRangeError struct {
+	Account LedgerAccount
+	Unit    string
+	Amount  int64
+}
+
+func (e *LedgerRangeError) Error() string {
+	return fmt.Sprintf("%d %s does not fit %s: a new transfer may take its balance to %d from zero, and all that came in or went out to %d",
+		e.Amount, e.Unit, e.Account, int64(ledgerLimit), int64(math.MaxInt64))
+}
+
+// posting is a transfer as its command asks for it.
+type posting struct {
+	ledger    *LedgerDef
+	transfer  *LedgerTransferDef
+	namespace string
+	id        uuid.UUID
+	from, to  LedgerAccount
+	amount    int64
+	unit      string
+	// at is nil if the caller gave no date. Whether they did is not asked of the
+	// date itself: what is kept of the earliest ones is the zero time
+	at *time.Time
+	// content is the payload of the event, without its dates and without what the
+	// caller did not set
+	content map[string]json.RawMessage
+}
+
+// handleLedgerCommand runs a command of a ledger. There is no handler: what a
+// transfer does follows from its declaration.
+func (c *Client) handleLedgerCommand(ctx context.Context, tx Tx, l *LedgerDef, cmd Command, meta Metadata) ([]*Event, error) {
+	name := cmd.LoomCommand()
+	t := l.transferFor(name)
+	if t == nil {
+		return nil, fmt.Errorf("loom: %s: this version of loom posts the transfers of ledger %s, and does not settle, fail or return them yet", name, l.Name)
+	}
+	p, err := readPosting(l, t, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	evt, err := c.postTransfer(ctx, tx, p, cmd, meta)
+	if err != nil {
+		var stuck *LogLockError
+		if errors.As(err, &stuck) {
+			return nil, err // Dispatch still adds who holds the lock to its text
+		}
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if evt == nil {
+		return nil, nil
+	}
+	return []*Event{evt}, nil
+}
+
+// readPosting takes the transfer out of its generated command, by the names that
+// the command has in JSON. A command that cannot be written down is refused here, also
+// if the ledger has its id: there is nothing to compare. Whether any other may be
+// posted is asked later (problem), after an id that is there already is compared.
+func readPosting(l *LedgerDef, t *LedgerTransferDef, cmd Command) (*posting, error) {
+	p := &posting{ledger: l, transfer: t, unit: l.Unit}
+	p.namespace, p.id = cmd.CommandTarget()
+	var err error
+	if p.content, err = ledgerContent(cmd); err != nil {
+		return nil, err
+	}
+	take := func(field string, into any) {
+		if v, ok := p.content[field]; ok && err == nil {
+			err = json.Unmarshal(v, into)
+		}
+		delete(p.content, field)
+	}
+	from, to := l.accountFields(t)
+	p.from = LedgerAccount{Ledger: l.Name, Name: t.From}
+	p.to = LedgerAccount{Ledger: l.Name, Name: t.To}
+	var replaces uuid.UUID
+	var at time.Time
+	if take("at", &at); !at.IsZero() {
+		// what the store keeps of a date, so that a repeat compares equal
+		p.at = new(at.Truncate(time.Microsecond))
+	}
+	take("namespace", new(string))
+	take("transfer_id", new(uuid.UUID))
+	take("replaces", &replaces)
+	if from != "" {
+		take(from, &p.from.ID)
+	}
+	if to != "" {
+		take(to, &p.to.ID)
+	}
+	take("amount", &p.amount)
+	if l.UnitPerTransfer {
+		p.unit = ""
+		take("unit", &p.unit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p.namespace == "" {
+		return nil, errors.New("the command has no namespace")
+	}
+	if p.id == uuid.Nil {
+		return nil, errors.New("transfer_id is missing")
+	}
+	// what is left are the declared fields
+	said := map[string]any{
+		"transfer": t.Name, "from": p.from.Name, "from_id": p.from.ID, "to": p.to.Name, "to_id": p.to.ID,
+		"amount": p.amount, "unit": p.unit,
+	}
+	if replaces != uuid.Nil {
+		said["replaces"] = replaces
+	}
+	for field, v := range said {
+		if p.content[field], err = json.Marshal(v); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// problem is why a new transfer cannot be posted, whatever the balances are.
+func (p *posting) problem() error {
+	from, to := p.ledger.accountFields(p.transfer)
+	switch {
+	case p.amount <= 0:
+		return fmt.Errorf("the amount of a transfer is above zero, not %d", p.amount)
+	case p.amount > ledgerLimit:
+		return &LedgerRangeError{Account: p.from, Unit: p.unit, Amount: p.amount}
+	case strings.TrimSpace(p.unit) == "":
+		return errors.New("unit is missing: each transfer of this ledger says what it moves, such as USD")
+	case p.unit != strings.TrimSpace(p.unit):
+		return fmt.Errorf("the unit %q has a space around it", p.unit)
+	case from != "" && p.from.ID == uuid.Nil:
+		return fmt.Errorf("%s is missing: the id of the account to take from", from)
+	case to != "" && p.to.ID == uuid.Nil:
+		return fmt.Errorf("%s is missing: the id of the account to pay into", to)
+	case p.from == p.to:
+		return fmt.Errorf("it is from and to one account, %s, so nothing would move", p.from)
+	case p.content["replaces"] != nil:
+		return errors.New("replaces must name a transfer that failed or came back in full, and this version of loom records neither yet")
+	}
+	return nil
+}
+
+// postTransfer records a transfer: its event, an entry for each of its accounts
+// and their balances, on the transaction of the unit of work. The answer is nil
+// if the same transfer is there already.
+//
+// The order is what keeps the money right. First the log lock, which every
+// append of the service takes: whoever has it sees all transfers before its
+// own, and nobody changes a balance beside it. Then what is decided on is read.
+// Then the event is appended, and the balances are changed by adding.
+func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Command, meta Metadata) (*Event, error) {
+	l := p.ledger
+	if !Planning(ctx) { // see appendEvents
+		if err := c.lockLog(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	kept, err := c.keptLedger(ctx, tx, l)
+	if err == nil && !kept.counts(l) {
+		err = kept.differs(l)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ledger %s: %w", l.Name, err)
+	}
+
+	first, err := c.queryEvents(ctx, tx, `
+		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, `+eventPayloadSQL+`
+		FROM loom_events
+		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+		ORDER BY version LIMIT 1`, c.reg.Service, p.namespace, l.Name, p.id)
+	if err != nil {
+		return nil, err
+	}
+	if len(first) > 0 {
+		version, err := c.transferVersion(ctx, tx, l, p.namespace, p.id)
+		if err != nil {
+			return nil, err
+		}
+		if err := stalePlan(ctx, cmd, version); err != nil {
+			return nil, err
+		}
+		differs, err := p.differsFrom(first[0])
+		if err != nil {
+			return nil, fmt.Errorf("transfer %s: %w", p.id, err)
+		}
+		if len(differs) > 0 {
+			return nil, &TransferMismatchError{Ledger: l.Name, TransferID: p.id, Fields: differs}
+		}
+		return nil, nil
+	}
+	if err := stalePlan(ctx, cmd, 0); err != nil {
+		return nil, err
+	}
+	if v, ok := cmd.(Validator); ok {
+		if err := v.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.problem(); err != nil {
+		return nil, err
+	}
+	if err := c.refuseLostTransfer(ctx, tx, l, p.namespace, p.id); err != nil {
+		return nil, err
+	}
+	// an account that the store does not know may have a minimum that it does
+	// not know either
+	minimum, err := c.keptMinimum(ctx, tx, l.Name, p.from.Name)
+	if err == nil {
+		_, err = c.keptMinimum(ctx, tx, l.Name, p.to.Name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the accounts of transfer %s of ledger %s: %w", p.transfer.Name, l.Name, err)
+	}
+
+	now := c.workflowNow().UTC().Truncate(time.Microsecond)
+	at := now
+	if p.at != nil {
+		if at = *p.at; at.Equal(now) {
+			// only a date that Loom filled in is the date of recording (differsFrom)
+			now = now.Add(time.Microsecond)
+		}
+	}
+	event, step := l.Pending, "pending"
+	payer := ledgerCounters{Available: -p.amount, Balance: -p.amount, PendingOut: p.amount, MovedOut: p.amount}
+	receiver := ledgerCounters{Balance: p.amount, PendingIn: p.amount, MovedIn: p.amount}
+	if p.transfer.Instant {
+		event, step = l.Settle.Event, "settled"
+		payer = ledgerCounters{Available: -p.amount, Balance: -p.amount, MovedOut: p.amount}
+		receiver = ledgerCounters{Available: p.amount, Balance: p.amount, MovedIn: p.amount}
+	}
+	payload, err := c.ledgerEvent(event, p.content, at, at)
+	if err != nil {
+		return nil, err
+	}
+	name, schemaVersion, err := c.eventNameOf(payload)
+	if err != nil {
+		return nil, err
+	}
+	evt := &Event{
+		Service: c.reg.Service, Namespace: p.namespace, AggregateType: l.Name, AggregateID: p.id, Version: 1,
+		Type: name, SchemaVersion: schemaVersion, At: now, Meta: meta, Data: payload, Command: cmd.LoomCommand(),
+	}
+	if err := c.appendEvents(ctx, tx, []*Event{evt}); err != nil {
+		return nil, err
+	}
+
+	changes := []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}
+	slices.SortFunc(changes, func(a, b ledgerChange) int {
+		return cmp.Or(cmp.Compare(a.account.Name, b.account.Name), bytes.Compare(a.account.ID[:], b.account.ID[:]))
+	})
+	if err := c.writeLedgerStep(ctx, tx, ledgerEntry{evt: evt, step: step, unit: p.unit, at: at, countsFrom: at}, changes); err != nil {
+		return nil, err
+	}
+	return evt, nil
+}
+
+// ledgerEvent makes the generated event of a step from its content, or refuses it if
+// the event of this build cannot say all of that. A program may hand a build the
+// command of a newer one. A field lost here would be lost for good, and the same command
+// again would be another transfer.
+func (c *Client) ledgerEvent(event string, content map[string]json.RawMessage, at, countsFrom time.Time) (any, error) {
+	def := c.reg.eventDef(event)
+	if def == nil {
+		return nil, &UnknownEventError{Type: event}
+	}
+	content = maps.Clone(content)
+	var err error
+	if content["at"], err = json.Marshal(at); err != nil {
+		return nil, err
+	}
+	if content["counts_from"], err = json.Marshal(countsFrom); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return nil, err
+	}
+	payload := def.New()
+	err = json.Unmarshal(raw, payload)
+	var again []byte
+	if err == nil {
+		again, err = json.Marshal(payload)
+	}
+	if err == nil {
+		err = sameJSON(raw, again)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the event %s of this build cannot say what was asked: %w", event, err)
+	}
+	return payload, nil
+}
+
+// decodeExact reads JSON with the digits of its numbers, of which a float would lose some.
+func decodeExact(raw []byte) (content map[string]any, err error) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	err = d.Decode(&content)
+	return content, err
+}
+
+// differsFrom lists what the caller asks for that the transfer's first event does
+// not say. A date that Loom filled in is not what a caller asked for: it is
+// the date of recording, and postTransfer sees to it that no other is.
+func (p *posting) differsFrom(first *Event) ([]string, error) {
+	was, err := decodeExact(first.raw)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(p.content)
+	if err != nil {
+		return nil, err
+	}
+	asked, err := decodeExact(raw)
+	if err != nil {
+		return nil, err
+	}
+	text, _ := was["at"].(string)
+	at, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return nil, fmt.Errorf("the date of its first step: %w", err)
+	}
+	var out []string
+	if filled := at.Equal(first.At); filled != (p.at == nil) || !filled && !at.Equal(*p.at) {
+		out = append(out, "at")
+	}
+	delete(was, "at")
+	delete(was, "counts_from")
+	return append(out, fieldsThatDiffer(was, asked)...), nil
+}
+
+// fieldsThatDiffer lists the fields that say something else than they did. Each kind
+// of field that a transfer may have has one way to be written (ledgerContent), a date
+// too, so the same JSON value is the same content. Null and a field that is not there are
+// the same: neither is set.
+func fieldsThatDiffer(was, asked map[string]any) (out []string) {
+	fields := maps.Clone(was)
+	maps.Copy(fields, asked)
+	for _, field := range slices.Sorted(maps.Keys(fields)) {
+		if !reflect.DeepEqual(was[field], asked[field]) {
+			out = append(out, field)
+		}
+	}
+	return out
+}

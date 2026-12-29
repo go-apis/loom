@@ -352,10 +352,17 @@ return loom.Issue(&loomgen.PostPay{
 })
 ```
 
-**This version declares and generates a ledger, but does not post
-transfers yet:** dispatching one of its commands is an error, and nothing
-is written.
+**This version posts transfers, but does not settle, fail or return
+them yet:** those commands are an error, and nothing is written.
 
+- Run `Migrate` before the first transfer, and after each change of a
+  `min`: a transfer obeys the minimum that the store keeps.
+- The same `TransferID` again does nothing. With other content it is a
+  `*loom.TransferMismatchError`. Do not catch it and take a new id: that
+  pays twice.
+- `*loom.InsufficientError` says that the account has less than was
+  asked. From a policy it also takes back the event that was answered.
+- Transfers that belong together go in one `Dispatch`: all or none.
 - Amounts are whole numbers of the smallest part: 1250 at scale 2 is
   12.50. Never pass a float.
 - `TransferID` names the transfer. Take an id that a repeat has too.
@@ -364,7 +371,12 @@ is written.
   `PayoutsReturned`. No aggregate or record emits them. An instant
   transfer has `PayoutsSettled` alone.
 - `fields` hold ids, never names: `@pii` and `@secret` are refused, as the
-  steps are permanent.
+  steps are permanent. A field is a `uuid`, `string`, `int`, `bool`,
+  `timestamp` or a declared enum, or a list of one. `any`, `map`, `file`,
+  `bytes`, `float`, objects and types are refused: keep such data in an
+  aggregate or a record, and put its id in the field.
+- A field that was not set is null in the events, and so is a `0`, `false`
+  or empty text in a field without `?`. Check for nil, or declare `int?`.
 - Do not change a ledger's unit or scale: the old numbers would mean
   other amounts. Declare another ledger.
 

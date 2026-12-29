@@ -81,7 +81,7 @@ func TestLedgerSchema(t *testing.T) {
 			for _, l := range first.Ledgers {
 				text.WriteString("\n" + l.Format())
 			}
-			again, err := sdl.Parse("service books\nenum Method { ach wire }\ntype Address { city: string }\n" + text.String())
+			again, err := sdl.Parse("service books\nenum Method { ach wire }\n" + text.String())
 			if err != nil {
 				t.Fatalf("%s: what Format writes does not parse: %v\n%s", name, err, text.String())
 			}
@@ -172,6 +172,21 @@ func TestLedgerSchema(t *testing.T) {
 		{"the same account without an id", accounts + "transfer Fee {\n  from fees\n  to fees }", 7, "from and to are both fees"},
 		{"a timeout on instant", accounts + "transfer Fee {\n  from org, to fees\n  instant\n  timeout: 3d }", 8, "timeout on an instant transfer"},
 
+		// what two calls could not be compared by
+		{"free JSON in fields", accounts + "transfer Fee { from org, to fees\n  fields {\n    ref: string\n    more: any\n  }\n}", 8, "field more is any, which does not compare exactly"},
+		{"a map in fields", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: map } }", 7, "field more is map"},
+		{"an object in fields", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: { city: string } } }", 7, "field more is object"},
+		{"a file in fields", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: file } }", 7, "field more is file"},
+		{"bytes in fields", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: bytes? } }", 7, "field more is bytes?"},
+		{"bytes by their format", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: string(byte) } }", 7, "field more is bytes"},
+		{"a number with a fraction in fields", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: float! } }", 7, "field more is float"},
+		{"a list of such numbers", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: [float] } }", 7, "field more is [float]"},
+		{"a list of maps", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: [map] } }", 7, "field more is [map]"},
+		{"a list of lists", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: [[string]] } }", 7, "field more is [[string]]"},
+		{"a type of the product's own", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: Address } }", 7, "field more is Address, which is no declared enum"},
+		{"a list of such a type", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: [Address]? } }", 7, "field more is [Address]?, which is no declared enum"},
+		{"a type that nobody declares", accounts + "transfer Fee { from org, to fees\n  fields {\n    more: Nothing } }", 7, "field more is Nothing, which is no declared enum"},
+
 		// what cannot be read, or would not generate
 		{"no unit", "account org(id: uuid)", 1, "declares no unit"},
 		{"two units", "unit credit\nunit point", 3, "unit is declared twice"},
@@ -202,7 +217,7 @@ func TestLedgerSchema(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := sdl.ParseFiles([]sdl.File{
-				{Path: "service.loom", Src: "service books"},
+				{Path: "service.loom", Src: "service books\ntype Address { city: string }"},
 				{Path: "money/payouts.loom", Src: "ledger Payouts {\n" + tc.body + "\n}"},
 			})
 			refusedAt(t, err, "money/payouts.loom", tc.line, tc.want)
@@ -277,7 +292,6 @@ func asJSON(t *testing.T, v any) string {
 
 const everyLedgerForm = `
 enum Method { ach wire }
-type Address { city: string }
 /// What we owe,
 /// and to whom.
 ///
@@ -287,8 +301,8 @@ ledger Everything {
     /// How it goes.
     fields {
       /// The bank's way.
-      method: Method! days: [int] tags: [[string?]]? sent: timestamp? raw: bytes
-      doc: file extra: map other: any share: float ok: bool! to_address: Address code: string(iban) id_of: uuid }
+      method: Method! days: [int] tags: [string?]? sent: timestamp? ways: [Method]
+      ok: bool! code: string(iban) id_of: uuid }
   }
   /// Money that is ours.
   transfer Take { instant, from org, to house_fees }
@@ -314,18 +328,13 @@ ledger Everything {
     fields {
       code: string(iban)
       days: [int]
-      doc: file
-      extra: map
       id_of: uuid
       /// The bank's way.
       method: Method!
       ok: bool!
-      other: any
-      raw: bytes
       sent: timestamp?
-      share: float
-      tags: [[string?]]?
-      to_address: Address
+      tags: [string?]?
+      ways: [Method]
     }
   }
   /// Money that is ours.

@@ -525,10 +525,11 @@ A service that counts money, credits or stock declares a `ledger`: its unit, its
 accounts, and the transfers that move an amount from one account to
 another ([ADR 0023](adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
 Loom generates a type for each account, a command for each transfer and for each later
-step, and the events of the steps. **This version declares and generates a ledger. It does not post
-transfers yet**: dispatching one of its commands is an error, and nothing is written.
+step, and the events of the steps. A transfer writes its event, its two entries and both balances
+in one transaction, once for each `TransferID`, and takes no account below its `min`. **This version does not
+settle, fail or return a transfer yet**: those commands are an error, and nothing is written.
 
-Makes unnecessary, once transfers are posted: a balance as a number in a `record` or an aggregate; code that
+Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
 changes the other side of a transfer; a list of the transfers that were counted already.
 
 ```

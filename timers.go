@@ -85,7 +85,7 @@ func timerKey(cmd Command, explicit string) string {
 }
 
 func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, meta Metadata) error {
-	data, err := json.Marshal(sc.Command)
+	data, err := c.reg.storedJSON(sc.Command)
 	if err != nil {
 		return err
 	}
@@ -324,6 +324,9 @@ func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
 				return cmd, json.Unmarshal(raw, cmd)
 			}
 		}
+	}
+	if cmd := c.reg.newLedgerCommand(cmdType); cmd != nil {
+		return cmd, readLedgerCommand(raw, cmd)
 	}
 	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
 }

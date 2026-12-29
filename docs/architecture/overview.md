@@ -55,7 +55,9 @@ limits separate from normal project loading. For schema branches see
 | Construction | [client](../../client.go) | `New` |
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
-| Commands of a ledger, refused until transfers are posted | [ledger](../../ledger.go) | `refuseLedgerCommand` |
+| A transfer: lock, look up, append, add | [posting](../../ledger_post.go) | `postTransfer` |
+| Entries and balances, and the checks in the statement | [ledger store](../../ledger_store.go) | `writeLedgerStep` |
+| Unit, scale and minimums as the store keeps them | [ledger store](../../ledger_store.go) | `migrateLedgers` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Snapshot backfill and rebuild | [backfill](../../snapshot_backfill.go) | `BackfillSnapshots` |
 | Operator snapshot command | [command](../../cli/snapshots/run.go) | `Run` |

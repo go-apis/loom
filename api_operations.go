@@ -241,6 +241,10 @@ func (c *Client) apiDeleteStreams(w http.ResponseWriter, r *http.Request) {
 				notFound = append(notFound, id)
 				continue
 			}
+			if errors.Is(err, ErrTransferStays) {
+				apiError(w, http.StatusConflict, err.Error())
+				return
+			}
 			apiError(w, http.StatusInternalServerError, err.Error())
 			return
 		}

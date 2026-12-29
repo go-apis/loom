@@ -23,7 +23,7 @@ func TestLedgerSchema(t *testing.T) {
 	paidAt := time.Date(2026, 3, 2, 9, 30, 0, 0, time.UTC)
 	// the literals of section 3 of the spec, with a namespace and typed accounts
 	commands := []loom.Command{
-		&booksgen.PostPay{Namespace: "eu", TransferID: id, Org: booksgen.PayoutsOrg(org), Payee: booksgen.PayoutsPayee(payee), Amount: 125_00000000, Unit: "USD", PaymentID: p},
+		&booksgen.PostPay{Namespace: "eu", TransferID: id, Org: booksgen.PayoutsOrg(org), Payee: booksgen.PayoutsPayee(payee), Amount: 125_00000000, Unit: "USD", Method: booksgen.PayMethodAch, PaymentID: p},
 		&booksgen.SettlePayouts{Namespace: "eu", TransferID: id, At: paidAt},
 		&booksgen.FailPayouts{Namespace: "eu", TransferID: id, Reason: "R03"},
 		&booksgen.ReturnPayouts{Namespace: "eu", TransferID: id, ReturnID: r, Amount: 125_00000000, Reason: "R10"},
@@ -34,7 +34,7 @@ func TestLedgerSchema(t *testing.T) {
 
 	t.Run("commands", func(t *testing.T) {
 		wantJSON := map[string]string{
-			"PostPay":       `{"namespace":"eu","transfer_id":"` + id.String() + `","org":"` + org.String() + `","payee":"` + payee.String() + `","amount":12500000000,"unit":"USD","payment_id":"` + p.String() + `"}`,
+			"PostPay":       `{"namespace":"eu","transfer_id":"` + id.String() + `","org":"` + org.String() + `","payee":"` + payee.String() + `","amount":12500000000,"unit":"USD","method":"ach","payment_id":"` + p.String() + `"}`,
 			"SettlePayouts": `{"namespace":"eu","transfer_id":"` + id.String() + `","at":"2026-03-02T09:30:00Z"}`,
 			"PostPurchase":  `{"namespace":"eu","transfer_id":"` + id.String() + `","customer":"` + org.String() + `","amount":10}`,
 		}
@@ -70,7 +70,7 @@ func TestLedgerSchema(t *testing.T) {
 
 	t.Run("registry", func(t *testing.T) {
 		reg := books.NewRegistry()
-		if len(reg.Ledgers) != 2 || reg.Ledgers[0].Name != "Credits" || reg.Ledgers[1].Name != "Payouts" {
+		if len(reg.Ledgers) != 3 || reg.Ledgers[0].Name != "Credits" || reg.Ledgers[1].Name != "Payouts" || reg.Ledgers[2].Name != "Stock" {
 			t.Fatalf("the ledgers are %+v", reg.Ledgers)
 		}
 		credits, payouts := reg.Ledgers[0], reg.Ledgers[1]
@@ -105,8 +105,8 @@ func TestLedgerSchema(t *testing.T) {
 				t.Errorf("ledger %s: no event %s", l.Name, l.Pending)
 			}
 		}
-		if made != 5 {
-			t.Errorf("%d transfers, want 5", made)
+		if made != 6 {
+			t.Errorf("%d transfers, want 6", made)
 		}
 	})
 
@@ -137,22 +137,13 @@ func TestLedgerSchema(t *testing.T) {
 			return stats
 		}
 
-		// posting is not built yet: a ledger's command is refused by name, and
+		// a step after the first is not built yet: it is refused by name, and
 		// nothing is written that no balance knows of
-		for _, cmd := range commands {
-			ledger := "Payouts"
-			if cmd.LoomCommand() == "PostPurchase" {
-				ledger = "Credits"
-			}
+		for _, cmd := range commands[1:4] {
 			err := cli.Dispatch(t.Context(), cmd)
-			if err == nil || !strings.Contains(err.Error(), cmd.LoomCommand()+": ledger "+ledger+" is declared") {
+			if err == nil || !strings.Contains(err.Error(), cmd.LoomCommand()+": this version of loom posts the transfers of ledger Payouts") {
 				t.Fatalf("%s: got %v", cmd.LoomCommand(), err)
 			}
-		}
-		// and it takes the event with it that a policy answered
-		err = cli.Dispatch(t.Context(), &booksgen.Approve{CommandBase: loom.CommandBase{Namespace: "eu", AggregateID: p}, Org: org, Payee: payee, Amount: 5})
-		if err == nil || !strings.Contains(err.Error(), "PostPay: ledger Payouts is declared") {
-			t.Fatalf("an approval whose transfer is refused: got %v", err)
 		}
 		if now := logged(); len(now) != 0 {
 			t.Fatalf("the refused commands left in the log: %v", now)

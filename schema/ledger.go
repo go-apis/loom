@@ -75,7 +75,7 @@ type LedgerTransfer struct {
 	// 5m, 1h, 1d). Empty is for ever.
 	Timeout string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	// Fields are what else the transfer carries, in its command and in each
-	// of its events.
+	// of its events: only what compares exactly (comparesExactly).
 	Fields *Payload `yaml:"fields,omitempty" json:"fields,omitempty"`
 }
 
@@ -205,9 +205,11 @@ func (l *Ledger) Commands() []*Command {
 //   - amount: what this step moved, in the smallest part of the unit.
 //   - at: when it happened, as reported; counts_from: the date from which it counts.
 //   - replaces: the transfer that this one is posted in place of.
-//   - the fields of every transfer of the ledger, each null in an event of a
-//     transfer without it. They are never required: a transfer may be given a
-//     field later, and the steps before that do not have it.
+//   - the fields of every transfer of the ledger, each null if the caller did not set
+//     it, or the transfer has no such field. Only a field that is declared with ? can be set
+//     to zero, false or empty text: Go has one value for that and for not set in any
+//     other. They are never required: a transfer may be given a field later, and the
+//     steps before that do not have it.
 //
 // An instant transfer has one event, Settled.
 func (l *Ledger) Events() []*Event {
@@ -425,6 +427,8 @@ func (l *Ledger) Problems() []LedgerProblem {
 				fail(t, key, "transfer %s: field %s is @pii: the steps of a transfer are permanent, so they hold ids and never names", t.Name, name)
 			case len(f.Allow) > 0:
 				fail(t, key, "transfer %s: field %s takes no @allow", t.Name, name)
+			case !comparesExactly(f):
+				fail(t, key, "transfer %s: field %s is %s, which does not compare exactly. A field is a uuid, a string, an int, a bool, a timestamp or a declared enum, or a list of one of these: keep anything else in the product, and name it here by its id", t.Name, name, formatType(f))
 			}
 			if slices.Contains(ledgerFieldNames, goKey(name)) {
 				fail(t, key, "transfer %s: field %s has the name of a field that the ledger's commands or events have themselves: rename it", t.Name, name)
@@ -443,6 +447,22 @@ func (l *Ledger) Problems() []LedgerProblem {
 	return out
 }
 
+// comparesExactly reports whether two values of the field are the same or not without
+// doubt, which is how a repeated transfer is told from another one. That a type
+// with a name is an enum shows once the whole schema is read (LedgerClashes).
+func comparesExactly(f *Payload) bool {
+	if f.Type == "array" && f.Items != nil {
+		f = f.Items
+	}
+	switch f.Type {
+	case "string":
+		return f.Format != "byte"
+	case "integer", "boolean":
+		return true
+	}
+	return f.Ref != ""
+}
+
 func secretWithin(pl *Payload) bool {
 	return within(pl, func(p *Payload) bool { return p.Secret })
 }
@@ -453,15 +473,7 @@ func within(pl *Payload, is func(*Payload) bool) bool {
 	if pl == nil {
 		return false
 	}
-	if is(pl) || within(pl.Items, is) {
-		return true
-	}
-	for _, p := range pl.Properties {
-		if within(p, is) {
-			return true
-		}
-	}
-	return false
+	return is(pl) || within(pl.Items, is)
 }
 
 // sameType compares two fields without what an event leaves out of them.
@@ -472,10 +484,11 @@ func sameType(a, b *Payload) bool {
 	return reflect.DeepEqual(x, y)
 }
 
-// LedgerClashes lists what a ledger has in common with another declaration of
-// the schema: its own name is the type of its streams, and its commands, events
-// and account references are Go types beside those of the others. isOwn tells
-// the ledgers' events from those that others declare.
+// LedgerClashes lists what is wrong between a ledger and the other declarations of
+// the schema. Its own name is the type of its streams, and its commands, events
+// and account references are Go types beside those of the others. A type that one of
+// its fields names is an enum. isOwn tells the ledgers' events from those that
+// others declare.
 func (s *Schema) LedgerClashes(isOwn func(*Event) bool) []LedgerProblem {
 	if len(s.Ledgers) == 0 {
 		return nil
@@ -537,6 +550,16 @@ func (s *Schema) LedgerClashes(isOwn func(*Event) bool) []LedgerProblem {
 		}
 		for _, t := range l.Transfers {
 			claim(t, "the command", t.Command())
+			for _, name := range slices.Sorted(maps.Keys(payloadProps(t.Fields))) {
+				f := t.Fields.Properties[name]
+				ref := f.Ref
+				if f.Items != nil {
+					ref = f.Items.Ref
+				}
+				if ref != "" && s.FindEnum(ref) == nil {
+					out = append(out, LedgerProblem{LedgerPart{t, "fields." + name}, fmt.Sprintf("ledger %s: transfer %s: field %s is %s, which is no declared enum: keep a type of the product's own in the product, and name it here by its id", l.Name, t.Name, name, formatType(f))})
+				}
+			}
 		}
 		for _, name := range []string{l.SettleCommand(), l.FailCommand(), l.ReturnCommand()} {
 			claim(l, "its command", name)
@@ -662,6 +685,8 @@ func formatType(p *Payload) string {
 		text = "[" + formatType(p.Items) + "]"
 	case p.Type == "object" && p.Format == "file":
 		text = "file"
+	case p.Type == "object" && p.Properties != nil:
+		text = "object"
 	case p.Type == "object":
 		text = "map"
 	case p.Format == "uuid":

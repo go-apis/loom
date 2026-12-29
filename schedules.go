@@ -99,7 +99,7 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 		if s.Run == nil {
 			cmd := s.New()
 			var err error
-			if raw, err = json.Marshal(cmd); err != nil {
+			if raw, err = c.reg.storedJSON(cmd); err != nil {
 				return err
 			}
 			ns, _ = cmd.CommandTarget()

@@ -33,6 +33,7 @@ var (
 //	  transfer Pay {
 //	    from org, to payee
 //	    fields {
+//	      method: PayMethod
 //	      payment_id: uuid!
 //	    }
 //	  }
@@ -123,6 +124,7 @@ type PostPay struct {
 	Amount int64 `json:"amount"`
 	// Unit is what is moved, such as USD.
 	Unit      string    `json:"unit"`
+	Method    PayMethod `json:"method"`
 	PaymentID uuid.UUID `json:"payment_id"`
 	// At is when it happened, if that is not now.
 	At time.Time `json:"at,omitzero"`
@@ -134,6 +136,13 @@ type PostPay struct {
 func (*PostPay) LoomCommand() string { return "PostPay" }
 
 func (c PostPay) CommandTarget() (string, uuid.UUID) { return c.Namespace, c.TransferID }
+
+func (c *PostPay) Validate() error {
+	if c.Method != "" && !c.Method.Valid() {
+		return fmt.Errorf("method must be one of the PayMethod values")
+	}
+	return nil
+}
 
 // PostPayOut posts a transfer PayOut of ledger Payouts, from payee to provider.
 // It waits as pending until SettlePayouts or FailPayouts.
@@ -212,6 +221,7 @@ type PayoutsFailed struct {
 	CountsFrom time.Time  `json:"counts_from"`
 	From       string     `json:"from"`
 	FromId     uuid.UUID  `json:"from_id"`
+	Method     *PayMethod `json:"method"`
 	PaymentId  *uuid.UUID `json:"payment_id"`
 	Reason     string     `json:"reason"`
 	Replaces   *uuid.UUID `json:"replaces"`
@@ -230,6 +240,7 @@ type PayoutsPending struct {
 	CountsFrom time.Time  `json:"counts_from"`
 	From       string     `json:"from"`
 	FromId     uuid.UUID  `json:"from_id"`
+	Method     *PayMethod `json:"method"`
 	PaymentId  *uuid.UUID `json:"payment_id"`
 	Replaces   *uuid.UUID `json:"replaces"`
 	To         string     `json:"to"`
@@ -249,6 +260,7 @@ type PayoutsReturned struct {
 	From       string     `json:"from"`
 	FromId     uuid.UUID  `json:"from_id"`
 	Left       int64      `json:"left"`
+	Method     *PayMethod `json:"method"`
 	PaymentId  *uuid.UUID `json:"payment_id"`
 	Reason     string     `json:"reason"`
 	Replaces   *uuid.UUID `json:"replaces"`
@@ -269,6 +281,7 @@ type PayoutsSettled struct {
 	CountsFrom time.Time  `json:"counts_from"`
 	From       string     `json:"from"`
 	FromId     uuid.UUID  `json:"from_id"`
+	Method     *PayMethod `json:"method"`
 	PaymentId  *uuid.UUID `json:"payment_id"`
 	Replaces   *uuid.UUID `json:"replaces"`
 	To         string     `json:"to"`

@@ -144,6 +144,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   a `process registry` or an aggregate and a reactor whose names differ only in case, wrote one file over the other, and
   the generated Go did not compile. The second one now has a file of its own, as `shiporder_2.go`. No other file
   changes its name.
+- **A null in a list of an enum, `[Method?]`, no longer panics** in the generated `Validate` of a command. It is no value to check.
+  Run `loom generate` again if a command has such a list; no other generated code changes.
 - **A known limit**, as in `v0.223.0`: the check of the schema does not prove that Go accepts every name and type in it.
   Two processes of one name, or a type that holds itself, pass the check, and `go build` refuses the generated Go. A
   declaration whose name starts with an underscore can be missing from a service that builds
@@ -158,8 +160,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   writes `<ledger>_ledger_gen.go` with a type for each account, a command for each transfer, the commands
   to settle, fail and return one, and four events that processes, policies and projections can
   subscribe to. `loom graph`, `loom compat`, `loom check` and the agent skill know ledgers, and `loom adopt` finds a
-  balance kept by hand (`hand-kept-balance`). **Transfers are not posted yet**: dispatching one of these commands is an
-  error, and nothing is written. A schema without a ledger generates the same files as before.
+  balance kept by hand (`hand-kept-balance`). The `fields` of a transfer hold ids, text, whole numbers, booleans, dates, enums and lists of
+  these; anything else is refused with its file and line. A schema without a ledger generates the same files as before.
+- **Transfers of a ledger are posted**, on PostgreSQL and SQLite. The event, an entry for each of the two accounts and both
+  balances are written in one transaction, together with what else the dispatch or the policy does. The same `TransferID` again does
+  nothing, and with other content it is a `*loom.TransferMismatchError`. A transfer that would take an account below its
+  `min` is a `*loom.InsufficientError`, and one that would take a balance past half of 64 bits, or all that moved through an
+  account past 64 bits, a `*loom.LedgerRangeError`. `DeleteStream` refuses the id of a transfer with `loom.ErrTransferStays`, which the API
+  answers with 409. **Run `Migrate` first**: it adds four tables for a service that declares a ledger, and
+  writes each ledger's unit, scale and minimums, which every build then obeys. Once a transfer is posted, `Migrate` and `Start`
+  refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare. **A transfer
+  cannot be settled, failed or returned yet**: those three commands are an error, and so is `Replaces`.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name

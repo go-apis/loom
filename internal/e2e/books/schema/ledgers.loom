@@ -1,3 +1,5 @@
+enum PayMethod { ach wire }
+
 ledger Payouts {
   unit currency { scale: 8 }
 
@@ -6,7 +8,7 @@ ledger Payouts {
   account fees
   account provider(id: uuid)
 
-  transfer Pay    { from org, to payee    fields { payment_id: uuid! } }
+  transfer Pay    { from org, to payee    fields { payment_id: uuid! method: PayMethod } }
   transfer Fee    { from org, to fees     instant }
   transfer PayOut { from payee, to provider }
 }
@@ -17,4 +19,30 @@ ledger Credits {
   account sales
   transfer Purchase { from sales, to customer  instant }
   transfer Unlock   { from customer, to sales  instant }
+}
+
+/// A transfer with a field of each kind.
+ledger Stock {
+  unit piece
+  account shelf(id: uuid)
+  account supplier
+  transfer Receive {
+    from supplier, to shelf
+    fields {
+      order_id: uuid!
+      line: int
+      pieces: int?
+      checked: bool
+      note: string
+      memo: string?
+      due: timestamp
+      until: timestamp?
+      method: PayMethod
+      tags: [string]
+      days: [timestamp]
+      seals: [int]
+      ways: [PayMethod]
+      tried: [PayMethod?]
+    }
+  }
 }

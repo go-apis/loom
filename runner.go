@@ -125,6 +125,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.checkFloor(ctx); err != nil {
 		return err
 	}
+	if err := c.checkLedgers(ctx); err != nil {
+		return err
+	}
 	if err := c.keepVersionFloor(ctx); err != nil {
 		return err
 	}

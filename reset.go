@@ -103,6 +103,10 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 	// Nor is what tells Loom's files beside a SQLite database from others.
 	tables = slices.DeleteFunc(tables, func(t string) bool { return t == "loom_timer_files" })
 
+	// What a ledger counts in and its minimums are its schema, not data: a
+	// transfer after the reset still obeys them.
+	tables = slices.DeleteFunc(tables, func(t string) bool { return t == "loom_ledgers" || t == "loom_ledger_accounts" })
+
 	paging := slices.Contains(tables, "loom_page_scopes")
 	if paging && c.pool != nil {
 		if err := lockTypedPageTablesForReset(ctx, tx, tables); err != nil {

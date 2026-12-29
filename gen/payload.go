@@ -115,7 +115,11 @@ func (g *generator) validateDef(b *strings.Builder, name string, payload *schema
 			}
 			checks = append(checks, fmt.Sprintf("\tif %s {\n\t\treturn fmt.Errorf(\"%s must be one of the %s values\")\n\t}\n", cond, field, pl.Ref))
 		case pl.Type == "array" && pl.Items != nil && pl.Items.Ref != "" && g.s.FindEnum(pl.Items.Ref) != nil:
-			checks = append(checks, fmt.Sprintf("\tfor _, v := range c.%s {\n\t\tif !v.Valid() {\n\t\t\treturn fmt.Errorf(\"%s must hold %s values\")\n\t\t}\n\t}\n", goName(field), field, pl.Items.Ref))
+			cond := "!v.Valid()"
+			if pl.Items.Nullable {
+				cond = "v != nil && " + cond
+			}
+			checks = append(checks, fmt.Sprintf("\tfor _, v := range c.%s {\n\t\tif %s {\n\t\t\treturn fmt.Errorf(\"%s must hold %s values\")\n\t\t}\n\t}\n", goName(field), cond, field, pl.Items.Ref))
 		}
 	}
 	if len(checks) == 0 {

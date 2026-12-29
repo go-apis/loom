@@ -104,7 +104,7 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	// older than a key (pii_replaced.go): they can be what the key is made for.
 	rows := make([][]any, 0, len(cmds))
 	for i, cmd := range cmds {
-		raw, err := json.Marshal(cmd)
+		raw, err := c.reg.storedJSON(cmd)
 		if err != nil {
 			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
 		}

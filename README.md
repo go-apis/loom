@@ -606,8 +606,8 @@ ledger Payouts {
 
 A `ledger` declares accounts and the transfers between them
 ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
-**This version parses it and generates its code. It does not post transfers yet**: dispatching one of
-a ledger's commands is an error, and nothing is written.
+**This version posts transfers. It does not settle, fail or return them yet**, and does not time them out: those commands are an
+error, and nothing is written.
 
 - `unit credit` is one fixed unit. With `unit currency` each transfer gives its own, such as `USD`. `scale`
   is the number of decimals, 0 to 8 and 0 if unset. An amount is a whole number of the smallest part: 1250 at scale 2 is 12.50.
@@ -615,12 +615,34 @@ a ledger's commands is an error, and nothing is written.
   that no new transfer may take the account below.
 - A transfer waits as pending until it settles or fails. `timeout` makes it fail after that time, and
   `instant` settles it at once. `fields` are what else its command and events carry. They are permanent, so
-  `@pii` and `@secret` are refused there.
+  `@pii` and `@secret` are refused there. A field is a `uuid`, `string`, `int`, `bool`, `timestamp` or a declared enum, or a list
+  of one of these: two calls can then be told apart without doubt. `any`, `map`, `file`, `bytes`, `float`, objects and your own types are
+  refused. Keep such data in the product, and name it here by its id.
 
 `loom generate` writes `loomgen/payouts_ledger_gen.go`: the account types `PayoutsOrg(id)`, `PayoutsPayee(id)` and
 `PayoutsFees{}`; the commands `PostPay`, `PostFee`, `SettlePayouts`, `FailPayouts` and `ReturnPayouts`; and the events
 `PayoutsPending`, `PayoutsSettled`, `PayoutsFailed` and `PayoutsReturned`. A policy dispatches the
 commands, and reactors and projections subscribe to the events, like any others. No aggregate or record may emit them.
+
+Posting a transfer writes its event, an entry for each account and both balances in the transaction of the dispatch. So
+several transfers in one dispatch are all posted or none, and a refused transfer of a policy also takes back the event that it answers.
+
+- **The same `TransferID` again does nothing.** With other content it is a `*loom.TransferMismatchError`. A date that you leave out
+  is filled in, and is then not part of the comparison: leave it out in the repeat as well. A date in another zone is the same date.
+  A `nil` list and an empty one are not the same content, nor are `nil` and a zero in a field with `?`.
+  A build that lacks a field which is set in a stored transfer does not run it: redrive the timer, run the plan or send the batch item again
+  in a build that has the field.
+- **A field that the caller did not set is null in the events.** In a field without `?`, Go has one value for not set and for `0`, `false` or empty
+  text, so these are null too, also with `!`: check for `nil` before you read one. Declare `int?` where a zero says something.
+- **`*loom.InsufficientError`** has the account, what was available and what was asked. What is still pending on its way in cannot be spent.
+- **`*loom.LedgerRangeError`**: a new transfer takes no balance further than 2^62-1 from zero, half of what 64 bits hold. All
+  that came into an account, or went out of it, has to fit 64 bits too, less what failed or came back: 92 billion for each unit at 8 decimals. So a
+  transfer that fails or comes back always has room.
+- **A transfer is never deleted.** `DeleteStream` refuses its id with `loom.ErrTransferStays`.
+- **The store keeps the declaration.** `Migrate` writes the unit, the scale and the minimums, and every build obeys what is stored,
+  also one from before a new `min`. Until `Migrate` has run, a transfer is refused. If builds state a `Config.Release`, the `Migrate` of an
+  older one leaves the minimums of a newer one alone. Without releases, the last `Migrate` decides, and logs a warning
+  if it lowers a minimum. Once a transfer is posted, `Migrate` and `Start` refuse another unit or scale.
 
 ## Series: time-series observations
 

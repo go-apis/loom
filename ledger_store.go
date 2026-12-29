@@ -1,0 +1,344 @@
+package loom
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// ledgerLimit is how far from zero a new transfer may take a counter: half of
+// what 64 bits hold. It is not for MovedIn and MovedOut, which may use all 64
+// bits.
+const ledgerLimit = 1<<62 - 1
+
+// ledgerCounters is what the store counts for one account and unit, or what a
+// step adds to it. PendingOut is on its way out, and has left the other two
+// already. PendingIn is on its way in, and is in Balance already.
+//
+// MovedIn and MovedOut are all that ever came in and went out, pending or
+// settled, less what failed or came back. Balance is always the difference of
+// the two. They are what makes room for returns: a settled transfer is in no
+// other counter any more, and may still come back years later. Whatever comes
+// back, in any order, Available and Balance stay between -MovedOut and MovedIn, and
+// these two only fall. So as long as they fit, each later step does.
+type ledgerCounters struct {
+	Available, Balance, PendingIn, PendingOut, MovedIn, MovedOut int64
+}
+
+// list is the counters in the order of the columns.
+func (n ledgerCounters) list() [6]int64 {
+	return [6]int64{n.Available, n.Balance, n.PendingIn, n.PendingOut, n.MovedIn, n.MovedOut}
+}
+
+// ledgerChange is what a step does to one of its two accounts.
+type ledgerChange struct {
+	account LedgerAccount
+	by      ledgerCounters
+	// minimum is what the step may not take Available below, nil for none
+	minimum *int64
+}
+
+// ledgerEntry is the step that changes belong to.
+type ledgerEntry struct {
+	evt            *Event
+	step, unit     string
+	at, countsFrom time.Time
+}
+
+const ledgerBalanceKey = `service=$1 AND namespace=$2 AND ledger=$3 AND account=$4 AND account_id=$5 AND unit=$6`
+
+// The row is changed only where each sum stays in its bounds and above the
+// minimum, in the statement that adds. The bounds are for the counter as it is,
+// not for the sum: PostgreSQL would stop at a sum that is too large, and SQLite
+// would go on with a float.
+const addToBalanceSQL = `
+	UPDATE loom_ledger_balances SET
+		available=available+$7, balance=balance+$8, pending_in=pending_in+$9, pending_out=pending_out+$10,
+		moved_in=moved_in+$11, moved_out=moved_out+$12
+	WHERE ` + ledgerBalanceKey + `
+	  AND available BETWEEN $13 AND $14 AND balance BETWEEN $15 AND $16
+	  AND pending_in BETWEEN $17 AND $18 AND pending_out BETWEEN $19 AND $20
+	  AND moved_in BETWEEN $21 AND $22 AND moved_out BETWEEN $23 AND $24`
+
+// writeLedgerStep writes the entries of a new transfer's step and adds them to
+// the balances. The caller holds the log lock and has appended the event.
+// changes are in the order of their keys, so two units of work that share accounts
+// lock them in one order.
+func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, changes []ledgerChange) error {
+	for _, ch := range changes {
+		key := []any{c.reg.Service, e.evt.Namespace, ch.account.Ledger, ch.account.Name, ch.account.ID, e.unit}
+		// a row that is not there yet is put in at zero, so the first debit of
+		// an account is checked like any other
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO loom_ledger_balances (service, namespace, ledger, account, account_id, unit)
+			VALUES ($1,$2,$3,$4,$5,$6)
+			ON CONFLICT DO NOTHING`, key...); err != nil {
+			return err
+		}
+		args := key[:len(key):len(key)]
+		for _, by := range ch.by.list() {
+			args = append(args, by)
+		}
+		for i, by := range ch.by.list() {
+			limit := int64(ledgerLimit)
+			if i >= 4 {
+				limit = math.MaxInt64 // MovedIn and MovedOut
+			}
+			low, high := ledgerRoom(by, limit)
+			if i == 0 && ch.minimum != nil {
+				// by is below zero here, and a minimum is zero or more
+				if *ch.minimum > math.MaxInt64+by {
+					low, high = 0, -1 // no number is enough, and none is between these
+				} else {
+					low = max(low, *ch.minimum-by)
+				}
+			}
+			args = append(args, low, high)
+		}
+		tag, err := tx.Exec(ctx, addToBalanceSQL, args...)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return c.ledgerRefusal(ctx, tx, key, e.unit, ch)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
+				available, balance, pending_in, pending_out, moved_in, moved_out,
+				global_seq, transfer_id, version, step, at, counts_from, recorded_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			append(args[:12:12], e.evt.GlobalSeq, e.evt.AggregateID, e.evt.Version, e.step, e.at, e.countsFrom, e.evt.At)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ledgerRoom is between what a counter must be for by to be added by a new
+// transfer, so that the sum is not past the limit. Only the side that it moves to
+// counts: an account that steps from outside took past the limit may still be
+// brought back.
+func ledgerRoom(by, limit int64) (low, high int64) {
+	switch {
+	case by < 0:
+		return -limit - by, math.MaxInt64
+	case by > 0:
+		return math.MinInt64, limit - by
+	}
+	return math.MinInt64, math.MaxInt64
+}
+
+// ledgerRefusal says why the row was not changed. The unit of work still holds
+// the log lock, so the row is as the statement found it.
+func (c *Client) ledgerRefusal(ctx context.Context, tx Tx, key []any, unit string, ch ledgerChange) error {
+	var available int64
+	if err := tx.QueryRow(ctx, `SELECT available FROM loom_ledger_balances WHERE `+ledgerBalanceKey, key...).Scan(&available); err != nil {
+		return fmt.Errorf("the balance of %s was not changed: %w", ch.account, err)
+	}
+	// a minimum is zero or more, so what is above it is a number that fits
+	if ch.minimum != nil && (available < *ch.minimum || available-*ch.minimum < -ch.by.Available) {
+		return &InsufficientError{Account: ch.account, Unit: unit, Available: available, Asked: -ch.by.Available, Min: *ch.minimum}
+	}
+	return &LedgerRangeError{Account: ch.account, Unit: unit, Amount: max(ch.by.Balance, -ch.by.Balance)}
+}
+
+// errNoLedger is a ledger that Migrate has not written to this store.
+var errNoLedger = errors.New("the store does not have it: run Migrate")
+
+// missingTable reports a table that the store does not have.
+func missingTable(err error) bool {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		return pg.Code == "42P01"
+	}
+	return err != nil && strings.Contains(err.Error(), "no such table: loom_ledger")
+}
+
+// keptLedger is a ledger's declaration as the store keeps it.
+type keptLedger struct {
+	unit    string
+	scale   int
+	release int64
+}
+
+func (k keptLedger) counts(l *LedgerDef) bool { return k.unit == l.Unit && k.scale == l.Scale }
+
+func (k keptLedger) differs(l *LedgerDef) error {
+	return fmt.Errorf("the store counts it in %s with %d decimals, and this build declares %s with %d. The amounts that are stored would mean others: declare another ledger instead",
+		k.unit, k.scale, l.Unit, l.Scale)
+}
+
+func (c *Client) keptLedger(ctx context.Context, q querier, l *LedgerDef) (k keptLedger, err error) {
+	err = q.QueryRow(ctx, `SELECT unit, scale, release FROM loom_ledgers WHERE service=$1 AND name=$2`,
+		c.reg.Service, l.Name).Scan(&k.unit, &k.scale, &k.release)
+	if errors.Is(err, ErrNoRows) || missingTable(err) {
+		err = errNoLedger
+	}
+	return k, err
+}
+
+// keptMinimum is the minimum of an account as the store keeps it, nil for none.
+func (c *Client) keptMinimum(ctx context.Context, q querier, ledger, account string) (minimum *int64, err error) {
+	err = q.QueryRow(ctx, `SELECT minimum FROM loom_ledger_accounts WHERE service=$1 AND ledger=$2 AND account=$3`,
+		c.reg.Service, ledger, account).Scan(&minimum)
+	if errors.Is(err, ErrNoRows) {
+		err = errNoLedger
+	}
+	return minimum, err
+}
+
+// ledgerPosted reports whether the store has a transfer of the ledger. The
+// entries count as well as the log: amounts without their events, which only a
+// Loom that knows no ledgers could leave, are amounts all the same.
+func (c *Client) ledgerPosted(ctx context.Context, q querier, l *LedgerDef) (posted bool, err error) {
+	err = q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_events WHERE service=$1 AND aggregate_type=$2)
+		OR EXISTS (SELECT 1 FROM loom_ledger_entries WHERE service=$1 AND ledger=$2)`,
+		c.reg.Service, l.Name).Scan(&posted)
+	return posted, err
+}
+
+// migrateLedgers writes the declaration of each ledger, which every build then
+// obeys. It holds the log lock, as a transfer does, so no transfer is posted
+// between the check and the change. A build whose release is older than the one
+// that wrote the declaration changes nothing of it: a rollback keeps the minimums.
+func (c *Client) migrateLedgers(ctx context.Context) error {
+	if len(c.reg.Ledgers) == 0 {
+		return nil
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := c.lockLog(ctx, tx); err != nil {
+		return err
+	}
+	for _, l := range c.reg.Ledgers {
+		if err := c.migrateLedger(ctx, tx, l); err != nil {
+			return fmt.Errorf("loom: ledger %s: %w", l.Name, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Client) migrateLedger(ctx context.Context, tx Tx, l *LedgerDef) error {
+	kept, err := c.keptLedger(ctx, tx, l)
+	if err != nil && !errors.Is(err, errNoLedger) {
+		return err
+	}
+	older := err == nil && c.release != 0 && c.release < kept.release
+	if err == nil && !kept.counts(l) {
+		posted, err := c.ledgerPosted(ctx, tx, l)
+		if err != nil {
+			return err
+		}
+		if posted || older {
+			return kept.differs(l)
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO loom_ledgers (service, name, unit, scale, release) VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (service, name) DO UPDATE SET unit=EXCLUDED.unit, scale=EXCLUDED.scale, release=EXCLUDED.release`,
+		c.reg.Service, l.Name, l.Unit, l.Scale, max(kept.release, c.release)); err != nil {
+		return err
+	}
+	for _, a := range l.Accounts {
+		minimum, err := c.keptMinimum(ctx, tx, l.Name, a.Name)
+		if err != nil && !errors.Is(err, errNoLedger) {
+			return err
+		}
+		if err == nil && older {
+			continue
+		}
+		if minimum != nil && (a.Min == nil || *a.Min < *minimum) {
+			c.log.WarnContext(ctx, "loom: Migrate lowers or removes the minimum of an account", "ledger", l.Name, "account", a.Name, "was", *minimum)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO loom_ledger_accounts (service, ledger, account, minimum) VALUES ($1,$2,$3,$4)
+			ON CONFLICT (service, ledger, account) DO UPDATE SET minimum=EXCLUDED.minimum`,
+			c.reg.Service, l.Name, a.Name, a.Min); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkLedgers refuses to start a build that declares another unit or scale than
+// the one in which transfers are stored. One that Migrate has not run for yet
+// may start, and cannot post until it has.
+func (c *Client) checkLedgers(ctx context.Context) error {
+	for _, l := range c.reg.Ledgers {
+		kept, err := c.keptLedger(ctx, c.db, l)
+		if errors.Is(err, errNoLedger) || err == nil && kept.counts(l) {
+			continue
+		}
+		posted := false
+		if err == nil {
+			posted, err = c.ledgerPosted(ctx, c.db, l)
+		}
+		if err == nil && posted {
+			err = kept.differs(l)
+		}
+		if err != nil {
+			return fmt.Errorf("loom: ledger %s: %w", l.Name, err)
+		}
+	}
+	return nil
+}
+
+// transferVersion is the version that a transfer is at, 0 for none.
+func (c *Client) transferVersion(ctx context.Context, q querier, l *LedgerDef, namespace string, id uuid.UUID) (version int, err error) {
+	err = q.QueryRow(ctx, `
+		SELECT COALESCE(MAX(version), 0) FROM loom_events
+		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4`,
+		c.reg.Service, namespace, l.Name, id).Scan(&version)
+	return version, err
+}
+
+// ErrTransferStays is DeleteStream refusing an id that a transfer has. The
+// history of a ledger is never deleted: its balances would then hold what no
+// event says, and the same transfer could be posted again.
+var ErrTransferStays = errors.New("a transfer of a ledger has this id, and is never deleted")
+
+// refuseTransferDeletion refuses a delete that has removed events of these types
+// of stream, if one of them is a ledger. The store says which are, and not this
+// build: another one may have declared the ledger. The caller rolls back.
+func (c *Client) refuseTransferDeletion(ctx context.Context, tx Tx, namespace string, id uuid.UUID, removed map[string]bool) error {
+	rows, err := tx.Query(ctx, `SELECT name FROM loom_ledgers WHERE service=$1`, c.reg.Service)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ledger string
+		if err := rows.Scan(&ledger); err != nil {
+			return err
+		}
+		if removed[ledger] {
+			return fmt.Errorf("loom: %s/%s of ledger %s: %w", namespace, id, ledger, ErrTransferStays)
+		}
+	}
+	return rows.Err()
+}
+
+// refuseLostTransfer refuses to post a transfer that is in the balances and not in
+// the log. No build that knows ledgers deletes its event, but an older Loom does, and
+// so may a person with SQL. To post it again would move the money twice.
+func (c *Client) refuseLostTransfer(ctx context.Context, q querier, l *LedgerDef, namespace string, id uuid.UUID) error {
+	var counted bool
+	if err := q.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM loom_ledger_entries WHERE service=$1 AND namespace=$2 AND ledger=$3 AND transfer_id=$4)`,
+		c.reg.Service, namespace, l.Name, id).Scan(&counted); err != nil {
+		return err
+	}
+	if counted {
+		return fmt.Errorf("transfer %s of ledger %s is in the balances already, and its event is gone from the log: it is not posted a second time", id, l.Name)
+	}
+	return nil
+}

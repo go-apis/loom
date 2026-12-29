@@ -54,7 +54,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	names := make([]string, len(cmds))
 	for i, cmd := range cmds {
 		names[i] = cmd.LoomCommand()
-		if v, ok := cmd.(Validator); ok {
+		if v, ok := c.reg.validator(cmd); ok {
 			if err := v.Validate(); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}
@@ -268,7 +268,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 			return c.handleRecordCommand(ctx, tx, rec, rdef, cmd, meta)
 		}
 		if l := c.reg.ledgerForCommand(cmdName); l != nil {
-			return nil, refuseLedgerCommand(l, cmdName)
+			return c.handleLedgerCommand(ctx, tx, l, cmd, meta)
 		}
 		return nil, fmt.Errorf("loom: nothing handles command %s", cmdName)
 	}

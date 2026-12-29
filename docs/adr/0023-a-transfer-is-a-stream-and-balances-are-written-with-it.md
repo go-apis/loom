@@ -8,8 +8,8 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps: the schema, the generated code and this record come first. **Until posting is built, dispatching a
-ledger's command is an error** and writes nothing.
+in steps. The schema, the generated code and posting a transfer are built. **Settling, failing and returning are not yet: their
+commands are an error** and write nothing.
 
 ## Context
 
@@ -56,6 +56,71 @@ The transaction that appends the event also writes two tables:
 A balance is changed by adding in the database, never by reading it and writing it back. A missing row is
 first put in at zero. One statement then adds, checks the minimum, and checks that each sum fits 64 bits. A refusal
 rolls back everything, the event too.
+
+A row has six counters: what is available, the balance, what is pending on its way in and on its way out, and all that moved in and
+moved out. The pending ones are stored and not worked out, since the difference of two numbers that fit 64 bits may not fit.
+
+**A new transfer takes none of the first four further than 2^62-1 from zero**, half of the range. The check asks only about the side to
+which the counter moves: an account that returns took past half can still pay out.
+
+**A step that reports what has happened always fits.** Half of the range alone does not see to that. A settled transfer is in none of the
+four any more, so an account that is filled again after each payment could get back more than fits. That is what `moved_in` and `moved_out` are for:
+everything that ever came in or went out, less what failed or came back. A new transfer is refused if either
+would pass 64 bits. Whatever then fails, times out or comes back, in any order, the balance and what is available stay between
+`-moved_out` and `moved_in`, and those two only fall. The price is a limit on what moves through one account in one unit: 92 billion
+at 8 decimals. An account that only gets or only pays reaches half of that with its balance first.
+
+### The store keeps the declaration
+
+`loom_ledgers` and `loom_ledger_accounts` hold the unit, the scale and the minimums. `Migrate` writes them under the log lock, and a
+transfer reads them after it has that lock. It obeys what it reads there, whatever its own build declares. A build whose unit or scale differs is refused at
+its first transfer, and by `Migrate` and `Start` once a transfer is posted. `Start` lets a build in that `Migrate` has not run for, since
+`Migrate` may be called through the running service; it posts nothing until then. `Migrate` of a build with an older
+`Config.Release` leaves the minimums alone, so a rollback does not remove one. `Reset` keeps both tables.
+A service without a ledger gets none of the four tables.
+
+### The same transfer again
+
+The first event of the stream says what was asked. A repeat is compared with it, after the lock and before anything else is asked, also whether the amount or the unit could
+be posted at all, or whether its command would pass its own `Validate`, which every other command has to before its unit of work begins:
+the transfer, both accounts, the amount, the unit and the fields. A date that Loom filled in is equal to the date of recording, which is how it is
+told from one that the caller gave. A transfer whose given date is the very microsecond of recording is therefore recorded one microsecond later.
+Dates are kept to the microsecond, as the stores do. A field that is
+declared a date is compared as a moment, and text byte by byte. A list that is not given and one with nothing in it are not the same.
+
+**`fields` hold only what compares exactly**: a uuid, a string, an int, a bool, a timestamp or a declared enum, or a list of one of these.
+The schema refuses free JSON, a map, an object, a file, bytes, a float and a type of the product's own. Such values can be written in more than
+one way, or lose something on the way through JSON, and then whether two calls are the same is a guess. The product keeps them, and
+names them here by their id. So each value has one way to be written, and the comparison is whether the JSON of each field is the same.
+
+A transfer may be given a field later, and builds with and without it may run at the same time. So a field that the caller did not set is
+null in the event, which is the same as a field that is not there. A transfer is then the same for both builds as long as nobody sets the
+field. A zero that was given is other content: a 0 in an `int?`, empty text in a `string?`, a list with nothing in it. In a field without `?`, Go has
+one value for a zero and for not set, so both are null.
+
+What is compared is what the caller asked, also if the command waited in the store as a timer, a plan or an item of a batch. Its dates are
+written in UTC, because JSON has no seconds in the offset of a zone, and some zones had them until well into the last century. Text that
+is not UTF-8 is refused, both when a transfer is posted and when its command is stored: JSON has one sign for every wrong byte, so other
+such text would pass for the same. So is a date outside the years 0 to 9999 in UTC, which JSON does not have. Such a command cannot be written
+down at all, so it has no content that could be compared. It is refused for that reason, and not as another transfer, also if its id is
+taken and whatever else it asks for. A batch that comes over HTTP is checked before Go reads its JSON into the command: Go reads a wrong byte,
+and half of a pair of `\u` signs, as the sign U+FFFD and says nothing.
+
+Two builds may differ in the fields of a transfer, and any other command loses a field on its way through a build that lacks it. A
+transfer is permanent, so a build refuses a stored command of a ledger that it cannot say in full, and names what it lacks. Nothing is
+lost: the plan stays for a build that has the field, and the timer becomes a dead letter that can be redriven there. An item of a
+batch fails, and is asked again. A program that hands an older build the command itself is refused as well, unless the transfer is
+posted already: the event of that build has to say all that was asked, or nothing is written. Fields that are not set are not stored, so an added or removed field that nobody sets stops
+nothing.
+
+### A transfer is never deleted
+
+`DeleteStream` and its preview refuse an id that a transfer has, with `ErrTransferStays`, also when an aggregate has the id too: a delete goes by
+id, whatever the type. The store says what is a ledger, so a build that does not declare it refuses as well. The delete is judged by the events that it
+removed, under the log lock, and is rolled back.
+
+A Loom from before ledgers does not know this rule. So a new transfer also looks for entries with its id. If there are any and the event is gone, it is
+refused: posting it again would move the money twice. A unique index allows each step one entry for each account.
 
 ### The order of locks
 

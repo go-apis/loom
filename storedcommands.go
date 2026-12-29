@@ -69,6 +69,9 @@ func (c *Client) commandVersion(cmdType string) int {
 func (c *Client) decodeStoredCommand(cmdType string, version int, raw []byte) (Command, error) {
 	shape, ok := c.commandShape(cmdType)
 	if !ok {
+		if c.reg.ledgerForCommand(cmdType) != nil {
+			return c.reg.readStoredLedger(cmdType, raw)
+		}
 		return c.decodeCommand(cmdType, raw)
 	}
 	if version < 1 {
