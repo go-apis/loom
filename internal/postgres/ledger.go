@@ -7,8 +7,8 @@ package postgres
 // obeys, whatever its own build declares. release is the newest Config.Release
 // that wrote it. loom_ledger_entries has one row for each account and step,
 // and is only ever added to: what the step adds to each counter of the
-// account. loom_ledger_balances has the sums. account_id is all zeros for an
-// account that is declared without an id.
+// account. Its key is the order of a statement. loom_ledger_balances has the
+// sums. account_id is all zeros for an account that is declared without an id.
 const LedgerDDL = `
 CREATE TABLE IF NOT EXISTS loom_ledgers (
 	service text NOT NULL,
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS loom_ledger_entries (
 	at          timestamptz NOT NULL,
 	counts_from timestamptz NOT NULL,
 	recorded_at timestamptz NOT NULL,
-	PRIMARY KEY (service, namespace, ledger, account, account_id, unit, global_seq)
+	PRIMARY KEY (service, namespace, ledger, account, account_id, global_seq)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS loom_ledger_entries_transfer ON loom_ledger_entries (service, namespace, ledger, transfer_id, version, account, account_id);

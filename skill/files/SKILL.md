@@ -370,6 +370,12 @@ stays pending until a command settles or fails it.
 - Give the date of the bank as `At`, also a late one. Never leave a step
   out because an account would go below its `min`: no step is refused for
   that, and `Client.OverdrawnAccounts` lists such accounts.
+- Read an account with `Client.Balance`, `Client.BalanceAt` (at a date) and
+  `Client.Statement` (its steps, by page). In a handler or a policy use
+  `loom.Balance(ctx, namespace, loomgen.PayoutsOrg(id), "USD")` and
+  `loom.Transfer(ctx, "Payouts", namespace, id)`: they read in the
+  transaction that is under way. Do not guard a limit with them: another
+  transfer may come between. Declare a `min`.
 - To pay again, post a new transfer with `Replaces`, once the old one
   failed or came back in full.
 - Amounts are whole numbers of the smallest part: 1250 at scale 2 is

@@ -157,6 +157,7 @@ type transferStep struct {
 	CountsFrom time.Time `json:"counts_from"`
 	Reason     string    `json:"reason"`
 	ReturnID   uuid.UUID `json:"return_id"`
+	Replaces   uuid.UUID `json:"replaces"`
 
 	evt *Event
 }

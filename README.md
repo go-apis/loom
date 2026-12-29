@@ -644,6 +644,17 @@ several transfers in one dispatch are all posted or none, and a refused transfer
   step that ends the old one and the new transfer can go in one dispatch, in this order. Loom does not refuse a second transfer that replaces the same one.
 - **No minimum refuses a step**, so an account may end below its `min`. `Client.OverdrawnAccounts(ctx, after, limit)` lists the accounts that have less available than
   the minimum that the store keeps, page by page, until they have it again.
+- **`Client.Balance(ctx, namespace, loomgen.PayoutsOrg(id), "USD")`** gives what is `Available`, the `Balance`, and what is pending in and out, as whole
+  numbers of the smallest part. A ledger with one unit takes `""`.
+- **`Client.BalanceAt`** gives them at a date. It counts the steps whose `counts_from` is that date or before, so a step that is recorded late changes the
+  answer for the dates after it happened. `RecordedBy`, a position in the log such as `Client.Head` gave, leaves out what was recorded after it: the answer is
+  what was known then. It adds up the steps of the account each time.
+- **`Client.Statement`** pages through the steps of an account in the order in which they were recorded, in one unit or in all. Each has the date as reported,
+  the date from which it counts and the date of recording. Pass the `GlobalSeq` of the last entry as `After`: a step that arrives between two pages comes at the
+  end, whatever its date is.
+- **`loom.Balance(ctx, …)` and `loom.Transfer(ctx, "Payouts", namespace, id)`** do the same in a handler or a policy, in the transaction that is under way, so they see what it has
+  posted. A policy's commands run after those of the caller, so a later command in the same dispatch does not see them yet. They take no lock: what an account must never go
+  below is a `min`, which the transfer itself checks. `Client.Transfer` is the same from outside.
 - **`*loom.InsufficientError`** has the account, what was available and what was asked. What is still pending on its way in cannot be spent.
 - **`*loom.LedgerRangeError`**: a new transfer takes no balance further than 2^62-1 from zero, half of what 64 bits hold. All
   that came into an account, or went out of it, has to fit 64 bits too, less what failed or came back: 92 billion for each unit at 8 decimals. So a

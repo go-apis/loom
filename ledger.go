@@ -22,8 +22,13 @@ func (a LedgerAccount) String() string {
 	return a.Ledger + " " + a.Name + " " + a.ID.String()
 }
 
+// LoomAccount makes an account that Loom answered with, such as that of an
+// InsufficientError or an OverdrawnAccount, a reference to it.
+func (a LedgerAccount) LoomAccount() LedgerAccount { return a }
+
 // AccountRef is implemented by the generated references to accounts, one type
 // for each account of a ledger: loomgen.PayoutsOrg(id), loomgen.PayoutsFees{}.
+// A LedgerAccount is one as well.
 type AccountRef interface {
 	LoomAccount() LedgerAccount
 }

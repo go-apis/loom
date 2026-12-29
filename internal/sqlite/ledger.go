@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS loom_ledger_entries (
 	at          timestamp NOT NULL,
 	counts_from timestamp NOT NULL,
 	recorded_at timestamp NOT NULL,
-	PRIMARY KEY (service, namespace, ledger, account, account_id, unit, global_seq)
+	PRIMARY KEY (service, namespace, ledger, account, account_id, global_seq)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS loom_ledger_entries_transfer ON loom_ledger_entries (service, namespace, ledger, transfer_id, version, account, account_id);

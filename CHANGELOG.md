@@ -177,6 +177,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   than theirs. `At` may lie before the step that came earlier. The event keeps it, and `counts_from` says from when it counts.
   `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full. **A `timeout` does nothing yet**: such a
   transfer stays pending until it is settled or failed.
+- **Balances and statements of a ledger are read** with `Client.Balance`, `Client.BalanceAt` and `Client.Statement`. `BalanceAt` counts the steps that
+  count from a date or before, as far as they are known now, or with `RecordedBy` as they were known at a position in the log. A statement has the steps of an account in the
+  order in which they were recorded, page by page, each with its dates. A handler or a policy reads a balance and a transfer with `loom.Balance` and
+  `loom.Transfer` in the transaction that is under way, and `Client.Transfer` does it from outside. A fake `StateReader` needs the methods of the new
+  `loom.LedgerReader` only if the handler under test reads a ledger.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name

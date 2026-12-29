@@ -8,7 +8,7 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code, posting a transfer and its later steps are built. **A `timeout` is not yet**: such a transfer stays
+in steps. The schema, the generated code, posting a transfer, its later steps and reading them are built. **A `timeout` is not yet**: such a transfer stays
 pending until a command settles or fails it.
 
 ## Context
@@ -108,6 +108,26 @@ what a new transfer is measured by, with the minimum that the store keeps. Nothi
 wrong, and an account leaves it with the step or transfer that brings it back. A step is bounded by the 64 bits alone. It
 always fits, as the section above says, unless something other than Loom has changed the balance: then it is refused, since SQLite
 would turn the sum into a float.
+
+### Reading
+
+`Balance` reads the row. `BalanceAt` adds up the entries whose `counts_from` is the date or before, and `RecordedBy` leaves out those at a later position of the log.
+Both take a transfer from its first step to some step of it, and never one without those before it: its steps count in the order in which they were recorded. So nothing is less
+than zero on its way in or out, at any date and as known at any position.
+
+A balance at a date may be more than fits 64 bits, though none ever was in the order of recording: each of many transfers may have come back before the next was posted, with a later
+date. SQLite would stop at such a sum also where later entries bring it back. So each number is cut in parts of 16 bits,
+which are added up apart: the sum of a part fits for 2^47 steps, more than a store has room for. A result that does not fit is an error.
+
+**A statement goes by position**, which is what `loom_ledger_entries` has as the last part of its key. Whoever appends has the log lock until the commit, so no step appears at a
+position before one that could be read already. A page that starts after the last position misses nothing and repeats nothing, whatever the dates are. A step changes an account in one
+unit, so the unit is not in the key, and a statement may have all of them.
+
+**A handler or a policy reads in its transaction**, as `loom.Load` does: a read that waited for another connection could wait for those that wait for the log lock.
+It takes no lock of its own. What it read may change until its unit of work appends, so a limit is a minimum, which the statement that adds checks.
+
+A read refuses what it cannot answer: a ledger, an account or a unit that the build does not declare, an account without its id, a store that `Migrate` has not run for, and a build that counts in
+another unit or scale. Each would look like an account that has nothing, or has other amounts.
 
 ### The same transfer again
 

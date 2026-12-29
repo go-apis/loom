@@ -372,7 +372,7 @@ var closeWrites = func() map[string]func(context.Context, *Client) error {
 // closeOther has the exported methods of Client that are not in closeWrites.
 // Whoever adds a method says here that it writes nothing, or adds it there.
 var closeOther = strings.Fields(`
-	Agent Approval Approvals ArchiveCacheStats AwaitProjection BatchFailures CacheStats CaptureFixture
+	Agent Approval Approvals ArchiveCacheStats AwaitProjection Balance BalanceAt BatchFailures CacheStats CaptureFixture
 	CompareFork CompareOperationPolicy ConsumedReactions DeadLetters DedupStats Diagnostics DismissedDeadLetters
 	Effects Entities Entity EstimateArchiveCost EvaluateShadow EventFloors ExportEvents GetBatch Head Health
 	HeldResources InspectHistory InspectResourceInventory InspectWorkflow Leading ListEntities ListRecords
@@ -383,7 +383,7 @@ var closeOther = strings.Fields(`
 	Reactions ReadProjectionPage ReadTrustedProjectionPage RebuildOperationView Record Registry
 	RehearseRestoreStream ResourceBarrier ResourceBinding ResourceControllerElsewhere Resources Retries
 	RunnersBehind ServeFile Setting SettingBool SettingFloat SettingHistory SettingInt SettingString
-	SettingValue Settings Status VerifyArchiveScope VerifyArchives VerifyReplaySample Watch WatchReplay
+	SettingValue Settings Statement Status Transfer VerifyArchiveScope VerifyArchives VerifyReplaySample Watch WatchReplay
 	WorkflowInbox WorkflowRecords WorkflowVersions
 
 	Close Every ClearAggregateCache ClearArchiveCache
