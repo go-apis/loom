@@ -123,6 +123,8 @@ loomgen.ReturnPayouts{TransferID: id, ReturnID: r, Amount: 125_00000000, Reason:
   content is an error. `ReturnID` does this for each return. This is looked up before the state or a
   limit is, so a repeat gets the first answer also after later steps. What is compared is what the
   caller asked, without a date that Loom filled in.
+  A command that Loom cannot write down at all, such as one with text that is not UTF-8 or with a date that JSON cannot carry, is refused for that
+  reason, also if a transfer with its id exists: it has no content that could be compared.
 - `At` is when it happened outside, and is now if unset. When Loom recorded it is kept as well. Banks
   report late, and sometimes a date before the step that came earlier. Loom keeps the date as reported,
   and counts the step from that date, or from the date from which the step before it counts if that is later.
