@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/zone"
 )
 
 // Ledger counts money, credits or stock (ADR 0023): transfers move an amount
@@ -27,6 +29,7 @@ type Ledger struct {
 	Unit      *LedgerUnit       `yaml:"unit" json:"unit"`
 	Accounts  []*LedgerAccount  `yaml:"accounts,omitempty" json:"accounts,omitempty"`
 	Transfers []*LedgerTransfer `yaml:"transfers,omitempty" json:"transfers,omitempty"`
+	Totals    []*LedgerTotal    `yaml:"totals,omitempty" json:"totals,omitempty"`
 }
 
 // LedgerUnit is what a ledger counts. Its name is one fixed unit (`credit`),
@@ -89,6 +92,38 @@ func (t *LedgerTransfer) Duration() (time.Duration, error) {
 		return 0, fmt.Errorf("transfer %s: timeout wants a positive duration (30s, 5m, 1h, 1d), got %q", t.Name, t.Timeout)
 	}
 	return d, nil
+}
+
+// LedgerTotal sums what some transfers bring into the accounts of one kind in each
+// calendar year.
+type LedgerTotal struct {
+	Name string `yaml:"name" json:"name"`
+	// Doc — see Aggregate.Doc.
+	Doc string `yaml:"doc,omitempty" json:"-"`
+	// On is the kind of account.
+	On string `yaml:"on" json:"on"`
+	// Zone is the IANA name of the time zone whose years it counts by.
+	Zone string `yaml:"zone" json:"zone"`
+	// Step is the step that counts, and whose date gives the year: TotalPending or
+	// TotalSettled. An instant transfer has both at once.
+	Step string `yaml:"step" json:"step"`
+	// Transfers are the names of those that count.
+	Transfers []string `yaml:"transfers" json:"transfers"`
+}
+
+const (
+	TotalPending = "pending"
+	TotalSettled = "settled"
+)
+
+// Transfer is the transfer of that name, nil for none.
+func (l *Ledger) Transfer(name string) *LedgerTransfer {
+	for _, t := range l.Transfers {
+		if t.Name == name {
+			return t
+		}
+	}
+	return nil
 }
 
 // Account is the account of that name, nil for none.
@@ -280,6 +315,10 @@ func (s *Schema) sortLedgers() {
 	for _, l := range s.Ledgers {
 		slices.SortStableFunc(l.Accounts, func(a, b *LedgerAccount) int { return cmp.Compare(a.Name, b.Name) })
 		slices.SortStableFunc(l.Transfers, func(a, b *LedgerTransfer) int { return cmp.Compare(a.Name, b.Name) })
+		slices.SortStableFunc(l.Totals, func(a, b *LedgerTotal) int { return cmp.Compare(a.Name, b.Name) })
+		for _, t := range l.Totals {
+			slices.Sort(t.Transfers)
+		}
 	}
 	for _, l := range s.Ledgers {
 		for _, e := range l.Events() {
@@ -293,10 +332,11 @@ func (s *Schema) sortLedgers() {
 // LedgerPart is a part of a ledger's declaration, so that a problem can be
 // shown where it is.
 type LedgerPart struct {
-	// Of is the *Ledger, *LedgerAccount or *LedgerTransfer.
+	// Of is the *Ledger, *LedgerAccount, *LedgerTransfer or *LedgerTotal.
 	Of any
 	// Key is what of it: "" for all, a word of the declaration ("scale", "min",
-	// "from", "to", "timeout") or "fields." and the name of a field.
+	// "from", "to", "timeout", "on", "zone", "step"), "fields." and the name of a field, or
+	// "transfers." and the name of a transfer.
 	Key string
 }
 
@@ -442,6 +482,43 @@ func (l *Ledger) Problems() []LedgerProblem {
 			} else if had.name != name || !sameType(had.payload, f) {
 				fail(t, key, "transfer %s: field %s is not what field %s of transfer %s is: the ledger's events hold both, so give them one name and type, or two names", t.Name, name, had.name, had.transfer)
 			}
+		}
+	}
+
+	totals := map[string]bool{}
+	for _, t := range l.Totals {
+		if totals[t.Name] {
+			fail(t, "", "total %s is declared twice", t.Name)
+			continue
+		}
+		totals[t.Name] = true
+		if !accountName.MatchString(t.Name) {
+			fail(t, "", "the name of total %s must match [a-z][a-z0-9_]*", t.Name)
+		}
+		if l.Account(t.On) == nil {
+			fail(t, "on", "total %s is on %s, which is no account of the ledger", t.Name, t.On)
+		}
+		if _, err := zone.Load(t.Zone); err != nil {
+			fail(t, "zone", "total %s: %v", t.Name, err)
+		}
+		if len(t.Transfers) == 0 {
+			fail(t, "", "total %s names no transfer to count", t.Name)
+		}
+		if t.Step != TotalPending && t.Step != TotalSettled {
+			fail(t, "step", "total %s: the step that counts is %s or %s, not %q", t.Name, TotalPending, TotalSettled, t.Step)
+		}
+		listed := map[string]bool{}
+		for _, name := range t.Transfers {
+			key := "transfers." + name
+			switch tr := l.Transfer(name); {
+			case listed[name]:
+				fail(t, key, "total %s names transfer %s twice", t.Name, name)
+			case tr == nil:
+				fail(t, key, "total %s counts %s, which is no transfer of the ledger", t.Name, name)
+			case tr.To != t.On:
+				fail(t, key, "total %s is on %s, and transfer %s pays into %s: a total counts what comes in", t.Name, t.On, name, tr.To)
+			}
+			listed[name] = true
 		}
 	}
 	return out
@@ -662,6 +739,13 @@ func (l *Ledger) Format() string {
 			b.WriteString("    }\n")
 		}
 		b.WriteString("  }\n")
+	}
+	if len(l.Totals) > 0 {
+		b.WriteString("\n")
+	}
+	for _, t := range l.Totals {
+		formatDoc(&b, "  ", t.Doc)
+		fmt.Fprintf(&b, "  total %s on %s by year(%q) { %s %s }\n", t.Name, t.On, t.Zone, t.Step, strings.Join(t.Transfers, ", "))
 	}
 	b.WriteString("}\n")
 	return b.String()

@@ -182,6 +182,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   order in which they were recorded, page by page, each with its dates. A handler or a policy reads a balance and a transfer with `loom.Balance` and
   `loom.Transfer` in the transaction that is under way, and `Client.Transfer` does it from outside. A fake `StateReader` needs the methods of the new
   `loom.LedgerReader` only if the handler under test reads a ledger.
+- **A ledger keeps yearly totals**: `total earnings on payee by year("America/New_York") { pending Pay }` says what came into each account in a
+  calendar year of that zone. Each step changes them in its own transaction, by adding in the database. What fails or comes back is taken off in the year in which the
+  transfer was counted. Read them with `Client.Total`, `Client.Totals` (one year page by page, also from a smallest net or for a list of accounts) and
+  `loom.Total` in a handler or a policy. `RecordedBy` gives a total as it was known at a position in the log, and `Client.TotalChanges` the steps that changed a year since. A new transfer
+  that would take what a year counts past 64 bits is a `*loom.LedgerRangeError` with the `Total`. **Run `Migrate` first**: it adds three tables
+  for a service that declares a total, and every build then keeps the total, also one whose schema does not declare it. The rule of a total never changes: `Migrate` and
+  `Start` refuse a build that declares another one under the same name. Loom carries the time zones itself, so each process gives the same year. They add about 0.4 MB to a binary.
+- **`loom ledger rebuild`**, and `Client.RebuildLedgers`, fill a total that was declared after transfers were posted. Until then, reading it is a
+  `*loom.TotalNotFilledError`. It takes one account at a time while transfers go on, and goes on where it was when it is stopped and run again.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name

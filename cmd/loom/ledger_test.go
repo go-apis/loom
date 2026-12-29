@@ -78,6 +78,8 @@ func TestLedgerSchema(t *testing.T) {
 			{From: "event books.PayoutsSettled", Kind: "triggers", To: "process books.closePayment on books.PayoutsSettled"},
 			{From: "event books.PayoutsPending", Kind: "feeds", To: "projection books.movements"},
 			{From: "command books.Credits.PostUnlock", Kind: "takes from", To: "account books.Credits.customer"},
+			{From: "command books.Wages.PostSalary", Kind: "counts in", To: "total books.Wages.earned"},
+			{From: "command books.Wages.PostLend", Kind: "counts in", To: "total books.Wages.paid"},
 		} {
 			if !slices.Contains(g.Edges, e) {
 				t.Errorf("the graph is missing %+v", e)

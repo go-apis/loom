@@ -337,10 +337,11 @@ func (c *Client) transfer(ctx context.Context, q querier, ledger, namespace stri
 	return t, nil
 }
 
-// LedgerReader is what handlers see behind the functions Balance and Transfer. A Client is
+// LedgerReader is what handlers see behind the functions Balance, Total and Transfer. A Client is
 // one. A fake StateReader for a test of a handler that reads a ledger needs these methods too.
 type LedgerReader interface {
 	Balance(ctx context.Context, namespace string, account AccountRef, unit string) (LedgerBalance, error)
+	Total(ctx context.Context, query TotalQuery) (LedgerTotal, error)
 	Transfer(ctx context.Context, ledger, namespace string, id uuid.UUID) (*LedgerTransfer, error)
 }
 

@@ -336,6 +336,8 @@ ledger Payouts {
 
   transfer Pay { from org, to payee  timeout: 7d  fields { payment_id: uuid! } }
   transfer Fee { from org, to fees  instant }
+
+  total earnings on payee by year("America/New_York") { pending Pay }  // what came in, by calendar year
 }
 ```
 
@@ -392,6 +394,14 @@ stays pending until a command settles or fails it.
   aggregate or a record, and put its id in the field.
 - A field that was not set is null in the events, and so is a `0`, `false`
   or empty text in a field without `?`. Check for nil, or declare `int?`.
+- What an account got in a year, such as for a tax form, is a `total`. Do not add it
+  up in a projection. `pending` or `settled` says which step counts. Read it with
+  `Client.Total`, `Client.Totals` (a year, by page) or `loom.Total` in a handler.
+  Keep `Client.Head` when a form is filed: `RecordedBy` gives the total of then, and
+  `Client.TotalChanges` what has changed it since.
+- A `total` never changes its account, step, zone or transfers: add another
+  one. If transfers are posted already, run `Migrate` and then `loom ledger rebuild`.
+  Until that is done, reading it is a `*loom.TotalNotFilledError`.
 - Do not change a ledger's unit or scale: the old numbers would mean
   other amounts. Declare another ledger.
 

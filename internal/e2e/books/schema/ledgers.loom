@@ -46,3 +46,20 @@ ledger Stock {
     }
   }
 }
+
+/// What workers earn, by the year in New York.
+ledger Wages {
+  unit currency { scale: 2 }
+  account employer(id: uuid)
+  account worker(id: uuid)
+  account fund
+  transfer Salary { from employer, to worker }
+  transfer Bonus  { from employer, to worker  instant }
+  transfer Lend   { from worker, to worker }
+  transfer Levy   { from worker, to fund  instant }
+
+  /// What was promised to a worker, by the day of the promise.
+  total earned on worker by year("America/New_York") { pending Salary, Bonus }
+  /// What a worker got, by the day on which it arrived.
+  total paid on worker by year("America/New_York") { settled Salary, Bonus, Lend }
+}

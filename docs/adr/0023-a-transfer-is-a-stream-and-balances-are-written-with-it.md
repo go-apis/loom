@@ -8,7 +8,7 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code, posting a transfer, its later steps and reading them are built. **A `timeout` is not yet**: such a transfer stays
+in steps. The schema, the generated code, posting a transfer, its later steps, reading them and yearly totals are built. **A `timeout` is not yet**: such a transfer stays
 pending until a command settles or fails it.
 
 ## Context
@@ -178,13 +178,37 @@ A ledger's command takes the service's log lock before it reads anything that it
 then changes the balance rows in the order of their keys. So two transfers never spend the same money, and two that
 share accounts in opposite directions do not block each other. SQLite has one writer at a time.
 
-### Room for what comes later
+### Yearly totals
 
-A ledger's block is a list of parts that each start with their own word. A yearly `total` ([section 9 of the
-specification](../../specs/loom-ledger.md)) is one more of them: a row changed by adding, in the same transaction, after the balances.
-It needs no other event. The step that is counted has the account, the transfer, the amount and the date from which it
-counts, which gives the year. A failure or a return is taken off in that same year, and its own event has only its own date. The
-year is therefore read from the counted step, which is earlier in the same stream.
+A `total` ([section 9 of the specification](../../specs/loom-ledger.md)) is one more part of a ledger's block, and one more row changed by adding, in the
+same transaction and under the same lock, after the balances. Three tables hold it, which only a service that declares one gets:
+
+- `loom_ledger_total_rules`: the declaration, and how far the total is filled.
+- `loom_ledger_total_steps`: one row for each step that changed a total, with the year that it changed. `RecordedBy` and `TotalChanges` read these.
+- `loom_ledger_totals`: the sums for each account, unit and year, what was counted apart from what was taken off.
+
+**The year is worked out once, when a transfer is counted**, from the date from which that step counts. A failure or a return looks up the row of the
+counted step and takes its amount off in the year that it finds there. So the two are never in different years, also if the two builds that
+wrote them had different zone data.
+
+**Loom carries the zones.** Go looks for them on the machine first, and machines have none, or older ones. Which year a payment is in must not depend on where
+the process runs. `internal/zone` has the file that Go publishes, and looks nowhere else. It is brought up to date with a newer file of Go, in a release of Loom.
+
+**The rules are read from the store**, by the query that already reads the unit and the scale after the lock. So a build that does not
+declare a total keeps it as well, and a ledger without one sends no statement more. A rule never changes: the amounts that were
+added by another one could not be told apart. A total that no build declares any more stays, and goes on.
+
+**A new transfer is refused if what a year has counted would not fit 64 bits, and a later step never is.** For a total of what settled, that is asked when the
+transfer is posted. A pending one can reach its own year and all later ones, and the year before only if the clocks of the zone are about to be put back over the new year, as in Phoenix in 1944. In each of them there has to be room for what the year has counted and for all that waits
+and can reach it. The rows of the total and of the balance answer that. Only if they show no room, or the total is not yet filled for the account, are the account's entries added up.
+So until the rebuild has come to an account with many entries, each new transfer into it reads them all. A transfer that was posted before the total was declared was not asked: if a year of such history does not
+fit, the total cannot be filled. If a step still finds rows that it cannot add to, something other than Loom has changed them. What has happened outside is
+recorded all the same, and the total is marked as not filled: no answer is better than a wrong one, and a rebuild repairs it.
+
+**A total that is declared later is counted from that moment on, and filled by a rebuild.** That goes through the accounts in the order of the entries. For each, one transaction
+takes the log lock, deletes the account's rows, computes them from its entries, and writes down how far it is. A transfer before that transaction is in the entries, and one after it adds to
+the rows, so none is missed or counted twice. A step that takes off from a transfer which is not counted yet does nothing: the rebuild finds both. The rebuild can stop anywhere, and two of them share the
+work. A read asks in one statement for the rows and whether the total is filled.
 
 ## Consequences
 
@@ -205,5 +229,7 @@ year is therefore read from the counted step, which is earlier in the same strea
   conflict with the others on its version.
 - **A stream for a whole ledger.** Every transfer would conflict with every other one, and a repeat of one could not be
   told from its stream.
+- **A yearly total as a materialized view, or added up when it is read.** A view is behind until it is refreshed, and SQLite has none. Adding up every payee's year reads
+  every entry of it, and a handler would do that under the log lock.
 - **Reading a balance, deciding in Go, and writing it back.** It needs a lock on each row, and one
   forgotten lock loses money without an error. The statement that adds is also the one that checks.

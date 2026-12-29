@@ -46,6 +46,7 @@ type LedgerDef struct {
 	Scale     int
 	Accounts  []LedgerAccountDef
 	Transfers []LedgerTransferDef
+	Totals    []LedgerTotalDef
 	// Settle, Fail and Return are the commands for the later steps.
 	Settle, Fail, Return LedgerStepDef
 	// Pending is the event of a transfer that was posted and waits. An instant
@@ -79,6 +80,22 @@ type LedgerTransferDef struct {
 	// Doc and FieldDocs — see CommandDef.Doc.
 	Doc       string
 	FieldDocs map[string]string
+}
+
+// LedgerTotalDef is a declared total: what some transfers bring into the accounts of one
+// kind in each calendar year.
+type LedgerTotalDef struct {
+	Name string
+	// On is the kind of account.
+	On string
+	// Zone is the IANA name of the time zone whose years it counts by.
+	Zone string
+	// Step is the step that counts, and whose date gives the year: TransferPending or
+	// TransferSettled. An instant transfer has both at once.
+	Step TransferState
+	// Transfers are the names of those that count.
+	Transfers []string
+	Doc       string
 }
 
 // LedgerStepDef is the command for a later step, and the event that it writes.

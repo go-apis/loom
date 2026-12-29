@@ -1,7 +1,9 @@
 package compat
 
 import (
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/go-apis/loom/schema"
 )
@@ -36,6 +38,19 @@ func compareLedger(x, y *schema.Ledger, emit finding) {
 			emit(b.Name, Additive, "account_added", "", "")
 		}
 	}
+	for _, t := range x.Totals {
+		i := slices.IndexFunc(y.Totals, func(u *schema.LedgerTotal) bool { return u.Name == t.Name })
+		if i < 0 {
+			emit(t.Name, Breaking, "total_removed", "", "")
+		} else if was, is := totalRule(t), totalRule(y.Totals[i]); was != is {
+			emit(t.Name, Breaking, "total_changed", was, is)
+		}
+	}
+	for _, u := range y.Totals {
+		if !slices.ContainsFunc(x.Totals, func(t *schema.LedgerTotal) bool { return u.Name == t.Name }) {
+			emit(u.Name, Additive, "total_added", "", "")
+		}
+	}
 	for _, t := range x.Transfers {
 		for _, u := range y.Transfers {
 			if t.Name == u.Name && (t.From != u.From || t.To != u.To) {
@@ -43,6 +58,11 @@ func compareLedger(x, y *schema.Ledger, emit finding) {
 			}
 		}
 	}
+}
+
+// totalRule is all of a total that Migrate and Start hold a build to.
+func totalRule(t *schema.LedgerTotal) string {
+	return "on " + t.On + " by year(" + t.Zone + "), " + t.Step + " " + strings.Join(t.Transfers, ", ")
 }
 
 func minimum(a *schema.LedgerAccount) string {

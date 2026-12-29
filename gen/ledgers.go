@@ -212,6 +212,17 @@ func (g *generator) ledgerRegistration(b *strings.Builder, l *schema.Ledger) {
 		b.WriteString("\t\t\t\t},\n")
 	}
 	b.WriteString("\t\t\t},\n")
+	if len(l.Totals) > 0 {
+		b.WriteString("\t\t\tTotals: []loom.LedgerTotalDef{\n")
+		for _, t := range l.Totals {
+			fmt.Fprintf(b, "\t\t\t\t{Name: %q, On: %q, Zone: %q, Step: loom.Transfer%s, Transfers: %#v", t.Name, t.On, t.Zone, schema.GoName(t.Step), t.Transfers)
+			if t.Doc != "" {
+				fmt.Fprintf(b, ", Doc: %q", t.Doc)
+			}
+			b.WriteString("},\n")
+		}
+		b.WriteString("\t\t\t},\n")
+	}
 	for _, s := range [][3]string{
 		{"Settle", l.SettleCommand(), l.SettledEvent()},
 		{"Fail", l.FailCommand(), l.FailedEvent()},

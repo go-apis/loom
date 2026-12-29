@@ -54,9 +54,10 @@ func byKey(a, b ledgerChange) int {
 
 // ledgerEntry is the step that changes belong to.
 type ledgerEntry struct {
-	evt            *Event
-	step, unit     string
-	at, countsFrom time.Time
+	evt *Event
+	// transfer is the declared name, such as Pay
+	transfer, step, unit string
+	at, countsFrom       time.Time
 	// reported is a step that says what has happened already. No limit refuses it
 	reported bool
 }
@@ -125,9 +126,9 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
 				available, balance, pending_in, pending_out, moved_in, moved_out,
-				global_seq, transfer_id, version, step, at, counts_from, recorded_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-			append(args[:12:12], e.evt.GlobalSeq, e.evt.AggregateID, e.evt.Version, e.step, e.at, e.countsFrom, e.evt.At)...); err != nil {
+				global_seq, transfer_id, transfer, version, step, at, counts_from, recorded_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+			append(args[:12:12], e.evt.GlobalSeq, e.evt.AggregateID, e.transfer, e.evt.Version, e.step, e.at, e.countsFrom, e.evt.At)...); err != nil {
 			return err
 		}
 	}
@@ -181,6 +182,9 @@ type keptLedger struct {
 	unit    string
 	scale   int
 	release int64
+	// totals is set once a build has declared a total of the ledger, whether this one does
+	// or not
+	totals bool
 }
 
 func (k keptLedger) counts(l *LedgerDef) bool { return k.unit == l.Unit && k.scale == l.Scale }
@@ -191,8 +195,8 @@ func (k keptLedger) differs(l *LedgerDef) error {
 }
 
 func (c *Client) keptLedger(ctx context.Context, q querier, l *LedgerDef) (k keptLedger, err error) {
-	err = q.QueryRow(ctx, `SELECT unit, scale, release FROM loom_ledgers WHERE service=$1 AND name=$2`,
-		c.reg.Service, l.Name).Scan(&k.unit, &k.scale, &k.release)
+	err = q.QueryRow(ctx, `SELECT unit, scale, release, totals FROM loom_ledgers WHERE service=$1 AND name=$2`,
+		c.reg.Service, l.Name).Scan(&k.unit, &k.scale, &k.release, &k.totals)
 	if errors.Is(err, ErrNoRows) || missingTable(err) {
 		err = errNoLedger
 	}
@@ -282,24 +286,26 @@ func (c *Client) migrateLedger(ctx context.Context, tx Tx, l *LedgerDef) error {
 			return err
 		}
 	}
-	return nil
+	return c.migrateTotals(ctx, tx, l)
 }
 
 // checkLedgers refuses to start a build that declares another unit or scale than
-// the one in which transfers are stored. One that Migrate has not run for yet
+// the one in which transfers are stored, or another rule for a total. One that Migrate has not run for yet
 // may start, and cannot post until it has.
 func (c *Client) checkLedgers(ctx context.Context) error {
 	for _, l := range c.reg.Ledgers {
 		kept, err := c.keptLedger(ctx, c.db, l)
-		if errors.Is(err, errNoLedger) || err == nil && kept.counts(l) {
+		if errors.Is(err, errNoLedger) {
 			continue
 		}
-		posted := false
-		if err == nil {
-			posted, err = c.ledgerPosted(ctx, c.db, l)
+		if err == nil && !kept.counts(l) {
+			var posted bool
+			if posted, err = c.ledgerPosted(ctx, c.db, l); err == nil && posted {
+				err = kept.differs(l)
+			}
 		}
-		if err == nil && posted {
-			err = kept.differs(l)
+		if err == nil && kept.totals && len(l.Totals) > 0 {
+			err = c.checkTotals(ctx, l)
 		}
 		if err != nil {
 			return fmt.Errorf("loom: ledger %s: %w", l.Name, err)

@@ -26,7 +26,8 @@ The default human report, JSON, and Mermaid all describe the same directed
 graph. Follow arrows from commands to the events they may emit, then to
 aggregate folds, policies, processes, and projections. Record commands can
 also emit events. A ledger's events fold into a ledger node, and the command of each
-transfer has an edge to the account that it `takes from` and the one that it `pays into`. A reaction node identifies one specific `on` clause so
+transfer has an edge to the account that it `takes from`, the one that it `pays into` and
+each yearly total that it `counts in`. A reaction node identifies one specific `on` clause so
 dispatches from another clause do not appear in its impact. Projections point
 to the entities they update. Service nodes receive an import edge for every
 foreign event contract, including imports without handlers. Compare the event

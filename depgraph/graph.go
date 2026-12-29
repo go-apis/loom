@@ -177,6 +177,12 @@ func (b *builder) dependencies(s *schema.Schema, services map[string]bool) error
 			b.edge(commands[t.Command()], "takes from", accounts[t.From])
 			b.edge(commands[t.Command()], "pays into", accounts[t.To])
 		}
+		for _, t := range l.Totals {
+			id := b.node("total", s.Service, l.Name+"."+t.Name)
+			for _, name := range t.Transfers {
+				b.edge(commands[l.Transfer(name).Command()], "counts in", id)
+			}
+		}
 	}
 	reactors := func(kind string, rs []*schema.Reactor) {
 		for _, r := range rs {

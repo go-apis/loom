@@ -222,7 +222,8 @@ func (c *Client) readTransfer(ctx context.Context, q querier, l *LedgerDef, name
 // build declares of it, which may have changed since.
 func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command, meta Metadata) (*Event, error) {
 	l := s.ledger
-	if err := c.lockLedger(ctx, tx, l); err != nil {
+	totals, err := c.lockLedger(ctx, tx, l)
+	if err != nil {
 		return nil, err
 	}
 	was, err := c.readTransfer(ctx, tx, l, s.Namespace, s.TransferID)
@@ -286,10 +287,14 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	if err := c.appendStep(ctx, tx, evt, s.def.Event, first.evt.raw, more); err != nil {
 		return nil, err
 	}
-	err = c.writeLedgerStep(ctx, tx, ledgerEntry{evt: evt, step: string(s.to), unit: first.Unit, at: at, countsFrom: countsFrom, reported: true}, []ledgerChange{
+	entry := ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: countsFrom, reported: true}
+	err = c.writeLedgerStep(ctx, tx, entry, []ledgerChange{
 		{account: LedgerAccount{Ledger: l.Name, Name: first.From, ID: first.FromID}, by: payer},
 		{account: LedgerAccount{Ledger: l.Name, Name: first.To, ID: first.ToID}, by: receiver},
 	})
+	if err == nil {
+		err = c.countStep(ctx, tx, totals, l, was, s.to, entry, amount)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -345,21 +350,25 @@ func (c *Client) refuseReplaces(ctx context.Context, tx Tx, p *posting) error {
 }
 
 // lockLedger takes the log lock, before a command of the ledger reads anything that it
-// decides on, and refuses a build that counts in other amounts than the store.
-func (c *Client) lockLedger(ctx context.Context, tx Tx, l *LedgerDef) error {
+// decides on, and refuses a build that counts in other amounts than the store. The answer is
+// the totals that the store has of the ledger, which the build need not know.
+func (c *Client) lockLedger(ctx context.Context, tx Tx, l *LedgerDef) (totals []totalRule, err error) {
 	if !Planning(ctx) { // see appendEvents
 		if err := c.lockLog(ctx, tx); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	kept, err := c.keptLedger(ctx, tx, l)
 	if err == nil && !kept.counts(l) {
 		err = kept.differs(l)
 	}
-	if err != nil {
-		return fmt.Errorf("ledger %s: %w", l.Name, err)
+	if err == nil && kept.totals {
+		totals, err = c.keptTotals(ctx, tx, l.Name)
 	}
-	return nil
+	if err != nil {
+		return nil, fmt.Errorf("ledger %s: %w", l.Name, err)
+	}
+	return totals, nil
 }
 
 // givenDate is what the store keeps of a date, so that a repeat compares equal, and nil

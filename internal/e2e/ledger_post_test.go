@@ -45,6 +45,11 @@ func ledgerClient(t *testing.T, store e2e.ResourceStore, release int64, change f
 	if change != nil {
 		change(reg.Ledgers[0], reg.Ledgers[1])
 	}
+	return booksClient(t, store, release, reg)
+}
+
+func booksClient(t *testing.T, store e2e.ResourceStore, release int64, reg *loom.Registry) *loom.Client {
+	t.Helper()
 	c, err := loom.New(loom.Config{DB: store.DB, SQLitePath: store.SQLitePath, Registry: reg, Release: release, Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +66,13 @@ func ledgerClient(t *testing.T, store e2e.ResourceStore, release int64, change f
 
 func openBooks(t *testing.T, store e2e.ResourceStore) *ledgerBooks {
 	t.Helper()
-	b := &ledgerBooks{Client: ledgerClient(t, store, 0, nil), t: t, store: store}
+	return openBooksWith(t, store, ledgerClient(t, store, 0, nil))
+}
+
+// openBooksWith is openBooks with a build of the test's own, whose Migrate is the first.
+func openBooksWith(t *testing.T, store e2e.ResourceStore, c *loom.Client) *ledgerBooks {
+	t.Helper()
+	b := &ledgerBooks{Client: c, t: t, store: store}
 	if store.DB == nil {
 		var err error
 		if b.lite, err = sql.Open("sqlite", "file:"+store.SQLitePath+"?_busy_timeout=5000"); err != nil {
@@ -208,7 +219,7 @@ func (b *ledgerBooks) sound() {
 		b.t.Errorf("units that do not add up to zero: %v", off)
 	}
 	if off := b.lines(`
-		SELECT e.global_seq, e.type FROM loom_events e WHERE e.aggregate_type IN ('Credits','Payouts','Stock')
+		SELECT e.global_seq, e.type FROM loom_events e WHERE e.aggregate_type IN ('Credits','Payouts','Stock','Wages')
 		AND (SELECT COUNT(*) FROM loom_ledger_entries n WHERE n.global_seq=e.global_seq AND n.transfer_id=e.aggregate_id AND n.version=e.version)<>2`); len(off) > 0 {
 		b.t.Errorf("steps without two entries: %v", off)
 	}
@@ -855,7 +866,7 @@ func testPostDeclaration(t *testing.T, b *ledgerBooks) {
 		return strings.Join(append(b.lines(`SELECT name, unit, scale FROM loom_ledgers ORDER BY name`),
 			b.lines(`SELECT ledger, account, COALESCE(minimum, -1) FROM loom_ledger_accounts ORDER BY ledger, account`)...), "; ")
 	}
-	const declared = "Credits credit 0; Payouts currency 8; Stock piece 0; Credits customer 0; Credits sales -1; Payouts fees -1; Payouts org -1; Payouts payee -1; Payouts provider -1; Stock shelf -1; Stock supplier -1"
+	const declared = "Credits credit 0; Payouts currency 8; Stock piece 0; Wages currency 2; Credits customer 0; Credits sales -1; Payouts fees -1; Payouts org -1; Payouts payee -1; Payouts provider -1; Stock shelf -1; Stock supplier -1; Wages employer -1; Wages fund -1; Wages worker -1"
 	if got := kept(); got != declared {
 		t.Fatalf("the store keeps %s", got)
 	}

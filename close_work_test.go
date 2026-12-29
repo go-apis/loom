@@ -347,6 +347,10 @@ var closeWrites = func() map[string]func(context.Context, *Client) error {
 			_, err := c.BackfillSnapshots(ctx, SnapshotBackfillOptions{Apply: true})
 			return err
 		},
+		"RebuildLedgers": func(ctx context.Context, c *Client) error {
+			_, err := c.RebuildLedgers(ctx, LedgerRebuildOptions{})
+			return err
+		},
 		"EnableProjectionPaging": func(ctx context.Context, c *Client) error { return c.EnableProjectionPaging(ctx, "notes", "ns") },
 		"ArchiveEvents":          func(ctx context.Context, c *Client) error { _, err := c.ArchiveEvents(ctx, "Lease"); return err },
 		"OffloadArchives":        func(ctx context.Context, c *Client) error { _, err := c.OffloadArchives(ctx, "Lease"); return err },
@@ -383,7 +387,7 @@ var closeOther = strings.Fields(`
 	Reactions ReadProjectionPage ReadTrustedProjectionPage RebuildOperationView Record Registry
 	RehearseRestoreStream ResourceBarrier ResourceBinding ResourceControllerElsewhere Resources Retries
 	RunnersBehind ServeFile Setting SettingBool SettingFloat SettingHistory SettingInt SettingString
-	SettingValue Settings Statement Status Transfer VerifyArchiveScope VerifyArchives VerifyReplaySample Watch WatchReplay
+	SettingValue Settings Statement Status Total TotalChanges Totals Transfer VerifyArchiveScope VerifyArchives VerifyReplaySample Watch WatchReplay
 	WorkflowInbox WorkflowRecords WorkflowVersions
 
 	Close Every ClearAggregateCache ClearArchiveCache

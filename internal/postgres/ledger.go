@@ -5,7 +5,7 @@ package postgres
 //
 // loom_ledgers and loom_ledger_accounts are the declaration that every transfer
 // obeys, whatever its own build declares. release is the newest Config.Release
-// that wrote it. loom_ledger_entries has one row for each account and step,
+// that wrote it, and totals is set once a total was declared. loom_ledger_entries has one row for each account and step,
 // and is only ever added to: what the step adds to each counter of the
 // account. Its key is the order of a statement. loom_ledger_balances has the
 // sums. account_id is all zeros for an account that is declared without an id.
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS loom_ledgers (
 	unit    text NOT NULL,
 	scale   int NOT NULL,
 	release bigint NOT NULL,
+	totals  boolean NOT NULL DEFAULT false,
 	PRIMARY KEY (service, name)
 );
 
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS loom_ledger_entries (
 	unit        text NOT NULL,
 	global_seq  bigint NOT NULL,
 	transfer_id uuid NOT NULL,
+	transfer    text NOT NULL,
 	version     int NOT NULL,
 	step        text NOT NULL,
 	available   bigint NOT NULL,
@@ -66,5 +68,64 @@ CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	moved_in    bigint NOT NULL DEFAULT 0,
 	moved_out   bigint NOT NULL DEFAULT 0,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, unit)
+);
+`
+
+// LedgerTotalDDL is what a service with a yearly total stores as well. Migrate adds it
+// only for such a service, and sets loom_ledgers.totals, by which every build knows of it.
+//
+// loom_ledger_total_rules is the declaration of each total, which every transfer obeys.
+// transfers is a JSON list of names. A total that is not filled is not read: filled_namespace
+// and filled_account are how far loom ledger rebuild has come. loom_ledger_total_steps has
+// one row for each step that changed a total, with the year that it changed: a step that takes off
+// changes the year of the one that was counted. loom_ledger_totals has the sums.
+const LedgerTotalDDL = `
+CREATE TABLE IF NOT EXISTS loom_ledger_total_rules (
+	service          text NOT NULL,
+	ledger           text NOT NULL,
+	total            text NOT NULL,
+	account          text NOT NULL,
+	step             text NOT NULL,
+	zone             text NOT NULL,
+	transfers        text NOT NULL,
+	filled           boolean NOT NULL,
+	filled_namespace text NOT NULL DEFAULT '',
+	filled_account   uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+	PRIMARY KEY (service, ledger, total)
+);
+
+CREATE TABLE IF NOT EXISTS loom_ledger_total_steps (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	ledger      text NOT NULL,
+	total       text NOT NULL,
+	year        int NOT NULL,
+	global_seq  bigint NOT NULL,
+	account_id  uuid NOT NULL,
+	unit        text NOT NULL,
+	transfer_id uuid NOT NULL,
+	version     int NOT NULL,
+	step        text NOT NULL,
+	counted     bigint NOT NULL,
+	taken_off   bigint NOT NULL,
+	at          timestamptz NOT NULL,
+	counts_from timestamptz NOT NULL,
+	recorded_at timestamptz NOT NULL,
+	PRIMARY KEY (service, namespace, ledger, total, year, global_seq)
+);
+
+CREATE INDEX IF NOT EXISTS loom_ledger_total_steps_account ON loom_ledger_total_steps (service, namespace, ledger, total, account_id, year, unit, global_seq);
+
+CREATE TABLE IF NOT EXISTS loom_ledger_totals (
+	service    text NOT NULL,
+	namespace  text NOT NULL,
+	ledger     text NOT NULL,
+	total      text NOT NULL,
+	account_id uuid NOT NULL,
+	unit       text NOT NULL,
+	year       int NOT NULL,
+	counted    bigint NOT NULL DEFAULT 0,
+	taken_off  bigint NOT NULL DEFAULT 0,
+	PRIMARY KEY (service, namespace, ledger, total, account_id, unit, year)
 );
 `

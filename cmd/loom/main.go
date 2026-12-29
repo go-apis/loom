@@ -8,6 +8,7 @@
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
 //	loom rewrap           re-wrap sealed data keys under a new KeyWrapper
 //	loom resources list   list a running service's held resources, redacted
+//	loom ledger rebuild   fill the yearly totals that were declared after transfers were posted
 //	loom workflow         inspect workflow status, one instance or its waiting reactions within a namespace, and versions in use
 package main
 
@@ -18,8 +19,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 
 	"github.com/go-apis/loom/cli/diagnostics"
+	"github.com/go-apis/loom/cli/ledger"
 	"github.com/go-apis/loom/cli/resources"
 	"github.com/go-apis/loom/gen"
 )
@@ -32,6 +35,10 @@ func main() {
 	switch os.Args[1] {
 	case "workflow":
 		err = runWorkflow(context.Background(), os.Args[2:], os.Stdout)
+	case "ledger":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		err = ledger.Run(ctx, nil, os.Args[2:], os.Stdout)
+		stop()
 	case "paging":
 		err = runPaging(context.Background(), os.Args[2:], os.Stdout)
 	case "diagnostics":
@@ -97,6 +104,7 @@ func usage() {
 func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "usage: loom init <service>")
 	fmt.Fprintln(out, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
+	fmt.Fprintln(out, "       loom ledger rebuild --service NAME (--sqlite FILE | --postgres) [--ledger NAME] [--total NAME] [--all]")
 	fmt.Fprintln(out, "       loom workflow <status|inspect|retries|versions> --help")
 	fmt.Fprintln(out, "       loom workflow <migrate|redrive> --help (application-bound operator command)")
 	fmt.Fprintln(out, "       loom diagnostics [--require-ready] [--dir PROJECT] [--sqlite FILE [--sqlite-list-indexes]]")

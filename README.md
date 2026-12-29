@@ -601,6 +601,8 @@ ledger Payouts {
 
   transfer Pay { from org, to payee  timeout: 7d  fields { payment_id: uuid! } }
   transfer Fee { from org, to fees  instant }
+
+  total earnings on payee by year("America/New_York") { pending Pay }
 }
 ```
 
@@ -664,6 +666,29 @@ several transfers in one dispatch are all posted or none, and a refused transfer
   also one from before a new `min`. Until `Migrate` has run, a transfer is refused. If builds state a `Config.Release`, the `Migrate` of an
   older one leaves the minimums of a newer one alone. Without releases, the last `Migrate` decides, and logs a warning
   if it lowers a minimum. Once a transfer is posted, `Migrate` and `Start` refuse another unit or scale.
+
+### Yearly totals
+
+`total earnings on payee by year("America/New_York") { pending Pay }` keeps what came into each `payee` in a calendar year, for example for a tax form.
+After the zone come the step that counts, `pending` or `settled`, and the transfers. They have to pay into that kind of account, and what it pays out is not in the total.
+
+- **The year is that of the counted step's `counts_from`, in the zone.** The zone is a name of the IANA list. Loom carries the zones itself, so a
+  machine without zone data, or with older data, gives the same year. It is the year on the calendar there at that moment.
+- **What fails or comes back is taken off in the year in which the transfer was counted**, whenever that happens. One that fails before it was
+  counted takes nothing off. No total falls below zero.
+- **`Client.Total(ctx, loom.TotalQuery{Namespace, Account, Total, Unit, Year})`** gives what was `Counted`, what was `TakenOff` and the `Net` of the two.
+  In a handler or a policy, `loom.Total` does the same in the transaction that is under way, so it sees what that has posted.
+- **`Client.Totals`** pages through the accounts that have the total in a year: all, those whose net is `Least` or more, or those in `Accounts`. A list that is empty and
+  not `nil` finds none. Pass the last line as `After`.
+- **`RecordedBy`**, a position in the log such as `Client.Head` gave, gives a total as it was known then, for example when a form was filed.
+  `Client.TotalChanges` lists the steps recorded after a position that changed a year, with the date reported, the date from which each counts and that of recording.
+- **`Migrate` writes the total to the store, and every build keeps it**, also one whose schema does not declare it. Its account, step, zone and transfers never change:
+  `Migrate` and `Start` refuse others under the same name. Declare another total instead. One that is no longer declared stays in the store, and is still kept.
+- **A total that is declared after transfers were posted has to be filled**: run `loom ledger rebuild --service NAME --postgres` (it takes the PG environment variables), or
+  `--sqlite FILE`. In the service, `cli/ledger.Run` and `Client.RebuildLedgers` do the same. Until it is done, a read is a `*loom.TotalNotFilledError`. Transfers go on
+  meanwhile, and it can be stopped and run again: it goes on with the next account. `--all` also writes the totals again that are filled.
+- **A total refuses a new transfer only if what a year has counted would not fit 64 bits**: a `*loom.LedgerRangeError` with the `Total`. It never refuses a later step. If one
+  finds that something other than Loom has changed the rows of a total, the step is recorded, an error is logged, and the total is not read until a rebuild.
 
 ## Series: time-series observations
 

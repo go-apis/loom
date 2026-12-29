@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/go-apis/loom/gen"
+	"github.com/go-apis/loom/schema"
 	"github.com/go-apis/loom/sdl"
 )
 
@@ -184,4 +185,53 @@ func TestLedgerSchema(t *testing.T) {
 		}
 		vetGenerated(t, cfg.Dir, cfg.Module)
 	})
+}
+
+// TestLedgerTotals: a total is in the definition of its ledger, and adds nothing else. The
+// files of a ledger without one are as they were: those of the books fixture are checked in.
+func TestLedgerTotals(t *testing.T) {
+	const total = "  /// For the form.\n  total earned on payee by year(\"America/New_York\") { pending Pay }\n" +
+		"  total got on payee by year(\"UTC\") { settled Pay }\n"
+	const last = "  transfer Move { from org, to org }\n"
+	render := func(src string) (*schema.Schema, map[string][]byte) {
+		t.Helper()
+		s, err := sdl.ParseFiles([]sdl.File{{Path: "shop.loom", Src: src}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files, err := gen.Render(s, gen.Config{Dir: "/svc", Package: "shop", Module: "example.com/shop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, files
+	}
+	_, without := render(perFileSchema + ledgerSchema)
+	s, with := render(perFileSchema + strings.Replace(ledgerSchema, last, last+total, 1))
+	const file = "/svc/loomgen/payouts_ledger_gen.go"
+	text := strings.Join(strings.Fields(string(with[file])), " ")
+	for _, want := range []string{
+		`Totals: []loom.LedgerTotalDef{ {Name: "earned", On: "payee", Zone: "America/New_York", Step: loom.TransferPending, Transfers: []string{"Pay"}, Doc: "For the form."},`,
+		`{Name: "got", On: "payee", Zone: "UTC", Step: loom.TransferSettled, Transfers: []string{"Pay"}}, },`,
+		`// total got on payee by year("UTC") { settled Pay }`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the ledger is missing %q:\n%s", want, with[file])
+		}
+	}
+	if bytes.Contains(without[file], []byte("otal")) {
+		t.Errorf("a ledger without a total says something of one:\n%s", without[file])
+	}
+	for path := range with {
+		if path != file && !bytes.Equal(with[path], without[path]) {
+			t.Errorf("a total changes %s", path)
+		}
+	}
+	if len(with) != len(without) {
+		t.Errorf("%d files with a total, and %d without", len(with), len(without))
+	}
+	dir := t.TempDir()
+	if _, err := gen.Generate(s, gen.Config{Dir: dir, Package: "shop", Module: "example.com/shop"}); err != nil {
+		t.Fatal(err)
+	}
+	vetGenerated(t, dir, "example.com/shop")
 }

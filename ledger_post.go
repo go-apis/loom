@@ -67,9 +67,15 @@ type LedgerRangeError struct {
 	Account LedgerAccount
 	Unit    string
 	Amount  int64
+	// Total is the yearly total of the account that has no room, empty for the balance. What
+	// a total counted in one year fits 64 bits, also what was taken off again.
+	Total string
 }
 
 func (e *LedgerRangeError) Error() string {
+	if e.Total != "" {
+		return fmt.Sprintf("%d %s does not fit total %s of %s: what it counts in a year goes to %d", e.Amount, e.Unit, e.Total, e.Account, int64(math.MaxInt64))
+	}
 	return fmt.Sprintf("%d %s does not fit %s: a new transfer may take its balance to %d from zero, and all that came in or went out to %d",
 		e.Amount, e.Unit, e.Account, int64(ledgerLimit), int64(math.MaxInt64))
 }
@@ -222,7 +228,8 @@ func (p *posting) problem() error {
 // Then the event is appended, and the balances are changed by adding.
 func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Command, meta Metadata) (*Event, error) {
 	l := p.ledger
-	if err := c.lockLedger(ctx, tx, l); err != nil {
+	totals, err := c.lockLedger(ctx, tx, l)
+	if err != nil {
 		return nil, err
 	}
 
@@ -306,7 +313,11 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 	}
 
 	changes := []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}
-	if err := c.writeLedgerStep(ctx, tx, ledgerEntry{evt: evt, step: step, unit: p.unit, at: at, countsFrom: at}, changes); err != nil {
+	entry := ledgerEntry{evt: evt, transfer: p.transfer.Name, step: step, unit: p.unit, at: at, countsFrom: at}
+	if err := c.writeLedgerStep(ctx, tx, entry, changes); err != nil {
+		return nil, err
+	}
+	if err := c.countPosted(ctx, tx, totals, p, entry); err != nil {
 		return nil, err
 	}
 	return evt, nil

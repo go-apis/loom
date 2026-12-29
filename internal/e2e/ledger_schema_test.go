@@ -70,7 +70,7 @@ func TestLedgerSchema(t *testing.T) {
 
 	t.Run("registry", func(t *testing.T) {
 		reg := books.NewRegistry()
-		if len(reg.Ledgers) != 3 || reg.Ledgers[0].Name != "Credits" || reg.Ledgers[1].Name != "Payouts" || reg.Ledgers[2].Name != "Stock" {
+		if len(reg.Ledgers) != 4 || reg.Ledgers[0].Name != "Credits" || reg.Ledgers[1].Name != "Payouts" || reg.Ledgers[2].Name != "Stock" || reg.Ledgers[3].Name != "Wages" {
 			t.Fatalf("the ledgers are %+v", reg.Ledgers)
 		}
 		credits, payouts := reg.Ledgers[0], reg.Ledgers[1]
@@ -105,8 +105,8 @@ func TestLedgerSchema(t *testing.T) {
 				t.Errorf("ledger %s: no event %s", l.Name, l.Pending)
 			}
 		}
-		if made != 6 {
-			t.Errorf("%d transfers, want 6", made)
+		if made != 10 {
+			t.Errorf("%d transfers, want 10", made)
 		}
 	})
 

@@ -62,3 +62,38 @@ func TestLedgerSchema(t *testing.T) {
 		}
 	})
 }
+
+func TestLedgerTotals(t *testing.T) {
+	parse := func(totals string) []*schema.Schema {
+		t.Helper()
+		s, err := sdl.Parse("service books\nledger Payouts {\nunit credit\naccount org(id: uuid)\naccount fees\naccount bank\n" +
+			"transfer Fee { from org, to fees }\ntransfer Fine { from org, to fees }\ntransfer Out { from fees, to bank }\n" + totals + "\n}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []*schema.Schema{s}
+	}
+	const base = `total got on fees by year("UTC") { pending Fee, Fine }`
+	for name, tc := range map[string]struct {
+		old, next, rule string
+		breaking        bool
+	}{
+		"the same":        {base, `total got on fees by year("UTC") { pending Fine, Fee }`, "", false},
+		"a new one":       {"", base, "total_added", false},
+		"one less":        {base, "", "total_removed", true},
+		"another zone":    {base, `total got on fees by year("Etc/UTC") { pending Fee, Fine }`, "total_changed", true},
+		"another step":    {base, `total got on fees by year("UTC") { settled Fee, Fine }`, "total_changed", true},
+		"another account": {base, `total got on bank by year("UTC") { pending Out }`, "total_changed", true},
+		"a transfer less": {base, `total got on fees by year("UTC") { pending Fee }`, "total_changed", true},
+	} {
+		r, err := Compare(parse(tc.old), parse(tc.next))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Breaking != tc.breaking || tc.rule == "" && len(r.Changes) != 0 || tc.rule != "" && !slices.ContainsFunc(r.Changes, func(c Change) bool {
+			return c.Declaration == "ledger books.Payouts" && c.Path == "got" && c.Rule == tc.rule
+		}) {
+			t.Errorf("%s: got %+v, want %q", name, r, tc.rule)
+		}
+	}
+}

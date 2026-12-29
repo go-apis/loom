@@ -61,6 +61,11 @@ limits separate from normal project loading. For schema branches see
 | Accounts that have less than their minimum | [overdrawn](../../ledger_overdrawn.go) | `OverdrawnAccounts` |
 | Entries and balances, and the checks in the statement | [ledger store](../../ledger_store.go) | `writeLedgerStep` |
 | Unit, scale and minimums as the store keeps them | [ledger store](../../ledger_store.go) | `migrateLedgers` |
+| Yearly totals: what a step adds or takes off, and their rules as the store keeps them | [totals](../../ledger_total.go) | `countStep` |
+| Reads of a total, now and as recorded by a position | [reads](../../ledger_total_read.go) | `TotalChanges` |
+| Filling a total that was declared later | [rebuild](../../ledger_total_rebuild.go) | `RebuildLedgers` |
+| Operator ledger command | [command](../../cli/ledger/run.go) | `Run` |
+| Calendar years of a time zone, from data that Loom carries | [zone](../../internal/zone/zone.go) | `Year` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Snapshot backfill and rebuild | [backfill](../../snapshot_backfill.go) | `BackfillSnapshots` |
 | Operator snapshot command | [command](../../cli/snapshots/run.go) | `Run` |

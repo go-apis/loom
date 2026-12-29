@@ -21,6 +21,8 @@ type MigrationSchema struct {
 	Series  []migrationRelation `json:"series"`
 	// Ledgers is set for a service that declares one, whose tables Migrate adds.
 	Ledgers bool `json:"ledgers,omitempty"`
+	// LedgerTotals is set if one of them declares a total, which has tables of its own.
+	LedgerTotals bool `json:"ledgerTotals,omitempty"`
 }
 
 type migrationRelation struct {
@@ -38,7 +40,7 @@ type migrationRelation struct {
 
 // MigrationSchema captures the same registrations used by Migrate.
 func (r *Registry) MigrationSchema() MigrationSchema {
-	s := MigrationSchema{Version: 1, Service: r.Service, Tables: []migrationRelation{}, Series: []migrationRelation{}, Ledgers: len(r.Ledgers) > 0}
+	s := MigrationSchema{Version: 1, Service: r.Service, Tables: []migrationRelation{}, Series: []migrationRelation{}, Ledgers: len(r.Ledgers) > 0, LedgerTotals: r.declaresTotals()}
 	for _, d := range r.Tables {
 		s.Tables = append(s.Tables, migrationRelation{Name: d.Name, DDL: d.DDL, Columns: slices.Clone(d.Columns), Indexes: slices.Clone(d.Indexes), Mirror: r.aggregateDef(d.Entity) != nil})
 	}
@@ -126,7 +128,14 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 		} else {
 			core += postgres.LedgerDDL
 		}
-		p.Limitations = append(p.Limitations, "What the store keeps of each ledger's declaration (unit, scale and minimums) is unverified.")
+		p.Limitations = append(p.Limitations, "What the store keeps of each ledger's declaration (unit, scale, minimums and totals) is unverified.")
+	}
+	if s.LedgerTotals {
+		if sqlite {
+			core += sqlitedialect.LedgerTotalDDL
+		} else {
+			core += postgres.LedgerTotalDDL
+		}
 	}
 	expected := newMigrationModel()
 	if err := expected.readDDL(core); err != nil {

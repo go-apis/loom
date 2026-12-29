@@ -13,6 +13,7 @@ import (
 //	  account org(id: uuid) { min: 0 }
 //	  account fees
 //	  transfer Fee { from org, to fees  instant  fields { payment_id: uuid! } }
+//	  total charged on fees by year("America/New_York") { settled Fee }
 //	}
 //
 // What is wrong with it is said by schema.Ledger, which also checks schemas
@@ -40,6 +41,8 @@ func (p *parser) ledger() error {
 			err = p.ledgerAccount(l)
 		case "transfer":
 			err = p.ledgerTransfer(l)
+		case "total":
+			err = p.ledgerTotal(l)
 		default:
 			err = p.errf(t, "unexpected %q in ledger %s", t.text, name)
 		}
@@ -242,4 +245,65 @@ func (p *parser) ledgerFields(tr *schema.LedgerTransfer, what string) error {
 			p.ledgerPart(tr, "fields."+t.text, t)
 		}
 	}
+}
+
+// ledgerTotal reads `total earnings on payee by year("America/New_York") { pending Pay, Bonus }`.
+func (p *parser) ledgerTotal(l *schema.Ledger) error {
+	at := p.next()
+	name, err := p.ident()
+	if err != nil {
+		return err
+	}
+	t := &schema.LedgerTotal{Name: name, Doc: at.doc}
+	l.Totals = append(l.Totals, t)
+	p.ledgerPart(t, "", at)
+	what := "ledger " + l.Name + ": total " + name
+	if err := p.expect("on"); err != nil {
+		return err
+	}
+	p.ledgerPart(t, "on", p.peek())
+	if t.On, err = p.ident(); err != nil {
+		return err
+	}
+	for _, word := range []string{"by", "year"} {
+		if err := p.expect(word); err != nil {
+			return err
+		}
+	}
+	if !p.accept("(") {
+		return p.errf(p.peek(), `%s: year takes its time zone, since a year ends at another moment in each: year("America/New_York")`, what)
+	}
+	zone := p.next()
+	if zone.kind != tString {
+		return p.errf(zone, `%s: year takes the name of a time zone in quotes, such as "America/New_York", not %q`, what, zone.text)
+	}
+	t.Zone = zone.text
+	p.ledgerPart(t, "zone", zone)
+	for _, word := range []string{")", "{"} {
+		if err := p.expect(word); err != nil {
+			return err
+		}
+	}
+	if p.accept("}") {
+		return nil // Problems says that it names no transfer
+	}
+	step := p.next()
+	if step.text != schema.TotalPending && step.text != schema.TotalSettled {
+		return p.errf(step, "%s: the step that counts comes first, %s or %s, not %q", what, schema.TotalPending, schema.TotalSettled, step.text)
+	}
+	t.Step = step.text
+	p.ledgerPart(t, "step", step)
+	for !p.accept("}") {
+		transfer := p.peek()
+		if _, err := p.ident(); err != nil {
+			return err
+		}
+		if transfer.text == schema.TotalPending || transfer.text == schema.TotalSettled {
+			return p.errf(transfer, "%s: one step counts for all its transfers: declare another total for the others", what)
+		}
+		t.Transfers = append(t.Transfers, transfer.text)
+		p.ledgerPart(t, "transfers."+transfer.text, transfer)
+		p.accept(",")
+	}
+	return nil
 }
