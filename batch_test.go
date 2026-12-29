@@ -82,7 +82,7 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 			b := newBatchTest(t, store.Another(t))
 			other := openResourceTest(t, b.cfg)
 			settle := func(c *Client, id uuid.UUID, seq int, status string) func() error {
-				return func() error { return c.markBatchItem(t.Context(), id, seq, status, "", status) }
+				return func() error { return c.markBatchItem(t.Context(), id, seq, status, "", status, nil) }
 			}
 			for range 40 {
 				id := b.enqueue(t, 2)

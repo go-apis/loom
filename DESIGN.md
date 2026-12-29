@@ -22,10 +22,12 @@ decl        := aggregate | record | ledger | entity | series | event | consume
              | policy | process | projection | type | upcast | enum
 aggregate   := "aggregate" IDENT directives? "{" (state | command | event | upload)* "}"
 record      := "record" IDENT "{" (state | command | event | upload)* "}"
-ledger      := "ledger" IDENT "{" (unit | account | transfer)* "}"   // one unit, in any order
+ledger      := "ledger" IDENT "{" (unit | account | transfer | total | step)* "}"   // one unit, in any order
+step        := ("settle" | "fail" | "return") gate+      // opens the command to callers from outside
+gate        := "@role(" … ")" | "@allow(" … ")"          // @role once, @allow any number of times
 unit        := "unit" IDENT ("{" "scale" ":" NUM "}")?   // "currency": each transfer gives its unit
-account     := "account" IDENT ("(" "id" ":" "uuid" ")")? ("{" "min" ":" NUM "}")?
-transfer    := "transfer" IDENT "{" (("from" IDENT | "to" IDENT | "instant"
+account     := "account" IDENT ("(" "id" ":" "uuid" ")")? gate* ("{" "min" ":" NUM "}")?
+transfer    := "transfer" IDENT gate* "{" (("from" IDENT | "to" IDENT | "instant"
              | "timeout" ":" DUR | "fields" fields) ","?)* "}"   // each once, in any order
 state       := "state" fields
 command     := "command" IDENT fields? "->" identList
@@ -75,8 +77,8 @@ Rules enforced at parse/validate time:
 - a ledger's commands and events follow from it and are not declared
   ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
   Refused with `path:line`: an account, transfer or field declared twice, an unknown account, `from` and `to` the same
-  account without an id, a `timeout` on `instant`, `@pii`, `@secret` or `@allow` in `fields`, and a name that
-  clashes with another declaration. Nothing else may emit a ledger's events
+  account without an id, a `timeout` on `instant`, `@pii`, `@secret` or `@allow` in `fields`, a rule that
+  compares anything but the accounts, and a name that clashes with another declaration or another read of the gateway. Nothing else may emit a ledger's events
 - `@from` is a process's start position on its first run and belongs to
   processes only (a policy runs inside the producing transaction and has
   no start position): `@from(head)` — the default when omitted — means a
@@ -1240,6 +1242,10 @@ console, redrive) never face the internet. GraphQL numbers: schema
 `int` is int64 and emits/serves the `Long` scalar everywhere — money in
 cents must not squeeze through a 32-bit Int (decided 2026-07-17).
 
+A ledger is served by one piece of the runtime, `Client.LedgerGateway`, for REST, GraphQL and MCP. It asks
+the gateway's `Auth` and `Policy` through the context, before it reads the store, and `LedgerOutside` says
+which part of a refusal a caller may have ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+
 The gateway serves agents too. `graphql.New` builds the MCP server
 (package `mcp`: search, describe, dispatch, get, list) over its own
 executor, and the handler answers any path ending in `/mcp` with it and
@@ -1337,7 +1343,7 @@ dispatch contracts via `ReactorDef.Subs`, effects, PII markers), Events
 (log browser), Issues (checkpoint lag per runner — the stuck-detection
 signal — with a stalled projection's failing seq, error, and a skip
 button over `POST /runners/{name}/skip`; in-doubt effect resolution,
-dead-letter redrive, overdue timers).
+dead-letter redrive, overdue timers), Ledgers (balances, what is pending, accounts below their minimum).
 Deliberately no framework UI dependency and no build step; a topology
 graph and the Performance tab are the deferred follow-ons.
 

@@ -195,7 +195,7 @@ func (g *generator) ledgerRegistration(b *strings.Builder, l *schema.Ledger) {
 		if a.Doc != "" {
 			fmt.Fprintf(b, ", Doc: %q", a.Doc)
 		}
-		b.WriteString("},\n")
+		b.WriteString(inlineGate("ReadRoles", a.ReadRoles, "ReadAllow", a.ReadAllow) + "},\n")
 	}
 	b.WriteString("\t\t\t},\n\t\t\tTransfers: []loom.LedgerTransferDef{\n")
 	for _, t := range l.Transfers {
@@ -209,6 +209,13 @@ func (g *generator) ledgerRegistration(b *strings.Builder, l *schema.Ledger) {
 		}
 		fmt.Fprintf(b, "\t\t\t\t\tCommand: %q,\n\t\t\t\t\tNew: func() loom.Command { return &%s{} },\n", t.Command(), t.Command())
 		writeDocs(b, "\t\t\t\t\t", "Doc", t.Doc, "FieldDocs", t.Fields)
+		if t.Fields != nil && len(t.Fields.Required) > 0 {
+			fmt.Fprintf(b, "\t\t\t\t\tRequired: %s,\n", stringSlice(slices.Sorted(slices.Values(t.Fields.Required))))
+		}
+		if len(t.Roles) > 0 {
+			fmt.Fprintf(b, "\t\t\t\t\tRoles: %s,\n", stringSlice(t.Roles))
+		}
+		writeRules(b, "\t\t\t\t\t", "Allow", t.Allow)
 		b.WriteString("\t\t\t\t},\n")
 	}
 	b.WriteString("\t\t\t},\n")
@@ -228,7 +235,11 @@ func (g *generator) ledgerRegistration(b *strings.Builder, l *schema.Ledger) {
 		{"Fail", l.FailCommand(), l.FailedEvent()},
 		{"Return", l.ReturnCommand(), l.ReturnedEvent()},
 	} {
-		fmt.Fprintf(b, "\t\t\t%s: loom.LedgerStepDef{Command: %q, Event: %q, New: func() loom.Command { return &%s{} }},\n", s[0], s[1], s[2], s[1])
+		opened := ""
+		if gate := l.Gate(s[1]); gate != nil {
+			opened = inlineGate("Roles", gate.Roles, "Allow", gate.Allow)
+		}
+		fmt.Fprintf(b, "\t\t\t%s: loom.LedgerStepDef{Command: %q, Event: %q, New: func() loom.Command { return &%s{} }%s},\n", s[0], s[1], s[2], s[1], opened)
 	}
 	fmt.Fprintf(b, "\t\t\tPending: %q,\n", l.PendingEvent())
 	if l.Doc != "" {
@@ -241,6 +252,20 @@ func (g *generator) ledgerRegistration(b *strings.Builder, l *schema.Ledger) {
 		}
 	}
 	b.WriteString("\t\t)\n\t})\n}\n")
+}
+
+// inlineGate is a @role and the @allow rules as fields that follow others on their line.
+func inlineGate(rolesKey string, roles []string, rulesKey string, rules []*schema.Rule) string {
+	out := ""
+	if len(roles) > 0 {
+		out = ", " + rolesKey + ": " + stringSlice(roles)
+	}
+	if len(rules) > 0 {
+		var b strings.Builder
+		writeRules(&b, "", rulesKey, rules)
+		out += ", " + strings.TrimSuffix(b.String(), ",\n")
+	}
+	return out
 }
 
 // checkLedgerNames refuses a name in a ledger's file that another generated

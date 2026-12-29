@@ -10,10 +10,11 @@ import (
 //
 //	ledger Payouts {
 //	  unit currency { scale: 8 }
-//	  account org(id: uuid) { min: 0 }
+//	  account org(id: uuid) @role(finance) { min: 0 }
 //	  account fees
-//	  transfer Fee { from org, to fees  instant  fields { payment_id: uuid! } }
+//	  transfer Fee @role(finance) { from org, to fees  instant  fields { payment_id: uuid! } }
 //	  total charged on fees by year("America/New_York") { settled Fee }
+//	  return @role(finance)
 //	}
 //
 // What is wrong with it is said by schema.Ledger, which also checks schemas
@@ -43,6 +44,8 @@ func (p *parser) ledger() error {
 			err = p.ledgerTransfer(l)
 		case "total":
 			err = p.ledgerTotal(l)
+		case "settle", "fail", "return":
+			err = p.ledgerStep(l)
 		default:
 			err = p.errf(t, "unexpected %q in ledger %s", t.text, name)
 		}
@@ -78,6 +81,41 @@ func (p *parser) ledgerProblem(problems []schema.LedgerProblem) error {
 // read. No event is a ledger's own yet: Sort adds those.
 func (p *parser) checkLedgers() error {
 	return p.ledgerProblem(p.out.LedgerClashes(func(*schema.Event) bool { return false }))
+}
+
+// ledgerGate reads the @role and @allow after what they are about.
+func (p *parser) ledgerGate(what string) (*schema.LedgerGate, error) {
+	at := p.peek()
+	dirs, err := p.directives()
+	if err != nil {
+		return nil, err
+	}
+	for d := range dirs {
+		if d != "role" && d != "allow" {
+			return nil, p.errf(at, "%s: unknown directive @%s (it takes @role and @allow)", what, d)
+		}
+	}
+	if again, ok := p.repeated["role"]; ok {
+		return nil, p.errf(again, "%s: @role is given twice: name all roles in one", what)
+	}
+	roles, ok := dirs["role"]
+	if ok && len(roles) == 0 {
+		return nil, p.errf(at, "%s: @role wants at least one role name", what)
+	}
+	return &schema.LedgerGate{Roles: roles, Allow: p.allows}, nil
+}
+
+// ledgerStep reads `settle @role(treasury)`, which opens the command for that step.
+func (p *parser) ledgerStep(l *schema.Ledger) error {
+	at := p.next()
+	gate := map[string]**schema.LedgerGate{"settle": &l.Settle, "fail": &l.Fail, "return": &l.Return}[at.text]
+	if *gate != nil {
+		return p.errf(at, "ledger %s: %s is given twice", l.Name, at.text)
+	}
+	p.ledgerPart(l, at.text, at)
+	var err error
+	*gate, err = p.ledgerGate("ledger " + l.Name + ": " + at.text)
+	return err
 }
 
 func (p *parser) ledgerUnit(l *schema.Ledger) error {
@@ -126,6 +164,11 @@ func (p *parser) ledgerAccount(l *schema.Ledger) error {
 			return err
 		}
 	}
+	gate, err := p.ledgerGate("ledger " + l.Name + ": account " + name)
+	if err != nil {
+		return err
+	}
+	a.ReadRoles, a.ReadAllow = gate.Roles, gate.Allow
 	return p.ledgerOptions("ledger "+l.Name+": account "+name, func(key, value token) error {
 		if key.text != "min" {
 			return p.errf(key, "ledger %s: account %s: unknown %q (an account takes min)", l.Name, name, key.text)
@@ -176,10 +219,15 @@ func (p *parser) ledgerTransfer(l *schema.Ledger) error {
 	tr := &schema.LedgerTransfer{Name: name, Doc: at.doc}
 	l.Transfers = append(l.Transfers, tr)
 	p.ledgerPart(tr, "", at)
+	what := "ledger " + l.Name + ": transfer " + name
+	gate, err := p.ledgerGate(what)
+	if err != nil {
+		return err
+	}
+	tr.Roles, tr.Allow = gate.Roles, gate.Allow
 	if err := p.expect("{"); err != nil {
 		return err
 	}
-	what := "ledger " + l.Name + ": transfer " + name
 	seen := map[string]bool{}
 	for !p.accept("}") {
 		word := p.peek()

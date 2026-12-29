@@ -8,7 +8,7 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them and yearly totals are built.
+in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them, yearly totals and serving them are built.
 
 ## Context
 
@@ -145,6 +145,52 @@ It takes no lock of its own. What it read may change until its unit of work appe
 
 A read refuses what it cannot answer: a ledger, an account or a unit that the build does not declare, an account without its id, a store that `Migrate` has not run for, and a build that counts in
 another unit or scale. Each would look like an account that has nothing, or has other amounts.
+
+### Serving it
+
+REST, GraphQL and MCP carry what the gateway decides, and do not decide it themselves. `LedgerGateway` in the runtime asks who may, and each surface gives its answer a shape. A check in each surface would be forgotten
+in the next one. The runtime does not know the gateway's `Auth` and `Policy`, so package `graphql` puts them on the context as a function (`WithLedgerGate`). Without one, the mount is open.
+
+**Who may is asked before the store is read.** So the answer to a caller who may not does not depend on what there is. For a transfer that does not work, since the store says which accounts it has. It is then not there for a
+caller who may not read both, with the words for one that is really not there.
+
+**An error is judged by what it says, and not by the command that led to it.** Somebody may be allowed to post a transfer and not to read what the account has: `INSUFFICIENT` with the balance would tell them, and so would the bare code, one
+transfer after another. They get `TRANSFER_REFUSED` for every reason. That the transfer was refused cannot be hidden. The full reason stays in the error of the Go API. An error that is no refusal, such as a store that does not answer, goes to the log, and the caller gets to
+know only that it is there. A policy posts transfers for commands that have nothing to do with a ledger, so each surface passes every error of a command through the same function.
+
+**What a caller is told depends only on what they may read.** The unit of work ends at the first refusal, and three things follow for a caller from outside. Who may read only the receiver would be told that it is full, or nothing, by whether the
+payer has enough. So a transfer that one account refuses is still asked of the other one and of the totals, and the caller gets the first reason that is about an account of theirs. A policy may post several transfers for
+one command, and what a later one says tells that those before it were not refused. If the caller may not read one of those, they get the answer that a refusal of that one would have had. And a policy may replace a transfer that the caller may not
+read: they get `TRANSFER_NOT_FOUND` for it, whatever the accounts say. Inside the service the first refusal is the answer, and nothing more is asked. This is about what a ledger says. An error of the service's own handlers and policies is answered as
+they put it, also after a transfer.
+
+**An id that is taken is answered as a free one.** Loom looks for the id before it looks at the balance. A caller who asks for more than they have would then learn from the answer whether the id is taken, and spend
+nothing. So for a caller from outside, the refusal of a taken id also says what a free one would have got: the same transfer is tried with a new id, in a savepoint under the same lock, and rolled back. The gateway gives that answer if the caller may not read
+the transfer. If the balance allows the transfer, the id is refused where a free one would have moved the money, which no answer can hide. The same goes for a plan. A transfer to replace has to be one that the caller may read.
+
+**An id is said only to who sent it or may read its transfer.** A policy may name transfers that the caller has never heard of. That one is not there, or not for them, is said without its id, or the answer would hand it to them. For the same reason a
+transfer and a plan leave out what a transfer replaces if the caller may not read that one, and a plan has zeros for the id of a transfer that they may not read.
+
+**What goes by no account is for who may read all.** The log, the dead letters and the failures of a batch hold the steps of every account. Behind `graphql.Protect` such a route asks whether the caller may read every account in all namespaces. A role in one namespace takes the place of the role in all, and a policy may have a rule for one, so it asks for all of them, for each that the caller's roles name, and for each that has a balance. A stream of events asks again when it comes to another namespace or account. The list
+in the code names the routes that show nothing of a ledger, so a route that is added later is closed until somebody thinks about it.
+
+**A build that declares less than the store has does not know every rule.** While a new version is rolled out, or after an account was taken out of the schema, the log and the lists have accounts that this build does not declare. `Migrate` writes each account to
+`loom_ledger_accounts` before a transfer can name it, so that table says which. For those the caller is asked for a role that nobody has. A role is then not enough, since the rule may ask for another one, and only a caller for whom no role
+counts gets the lists. The amounts of what the other build stored are found by the fields of the step or the command, as this build has no type for them.
+
+**So does a build that declares no ledger at all**, which is what serves after a rollback, and beside the new version in the first rollout of a ledger. It has no rule for any account, so the same question closes all that goes by no account, also its lists of balances, of what is
+pending and of who is overdrawn. Those it has only if the store has a ledger, and so the console has its tab. What is about one account or one transfer it does not serve, as it cannot say what the amounts are. The failures of a batch keep their codes. To know of the ledger it asks the store.
+That there is one never changes, and is remembered. That there is none may change at any moment: in the first rollout the old build has started before there is a ledger. So until it has seen one, it asks when a handler has read and before anything is sent, and what was read then is of no
+ledger or is refused. A build that knows of a ledger asks at that moment too, and also before the handler runs, since another build may add an account in between. A service without a ledger pays a look into the catalog for that, once for each request to a route that goes by no account and is behind `graphql.Protect`, for `/stats`, and for a batch with failures. Its other routes pay nothing.
+
+**A batch keeps the code of a refusal.** It runs after its caller has gone, so `loom_ledger_batch_refusals` has what they would have got, written with the outcome of the item.
+What is refused when the batch is handed in, such as a transfer in the place of one that is not there, has its code in that answer, with the number of the item.
+
+**A closed command does not exist.** Whether to open one is a decision about money, so the schema has to say it. A closed one gets the words for an unknown one, also from an operator, and also on an open mount.
+
+**An amount is text, and only text.** 9007199254740993 is the first whole number that a JSON reader with floats gets wrong. A sender that rounded it can not be told from one that meant the other number, so a JSON number is refused
+even if it is small. The log keeps numbers, which Go reads exactly, and each surface writes them as text. The text is in the smallest part, and only the scale says what it is worth. So each line of the lists for an operator has the scale from `loom_ledgers`, and
+not from the build, which may not declare the ledger. If the store has none, the line says "smallest parts": 1234 without either would be read as 1234 dollars, and not as 12.34. Whole numbers in the declared fields may be numbers in GraphQL up to where a float is exact, and text above that.
 
 ### The same transfer again
 

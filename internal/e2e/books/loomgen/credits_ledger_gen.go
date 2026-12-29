@@ -21,14 +21,14 @@ var (
 //	ledger Credits {
 //	  unit credit
 //
-//	  account customer(id: uuid) { min: 0 }
+//	  account customer(id: uuid) @allow(kind: staff) @allow(id: caller.customer) { min: 0 }
 //	  account sales
 //
 //	  transfer Purchase {
 //	    from sales, to customer
 //	    instant
 //	  }
-//	  transfer Unlock {
+//	  transfer Unlock @allow(customer: caller.customer) {
 //	    from customer, to sales
 //	    instant
 //	  }
@@ -221,7 +221,10 @@ func init() {
 			Unit:  "credit",
 			Scale: 0,
 			Accounts: []loom.LedgerAccountDef{
-				{Name: "customer", HasID: true, Min: &minCustomer},
+				{Name: "customer", HasID: true, Min: &minCustomer, ReadAllow: []loom.Rule{
+					{Caller: map[string]string{"kind": "staff"}},
+					{Own: map[string]string{"id": "customer"}},
+				}},
 				{Name: "sales"},
 			},
 			Transfers: []loom.LedgerTransferDef{
@@ -240,6 +243,9 @@ func init() {
 					Instant: true,
 					Command: "PostUnlock",
 					New:     func() loom.Command { return &PostUnlock{} },
+					Allow: []loom.Rule{
+						{Own: map[string]string{"customer": "customer"}},
+					},
 				},
 			},
 			Settle:  loom.LedgerStepDef{Command: "SettleCredits", Event: "CreditsSettled", New: func() loom.Command { return &SettleCredits{} }},

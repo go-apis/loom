@@ -20,6 +20,7 @@ the symbol alongside its path when moving code.
 | Ledger syntax, and the line of each refusal | [parser](../../sdl/ledger.go) | `ledgerProblem` |
 | Generated file of a ledger | [ledgers](../../gen/ledgers.go) | `ledgerFile` |
 | Loop and process versions | [schema](../../schema/version.go) | `Migration` |
+| GraphQL and OpenAPI documents of a ledger | [ledger surfaces](../../gen/ledger_surfaces.go) | `gqlLedgers` |
 | Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
 | Version of a delivery, and the reaction it runs with | [pin](../../workflow_delivery.go) | `beginDelivery` |
 | Deliveries under way when a leader takes the lease | [resume](../../workflow_delivery.go) | `resumeDeliveries` |
@@ -65,6 +66,11 @@ limits separate from normal project loading. For schema branches see
 | Yearly totals: what a step adds or takes off, and their rules as the store keeps them | [totals](../../ledger_total.go) | `countStep` |
 | Reads of a total, now and as recorded by a position | [reads](../../ledger_total_read.go) | `TotalChanges` |
 | Filling a total that was declared later | [rebuild](../../ledger_total_rebuild.go) | `RebuildLedgers` |
+| Who outside may read a ledger or move money, and what an error tells them | [ledger gateway](../../ledger_gateway.go) | `LedgerOutside` |
+| What a ledger refused of a batch | [batch refusals](../../ledger_batch.go) | `batchRefusals` |
+| Ledgers over HTTP, and which routes show nothing of one | [ledger API](../../api_ledger.go) | `showsNoLedger` |
+| Ledgers over GraphQL and MCP | [ledger queries](../../graphql/ledgers.go) | `ledgerMutation` |
+| Names of the reads of a ledger on every surface | [names](../../internal/ledgername/ledgername.go) | `Balance` |
 | Operator ledger command | [command](../../cli/ledger/run.go) | `Run` |
 | Calendar years of a time zone, from data that Loom carries | [zone](../../internal/zone/zone.go) | `Year` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |

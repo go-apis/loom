@@ -404,6 +404,13 @@ return loom.Issue(&loomgen.PostPay{
 - A `total` never changes its account, step, zone or transfers: add another
   one. If transfers are posted already, run `Migrate` and then `loom ledger rebuild`.
   Until that is done, reading it is a `*loom.TotalNotFilledError`.
+- REST, GraphQL and MCP serve a ledger already: write no resolver or handler for a balance. Say who
+  may read an account with `@role(finance)` or `@allow(id: caller.payee)` after its name. Without either, whoever has
+  the namespace may.
+- A command of a ledger is closed to callers from outside. Open it only to those who should move money: `transfer Pay
+  @role(clerk) { … }`, `settle @role(clerk)`, `fail @role(…)`, `return @role(…)`.
+- Outside, an amount is a string of digits, `"1250"`, in both directions. Never turn it into a JavaScript number: use
+  `BigInt`. A refusal has a code, such as `INSUFFICIENT`: decide on that, and not on the text.
 - Do not change a ledger's unit or scale: the old numbers would mean
   other amounts. Declare another ledger.
 

@@ -543,7 +543,8 @@ func testStepNoLimit(t *testing.T, b *ledgerBooks) {
 		}
 	}
 	short := func(ref loom.AccountRef, unit string, available, balance, min int64) loom.OverdrawnAccount {
-		return loom.OverdrawnAccount{Namespace: "eu", Account: ref.LoomAccount(), Unit: unit, Available: available, Balance: balance, Min: min}
+		scale := map[string]string{"credit": "0", "USD": "8"}[unit]
+		return loom.OverdrawnAccount{Namespace: "eu", Account: ref.LoomAccount(), Unit: unit, Scale: scale, Available: available, Balance: balance, Min: min}
 	}
 	bought := purchase(customer, 10)
 	b.must(bought, unlock(customer, 8))
@@ -599,7 +600,7 @@ func testStepOverdrawnPages(t *testing.T, b *ledgerBooks) {
 		in, out := purchase(uuid.New(), 5), unlock(uuid.Nil, 5)
 		in.Namespace, out.Namespace, out.Customer = namespace, namespace, in.Customer
 		b.must(in, out, &booksgen.ReturnCredits{Namespace: namespace, TransferID: in.TransferID, ReturnID: uuid.New(), Amount: 5})
-		want = append(want, loom.OverdrawnAccount{Namespace: namespace, Account: in.Customer.LoomAccount(), Unit: "credit", Available: -5, Balance: -5})
+		want = append(want, loom.OverdrawnAccount{Namespace: namespace, Account: in.Customer.LoomAccount(), Unit: "credit", Scale: "0", Available: -5, Balance: -5})
 	}
 	slices.SortFunc(want, func(a, b loom.OverdrawnAccount) int {
 		return strings.Compare(a.Namespace+a.Account.ID.String(), b.Namespace+b.Account.ID.String())

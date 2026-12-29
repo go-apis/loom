@@ -74,18 +74,22 @@ func (c *Client) endsWaiting(ctx context.Context, tx Tx, l *LedgerDef, first *tr
 // PendingTransfer is a transfer that was posted, and has neither settled nor failed.
 type PendingTransfer struct {
 	// GlobalSeq is the position of its first step in the log, by which the list is ordered.
-	GlobalSeq int64
-	Namespace string
-	Ledger    string
-	ID        uuid.UUID
+	GlobalSeq int64     `json:"global_seq"`
+	Namespace string    `json:"namespace"`
+	Ledger    string    `json:"ledger"`
+	ID        uuid.UUID `json:"id"`
 	// Name is the declared transfer, such as Pay.
-	Name     string
-	From, To LedgerAccount
+	Name string        `json:"name"`
+	From LedgerAccount `json:"from"`
+	To   LedgerAccount `json:"to"`
 	// Amount is in the smallest part of the unit.
-	Amount int64
-	Unit   string
+	Amount int64  `json:"amount,string"`
+	Unit   string `json:"unit"`
+	// Scale — see AccountBalance.
+	Scale string `json:"scale"`
 	// At is the date as it was reported, and RecordedAt when Loom recorded the transfer.
-	At, RecordedAt time.Time
+	At         time.Time `json:"at"`
+	RecordedAt time.Time `json:"recorded_at"`
 }
 
 // PendingTransfers lists the transfers of every ledger of the service that are pending, and that
@@ -111,8 +115,9 @@ func (c *Client) PendingTransfers(ctx context.Context, olderThan time.Duration, 
 	const first = `.service=p.service AND %[1]s.namespace=p.namespace AND %[1]s.ledger=p.ledger AND %[1]s.transfer_id=p.transfer_id AND %[1]s.version=1`
 	rows, err := c.db.Query(ctx, `
 		SELECT p.global_seq, p.namespace, p.ledger, p.transfer_id, p.transfer,
-			payer.account, payer.account_id, receiver.account, receiver.account_id, payer.pending_out, payer.unit, payer.at, p.recorded_at
+			payer.account, payer.account_id, receiver.account, receiver.account_id, payer.pending_out, payer.unit, `+keptScale+`, payer.at, p.recorded_at
 		FROM loom_ledger_pending p
+		`+fmt.Sprintf(keptScaleOf, "p")+`
 		JOIN loom_ledger_entries payer ON payer`+fmt.Sprintf(first, "payer")+` AND payer.pending_out>0
 		JOIN loom_ledger_entries receiver ON receiver`+fmt.Sprintf(first, "receiver")+` AND receiver.pending_in>0
 		WHERE p.service=$1 AND p.global_seq>$2`+old+`
@@ -125,14 +130,15 @@ func (c *Client) PendingTransfers(ctx context.Context, olderThan time.Duration, 
 	for rows.Next() {
 		var p PendingTransfer
 		if err := rows.Scan(&p.GlobalSeq, &p.Namespace, &p.Ledger, &p.ID, &p.Name,
-			&p.From.Name, &p.From.ID, &p.To.Name, &p.To.ID, &p.Amount, &p.Unit, &p.At, &p.RecordedAt); err != nil {
+			&p.From.Name, &p.From.ID, &p.To.Name, &p.To.ID, &p.Amount, &p.Unit, &p.Scale, &p.At, &p.RecordedAt); err != nil {
 			return nil, err
 		}
 		p.From.Ledger, p.To.Ledger = p.Ledger, p.Ledger
 		p.At, p.RecordedAt = p.At.UTC(), p.RecordedAt.UTC()
 		out = append(out, p)
 	}
-	return out, noLedgerError("pending transfers", rows.Err())
+	rows.Close()
+	return out, c.listed(ctx, "pending transfers", len(out), rows.Err())
 }
 
 // pendingCounts is how many transfers are pending, by ledger and transfer. It has a zero for

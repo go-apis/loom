@@ -21,16 +21,16 @@ var (
 //	ledger Payouts {
 //	  unit currency { scale: 8 }
 //
-//	  account fees
-//	  account org(id: uuid)
-//	  account payee(id: uuid)
-//	  account provider(id: uuid)
+//	  account fees @role(finance)
+//	  account org(id: uuid) @role(finance)
+//	  account payee(id: uuid) @allow(kind: staff) @allow(id: caller.payee)
+//	  account provider(id: uuid) @role(finance)
 //
 //	  transfer Fee {
 //	    from org, to fees
 //	    instant
 //	  }
-//	  transfer Pay {
+//	  transfer Pay @role(clerk, finance) {
 //	    from org, to payee
 //	    fields {
 //	      method: PayMethod
@@ -40,6 +40,9 @@ var (
 //	  transfer PayOut {
 //	    from payee, to provider
 //	  }
+//
+//	  settle @role(clerk, finance)
+//	  return @role(finance)
 //	}
 
 // PayoutsFees is the account fees of ledger Payouts, one in each namespace.
@@ -300,10 +303,13 @@ func init() {
 			UnitPerTransfer: true,
 			Scale:           8,
 			Accounts: []loom.LedgerAccountDef{
-				{Name: "fees"},
-				{Name: "org", HasID: true},
-				{Name: "payee", HasID: true},
-				{Name: "provider", HasID: true},
+				{Name: "fees", ReadRoles: []string{"finance"}},
+				{Name: "org", HasID: true, ReadRoles: []string{"finance"}},
+				{Name: "payee", HasID: true, ReadAllow: []loom.Rule{
+					{Caller: map[string]string{"kind": "staff"}},
+					{Own: map[string]string{"id": "payee"}},
+				}},
+				{Name: "provider", HasID: true, ReadRoles: []string{"finance"}},
 			},
 			Transfers: []loom.LedgerTransferDef{
 				{
@@ -315,11 +321,13 @@ func init() {
 					New:     func() loom.Command { return &PostFee{} },
 				},
 				{
-					Name:    "Pay",
-					From:    "org",
-					To:      "payee",
-					Command: "PostPay",
-					New:     func() loom.Command { return &PostPay{} },
+					Name:     "Pay",
+					From:     "org",
+					To:       "payee",
+					Command:  "PostPay",
+					New:      func() loom.Command { return &PostPay{} },
+					Required: []string{"payment_id"},
+					Roles:    []string{"clerk", "finance"},
 				},
 				{
 					Name:    "PayOut",
@@ -329,9 +337,9 @@ func init() {
 					New:     func() loom.Command { return &PostPayOut{} },
 				},
 			},
-			Settle:  loom.LedgerStepDef{Command: "SettlePayouts", Event: "PayoutsSettled", New: func() loom.Command { return &SettlePayouts{} }},
+			Settle:  loom.LedgerStepDef{Command: "SettlePayouts", Event: "PayoutsSettled", New: func() loom.Command { return &SettlePayouts{} }, Roles: []string{"clerk", "finance"}},
 			Fail:    loom.LedgerStepDef{Command: "FailPayouts", Event: "PayoutsFailed", New: func() loom.Command { return &FailPayouts{} }},
-			Return:  loom.LedgerStepDef{Command: "ReturnPayouts", Event: "PayoutsReturned", New: func() loom.Command { return &ReturnPayouts{} }},
+			Return:  loom.LedgerStepDef{Command: "ReturnPayouts", Event: "PayoutsReturned", New: func() loom.Command { return &ReturnPayouts{} }, Roles: []string{"finance"}},
 			Pending: "PayoutsPending",
 		})
 		r.Events = append(r.Events,

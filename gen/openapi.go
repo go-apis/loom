@@ -143,6 +143,8 @@ func OpenAPI(s *schema.Schema) ([]byte, error) {
 		paths["/series/"+sr.Name+"/buckets"] = seriesBucketsPath(sr)
 	}
 
+	oaLedgers(s, components, paths)
+
 	if hasUploads(s) {
 		components["Upload"] = map[string]any{
 			"type": "object",

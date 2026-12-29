@@ -74,6 +74,14 @@ CREATE TABLE IF NOT EXISTS loom_ledger_pending (
 );
 
 CREATE INDEX IF NOT EXISTS loom_ledger_pending_seq ON loom_ledger_pending (service, global_seq);
+
+CREATE TABLE IF NOT EXISTS loom_ledger_batch_refusals (
+	service  text NOT NULL,
+	batch_id text NOT NULL,
+	seq      int NOT NULL,
+	refusal  text NOT NULL,
+	PRIMARY KEY (service, batch_id, seq)
+);
 `
 
 // LedgerTotalDDL — see the PostgreSQL schema.

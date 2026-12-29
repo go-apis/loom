@@ -538,9 +538,13 @@ A `total … by year("<zone>")` keeps what came into each account in a calendar 
 it was counted. `Client.Total` and `Client.Totals` read it, also as it was known when a form was filed, and `Client.TotalChanges` lists what has changed a year since.
 `loom ledger rebuild` fills a total that is declared after transfers were posted ([more](../README.md#yearly-totals)).
 
+REST, GraphQL and MCP serve balances, statements, totals and transfers. `@role` and `@allow` on an account say who may read it, and on a transfer who may post
+one: without them, its command is closed to callers from outside. Amounts travel as strings of digits, and a refusal has a code ([more](../README.md#serving-a-ledger)).
+The console, `loom ledger balances`, `pending` and `overdrawn` show an operator what the accounts have, what waits and what is below its minimum.
+
 Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
 changes the other side of a transfer; a list of the transfers that were counted already; a job that looks for
-payments that got stuck; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service.
+payments that got stuck; a resolver that turns a balance into text; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service.
 
 ```
 // before: one number, changed by hand

@@ -24,7 +24,7 @@ var (
 //
 //	  account employer(id: uuid)
 //	  account fund
-//	  account worker(id: uuid)
+//	  account worker(id: uuid) @allow(kind: staff) @allow(id: caller.worker)
 //
 //	  transfer Bonus {
 //	    from employer, to worker
@@ -298,7 +298,10 @@ func init() {
 			Accounts: []loom.LedgerAccountDef{
 				{Name: "employer", HasID: true},
 				{Name: "fund"},
-				{Name: "worker", HasID: true},
+				{Name: "worker", HasID: true, ReadAllow: []loom.Rule{
+					{Caller: map[string]string{"kind": "staff"}},
+					{Own: map[string]string{"id": "worker"}},
+				}},
 			},
 			Transfers: []loom.LedgerTransferDef{
 				{

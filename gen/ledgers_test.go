@@ -235,3 +235,36 @@ func TestLedgerTotals(t *testing.T) {
 	}
 	vetGenerated(t, dir, "example.com/shop")
 }
+
+// TestLedgerGates: who may read an account and give a command is in the definition of the ledger,
+// and the books fixture is what the generator writes now.
+func TestLedgerGates(t *testing.T) {
+	dir := filepath.Join("..", "internal", "e2e", "books")
+	s, err := sdl.ParseDir(filepath.Join(dir, "schema"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := gen.Render(s, gen.Config{Dir: dir, Package: "books", Module: "github.com/go-apis/loom/internal/e2e/books"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ""
+	for _, name := range []string{"payouts", "credits", "stock", "wages"} {
+		path := filepath.Join(dir, "loomgen", name+"_ledger_gen.go")
+		had, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(files[path], had) {
+			t.Errorf("%s is not what is checked in (%v)", path, err)
+		}
+		text += strings.Join(strings.Fields(string(had)), " ")
+	}
+	for _, want := range []string{
+		`{Name: "org", HasID: true, ReadRoles: []string{"finance"}}`,
+		`{Name: "customer", HasID: true, Min: &minCustomer, ReadAllow: []loom.Rule{`,
+		`Settle: loom.LedgerStepDef{Command: "SettlePayouts", Event: "PayoutsSettled", New: func() loom.Command { return &SettlePayouts{} }, Roles: []string{"clerk", "finance"}}`,
+		`Fail: loom.LedgerStepDef{Command: "FailPayouts", Event: "PayoutsFailed", New: func() loom.Command { return &FailPayouts{} }}`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the ledgers of the fixture are missing %q", want)
+		}
+	}
+}

@@ -23,7 +23,7 @@ func (c *Client) apiCreateUpload(w http.ResponseWriter, r *http.Request) {
 	})
 	up, err := c.CreateUpload(ctx, req)
 	if err != nil {
-		apiError(w, http.StatusUnprocessableEntity, err.Error())
+		apiFail(w, r, http.StatusUnprocessableEntity, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, up)
@@ -85,7 +85,7 @@ func (c *Client) apiUploadComplete(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiFail(w, r, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "uploaded", "key": key})

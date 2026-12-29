@@ -133,6 +133,68 @@ func TestLedgerRebuild(t *testing.T) {
 	})
 }
 
+// TestLedgerLists: balances, pending and overdrawn print a line for each that there is, with the
+// client of the service and as the loom binary does.
+func TestLedgerLists(t *testing.T) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
+		c := open(t, store, books.NewRegistry())
+		customer, org := uuid.New(), uuid.New()
+		bought := &booksgen.PostPurchase{Namespace: "eu", TransferID: uuid.New(), Customer: booksgen.CreditsCustomer(customer), Amount: 9007199254740993}
+		waits := &booksgen.PostPay{Namespace: "eu", TransferID: uuid.New(), Org: booksgen.PayoutsOrg(org), Payee: booksgen.PayoutsPayee(uuid.New()), Amount: 9007199254740993, Unit: "USD", PaymentID: uuid.New()}
+		if err := c.Dispatch(t.Context(), bought, waits); err != nil {
+			t.Fatal(err)
+		}
+		// the store keeps the minimum of the newest build
+		higher := books.NewRegistry()
+		for _, l := range higher.Ledgers {
+			for i := range l.Accounts {
+				if l.Name == "Payouts" && l.Accounts[i].Name == "org" {
+					l.Accounts[i].Min = new(int64(0))
+				}
+			}
+		}
+		open(t, store, higher)
+		for _, bound := range []bool{true, false} {
+			run := func(service string, args ...string) (string, error) {
+				t.Helper()
+				client := c
+				if !bound {
+					if store.Postgres() {
+						return "", errors.New("skipped") // it reads the environment, see TestLedgerRebuildAlone
+					}
+					client, args = nil, append(args, "--service", service, "--sqlite", store.SQLitePath)
+				}
+				var out bytes.Buffer
+				err := ledger.Run(t.Context(), client, args, &out)
+				return out.String(), err
+			}
+			if !bound && store.Postgres() {
+				continue
+			}
+			for what, want := range map[string]struct {
+				lines int
+				text  string
+			}{
+				"balances":                {4, `"available":"9007199254740993","balance":"9007199254740993","pending_in":"0","pending_out":"0"}`},
+				"pending":                 {1, `"amount":"9007199254740993"`},
+				"pending --older-than=1h": {0, ""},
+				"overdrawn":               {1, `"available":"-9007199254740993","balance":"-9007199254740993","min":"0"`},
+			} {
+				got, err := run(c.Registry().Service, strings.Fields(what)...)
+				if err != nil || strings.Count(got, "\n") != want.lines || !strings.Contains(got, want.text) {
+					t.Errorf("%s printed\n%s%v\nwant %d lines with %s", what, got, err, want.lines, want.text)
+				}
+				if !bound {
+					if got, err := run("boks", strings.Fields(what)...); err == nil || !strings.Contains(err.Error(), "no ledger of service boks") {
+						t.Errorf("%s of another service: %v\n%s", what, err, got)
+					}
+				}
+			}
+		}
+	})
+}
+
 // TestLedgerRebuildAlone runs it as the loom binary does, which has none of the service's code.
 func TestLedgerRebuildAlone(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {

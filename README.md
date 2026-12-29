@@ -673,6 +673,52 @@ several transfers in one dispatch are all posted or none, and a refused transfer
   older one leaves the minimums of a newer one alone. Without releases, the last `Migrate` decides, and logs a warning
   if it lowers a minimum. Once a transfer is posted, `Migrate` and `Start` refuse another unit or scale.
 
+### Serving a ledger
+
+`cli.HTTPHandler()`, the gateway and its MCP server serve every ledger. Who may is in the schema:
+
+```
+account payee(id: uuid) @allow(kind: staff) @allow(id: caller.payee)
+transfer Pay @role(clerk, finance) { from org, to payee }
+settle @role(clerk, finance)
+```
+
+- **On an account, `@role` and `@allow` say who may read it**: its balance, its statement and its totals. A rule may compare `id`, so that a caller reads
+  their own. Without either, whoever has the namespace may. A transfer is shown to who may read both of its accounts. For any other caller it is not there.
+  Which one it `replaces` is left out unless the caller may read both accounts of that one too.
+- **The commands are closed to callers from outside unless the schema opens them**, with `@role` or `@allow` on the transfer, or on `settle`, `fail` and `return`. A closed
+  one is an unknown command, for everybody. A rule on a transfer may compare its accounts, by their names in the command: `@allow(customer: caller.customer)`.
+  Policies, processes and `Client.Dispatch` in the service are not asked.
+- **A caller who may not read an account learns nothing of it**, not even from an error. If a command is refused, they get `TRANSFER_REFUSED` or `TRANSFER_NOT_FOUND`,
+  whatever the reason was. That holds too where a policy posts the transfer for another command. Whoever may read the accounts gets the reason, and whoever may read one
+  of the two gets the reason of that one, in the same words whatever the other one has. An id that
+  a transfer has which they may not read is answered as a free one is, and `replaces` takes only a transfer that they may read. The id of a transfer that a
+  policy named, and not the caller, is in no `TRANSFER_NOT_FOUND`, and a plan (`@plan`) has zeros for that of one that they may not read.
+- **An amount is a string of digits, both ways**: `"9007199254740993"`. JSON readers round such a number, so one that is sent as a number is refused, as are `"10.9"` and
+  `"1e3"`. In GraphQL the type is `LedgerAmount`. It is always in the smallest part of the unit, also in the text of an error.
+- **The lists for an operator have a `scale` in each line**, as has a balance over REST: with `"2"`, `"1234"` is 12.34. It is the one that the store keeps, so it is right for a ledger that the build does not declare. If the store has
+  none, it is `"smallest parts"`, and the console shows these words after the digits.
+
+| Code | HTTP | Error of the Go API |
+| --- | --- | --- |
+| `INSUFFICIENT` | 422 | `*loom.InsufficientError` |
+| `LEDGER_RANGE` | 422 | `*loom.LedgerRangeError` |
+| `TRANSFER_STATE` | 409 | `*loom.TransferStateError` |
+| `TRANSFER_MISMATCH` | 409 | `*loom.TransferMismatchError` |
+| `TOTAL_NOT_FILLED` | 409 | `*loom.TotalNotFilledError` |
+| `TRANSFER_NOT_FOUND` | 404 | no transfer with this id that the caller may read |
+| `TRANSFER_REFUSED` | 422 | refused, for a reason that this caller may not read |
+
+REST has the code as `code` and what the error says as `details`. GraphQL has both in `extensions`, and `/batches/{id}/failures` with each item. If `POST /batches` itself refuses one, its answer has them too, and the number of the `item`, from 0. MCP has only text, which starts with the code.
+
+**Mount `cli.HTTPHandler()` behind `graphql.Protect` if anybody but an operator reaches it.** The rules above then hold there. What goes by no account, such as `/events`, `/dead_letters`,
+`/batches` and `/ledgers/pending`, is then only for a caller who may read every account in all namespaces: a role in one namespace takes the place of the role for `*` there. If the store has an account that this build does not declare, as while a new version is
+rolled out, its rule is not known, and only an operator without roles (`Access.All` with no `Roles`) gets them until every build declares it. That holds too for a build
+that declares no ledger, as after a rollback: it serves the lists of balances, pending and overdrawn once its store has a ledger, and nothing about one account. Without `Protect` the mount is open, as for everything else in a service. The commands that the
+schema does not open are closed there as well.
+
+A surface of your own asks `Client.LedgerGateway`, which applies the same rules, and answers its errors with `loom.LedgerOutside`.
+
 ### Yearly totals
 
 `total earnings on payee by year("America/New_York") { pending Pay }` keeps what came into each `payee` in a calendar year, for example for a tax form.
@@ -691,7 +737,7 @@ After the zone come the step that counts, `pending` or `settled`, and the transf
 - **`Migrate` writes the total to the store, and every build keeps it**, also one whose schema does not declare it. Its account, step, zone and transfers never change:
   `Migrate` and `Start` refuse others under the same name. Declare another total instead. One that is no longer declared stays in the store, and is still kept.
 - **A total that is declared after transfers were posted has to be filled**: run `loom ledger rebuild --service NAME --postgres` (it takes the PG environment variables), or
-  `--sqlite FILE`. In the service, `cli/ledger.Run` and `Client.RebuildLedgers` do the same. Until it is done, a read is a `*loom.TotalNotFilledError`. Transfers go on
+  `--sqlite FILE`, as `loom ledger balances`, `pending` and `overdrawn` do, which list what their names say. In the service, `cli/ledger.Run` and `Client.RebuildLedgers` do the same. Until it is done, a read is a `*loom.TotalNotFilledError`. Transfers go on
   meanwhile, and it can be stopped and run again: it goes on with the next account. `--all` also writes the totals again that are filled.
 - **A total refuses a new transfer only if what a year has counted would not fit 64 bits**: a `*loom.LedgerRangeError` with the `Total`. It never refuses a later step. If one
   finds that something other than Loom has changed the rows of a total, the step is recorded, an error is logged, and the total is not read until a rebuild.
@@ -1396,7 +1442,14 @@ POST /uploads                                  open a resumable file-upload sess
 GET  /files?key=...                            stream a stored file back
 POST /shred                                    delete a stream's PII key and files (irreversible)
 GET  /health                                   operational warnings and sampled logical event storage
-GET  /stats                                    outbox / dead letters / timers / effects health
+GET  /stats                                    outbox / dead letters / timers / effects health, and pending transfers
+GET  /ledgers/Payouts/accounts/payee/balance?namespace=&id=&unit=USD    what an account has now
+GET  /ledgers/Payouts/accounts/payee/statement?namespace=&id=           its steps (unit, after, limit)
+GET  /ledgers/Payouts/accounts/payee/totals/earnings?namespace=&id=&unit=USD&year=2026
+GET  /ledgers/Payouts/transfers/{id}?namespace=                         a transfer with its steps
+GET  /ledgers/balances                         what every account has, by page
+GET  /ledgers/pending?older_than=36h           transfers that wait (limit, after)
+GET  /ledgers/overdrawn                        accounts below their minimum, by page
 GET  /console                                  the ops console (see below)
 GET  /registry                                 the service as its schema sees it
 GET  /runners                                  checkpoint lag per projection/process, and a stalled projection's failing seq/error
@@ -2239,7 +2292,8 @@ with dispatch contracts and effects, projections, uploads), **Data**
 (browse read models and records with filters, fetch any row or aggregate
 by id), **Events** (log browser: filter by type/aggregate/correlation,
 inspect payloads), **Resources** (held attempts, their next action and
-deadline, read only), **Issues** (runner lag against the log head, a stalled
+deadline, read only), **Ledgers** (balances, transfers that wait and
+accounts below their minimum; only for a service with a ledger), **Issues** (runner lag against the log head, a stalled
 projection's failing event and error with skip, in-doubt
 effects with resolve, dead letters with redrive and dismiss, the
 dismissed ones, waiting reactions with their

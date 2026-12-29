@@ -3,22 +3,25 @@ enum PayMethod { ach wire }
 ledger Payouts {
   unit currency { scale: 8 }
 
-  account org(id: uuid)
-  account payee(id: uuid)
-  account fees
-  account provider(id: uuid)
+  account org(id: uuid)      @role(finance)
+  account payee(id: uuid)    @allow(kind: staff) @allow(id: caller.payee)
+  account fees               @role(finance)
+  account provider(id: uuid) @role(finance)
 
-  transfer Pay    { from org, to payee    fields { payment_id: uuid! method: PayMethod } }
+  transfer Pay @role(clerk, finance) { from org, to payee    fields { payment_id: uuid! method: PayMethod } }
   transfer Fee    { from org, to fees     instant }
   transfer PayOut { from payee, to provider }
+
+  settle @role(clerk, finance)
+  return @role(finance)
 }
 
 ledger Credits {
   unit credit
-  account customer(id: uuid) { min: 0 }
+  account customer(id: uuid) @allow(kind: staff) @allow(id: caller.customer) { min: 0 }
   account sales
   transfer Purchase { from sales, to customer  instant }
-  transfer Unlock   { from customer, to sales  instant }
+  transfer Unlock @allow(customer: caller.customer) { from customer, to sales  instant }
 }
 
 /// A transfer with a field of each kind.
@@ -26,7 +29,7 @@ ledger Stock {
   unit piece
   account shelf(id: uuid)
   account supplier
-  transfer Receive {
+  transfer Receive @role(clerk) {
     from supplier, to shelf
     fields {
       order_id: uuid!
@@ -51,7 +54,7 @@ ledger Stock {
 ledger Wages {
   unit currency { scale: 2 }
   account employer(id: uuid)
-  account worker(id: uuid)
+  account worker(id: uuid) @allow(kind: staff) @allow(id: caller.worker)
   account fund
   transfer Salary { from employer, to worker }
   transfer Bonus  { from employer, to worker  instant }

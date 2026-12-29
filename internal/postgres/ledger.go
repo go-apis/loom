@@ -10,6 +10,7 @@ package postgres
 // account. Its key is the order of a statement. loom_ledger_balances has the
 // sums. account_id is all zeros for an account that is declared without an id.
 // loom_ledger_pending has one row for each transfer that is pending, and only for as long.
+// loom_ledger_batch_refusals has the code of each batch item that a ledger refused.
 const LedgerDDL = `
 CREATE TABLE IF NOT EXISTS loom_ledgers (
 	service text NOT NULL,
@@ -83,6 +84,14 @@ CREATE TABLE IF NOT EXISTS loom_ledger_pending (
 );
 
 CREATE INDEX IF NOT EXISTS loom_ledger_pending_seq ON loom_ledger_pending (service, global_seq);
+
+CREATE TABLE IF NOT EXISTS loom_ledger_batch_refusals (
+	service  text NOT NULL,
+	batch_id uuid NOT NULL,
+	seq      int NOT NULL,
+	refusal  text NOT NULL,
+	PRIMARY KEY (service, batch_id, seq)
+);
 `
 
 // LedgerTotalDDL is what a service with a yearly total stores as well. Migrate adds it

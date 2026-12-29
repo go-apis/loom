@@ -512,6 +512,7 @@ func (c *Client) apiDismiss(w http.ResponseWriter, r *http.Request) {
 	out, err := c.DismissDeadLetter(WithMeta(r.Context(), meta), id, body.Reason)
 	switch {
 	case err == nil:
+		out.Envelope = c.reg.outsideEnvelope(out.Envelope)
 		writeJSON(w, http.StatusOK, out)
 	case errors.Is(err, ErrDismissActor):
 		// the console asks for a name, and tries again
@@ -546,6 +547,9 @@ func (c *Client) apiDismissedDeadLetters(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range page.Items {
+		page.Items[i].Envelope = c.reg.outsideEnvelope(page.Items[i].Envelope)
 	}
 	writeJSON(w, http.StatusOK, page)
 }

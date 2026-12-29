@@ -99,9 +99,9 @@ func testPendingListed(t *testing.T, b *ledgerBooks) {
 	seqs := b.lines(`SELECT global_seq FROM loom_events WHERE type IN ('PayoutsPending','WagesPending') ORDER BY global_seq LIMIT 2`)
 	for i, w := range []loom.PendingTransfer{
 		{Namespace: "eu", Ledger: "Payouts", ID: out.TransferID, Name: "PayOut", From: booksgen.PayoutsPayee(payee).LoomAccount(), To: booksgen.PayoutsProvider(provider).LoomAccount(),
-			Amount: out.Amount, Unit: "USD", At: out.At, RecordedAt: recorded},
+			Amount: out.Amount, Unit: "USD", Scale: "8", At: out.At, RecordedAt: recorded},
 		{Namespace: "us", Ledger: "Wages", ID: lend.TransferID, Name: "Lend", From: booksgen.WagesWorker(from).LoomAccount(), To: booksgen.WagesWorker(to).LoomAccount(),
-			Amount: 3, Unit: "EUR", At: page[1].RecordedAt, RecordedAt: page[1].RecordedAt},
+			Amount: 3, Unit: "EUR", Scale: "2", At: page[1].RecordedAt, RecordedAt: page[1].RecordedAt},
 	} {
 		if fmt.Sprint(page[i].GlobalSeq) != seqs[i] {
 			t.Errorf("%s is at %d, want %s", w.Name, page[i].GlobalSeq, seqs[i])

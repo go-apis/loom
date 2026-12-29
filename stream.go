@@ -338,6 +338,7 @@ func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return // a failed initial flush has already committed the headers
 	}
+	asked := map[ledgerSteps]bool{}
 	c.streamLoop(r.Context(), sse, func() error {
 		for {
 			q.AfterSeq = cursor
@@ -346,7 +347,13 @@ func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			for _, e := range entries {
-				if err := sse.event(strconv.FormatInt(e.GlobalSeq, 10), e.Type, e); err != nil {
+				if of, is := c.reg.stepsOf(e); is && !asked[of] {
+					if err := c.LedgerGateway().ReadsEvery(r.Context()); err != nil {
+						return err
+					}
+					asked[of] = true
+				}
+				if err := sse.event(strconv.FormatInt(e.GlobalSeq, 10), e.Type, c.reg.outsideEntry(e)); err != nil {
 					return err
 				}
 				cursor = e.GlobalSeq

@@ -175,6 +175,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 // to maxPolicyDepth. Dispatch commits what it wrote; a plan (plans.go)
 // passes the scope it records under and rolls it back.
 func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metadata, plan *planScope) (published, batched bool, err error) {
+	ctx = withLedgerUnit(ctx)
 	type queued struct {
 		cmd   Command
 		cause string

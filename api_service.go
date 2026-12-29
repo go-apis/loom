@@ -14,6 +14,10 @@ import (
 
 func (c *Client) apiDispatch(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	if c.reg.ledgerForCommand(name) != nil {
+		c.apiDispatchLedger(w, r, name)
+		return
+	}
 	var cmd Command
 	if _, def := c.reg.aggregateForCommand(name); def != nil {
 		cmd = def.New()
@@ -42,9 +46,9 @@ func (c *Client) apiDispatch(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ok"})
 	case errors.As(err, &conflict):
-		apiError(w, http.StatusConflict, err.Error())
+		apiFail(w, r, http.StatusConflict, err)
 	default:
-		apiError(w, http.StatusUnprocessableEntity, err.Error())
+		apiFail(w, r, http.StatusUnprocessableEntity, err) // a policy may have posted a transfer
 	}
 }
 
@@ -165,6 +169,9 @@ func (c *Client) apiEvents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	for i := range entries {
+		entries[i] = c.reg.outsideEntry(entries[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": orEmpty(entries)})
 }

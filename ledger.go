@@ -8,11 +8,11 @@ import (
 
 // LedgerAccount names one account of a ledger in a namespace.
 type LedgerAccount struct {
-	Ledger string
-	Name   string
+	Ledger string `json:"ledger"`
+	Name   string `json:"name"`
 	// ID tells the accounts of that name apart. It is uuid.Nil for an account
 	// that is declared without an id, of which a namespace has one.
-	ID uuid.UUID
+	ID uuid.UUID `json:"id,omitzero"`
 }
 
 func (a LedgerAccount) String() string {
@@ -64,6 +64,10 @@ type LedgerAccountDef struct {
 	// Min is the balance that no new transfer takes it below, nil for none.
 	Min *int64
 	Doc string
+	// ReadRoles (@role) and ReadAllow (@allow) say who may read it from outside
+	// (LedgerGateway). Without either, whoever has the namespace may.
+	ReadRoles []string
+	ReadAllow []Rule
 }
 
 // LedgerTransferDef is a declared transfer.
@@ -80,6 +84,12 @@ type LedgerTransferDef struct {
 	// Doc and FieldDocs — see CommandDef.Doc.
 	Doc       string
 	FieldDocs map[string]string
+	// Required are the declared fields that a caller has to give (`!`).
+	Required []string
+	// Roles (@role) and Allow (@allow) open its command to callers from outside
+	// (LedgerGateway). Without either it is for the service itself.
+	Roles []string
+	Allow []Rule
 }
 
 // LedgerTotalDef is a declared total: what some transfers bring into the accounts of one
@@ -103,6 +113,9 @@ type LedgerStepDef struct {
 	Command string
 	Event   string
 	New     func() Command
+	// Roles and Allow — see LedgerTransferDef.Roles.
+	Roles []string
+	Allow []Rule
 }
 
 // ledgerForCommand is the ledger that the command belongs to, nil for none.

@@ -46,6 +46,8 @@ type PlannedReaction struct {
 	// Calls is the outside call a process stopped at (OutcomeCalls), by
 	// its loom.Once key.
 	Calls []string `json:"calls,omitempty"`
+
+	err error // of OutcomeFails: a ledger says more in it than each caller may read (LedgerPlan)
 }
 
 // What a plan found when it ran a reaction (PlannedReaction.Outcome).

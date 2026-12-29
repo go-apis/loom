@@ -27,7 +27,7 @@ type InsufficientError struct {
 }
 
 func (e *InsufficientError) Error() string {
-	return fmt.Sprintf("%s has %d %s available and must keep %d: %d is too much", e.Account, e.Available, e.Unit, e.Min, e.Asked)
+	return fmt.Sprintf("%s has %d %s available and must keep %d: %d is too much, all in smallest parts", e.Account, e.Available, e.Unit, e.Min, e.Asked)
 }
 
 // TransferMismatchError refuses a transfer whose TransferID another one has. It also
@@ -74,9 +74,9 @@ type LedgerRangeError struct {
 
 func (e *LedgerRangeError) Error() string {
 	if e.Total != "" {
-		return fmt.Sprintf("%d %s does not fit total %s of %s: what it counts in a year goes to %d", e.Amount, e.Unit, e.Total, e.Account, int64(math.MaxInt64))
+		return fmt.Sprintf("%d %s does not fit total %s of %s: what it counts in a year goes to %d, all in smallest parts", e.Amount, e.Unit, e.Total, e.Account, int64(math.MaxInt64))
 	}
-	return fmt.Sprintf("%d %s does not fit %s: a new transfer may take its balance to %d from zero, and all that came in or went out to %d",
+	return fmt.Sprintf("%d %s does not fit %s: a new transfer may take its balance to %d from zero, and all that came in or went out to %d, all in smallest parts",
 		e.Amount, e.Unit, e.Account, int64(ledgerLimit), int64(math.MaxInt64))
 }
 
@@ -107,17 +107,25 @@ var (
 // handleLedgerCommand runs a command of a ledger. There is no handler: what a
 // transfer does follows from its declaration.
 func (c *Client) handleLedgerCommand(ctx context.Context, tx Tx, l *LedgerDef, cmd Command, meta Metadata) ([]*Event, error) {
-	name := cmd.LoomCommand()
+	failed := &ledgerCommandError{c: c, ledger: l, command: cmd.LoomCommand()}
+	failed.namespace, failed.transfer = cmd.CommandTarget()
+	unit := ledgerUnitOf(ctx)
+	failed.before = unit.done()
 	var evt *Event
 	var err error
-	if t := l.transferFor(name); t != nil {
+	if t := l.transferFor(failed.command); t != nil {
 		var p *posting
-		if p, err = readPosting(l, t, cmd); err == nil {
+		if p, err = readPosting(l, t, cmd); err != nil {
+			err = &ledgerAskError{err}
+		} else {
+			failed.accounts, failed.replaces = []LedgerAccount{p.from, p.to}, p.replaces
 			evt, err = c.postTransfer(ctx, tx, p, cmd, meta)
 		}
 	} else {
 		var s *laterStep
-		if s, err = readLaterStep(l, cmd); err == nil {
+		if s, err = readLaterStep(l, cmd); err != nil {
+			err = &ledgerAskError{err}
+		} else {
 			evt, err = c.takeStep(ctx, tx, s, cmd, meta)
 		}
 	}
@@ -126,8 +134,10 @@ func (c *Client) handleLedgerCommand(ctx context.Context, tx Tx, l *LedgerDef, c
 		if errors.As(err, &stuck) {
 			return nil, err // Dispatch still adds who holds the lock to its text
 		}
-		return nil, fmt.Errorf("%s: %w", name, err)
+		failed.err = err
+		return nil, failed
 	}
+	unit.add(failed)
 	if evt == nil {
 		return nil, nil
 	}
@@ -242,35 +252,73 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 		return nil, err
 	}
 	if len(first) > 0 {
-		version, err := c.transferVersion(ctx, tx, l, p.namespace, p.id)
-		if err != nil {
-			return nil, err
-		}
-		if err := stalePlan(ctx, cmd, version); err != nil {
-			return nil, err
-		}
-		differs, err := p.differsFrom(first[0])
-		if err != nil {
-			return nil, fmt.Errorf("transfer %s: %w", p.id, err)
-		}
-		if len(differs) > 0 {
-			return nil, &TransferMismatchError{Ledger: l.Name, TransferID: p.id, Fields: differs}
+		if err := c.sameTransfer(ctx, tx, p, cmd, first[0]); err != nil {
+			return nil, c.takenID(ctx, tx, p, cmd, meta, totals, err)
 		}
 		return nil, nil
 	}
+	return c.postNew(ctx, tx, p, cmd, meta, totals, false)
+}
+
+// sameTransfer refuses a transfer whose id is taken by another one.
+func (c *Client) sameTransfer(ctx context.Context, tx Tx, p *posting, cmd Command, first *Event) error {
+	version, err := c.transferVersion(ctx, tx, p.ledger, p.namespace, p.id)
+	if err != nil {
+		return err
+	}
+	if err := stalePlan(ctx, cmd, version); err != nil {
+		return err
+	}
+	differs, err := p.differsFrom(first)
+	if err != nil {
+		return fmt.Errorf("transfer %s: %w", p.id, err)
+	}
+	if len(differs) > 0 {
+		return &TransferMismatchError{Ledger: p.ledger.Name, TransferID: p.id, Fields: differs}
+	}
+	return nil
+}
+
+// takenID adds to the refusal of an id what the ledger says to the same transfer with one that is
+// free, for a caller from outside who may not know that it is taken (forFreeID). It
+// is tried in a savepoint, under the same lock, and rolled back.
+func (c *Client) takenID(ctx context.Context, tx Tx, p *posting, cmd Command, meta Metadata, totals []totalRule, refused error) error {
+	if ledgerGate(ctx) == nil {
+		return refused
+	}
+	try, err := tx.Begin(ctx)
+	if err != nil {
+		return refused
+	}
+	free := *p
+	free.id = uuid.New()
+	_, asNew := c.postNew(ctx, try, &free, cmd, meta, totals, true)
+	if err := try.Rollback(ctx); err != nil {
+		return errors.Join(refused, err)
+	}
+	return &takenIDError{err: refused, asNew: asNew}
+}
+
+// postNew posts a transfer that the log does not have. With try it appends no event, and leaves the
+// balances in tx as they would be: whoever asks for that rolls back.
+func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, meta Metadata, totals []totalRule, try bool) (*Event, error) {
+	l := p.ledger
 	if err := stalePlan(ctx, cmd, 0); err != nil {
 		return nil, err
 	}
 	if v, ok := cmd.(Validator); ok {
 		if err := v.Validate(); err != nil {
-			return nil, err
+			return nil, &ledgerAskError{err}
 		}
 	}
 	if err := p.problem(); err != nil {
-		return nil, err
+		return nil, &ledgerAskError{err}
 	}
 	if err := c.refuseLostTransfer(ctx, tx, l, p.namespace, p.id); err != nil {
-		return nil, err
+		if try {
+			return nil, err
+		}
+		return nil, c.takenID(ctx, tx, p, cmd, meta, totals, err)
 	}
 	if p.replaces != uuid.Nil {
 		if err := c.refuseReplaces(ctx, tx, p); err != nil {
@@ -308,19 +356,30 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 		Service: c.reg.Service, Namespace: p.namespace, AggregateType: l.Name, AggregateID: p.id, Version: 1,
 		Type: name, SchemaVersion: schemaVersion, At: recorded, Meta: meta, Data: payload, Command: cmd.LoomCommand(),
 	}
-	if err := c.appendEvents(ctx, tx, []*Event{evt}); err != nil {
+	if try {
+		evt.GlobalSeq = math.MaxInt64 // no entry has it
+	} else if err := c.appendEvents(ctx, tx, []*Event{evt}); err != nil {
 		return nil, err
 	}
 
 	changes := []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}
 	entry := ledgerEntry{evt: evt, transfer: p.transfer.Name, step: step, unit: p.unit, at: at, countsFrom: at}
-	if err := c.writeLedgerStep(ctx, tx, entry, changes); err != nil {
+	err = c.writeLedgerStep(ctx, tx, entry, changes)
+	var refused refusedAccounts
+	if errors.As(err, &refused) {
+		// what a total of the receiver says may not depend on the payer either
+		if total := c.countPosted(ctx, tx, totals, p, entry); total != nil && !refused.add(total) {
+			return nil, total
+		}
+		return nil, refused
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := c.countPosted(ctx, tx, totals, p, entry); err != nil {
 		return nil, err
 	}
-	if !p.transfer.Instant {
+	if !p.transfer.Instant && !try {
 		if err := c.startsWaiting(ctx, tx, p, evt); err != nil {
 			return nil, err
 		}

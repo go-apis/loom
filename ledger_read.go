@@ -15,9 +15,14 @@ import (
 type LedgerBalance struct {
 	// Available is what may be spent. Balance also counts what is on its way in. What is
 	// on its way out has left both.
-	Available, Balance int64
+	//
+	// JSON has each number as a string of digits: a reader may keep a JSON number as a float,
+	// which loses digits of a large one. So have all amounts of a ledger.
+	Available int64 `json:"available,string"`
+	Balance   int64 `json:"balance,string"`
 	// PendingIn and PendingOut are what is on its way in and out.
-	PendingIn, PendingOut int64
+	PendingIn  int64 `json:"pending_in,string"`
+	PendingOut int64 `json:"pending_out,string"`
 }
 
 // BalanceQuery asks for a balance as it was at a date.
@@ -49,51 +54,58 @@ type StatementQuery struct {
 // StatementEntry is a step of a transfer, and what it changed of the account.
 type StatementEntry struct {
 	// GlobalSeq is the position of the step in the log, by which a statement is ordered.
-	GlobalSeq  int64
-	TransferID uuid.UUID
+	GlobalSeq  int64     `json:"global_seq"`
+	TransferID uuid.UUID `json:"transfer_id"`
 	// Version is which step of the transfer it is, from 1.
-	Version int
+	Version int `json:"version"`
 	// Step is what the transfer did: it was pending, settled, failed or returned, for a
 	// part as well.
-	Step TransferState
-	Unit string
+	Step TransferState `json:"step"`
+	Unit string        `json:"unit"`
 	// Change is what the step added to each number of the account.
-	Change LedgerBalance
+	Change LedgerBalance `json:"change"`
 	// At is when it happened, as it was reported. CountsFrom is the date from which
 	// BalanceAt counts it: At, or the CountsFrom of the step before it if that is later.
 	// RecordedAt is when Loom recorded it.
-	At, CountsFrom, RecordedAt time.Time
+	At         time.Time `json:"at"`
+	CountsFrom time.Time `json:"counts_from"`
+	RecordedAt time.Time `json:"recorded_at"`
 }
 
 // LedgerTransfer is a transfer with all that has happened to it.
 type LedgerTransfer struct {
-	Ledger, Namespace string
-	ID                uuid.UUID
+	Ledger    string    `json:"ledger"`
+	Namespace string    `json:"namespace"`
+	ID        uuid.UUID `json:"id"`
 	// Name is the declared transfer, such as Pay.
-	Name     string
-	From, To LedgerAccount
-	Amount   int64
-	Unit     string
-	State    TransferState
+	Name   string        `json:"name"`
+	From   LedgerAccount `json:"from"`
+	To     LedgerAccount `json:"to"`
+	Amount int64         `json:"amount,string"`
+	Unit   string        `json:"unit"`
+	State  TransferState `json:"state"`
 	// Returned is what came back so far, and Left what still may.
-	Returned, Left int64
+	Returned int64 `json:"returned,string"`
+	Left     int64 `json:"left,string"`
 	// Replaces is the transfer that it was posted in place of, uuid.Nil for none.
-	Replaces uuid.UUID
+	Replaces uuid.UUID `json:"replaces,omitzero"`
 	// Posted is the event of its first step. Its Data is the generated event, which has
 	// the declared fields.
-	Posted *Event
+	Posted *Event `json:"-"`
 	// Steps are in the order in which they were recorded.
-	Steps []TransferStep
+	Steps []TransferStep `json:"steps"`
 }
 
 // TransferStep is a step of a transfer. The dates are those of a StatementEntry.
 type TransferStep struct {
-	GlobalSeq                  int64
-	Step                       TransferState
-	Amount                     int64
-	Reason                     string
-	ReturnID                   uuid.UUID
-	At, CountsFrom, RecordedAt time.Time
+	GlobalSeq  int64         `json:"global_seq"`
+	Step       TransferState `json:"step"`
+	Amount     int64         `json:"amount,string"`
+	Reason     string        `json:"reason,omitempty"`
+	ReturnID   uuid.UUID     `json:"return_id,omitzero"`
+	At         time.Time     `json:"at"`
+	CountsFrom time.Time     `json:"counts_from"`
+	RecordedAt time.Time     `json:"recorded_at"`
 }
 
 // Balance is what an account has now, with all steps that are recorded. An account that

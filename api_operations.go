@@ -62,7 +62,7 @@ func (c *Client) apiResolveEffect(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := c.redriveEffectLetter(r.Context(), body.Scope, body.Key)
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiFail(w, r, http.StatusInternalServerError, err)
 		return
 	}
 	out := map[string]any{"status": "resolved"}
@@ -79,6 +79,9 @@ func (c *Client) apiDeadLetters(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range letters {
+		letters[i].Envelope = c.reg.outsideEnvelope(letters[i].Envelope)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": orEmpty(letters)})
 }
 
@@ -94,7 +97,7 @@ func (c *Client) apiRedrive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		apiError(w, http.StatusUnprocessableEntity, err.Error())
+		apiFail(w, r, http.StatusUnprocessableEntity, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "redriven"})
@@ -306,7 +309,7 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_dead_letters WHERE service=$1`, c.reg.Service).Scan(&deadLetters)
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&timers)
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed') FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(&effectsRunning, &effectsFailed)
-	writeJSON(w, http.StatusOK, map[string]any{
+	stats := map[string]any{
 		"service":            c.reg.Service,
 		"outbox_depth":       depth,
 		"outbox_oldest_secs": int64(age.Seconds()),
@@ -314,7 +317,21 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 		"timers_pending":     timers,
 		"effects_running":    effectsRunning,
 		"effects_failed":     effectsFailed,
-	})
+	}
+	kept, err := c.keepsLedgers(r.Context())
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if kept {
+		var waiting int64
+		if err := c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_ledger_pending WHERE service=$1`, c.reg.Service).Scan(&waiting); err != nil {
+			apiError(w, http.StatusInternalServerError, noLedgerError("pending transfers", err).Error())
+			return
+		}
+		stats["ledger_pending"] = waiting
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 func (c *Client) apiRetention(w http.ResponseWriter, r *http.Request) {

@@ -167,7 +167,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   nothing, and with other content it is a `*loom.TransferMismatchError`. A transfer that would take an account below its
   `min` is a `*loom.InsufficientError`, and one that would take a balance past half of 64 bits, or all that moved through an
   account past 64 bits, a `*loom.LedgerRangeError`. `DeleteStream` refuses the id of a transfer with `loom.ErrTransferStays`, which the API
-  answers with 409. **Run `Migrate` first**: it adds five tables for a service that declares a ledger, and
+  answers with 409. **Run `Migrate` first**: it adds six tables for a service that declares a ledger, and
   writes each ledger's unit, scale and minimums, which every build then obeys. Once a transfer is posted, `Migrate` and `Start`
   refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare.
 - **A transfer settles, fails and comes back** with `Settle<Ledger>`, `Fail<Ledger>` and `Return<Ledger>`. Each step is an event, two
@@ -194,6 +194,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `Start` refuse a build that declares another one under the same name. Loom carries the time zones itself, so each process gives the same year. They add about 0.4 MB to a binary.
 - **`loom ledger rebuild`**, and `Client.RebuildLedgers`, fill a total that was declared after transfers were posted. Until then, reading it is a
   `*loom.TotalNotFilledError`. It takes one account at a time while transfers go on, and goes on where it was when it is stopped and run again.
+- **REST, GraphQL and MCP serve the ledgers**: balance, statement, yearly total and transfer. `@role` and `@allow` on an account say who may read it, and a
+  transfer is shown to who may read both of its accounts. A caller who may not read an account gets the same answer whatever it has, also in an error, and also if they may read the other account of the transfer.
+  Behind `graphql.Protect`, the service's own `HTTPHandler` obeys the same rules, and gives what goes by no account, such as `/events`, only to a caller who may read
+  all of them, in every namespace, and no role is enough while the store has an account that the build does not declare, also if it declares no ledger. A custom surface gets all of this from `Client.LedgerGateway`.
+- **The commands of a ledger are closed to callers from outside unless the schema opens them** with `@role` or `@allow` on the transfer, or with `settle @role(…)`,
+  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`,
+  `TRANSFER_NOT_FOUND` or `TRANSFER_REFUSED`, also in the failures of a batch (`BatchFailure.Code`) and in the answer to `POST /batches`. Amounts and balances are strings of digits on every surface, and an amount that is sent as a number is refused.
+- **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
+  `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through
+  what every account has. Each line has the `scale` that the store keeps, so the amounts of a ledger that the build does not declare are shown right too.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name

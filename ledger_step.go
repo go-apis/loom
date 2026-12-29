@@ -47,7 +47,7 @@ func (e *TransferStateError) Error() string {
 	case e.State == "":
 		return fmt.Sprintf("ledger %s has no transfer %s that could be %s", e.Ledger, e.TransferID, e.Asked)
 	case e.State == TransferSettled && e.Asked == string(TransferReturned):
-		return fmt.Sprintf("transfer %s of ledger %s has %d left that can come back: %d is too much", e.TransferID, e.Ledger, e.Left, e.Amount)
+		return fmt.Sprintf("transfer %s of ledger %s has %d left that can come back: %d is too much, both in smallest parts", e.TransferID, e.Ledger, e.Left, e.Amount)
 	}
 	return fmt.Sprintf("transfer %s of ledger %s is %s, so it cannot be %s", e.TransferID, e.Ledger, e.State, e.Asked)
 }
@@ -274,7 +274,7 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	case TransferReturned:
 		amount = s.Amount
 		if amount <= 0 {
-			return nil, fmt.Errorf("what comes back is above zero, not %d", amount)
+			return nil, &ledgerAskError{fmt.Errorf("what comes back is above zero, not %d", amount)}
 		}
 		if amount > was.left() {
 			return nil, s.refusal(was)

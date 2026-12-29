@@ -285,7 +285,7 @@ func testPostRawText(t *testing.T, b *ledgerBooks) {
 	b.must(first)
 	enqueue := func(id uuid.UUID, amount int, fields string) (status int, answer string) {
 		t.Helper()
-		body := fmt.Sprintf(`{"namespace":"eu","commands":[{"command":"PostReceive","body":{"namespace":"eu","transfer_id":"%s","shelf":"%s","amount":%d,%s}}]}`,
+		body := fmt.Sprintf(`{"namespace":"eu","commands":[{"command":"PostReceive","body":{"namespace":"eu","transfer_id":"%s","shelf":"%s","amount":"%d",%s}}]}`,
 			id, uuid.UUID(first.Shelf), amount, fields)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/batches", strings.NewReader(body))
 		if err != nil {

@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/ledgername"
 	"github.com/go-apis/loom/internal/zone"
 )
 
@@ -30,6 +32,55 @@ type Ledger struct {
 	Accounts  []*LedgerAccount  `yaml:"accounts,omitempty" json:"accounts,omitempty"`
 	Transfers []*LedgerTransfer `yaml:"transfers,omitempty" json:"transfers,omitempty"`
 	Totals    []*LedgerTotal    `yaml:"totals,omitempty" json:"totals,omitempty"`
+	// Settle, Fail and Return say who outside may give the commands for the later steps
+	// (`settle @role(treasury)`). Nil is nobody.
+	Settle *LedgerGate `yaml:"settle,omitempty" json:"settle,omitempty"`
+	Fail   *LedgerGate `yaml:"fail,omitempty" json:"fail,omitempty"`
+	Return *LedgerGate `yaml:"return,omitempty" json:"return,omitempty"`
+}
+
+// LedgerGate opens a command of a ledger to callers from outside: to those with one of
+// the roles (@role) for whom one of the rules holds (@allow). A command without either is
+// for the service itself, and no gateway serves it.
+type LedgerGate struct {
+	Roles []string `yaml:"roles,omitempty" json:"roles,omitempty"`
+	Allow []*Rule  `yaml:"allow,omitempty" json:"allow,omitempty"`
+}
+
+// Open reports whether anybody outside may give the command.
+func (g *LedgerGate) Open() bool { return g != nil && len(g.Roles)+len(g.Allow) > 0 }
+
+// Gate is who outside may give a command of the ledger, nil for nobody.
+func (l *Ledger) Gate(command string) *LedgerGate {
+	gate := (*LedgerGate)(nil)
+	switch command {
+	case l.SettleCommand():
+		gate = l.Settle
+	case l.FailCommand():
+		gate = l.Fail
+	case l.ReturnCommand():
+		gate = l.Return
+	default:
+		for _, t := range l.Transfers {
+			if t.Command() == command {
+				gate = &LedgerGate{Roles: t.Roles, Allow: t.Allow}
+			}
+		}
+	}
+	if !gate.Open() {
+		return nil
+	}
+	return gate
+}
+
+// OpenCommands are the commands that somebody outside may give.
+func (l *Ledger) OpenCommands() (open []*Command) {
+	for _, c := range l.Commands() {
+		if l.Gate(c.Name) != nil {
+			open = append(open, c)
+		}
+	}
+	return open
 }
 
 // LedgerUnit is what a ledger counts. Its name is one fixed unit (`credit`),
@@ -63,6 +114,11 @@ type LedgerAccount struct {
 	// Min is the balance, in the smallest part of the unit, that no new
 	// transfer takes it below. Nil is no minimum.
 	Min *int64 `yaml:"min,omitempty" json:"min,omitempty"`
+	// ReadRoles (@role) and ReadAllow (@allow) say who may read an account of this kind at the
+	// gateway: its balance, its statement and its totals, and a transfer that it is in. A rule
+	// may compare its id. Without either, whoever has the namespace may.
+	ReadRoles []string `yaml:"read_roles,omitempty" json:"read_roles,omitempty"`
+	ReadAllow []*Rule  `yaml:"read_allow,omitempty" json:"read_allow,omitempty"`
 }
 
 // LedgerTransfer is a kind of transfer: from one account to another.
@@ -80,6 +136,10 @@ type LedgerTransfer struct {
 	// Fields are what else the transfer carries, in its command and in each
 	// of its events: only what compares exactly (comparesExactly).
 	Fields *Payload `yaml:"fields,omitempty" json:"fields,omitempty"`
+	// Roles and Allow open its command to callers from outside: see LedgerGate. A rule may
+	// compare the accounts, by the names that the command has for them.
+	Roles []string `yaml:"roles,omitempty" json:"roles,omitempty"`
+	Allow []*Rule  `yaml:"allow,omitempty" json:"allow,omitempty"`
 }
 
 // Duration is Timeout, 0 for none.
@@ -217,9 +277,9 @@ func (l *Ledger) Commands() []*Command {
 		if t.Instant {
 			emits = l.SettledEvent()
 		}
-		out = append(out, &Command{Name: t.Command(), Doc: t.Doc, Payload: ledgerPayload(required, props), Emits: []string{emits}})
+		out = append(out, &Command{Name: t.Command(), Doc: t.Doc, Payload: ledgerPayload(required, props), Emits: []string{emits}, Roles: t.Roles, Allow: t.Allow})
 	}
-	return append(out,
+	out = append(out,
 		&Command{Name: l.SettleCommand(), Emits: []string{l.SettledEvent()}, Payload: ledgerPayload(
 			[]string{"transfer_id"},
 			map[string]*Payload{"transfer_id": uuidField(), "at": timeField()})},
@@ -230,6 +290,12 @@ func (l *Ledger) Commands() []*Command {
 			[]string{"transfer_id", "return_id", "amount", "reason"},
 			map[string]*Payload{"transfer_id": uuidField(), "return_id": uuidField(), "amount": amountField(), "reason": textField(), "at": timeField()})},
 	)
+	for i, gate := range []*LedgerGate{l.Settle, l.Fail, l.Return} {
+		if c := out[len(l.Transfers)+i]; gate != nil {
+			c.Roles, c.Allow = gate.Roles, gate.Allow
+		}
+	}
+	return out
 }
 
 // Events are the four steps of a transfer, as the log holds them. Each says the
@@ -335,7 +401,7 @@ type LedgerPart struct {
 	// Of is the *Ledger, *LedgerAccount, *LedgerTransfer or *LedgerTotal.
 	Of any
 	// Key is what of it: "" for all, a word of the declaration ("scale", "min",
-	// "from", "to", "timeout", "on", "zone", "step"), "fields." and the name of a field, or
+	// "from", "to", "timeout", "on", "zone", "step", "settle", "fail", "return"), "fields." and the name of a field, or
 	// "transfers." and the name of a transfer.
 	Key string
 }
@@ -411,6 +477,26 @@ func (l *Ledger) Problems() []LedgerProblem {
 		if a.Min != nil && *a.Min < 0 {
 			fail(a, "min", "account %s: min is a whole number, 0 or more", a.Name)
 		}
+		own := []string{"id"}
+		if a.ID == "" {
+			own = nil
+		}
+		if problem := gateProblem(a.ReadRoles, a.ReadAllow, own); problem != "" {
+			fail(a, "", "account %s: %s", a.Name, problem)
+		}
+	}
+	for _, step := range []struct {
+		word string
+		gate *LedgerGate
+	}{{"settle", l.Settle}, {"fail", l.Fail}, {"return", l.Return}} {
+		if step.gate == nil {
+			continue
+		}
+		if !step.gate.Open() {
+			fail(l, step.word, "%s says who outside may do it: `%s @role(<role>)` or @allow(…)", step.word, step.word)
+		} else if problem := gateProblem(step.gate.Roles, step.gate.Allow, nil); problem != "" {
+			fail(l, step.word, "%s: %s", step.word, problem)
+		}
 	}
 
 	type declaredField struct {
@@ -457,6 +543,9 @@ func (l *Ledger) Problems() []LedgerProblem {
 				fail(t, f.key, "transfer %s: account %s has the name of a field that its command has itself: rename it", t.Name, f.account)
 			}
 			own[goKey(f.field)] = f.account
+		}
+		if problem := gateProblem(t.Roles, t.Allow, slices.DeleteFunc([]string{fromField, toField}, func(f string) bool { return f == "" })); problem != "" {
+			fail(t, "", "transfer %s: %s", t.Name, problem)
 		}
 		for _, name := range slices.Sorted(maps.Keys(payloadProps(t.Fields))) {
 			f, key := t.Fields.Properties[name], "fields."+name
@@ -522,6 +611,31 @@ func (l *Ledger) Problems() []LedgerProblem {
 		}
 	}
 	return out
+}
+
+// gateProblem is what is wrong with a @role or an @allow, empty for nothing. own are the fields that a
+// rule may compare with the caller: what says whose the account is, and nothing that a caller
+// can claim beside it.
+func gateProblem(roles []string, rules []*Rule, own []string) string {
+	for i, role := range roles {
+		if slices.Contains(roles[:i], role) {
+			return "@role " + role + " is given twice"
+		}
+	}
+	for _, r := range rules {
+		if len(r.Caller) == 0 && len(r.Own) == 0 {
+			return "an empty @allow"
+		}
+		for _, field := range slices.Sorted(maps.Keys(r.Own)) {
+			if !slices.Contains(own, field) {
+				if len(own) == 0 {
+					return "@allow compares " + field + ", and there is no id of an account to compare here: say what the caller has to be, such as kind: staff"
+				}
+				return "@allow compares " + field + ", and a rule here compares " + strings.Join(own, " or ") + " alone, which says whose the account is"
+			}
+		}
+	}
+	return ""
 }
 
 // comparesExactly reports whether two values of the field are the same or not without
@@ -604,6 +718,7 @@ func (s *Schema) LedgerClashes(isOwn func(*Event) bool) []LedgerProblem {
 	}
 	var out []LedgerProblem
 	names := map[string]bool{}
+	queries := s.queryNames()
 	for _, l := range s.Ledgers {
 		if names[l.Name] {
 			out = append(out, LedgerProblem{LedgerPart{l, ""}, fmt.Sprintf("ledger %s is declared twice", l.Name)})
@@ -619,6 +734,25 @@ func (s *Schema) LedgerClashes(isOwn func(*Event) bool) []LedgerProblem {
 			mine[key] = fmt.Sprintf("%s %s of ledger %s", what, name, l.Name)
 		}
 		claim(l, "its name", l.Name)
+		for _, name := range ledgername.Types {
+			if other := taken[strings.ToLower(name)]; other != "" && len(names) == 1 {
+				out = append(out, LedgerProblem{LedgerPart{l, ""}, fmt.Sprintf("ledger %s: the gateway answers reads of a ledger as %s, and so is %s called: rename it", l.Name, name, other)})
+			}
+		}
+		query := func(of any, name string) {
+			if other := queries[name]; other != "" {
+				out = append(out, LedgerProblem{LedgerPart{of, ""}, fmt.Sprintf("ledger %s: the gateway would call a read %s, and has that of %s by this name: rename one of them", l.Name, name, other)})
+			}
+			queries[name] = "ledger " + l.Name
+		}
+		query(l, ledgername.Transfer(l.Name))
+		for _, a := range l.Accounts {
+			query(a, ledgername.Balance(l.Name, a.Name))
+			query(a, ledgername.Statement(l.Name, a.Name))
+		}
+		for _, t := range l.Totals {
+			query(t, ledgername.Total(l.Name, t.On, t.Name))
+		}
 		for _, e := range l.Events() {
 			claim(l, "its event", e.Name)
 		}
@@ -642,6 +776,29 @@ func (s *Schema) LedgerClashes(isOwn func(*Event) bool) []LedgerProblem {
 			claim(l, "its command", name)
 		}
 		maps.Copy(taken, mine)
+	}
+	return out
+}
+
+// queryNames are the reads that the gateway has of everything but the ledgers, and of what each is.
+func (s *Schema) queryNames() map[string]string {
+	out := map[string]string{}
+	add := func(kind, name string, suffixes ...string) {
+		for _, suffix := range suffixes {
+			out[ledgername.Command(name)+suffix] = kind + " " + name
+		}
+	}
+	for _, a := range s.Aggregates {
+		add("aggregate", a.Name, "", "s")
+	}
+	for _, r := range s.Records {
+		add("record", r.Name, "", "s")
+	}
+	for _, e := range s.Entities {
+		add("entity", e.Name, "", "s")
+	}
+	for _, sr := range s.Series {
+		add("series", sr.Name, "s", "Buckets")
 	}
 	return out
 }
@@ -708,6 +865,7 @@ func (l *Ledger) Format() string {
 		if a.ID != "" {
 			fmt.Fprintf(&b, "(id: %s)", a.ID)
 		}
+		b.WriteString(formatGate(a.ReadRoles, a.ReadAllow))
 		if a.Min != nil {
 			fmt.Fprintf(&b, " { min: %d }", *a.Min)
 		}
@@ -718,7 +876,7 @@ func (l *Ledger) Format() string {
 	}
 	for _, t := range l.Transfers {
 		formatDoc(&b, "  ", t.Doc)
-		fmt.Fprintf(&b, "  transfer %s {\n    from %s, to %s\n", t.Name, t.From, t.To)
+		fmt.Fprintf(&b, "  transfer %s%s {\n    from %s, to %s\n", t.Name, formatGate(t.Roles, t.Allow), t.From, t.To)
 		if t.Instant {
 			b.WriteString("    instant\n")
 		}
@@ -747,7 +905,48 @@ func (l *Ledger) Format() string {
 		formatDoc(&b, "  ", t.Doc)
 		fmt.Fprintf(&b, "  total %s on %s by year(%q) { %s %s }\n", t.Name, t.On, t.Zone, t.Step, strings.Join(t.Transfers, ", "))
 	}
+	steps := ""
+	for _, step := range []struct {
+		word string
+		gate *LedgerGate
+	}{{"settle", l.Settle}, {"fail", l.Fail}, {"return", l.Return}} {
+		if step.gate != nil {
+			steps += "  " + step.word + formatGate(step.gate.Roles, step.gate.Allow) + "\n"
+		}
+	}
+	if steps != "" {
+		b.WriteString("\n" + steps)
+	}
 	b.WriteString("}\n")
+	return b.String()
+}
+
+// formatGate writes the directives with a space before each.
+func formatGate(roles []string, rules []*Rule) string {
+	var b strings.Builder
+	word := func(s string) string {
+		if ledgerUnitRef.MatchString(s) && s != "caller" {
+			return s
+		}
+		return strconv.Quote(s)
+	}
+	if len(roles) > 0 {
+		words := make([]string, len(roles))
+		for i, role := range roles {
+			words[i] = word(role)
+		}
+		b.WriteString(" @role(" + strings.Join(words, ", ") + ")")
+	}
+	for _, r := range rules {
+		var pairs []string
+		for _, attr := range slices.Sorted(maps.Keys(r.Caller)) {
+			pairs = append(pairs, attr+": "+word(r.Caller[attr]))
+		}
+		for _, field := range slices.Sorted(maps.Keys(r.Own)) {
+			pairs = append(pairs, field+": caller."+r.Own[field])
+		}
+		b.WriteString(" @allow(" + strings.Join(pairs, ", ") + ")")
+	}
 	return b.String()
 }
 

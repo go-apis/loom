@@ -25,7 +25,7 @@ var (
 //	  account shelf(id: uuid)
 //	  account supplier
 //
-//	  transfer Receive {
+//	  transfer Receive @role(clerk) {
 //	    from supplier, to shelf
 //	    fields {
 //	      checked: bool
@@ -302,11 +302,13 @@ func init() {
 			},
 			Transfers: []loom.LedgerTransferDef{
 				{
-					Name:    "Receive",
-					From:    "supplier",
-					To:      "shelf",
-					Command: "PostReceive",
-					New:     func() loom.Command { return &PostReceive{} },
+					Name:     "Receive",
+					From:     "supplier",
+					To:       "shelf",
+					Command:  "PostReceive",
+					New:      func() loom.Command { return &PostReceive{} },
+					Required: []string{"order_id"},
+					Roles:    []string{"clerk"},
 				},
 			},
 			Settle:  loom.LedgerStepDef{Command: "SettleStock", Event: "StockSettled", New: func() loom.Command { return &SettleStock{} }},

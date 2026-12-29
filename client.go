@@ -422,6 +422,7 @@ type Client struct {
 	resourcesLeft          atomic.Pointer[heldByDriver] // what the store held at Start
 	startResourcesLate     atomic.Pointer[func()]
 	resourceTables         atomic.Bool            // the store was seen to have the resource tables
+	ledgerFound            atomic.Bool            // a build that declares no ledger has seen one in the store
 	resourcesBarred        bool                   // it runs without the lock its local driver needs (resource_late.go)
 	resourceSwept          atomic.Pointer[string] // outcome of this client's last sweep, over its terms as leader
 	resourceNudge          chan struct{}          // there may be due work: wake the resource runner

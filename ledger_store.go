@@ -84,8 +84,12 @@ const addToBalanceSQL = `
 // The limit of a new transfer leaves room for all that can come after it. So a step that
 // reports what has happened is bounded by the 64 bits alone, and only for a balance that
 // something else has changed.
+//
+// With a gate on ctx, a new transfer that one account refuses is still asked of the other one
+// (refusedAccounts). The caller rolls all of it back.
 func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, changes []ledgerChange) error {
 	slices.SortFunc(changes, byKey)
+	var refused refusedAccounts
 	for _, ch := range changes {
 		key := []any{c.reg.Service, e.evt.Namespace, ch.account.Ledger, ch.account.Name, ch.account.ID, e.unit}
 		// a row that is not there yet is put in at zero, so the first debit of
@@ -121,7 +125,11 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 			return err
 		}
 		if tag.RowsAffected() != 1 {
-			return c.ledgerRefusal(ctx, tx, key, e, ch)
+			err := c.ledgerRefusal(ctx, tx, key, e, ch)
+			if ledgerGate(ctx) == nil || !refused.add(err) {
+				return err
+			}
+			continue
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
@@ -132,7 +140,7 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 			return err
 		}
 	}
-	return nil
+	return refused.orNil()
 }
 
 // ledgerRoom is between what a counter must be for by to be added, so that the sum
@@ -175,6 +183,29 @@ func missingTable(err error) bool {
 		return pg.Code == "42P01"
 	}
 	return err != nil && strings.Contains(err.Error(), "no such table: loom_ledger")
+}
+
+// keepsLedgers reports whether this build declares a ledger, or its store has one of its service. Another
+// build may have posted there, as before a rollback or beside this one in the first rollout of a ledger. That there
+// is one is remembered, as no declaration is ever taken away. That there is none may change at any moment: whoever
+// needs to know of what they have read asks after they have read it.
+func (c *Client) keepsLedgers(ctx context.Context) (bool, error) {
+	if len(c.reg.Ledgers) > 0 || c.ledgerFound.Load() {
+		return true, nil
+	}
+	var found bool
+	// a statement that names a table which is not there would be an error in the log of PostgreSQL
+	err := c.db.QueryRow(ctx, `SELECT to_regclass('loom_ledger_accounts') IS NOT NULL`).Scan(&found)
+	if err == nil && found {
+		err = c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_ledger_accounts WHERE service=$1)`, c.reg.Service).Scan(&found)
+	}
+	if err != nil {
+		return false, fmt.Errorf("loom: whether the store has a ledger: %w", err)
+	}
+	if found {
+		c.ledgerFound.Store(true)
+	}
+	return found, nil
 }
 
 // keptLedger is a ledger's declaration as the store keeps it.

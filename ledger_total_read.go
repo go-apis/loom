@@ -14,9 +14,10 @@ import (
 type LedgerTotal struct {
 	// Counted is what came in in that year, and TakenOff what of it failed or came back
 	// since, in whatever year that was.
-	Counted, TakenOff int64
+	Counted  int64 `json:"counted,string"`
+	TakenOff int64 `json:"taken_off,string"`
 	// Net is the difference of the two, and never below zero.
-	Net int64
+	Net int64 `json:"net,string"`
 }
 
 // TotalQuery asks for the total of one account in one year.
@@ -55,8 +56,8 @@ type TotalsQuery struct {
 
 // AccountTotal is the total of an account.
 type AccountTotal struct {
-	Account LedgerAccount
-	Unit    string
+	Account LedgerAccount `json:"account"`
+	Unit    string        `json:"unit"`
 	LedgerTotal
 }
 
@@ -77,18 +78,21 @@ type TotalChangesQuery struct {
 
 // TotalChange is a step of a transfer that changed a total.
 type TotalChange struct {
-	GlobalSeq  int64
-	TransferID uuid.UUID
+	GlobalSeq  int64     `json:"global_seq"`
+	TransferID uuid.UUID `json:"transfer_id"`
 	// Version is which step of the transfer it is, from 1.
-	Version int
-	Step    TransferState
-	Account LedgerAccount
-	Unit    string
+	Version int           `json:"version"`
+	Step    TransferState `json:"step"`
+	Account LedgerAccount `json:"account"`
+	Unit    string        `json:"unit"`
 	// Counted or TakenOff is what the step added to the total, and the other is zero.
-	Counted, TakenOff int64
+	Counted  int64 `json:"counted,string"`
+	TakenOff int64 `json:"taken_off,string"`
 	// The dates are those of a StatementEntry. What is taken off has its own dates, which
 	// may lie in a later year than the one that it changed.
-	At, CountsFrom, RecordedAt time.Time
+	At         time.Time `json:"at"`
+	CountsFrom time.Time `json:"counts_from"`
+	RecordedAt time.Time `json:"recorded_at"`
 }
 
 // TotalNotFilledError refuses to read a total that was declared after transfers were
