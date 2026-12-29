@@ -122,8 +122,23 @@ With the service stopped:
 6. Start a new client. A closed one cannot be started again.
 
 The directory `loom.db-timers` says which timers fire at this moment. After `Close`
-returned `nil` it is empty or has only claims to give back, and it is not part of a
-backup. Without it those wait for their lease, 5 minutes.
+returned `nil` it has only claims to give back, if any, and one small file that says that
+Loom made the folder. It is not part of a backup. Without it those wait for their lease, 5 minutes.
+
+If a folder of that name was there before, or a link to one, Loom uses it as it is, and puts
+its own files beside what is there. It leaves every file there alone that it did not make for this
+database, unless it is an exact copy of one of Loom's own, or takes the name of a file in the moment in which
+Loom removes that. After a crash a stray file of Loom's may stay ([known limits](../adr/0002-no-transaction-across-a-dispatch.md)). Each client logs once `Loom did not make the folder for timer claims`,
+when it fires its first timer, also if the folder was put in the place of Loom's own, and once `the folder for timer claims has files that Loom did not make`
+if it finds one, also in a folder of its own. Loom's files have `.loom-` in their names.
+
+If Loom may not write or read there, or a file has the folder's name, the client starts and
+does everything else, but **fires no timer**. Until that is put right it logs, at each poll
+that is held up, `its claim cannot be locked` or `cannot see which ones others fire`.
+If it may use the folder but not read the claim of another user's process, it logs `may not open a timer claim`,
+and that timer has only its lease of 5 minutes. If it may not remove the file of a killed process, as in a folder with
+the sticky bit, the timer fires all the same, the file stays, and it logs `cannot be removed`
+([why](../adr/0002-no-transaction-across-a-dispatch.md)).
 
 While the service runs, never copy `loom.db` by itself. Use SQLite's own backup, which
 includes the log: `sqlite3 loom.db "VACUUM INTO 'backup.db'"`.

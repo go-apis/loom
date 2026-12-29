@@ -120,7 +120,9 @@ Do not carry a database transaction across a process reaction's dispatch.
 
 A due timer is claimed by the goroutine that fires it, never before it has a slot.
 On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)), which
-is how others tell a claim of a dead process from that of a living client.
+is how others tell a claim of a dead process from that of a living client. Others may have
+files in the same folder: only [`timerFiles`](../../timer_files.go) knows
+Loom's own, so open, make and remove none without it.
 Rows that must keep an order share a lane (`timerLane`). Only the runner's goroutine
 touches what it knows of the lanes. Pages are read beside it, and what happened meanwhile (`timerRead`) is
 weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane (`fireOn`),

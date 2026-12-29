@@ -59,7 +59,7 @@ kind of store. `loom.FixtureOmissions()` gives this list to a program.
 | `loom_records` | not part of a workflow instance |
 | `loom_dedup`, `loom_dedup_blocks` | receipts of other services' events |
 | `loom_idempotency` | callers' keys, linked to no instance |
-| `loom_event_floors`, `loom_instances` | facts of the store and its processes |
+| `loom_event_floors`, `loom_instances`, `loom_timer_files` | facts of the store and its processes |
 | `loom_setting_changes` | the current settings are captured |
 | `loom_entity_revisions`, `loom_page_scopes`, `loom_page_keys`, `loom_shred_epochs` | bookkeeping of caches and lists |
 

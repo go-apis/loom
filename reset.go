@@ -100,6 +100,9 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		tables = slices.DeleteFunc(tables, func(t string) bool { return strings.HasPrefix(t, "loom_resource_") })
 	}
 
+	// Nor is what tells Loom's files beside a SQLite database from others.
+	tables = slices.DeleteFunc(tables, func(t string) bool { return t == "loom_timer_files" })
+
 	paging := slices.Contains(tables, "loom_page_scopes")
 	if paging && c.pool != nil {
 		if err := lockTypedPageTablesForReset(ctx, tx, tables); err != nil {

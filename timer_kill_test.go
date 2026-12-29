@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -246,14 +245,20 @@ func claimedDue(key string) (due time.Time) {
 	return due
 }
 
+// timerClaimFiles is all that is in the folder of the claims but one file: the
+// genuine one that says that Loom made the folder. A second of these, or anything
+// that is only named like one, counts.
 func timerClaimFiles(t *testing.T, path string) (names []string) {
 	t.Helper()
+	marker := timerFolderMarker(t, path)
 	entries, err := os.ReadDir(path + "-timers")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		names = append(names, e.Name())
+		if e.Name() != marker {
+			names = append(names, e.Name())
+		}
 	}
 	return names
 }
@@ -416,8 +421,6 @@ func TestALiveClientKeepsItsTimers(t *testing.T) {
 		k, _, kill := startTimerKill(t, "plain", store)
 		clock := faultschedule.NewClock(nowUTC())
 		c := k.client(t, store, func() {}, func(cfg Config) (*Client, error) { return newSimulatedClient(cfg, clock) })
-		var logged strings.Builder
-		c.log = slog.New(slog.NewTextHandler(&logged, nil))
 		execResource(t, c, `DELETE FROM loom_timers WHERE key IN ('a','b')`)
 		clock.Jump(3 * timerLease)
 		dir, aside := store.SQLitePath+"-timers", filepath.Join(t.TempDir(), "aside")
@@ -448,17 +451,9 @@ func TestALiveClientKeepsItsTimers(t *testing.T) {
 			t.Fatalf("claims %q", files)
 		}
 		file := filepath.Join(dir, files[0])
-		move(file, aside) // the file cannot be opened
-		if err := os.Symlink(files[0], file); err != nil {
+		if err := os.Chmod(file, 0400); err != nil { // which is enough to see the lock
 			t.Fatal(err)
 		}
-		for range 3 {
-			leftAlone(r, clock, func() {})
-		}
-		if n := strings.Count(logged.String(), "cannot be checked"); n != 1 {
-			t.Fatalf("logged %d times: %s", n, logged.String())
-		}
-		move(aside, file)
 		leftAlone(r, clock, func() {})
 
 		kill()

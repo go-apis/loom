@@ -69,8 +69,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   client still fires is no longer taken when its 5 minutes are over, by another process
   or by another client of the same one. Loom locks a file for each timer that fires, in
   a new directory `<database>-timers` beside the database, and **fires no timer if it
-  cannot**, so every process that opens the file needs to read and write there. There is no change of the
-  schema, and rows that an older release claimed fire when their lease ends, as they
+  cannot**, so every process that opens the file needs to read and write there. If the rights of such a file
+  keep another user's process from reading it, that process goes by the 5 minutes alone, as before, and logs it. If you already have a
+  folder of that name, Loom puts its files beside yours, logs a warning, and leaves yours alone
+  ([what it does](docs/notes/shutdown.md#back-up-a-sqlite-store)). `Migrate` adds the small table
+  `loom_timer_files` on SQLite, and no timer fires there without it, so run it before the
+  new build starts. Rows that an older release claimed fire when their lease ends, as they
   would have. PostgreSQL keeps its lease ([timers](README.md#timers)).
 - **A snapshot is loaded only if it was saved with the present shape of the state**: the
   names and types of its fields, and which are sealed. An old one left an added field

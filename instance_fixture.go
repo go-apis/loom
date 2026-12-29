@@ -102,6 +102,7 @@ var fixtureOmissions = []FixtureOmission{
 	{"loom_idempotency", "", "callers' keys, which are not linked to an instance"},
 	{"loom_event_floors", "", "which release first wrote an event type, a fact of the store"},
 	{"loom_setting_changes", "", "the audit of settings: their current values are captured"},
+	{"loom_timer_files", "", "what tells the files beside a SQLite database from others, a fact of the store"},
 	{"loom_instances", "", "the processes that were running, not workflow instances"},
 }
 

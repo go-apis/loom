@@ -729,7 +729,8 @@ their old order. Loom can tell because every timer that fires there has a locked
 file in `<database>-timers`, beside the database, and the kernel lets go of it
 when the process ends. A timer that a living client fires is never taken, however
 long it runs. Do not delete the files of a running service: without its file, only
-the 5 minutes protect a timer. A client that cannot write that directory or lock
+the 5 minutes protect a timer. So it is too for a client that has no right to read the
+file, as one that another user runs may not; it logs that. A client that cannot write that directory or lock
 a file in it fires no timer, and one that cannot read it takes none. Both log
 the error and try again at each poll.
 

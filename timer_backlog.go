@@ -439,7 +439,8 @@ func (r *timerRunner) took(p *timerRead) error {
 	var order []string
 	for _, row := range p.rows {
 		if row.claim != "" && !fires[row.claim] {
-			_, fires[row.claim] = heldHere(row.claim) // a database without a file
+			claim, here := heldHere(row.claim)
+			fires[row.claim] = here && claim.Database == "" // a database without a file
 		}
 		b := b
 		if p.with != nil && p.with.has(row.writes) {

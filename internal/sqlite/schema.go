@@ -105,6 +105,14 @@ CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
 CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
 CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
 
+-- What tells the files of the timer claims from others (timer_files.go): one
+-- row, with id 1, written with the first claim. PostgreSQL has no such files.
+CREATE TABLE IF NOT EXISTS loom_timer_files (
+	id     int NOT NULL,
+	secret blob NOT NULL,
+	PRIMARY KEY (id)
+);
+
 CREATE TABLE IF NOT EXISTS loom_idempotency (
 	service text NOT NULL,
 	key     text NOT NULL,
