@@ -16,6 +16,17 @@ inspection. Use the bound client's report for live evidence. Check the report
 version and each required measurement before claiming readiness. Treat next
 steps as suggestions for an operator. See [the diagnostics contract](docs/notes/diagnostics.md).
 
+## Tests
+
+- Do not wait on the real clock without a reason: use `testing/synctest`, or hand the code a clock.
+- Wait for a condition, with a limit and a message, and not for a while.
+- Keep a test under 5 seconds. Split a longer one, with every case it had.
+- Do not do the same work twice for two stores.
+- Repeat a test that depends on timing or order, with `-race` too.
+- See a new test fail on broken code.
+- Never loosen a limit only to make a test pass.
+- Two checks catch new sleeps and slow tests: [how they work](docs/notes/test-suites.md#checks-against-slow-tests).
+
 ## Validation and merging
 
 - Codex (or the coding agent making the change) runs tests and checks

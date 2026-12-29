@@ -2,7 +2,7 @@
 
 `go test ./... -count=1`, once with `LOOM_TEST_PG` and once with `LOOM_TEST_STORE=sqlite`, is the full
 run. [`suite.sh`](../measurements/release-candidate/suite.sh) runs the same tests with the two long
-packages in shards, and fails if a listed test gave no result.
+packages in shards, and fails if a listed test gave no result or [took far too long](#checks-against-slow-tests).
 
 ## The PostgreSQL run without the SQLite halves
 
@@ -22,6 +22,81 @@ second level of names, `sqlite` and `SQLite`. The one SQLite case that it does n
 [`compare.sh`](../measurements/release-candidate/compare.sh) `FULL WITHOUT_SQLITE SQLITE` compares the names of
 all tests and subtests that the two passed with those of a full run, and fails if one is missing. None is, against
 the full run of the same code and against that of the code before: [the result](../measurements/release-candidate/results/without-sqlite.txt).
+
+## Checks against slow tests
+
+### No new sleep on the real clock
+
+`TestNoNewSleepsAndNoStaleSlowTests` in `internal/architecture` fails when a test gets a new `time.Sleep`. It names the file
+and line. It looks at test files, at everything in a `testdata` directory, and at packages that only tests use: those that import
+`testing`, those that only such code imports, wherever they are, and internal ones that nothing imports. `graphql`, `providers/podman`
+and `providers/pubsub` are for services, but only tests import them here, so the test names them in `products`. A new package
+like these goes there too. A sleep in a function handed to `synctest.Test`, written there or
+declared in the same file, is on the simulated clock and is fine. For any other, in this order:
+
+1. Run the test in `synctest.Test`, or hand the code a clock.
+2. Wait for a condition, with a limit and a message. Use the helper that the package has for it.
+3. If it has to be real, say why, on its line or the line above:
+
+```go
+time.Sleep(50 * time.Millisecond) // real time: PostgreSQL's own timeout ends the transaction
+```
+
+A helper that is called from a simulated test but declared elsewhere is counted too, as the check cannot see that. Its comment
+says so: `// real time: no, only called in a synctest bubble`.
+
+[`sleeps.txt`](../../internal/architecture/sleeps.txt) has the sleeps that were there when the check began, by file with their number.
+It only gets shorter. A number that is higher than what the file has fails too, so whoever takes out a sleep lowers it, and
+takes out the line at 0. Nobody raises a number: a new sleep has a reason in the code or is not there. The check cannot see
+a number and a sleep that are added together, so a reviewer looks for that.
+
+Only `time.Sleep` is counted, and not other real waits, such as `time.After` or a ticker. Nor does the check see a sleep that
+runs while the argument of `synctest.Test` is being made, in a function that is called on the spot: `synctest.Test(t, func() func(*testing.T) { time.Sleep(d); return run }())`.
+
+### No test over 5 seconds
+
+A top-level test may take 5 seconds. [`slow-tests.txt`](../measurements/release-candidate/slow-tests.txt) has the known slow ones,
+each with a limit of its own. Many tests are slower beside the others, so `suite.sh` runs one that is over its limit once more on its
+own after all shards, and only that time counts ([`times.sh`](../measurements/release-candidate/times.sh)). It prints a line for each,
+with both times and the limit:
+
+| Line | On its own it took | The run |
+|---|---|---|
+| `in time` | no more than its limit | goes on |
+| `WARNING` | up to twice its limit | goes on, and ends with 0 if nothing else is wrong |
+| `TOO SLOW` | more than twice its limit, so more than 10 s without an entry | fails |
+| `FAILED` | it did not pass | fails |
+
+```
+WARNING: TestWorkflowT03RiggerPlan in . took 6.05 s beside the others and 5.62 s on its own; its limit is 5 s
+```
+
+A warning is no failure, as it can be the load of the machine: other work on the server put unchanged tests up to 38 percent over
+their limits. The same test in the warnings of several runs has become slower: look at it. So a new test of 6 s only
+warns, and whoever adds it has to see that.
+
+A test that is skipped is judged by its time as well. One that fails beside the others fails the run anyway.
+
+With `-race` the times are not judged, nor by a plain `go test ./...`. `TestTheTimeCheck` in `internal/architecture` tests how they are.
+
+`go test` leaves parallel subtests out of the time of their test, and often gives it 0. So the time here is what passed from the start of
+a test to its end, without the time in which it was paused itself, or the time of `go test` if that is more. Beside the others that includes
+waits of its subtests for a free slot. On its own it has all slots. Times are rounded to a hundredth of a second
+before they are compared, so one that is over a limit, or over twice the limit, by less than that can round down to it and pass as not over.
+
+The limits are 1.25 times the slowest time seen, rounded up: on its own where the test was run so, else beside the others. They are
+from six full runs on each store on 29 December 2026, the last two of them with this check. A test has one limit for
+both stores, from the slower one. On a busy server the tests that run again took almost 4 minutes on PostgreSQL and 2 on SQLite.
+
+An entry whose test no longer exists fails, in the same test in `internal/architecture`.
+
+### Taking an entry off a list
+
+- `sleeps.txt`: replace the sleep, then lower the number, or take out the line if it was the last one.
+- `slow-tests.txt`: make the test faster, or split it with every case that it had. Run it on its own on both stores, three times. If it
+  stays under 5 seconds, take out its line. If it is only faster than it was, lower the limit.
+
+Never raise a limit so that a test passes. Find out first why it takes longer.
 
 ## Connections
 
