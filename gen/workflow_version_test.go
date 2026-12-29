@@ -119,17 +119,6 @@ func TestWorkflowVersionStubsNameTheirVersion(t *testing.T) {
 		}
 	})
 
-	t.Run("two loops cannot share a method", func(t *testing.T) {
-		s, err := sdl.Parse(versioned + "aggregate ItemV2 @loop { state { x: string } command Go -> Gone event Gone { x: string } }\n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = gen.Render(s, gen.Config{Dir: t.TempDir(), Package: "shop", Module: "example.com/shop"})
-		if err == nil || !strings.Contains(err.Error(), "aggregates Item and ItemV2 both generate the method LookItemV2") {
-			t.Fatalf("got %v", err)
-		}
-	})
-
 	// a schema without versions generates what it did: the committed services,
 	// which have loops, deadlines, agents, retries and effects, and the stubs,
 	// which no check compares
@@ -166,6 +155,151 @@ func TestWorkflowVersionStubsNameTheirVersion(t *testing.T) {
 			}
 		}
 	})
+}
+
+// everyForm has each form of a reactor that the checker accepts and that leaves
+// something out: the current version, a version's events, all of them, or the
+// commands of an aggregate and a record.
+const everyForm = `service shop
+
+aggregate Item @loop @v(2) {
+  look @v(1)
+  migrate @from(1) @to(2)
+  deadline stale after 1d while phase in ("review") @in(1)
+  agent triage { kind: "triage", deadline: 30m } @in(1)
+  resource box { driver: "proc" } @in(1)
+  state { phase: string }
+  command Open @v(2) { phase: string! } -> Opened, Noted, OpenedV1
+  event Opened @v(2) { phase: string! }
+  event Noted { phase: string! }
+  event OpenedV1 { phase: string! }
+  event Dropped @retired { phase: string }
+}
+aggregate Looks @loop @v(3) { state { phase: string } }
+aggregate Migrates @loop @v(2) {
+  migrate @from(1) @to(2)
+  state { phase: string }
+}
+aggregate Bare { state { phase: string } }
+record Note { state { text: string } }
+entity Board { phase: string }
+upcast Opened @from(1)
+upcast Open @from(1)
+consume billing.Billed { amount: int }
+
+process carriedOnly @v(2) {
+  react @v(1) { on Opened -> Open }
+}
+process carriedEffects @v(2) @retry(3, 1s..1m) {
+  react @v(1) {
+    on Opened
+    effect charge @idempotent
+  }
+}
+process laterOnly {
+  react @v(9) { on Opened }
+}
+process carriedRetired @v(2) {
+  on Opened
+  react @v(1) { on Dropped }
+}
+process carriedForeign @v(2) {
+  react @v(1) { on billing.Billed }
+}
+process carriedMany @v(4) {
+  react @v(1) { on Opened }
+  react @v(2) {
+    on Noted
+    effect charge
+  }
+  react @v(3) {
+    on Opened
+    on OpenedV1
+  }
+}
+process emptyVersioned @v(2) { }
+process empty { }
+process effectOnly { effect charge }
+policy emptyPolicy { }
+projection emptyFold -> Board @fold { }
+projection emptyPlain -> Board { }
+projection full -> Board @fold { on Opened }
+`
+
+// everyFormTest runs in the generated service.
+const everyFormTest = `package shop
+
+import (
+	"context"
+	"testing"
+
+	"github.com/go-apis/loom"
+
+	"example.com/shop/loomgen"
+)
+
+type carried struct{ got []string }
+
+func (c *carried) OnOpenedV1(context.Context, *loom.Event, *loomgen.Opened) (loom.Commands, error) {
+	c.got = append(c.got, "OnOpenedV1")
+	return nil, nil
+}
+
+func TestACarriedReactionIsReached(t *testing.T) {
+	c := &carried{}
+	impl := loomgen.Impl{Upcasts: &Upcasts{}, CommandUpcasts: &CommandUpcasts{}, Look: &Look{}}
+	impl.CarriedOnly(c)
+	for _, p := range loomgen.NewPartialRegistry(impl).Processes {
+		if p.Name != "carriedOnly" {
+			continue
+		}
+		if p.Version != 2 || len(p.Events) != 0 || len(p.Carried) != 1 || p.Carried[0].Version != 1 {
+			t.Fatalf("carriedOnly %+v", p)
+		}
+		opened := &loom.Event{Type: "Opened", Data: &loomgen.Opened{}}
+		if _, err := p.React(context.Background(), opened); err == nil {
+			t.Error("the current version reacts to an event that it does not name")
+		}
+		if _, err := p.Carried[0].React(context.Background(), opened); err != nil || len(c.got) != 1 {
+			t.Errorf("version 1 answered %v and called %v", err, c.got)
+		}
+		return
+	}
+	t.Error("no process carriedOnly")
+}
+`
+
+// Every form of a reactor that the checker accepts generates a service that
+// compiles. The names that do not are listed in ADR 0006.
+func TestEveryAcceptedReactorCompiles(t *testing.T) {
+	if testing.Short() {
+		t.Skip("compiles services")
+	}
+	for name, cfg := range map[string]gen.Config{
+		"flat":              {},
+		"folders and wired": {Layout: "folders", Wire: "wire"},
+		"folders":           {Layout: "folders"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := sdl.Parse(everyForm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Dir, cfg.Package, cfg.Module = t.TempDir(), "shop", "example.com/shop"
+			if _, err := gen.Generate(s, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cfg.Dir, "form_test.go"), []byte(everyFormTest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			vetGenerated(t, cfg.Dir, "example.com/shop")
+			run := exec.Command("go", "test", ".")
+			run.Dir, run.Env = cfg.Dir, goEnv(t)
+			if out, err := run.CombinedOutput(); err != nil {
+				t.Fatalf("the generated service's test: %v\n%s", err, out)
+			}
+		})
+	}
 }
 
 // registryTest runs in the generated service. Each stub says which it is by the

@@ -177,3 +177,51 @@ process notify { on Opened REACT }`
 }
 
 func pos(file string, line int) string { return file + ":" + strconv.Itoa(line) + ":" }
+
+// A reaction has one method for each event, so an event that it names twice has
+// nothing to generate. A projection that Loom folds itself has no methods, and
+// may name one again, with one key at most to route by.
+func TestAReactionNamesAnEventOnce(t *testing.T) {
+	const base = `service shop
+aggregate Item {
+  state { phase: string }
+  command Open { owner: uuid! } -> Opened
+  event Opened { owner: uuid! }
+}
+entity Board { phase: string }
+`
+	for decl, want := range map[string]string{
+		"process p {\n on Opened -> Open\n on Opened\n}":                               "process p subscribes to event Opened twice",
+		"process p @v(2) {\n on Opened\n react @v(1) {\n on Opened\n on Opened\n }\n}": "process p react @v(1) subscribes to event Opened twice",
+		"process p @v(2) {\n on Opened\n react @v(1) { on Opened }\n}":                 "",
+		"policy p {\n on Opened -> Open\n on Opened -> Open\n}":                        "policy p subscribes to event Opened twice",
+		"projection p -> Board @fold {\n on Opened\n on Opened\n}":                     "projection p subscribes to event Opened twice",
+		"projection p -> Board {\n on Opened key(owner)\n on Opened key(owner)\n}":     "projection p subscribes to event Opened twice",
+		"projection p -> Board {\n on Opened key(owner)\n on Opened\n}":                "",
+		"projection p -> Board {\n on Opened\n on Opened\n}":                           "",
+	} {
+		_, err := sdl.Parse(base + decl)
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s\ngot %v, want %q", decl, err, want)
+		}
+	}
+}
+
+// All looks are methods of one Look, so two loops cannot make one name.
+func TestTwoLoopsCannotShareALook(t *testing.T) {
+	loop := func(name, versions string) string {
+		return "aggregate " + name + " @loop" + versions + " state { x: string } command Go" + name + " -> Gone" + name + " event Gone" + name + " { x: string } }\n"
+	}
+	for decl, want := range map[string]string{
+		loop("Item", " @v(2) {") + loop("ItemV2", " {"):            "aggregates Item and ItemV2 both generate the method LookItemV2",
+		loop("Item", " @v(2) { look @v(1)") + loop("ItemV1", " {"): "aggregates Item and ItemV1 both generate the method LookItemV1",
+		loop("Item", " @v(2) {") + loop("ItemV2", " @v(1) {"):      "",
+		loop("Item", " @v(2) {") + loop("ItemV3", " {"):            "",
+		loop("Item", " {") + loop("ItemV2", " {"):                  "",
+	} {
+		_, err := sdl.Parse("service shop\n" + decl)
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s\ngot %v, want %q", decl, err, want)
+		}
+	}
+}

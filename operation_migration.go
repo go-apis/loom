@@ -34,9 +34,9 @@ type OperationMigration struct {
 	Aggregate string // the @loop aggregate whose operations it is for
 	From, To  string
 	// Migrate gets the frozen plan and the policy in use, and returns the new
-	// policy as non-null JSON. It only computes: it runs for a dry run too. It
-	// cannot change the children, their order, deadlines, requirements or
-	// budgets. That is a new operation.
+	// policy as non-null JSON. Both are copies, so it may work in place. It only
+	// computes: it runs for a dry run too. It cannot change the children, their
+	// order, deadlines, requirements or budgets. That is a new operation.
 	Migrate func(plan OperationPlan, policy OperationPolicy) (json.RawMessage, error)
 }
 
@@ -297,12 +297,12 @@ func (c *Client) migratedPolicy(ctx context.Context, parent ChildRef, plan Opera
 	if i < 0 {
 		return nil, refuseMigration("this build has no migration of %s from policy revision %q to %q", parent.Aggregate, policy.Revision, to)
 	}
-	// The function gets a plan of its own, which it may write to.
+	// The function gets a plan and a policy of its own, which it may write to.
 	own, _, err := c.OperationPlan(ctx, parent.Aggregate, parent.Namespace, parent.ID, plan.ID)
 	if err != nil {
 		return nil, err
 	}
-	next, err := c.operationMigrations[i].Migrate(own, policy)
+	next, err := c.operationMigrations[i].Migrate(own, policy.own())
 	if err != nil {
 		return nil, fmt.Errorf("%w: from policy revision %q to %q: %w", ErrOperationMigrationRefused, policy.Revision, to, err)
 	}

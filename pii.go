@@ -1,6 +1,7 @@
 package loom
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -611,11 +612,11 @@ func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, er
 	n := 0
 	for _, kr := range all {
 		for {
-			dek, err := from.Unwrap(ctx, kr.wrapped)
+			dek, err := from.Unwrap(ctx, bytes.Clone(kr.wrapped)) // the row is known by these bytes
 			if err != nil {
 				// Another Rewrap was here. The key is wrapped once more and not passed
 				// over: to may open keys of the old master too.
-				if known, again := to.Unwrap(ctx, kr.wrapped); again == nil {
+				if known, again := to.Unwrap(ctx, bytes.Clone(kr.wrapped)); again == nil {
 					dek, err = known, nil
 				}
 			}

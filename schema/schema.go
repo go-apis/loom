@@ -1258,7 +1258,44 @@ func (s *Schema) Validate() error {
 		checkUploads(r.Name, r.Commands, r.Uploads)
 	}
 
+	// all looks are methods of one Look: Item at @v(2) and an ItemV2 without a
+	// version would both be LookItemV2
+	looks := map[string]string{}
+	for _, a := range s.Aggregates {
+		if !a.Loop {
+			continue
+		}
+		versions := []int{0}
+		if a.Version != 0 {
+			versions = a.Versions()
+		}
+		for _, v := range versions {
+			name := a.LookMethod(v)
+			if other, taken := looks[name]; taken {
+				fail("aggregates %s and %s both generate the method %s of Look: rename one, or declare @v on both", other, a.Name, name)
+			}
+			looks[name] = a.Name
+		}
+	}
+
+	// a reaction has one method for each event, and a fold or a key one case
+	checkOnce := func(name string, events []string) {
+		seen := map[string]bool{}
+		for _, e := range events {
+			if seen[e] {
+				fail("%s subscribes to event %s twice", name, e)
+			}
+			seen[e] = true
+		}
+	}
+	eventsOf := func(subs []*Subscription) (events []string) {
+		for _, sub := range subs {
+			events = append(events, sub.Event)
+		}
+		return events
+	}
 	for _, p := range s.Policies {
+		checkOnce("policy "+p.Name, eventsOf(p.Subscriptions))
 		if len(p.Effects) > 0 {
 			fail("policy %s declares effects — policies run in the producing transaction; external calls belong in a process", p.Name)
 		}
@@ -1291,6 +1328,7 @@ func (s *Schema) Validate() error {
 	// new events, only the deliveries it has not finished, so a retired event is
 	// no mistake there: dropping it would leave them without a handler.
 	checkReaction := func(name string, carried bool, subs []*Subscription, effects, idempotent []string) {
+		checkOnce(name, eventsOf(subs))
 		seenEffects := map[string]bool{}
 		for _, e := range effects {
 			if seenEffects[e] {
@@ -1609,6 +1647,13 @@ func (s *Schema) Validate() error {
 		if s.FindEntity(p.Entity) == nil {
 			fail("projection %s projects into undeclared entity %s", p.Name, p.Entity)
 		}
+		var cases []string // of the switch that a fold or a key makes
+		for _, sub := range p.Subscriptions {
+			if p.Fold || sub.Key != "" {
+				cases = append(cases, sub.Event)
+			}
+		}
+		checkOnce("projection "+p.Name, cases)
 		for _, sub := range p.Subscriptions {
 			evt := s.FindEvent(sub.Event)
 			if evt == nil {

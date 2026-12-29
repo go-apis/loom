@@ -173,11 +173,11 @@ func TestADismissedDeliveryStaysFinished(t *testing.T) {
 		t.Run("with the dismissal or not at all", func(t *testing.T) {
 			r, _, seq, letter := gone(t)
 			whole := r.db
-			r.db = brokenLetters{whole}
+			g02SetStorage(t, r.Client, brokenLetters{whole})
 			if _, err := r.DismissDeadLetter(ctx, letter.ID, "refunded"); err == nil {
 				t.Fatal("dismissed")
 			}
-			r.db = whole
+			g02SetStorage(t, r.Client, whole)
 			r.letters(1)
 			r.open(shopDelivery(seq, 1))
 		})
@@ -198,11 +198,11 @@ func TestADismissedDeliveryStaysFinished(t *testing.T) {
 			seq := r.pay()
 			r.say = func(context.Context, int, *Event) error { return errors.New("the bank is closed") }
 			whole := r.db
-			r.db = brokenCheckpoint{whole}
+			g02SetStorage(t, r.Client, brokenCheckpoint{whole})
 			if _, err := r.take(ctx); err == nil {
 				t.Fatal("the step went on")
 			}
-			r.db = whole
+			g02SetStorage(t, r.Client, whole)
 			r.ran("Paid@1", "Paid@1", "Paid@1")
 			dismiss(r, r.letters(1)[0].ID)
 			r.step()

@@ -264,11 +264,11 @@ func TestAStaleLetterMakesNoSecondCall(t *testing.T) {
 			r.pay()
 			r.say = func(context.Context, int, *Event) error { return errClosed }
 			whole := r.db
-			r.db = brokenCheckpoint{whole}
+			g02SetStorage(t, r.Client, brokenCheckpoint{whole})
 			if _, err := r.take(ctx); err == nil {
 				t.Fatal("went on")
 			}
-			r.db = whole
+			g02SetStorage(t, r.Client, whole)
 			r.say = bank.pay
 			for range 3 {
 				if _, err := r.take(ctx); err != nil {

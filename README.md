@@ -113,6 +113,15 @@ dependencies, and there's no client to plumb into the registry. Reads are
 the only injected capability: dispatching from inside a handler would nest
 units of work, so reactions return commands instead.
 
+**A known limit**, as in `v0.223.0`: your code gets the state and the event that
+Loom goes on with, not a copy. Code that changes one, rather than recording an
+event, changes what Loom goes on with and may save: a snapshot, a `@table` row,
+the event for the next policy or attempt. The same holds for what else Loom hands
+your code, such as a command, the bytes that an upcast gets (a timer whose upcast
+writes to them fires again and again), the answer of `LookingAt` or the handle of
+a resource. Only read these. What a migration of an operation and a policy
+comparison give your functions are copies, and so is what `Migrating` answers.
+
 Aggregate and record handlers return `(loom.Events, error)`. Return one or
 more event payloads in order with `loom.Emit`:
 
@@ -351,10 +360,18 @@ writes it for a new service ([ADR 0007](docs/adr/0007-loom-writes-its-agent-skil
 
 Name a process or policy for what it does — `shipOnPayment`,
 `productManifests` — not for the aggregate it serves. If a reactor does
-export to an aggregate's or record's name, its `Impl` field takes its
-kind (`FleetStallProcess`, `…Policy`, `…Projection`) so the package
-compiles; its interface, stub and runner keep the declared name
+export to a name that is taken — by an aggregate, a record, another
+reactor or a field of `Impl` (`Look`, `Upcasts`) — the method that
+binds it takes its kind (`FleetStallProcess`, `…Policy`,
+`…Projection`) so the package compiles; its runner keeps the declared
+name
 ([ADR 0006](docs/adr/0006-a-reactor-named-after-an-aggregate.md)).
+
+The check of the schema does not prove that Go accepts every name and type in it.
+Two processes of one name, or a type that holds itself, pass the check, and `go build`
+refuses the generated Go. Do not start the name of a declaration with an underscore: Go
+ignores its files, and the service can build and run without it. ADR 0006
+[describes this limit](docs/adr/0006-a-reactor-named-after-an-aggregate.md#names-and-types-that-go-refuses).
 
 ## Execution semantics (there are exactly three)
 

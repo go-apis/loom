@@ -39,73 +39,92 @@ func (g *generator) qualify(kind, typeName string) string {
 	return "&" + typeName + "{}"
 }
 
+// stubHead is the package clause of a stub, and the imports that its methods
+// use. A stub without methods has none, or it would not compile.
+func stubHead(pkg string, methods bool, imports ...string) string {
+	head := fmt.Sprintf("package %s\n\n", pkg)
+	if !methods {
+		return head
+	}
+	for i, path := range imports {
+		imports[i] = fmt.Sprintf("\t%q\n", path)
+	}
+	return head + "import (\n" + strings.Join(imports, "\n") + ")\n\n"
+}
+
 func (g *generator) stubs() map[string]string {
 	genImport := g.cfg.Module + "/" + filepath.ToSlash(g.cfg.GenDir)
 	out := map[string]string{}
 
 	for _, a := range g.s.Aggregates {
-		path, pkg := g.place(kindAggregates, strings.ToLower(a.Name)+".go")
+		names := g.names()[declared{"aggregate", a.Name}]
+		if names.file == "" {
+			continue
+		}
+		path, pkg := g.place(kindAggregates, names.file+".go")
 		var b strings.Builder
-		fmt.Fprintf(&b, "package %s\n\n", pkg)
-		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n\n\t%q\n)\n\n", genImport)
-		fmt.Fprintf(&b, "// %s implements %s.%sHandlers. Yours to edit — loom generate never\n// rewrites this file.\n", a.Name, g.genPkg, a.Name)
-		fmt.Fprintf(&b, "type %s struct{}\n\n", a.Name)
+		b.WriteString(stubHead(pkg, len(a.Commands) > 0, "context", "github.com/go-apis/loom", genImport))
+		fmt.Fprintf(&b, "// %s implements %s.%sHandlers. Yours to edit — loom generate never\n// rewrites this file.\n", names.stub, g.genPkg, a.Name)
+		fmt.Fprintf(&b, "type %s struct{}\n\n", names.stub)
 		for _, c := range a.Commands {
 			fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, state *%s.%s, cmd *%s.%s) (loom.Events, error) {\n\tpanic(\"not implemented\")\n}\n\n",
-				a.Name, c.Name, g.genPkg, a.Name, g.genPkg, c.Name)
+				names.stub, c.Name, g.genPkg, a.Name, g.genPkg, c.Name)
 		}
 		out[path] = b.String()
 	}
 
 	for _, r := range g.s.Records {
-		path, pkg := g.place(kindRecords, strings.ToLower(r.Name)+".go")
+		names := g.names()[declared{"record", r.Name}]
+		if names.file == "" {
+			continue
+		}
+		path, pkg := g.place(kindRecords, names.file+".go")
 		var b strings.Builder
-		fmt.Fprintf(&b, "package %s\n\n", pkg)
-		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n\n\t%q\n)\n\n", genImport)
-		fmt.Fprintf(&b, "// %s implements %s.%sHandlers (a record: mutate state, optionally\n// announce events). Yours to edit.\n", r.Name, g.genPkg, r.Name)
-		fmt.Fprintf(&b, "type %s struct{}\n\n", r.Name)
+		b.WriteString(stubHead(pkg, len(r.Commands) > 0, "context", "github.com/go-apis/loom", genImport))
+		fmt.Fprintf(&b, "// %s implements %s.%sHandlers (a record: mutate state, optionally\n// announce events). Yours to edit.\n", names.stub, g.genPkg, r.Name)
+		fmt.Fprintf(&b, "type %s struct{}\n\n", names.stub)
 		for _, c := range r.Commands {
 			fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, state *%s.%s, cmd *%s.%s) (loom.Events, error) {\n\tpanic(\"not implemented\")\n}\n\n",
-				r.Name, c.Name, g.genPkg, r.Name, g.genPkg, c.Name)
+				names.stub, c.Name, g.genPkg, r.Name, g.genPkg, c.Name)
 		}
 		out[path] = b.String()
 	}
 
-	reactorStub := func(kind string, r *schema.Reactor) {
-		path, pkg := g.place(kind, strings.ToLower(r.Name)+".go")
+	reactorStub := func(dir, kind string, r *schema.Reactor) {
+		names := g.names()[declared{kind, r.Name}]
+		path, pkg := g.place(dir, names.file+".go")
 		var b strings.Builder
-		fmt.Fprintf(&b, "package %s\n\n", pkg)
-		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n\n\t%q\n)\n\n", genImport)
-		fmt.Fprintf(&b, "// %s implements %s.%sReactions. Yours to edit.\n", exported(r.Name), g.genPkg, exported(r.Name))
-		fmt.Fprintf(&b, "type %s struct{}\n\n", exported(r.Name))
+		b.WriteString(stubHead(pkg, hasMethods(r), "context", "github.com/go-apis/loom", genImport))
+		fmt.Fprintf(&b, "// %s implements %s.%sReactions. Yours to edit.\n", names.stub, g.genPkg, names.iface)
+		fmt.Fprintf(&b, "type %s struct{}\n\n", names.stub)
 		for _, v := range reactionsOf(r) {
 			for _, sub := range v.Subscriptions {
 				fmt.Fprintf(&b, "func (h *%s) %s(ctx context.Context, evt *loom.Event, data *%s.%s) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n",
-					exported(r.Name), reactMethod(sub.Event, v.Version), g.genPkg, sub.Event)
+					names.stub, reactMethod(sub.Event, v.Version), g.genPkg, sub.Event)
 			}
 		}
 		out[path] = b.String()
 	}
 	for _, r := range g.s.Policies {
-		reactorStub(kindPolicies, r)
+		reactorStub(kindPolicies, "policy", r)
 	}
 	for _, r := range g.s.Processes {
-		reactorStub(kindProcesses, r)
+		reactorStub(kindProcesses, "process", r)
 	}
 
 	for _, p := range g.s.Projections {
 		if !p.Fold {
 			continue
 		}
-		path, pkg := g.place(kindProjections, strings.ToLower(p.Name)+".go")
+		names := g.names()[declared{"projection", p.Name}]
+		path, pkg := g.place(kindProjections, names.file+".go")
 		var b strings.Builder
-		fmt.Fprintf(&b, "package %s\n\n", pkg)
-		fmt.Fprintf(&b, "import (\n\t\"github.com/go-apis/loom\"\n\n\t%q\n)\n\n", genImport)
-		fmt.Fprintf(&b, "// %s implements %s.%sFolds — the @fold projection's hand-written\n// fold. Runs on the checkpointed projection runner; rebuild refolds the\n// whole log, so keep it deterministic. Yours to edit.\n", exported(p.Name), g.genPkg, exported(p.Name))
-		fmt.Fprintf(&b, "type %s struct{}\n\n", exported(p.Name))
+		b.WriteString(stubHead(pkg, len(p.Subscriptions) > 0, "github.com/go-apis/loom", genImport))
+		fmt.Fprintf(&b, "// %s implements %s.%sFolds — the @fold projection's hand-written\n// fold. Runs on the checkpointed projection runner; rebuild refolds the\n// whole log, so keep it deterministic. Yours to edit.\n", names.stub, g.genPkg, names.iface)
+		fmt.Fprintf(&b, "type %s struct{}\n\n", names.stub)
 		for _, sub := range p.Subscriptions {
 			fmt.Fprintf(&b, "func (f *%s) On%s(state *%s.%s, evt *loom.Event, data *%s.%s) error {\n\tpanic(\"not implemented\")\n}\n\n",
-				exported(p.Name), sub.Event, g.genPkg, p.Entity, g.genPkg, sub.Event)
+				names.stub, sub.Event, g.genPkg, p.Entity, g.genPkg, sub.Event)
 		}
 		out[path] = b.String()
 	}
@@ -119,7 +138,7 @@ func (g *generator) stubs() map[string]string {
 		for _, u := range ups {
 			fmt.Fprintf(&b, "// %s lifts %s v%d → v%d.\nfunc (u *Upcasts) %s(data []byte) ([]byte, error) {\n\tpanic(\"not implemented\")\n}\n\n", u.method, u.event.Name, u.from, u.from+1, u.method)
 		}
-		out["upcasts.go"] = b.String()
+		out[stubFiles["Upcasts"]+".go"] = b.String()
 	}
 	if ups := g.commandUpcastHops(); len(ups) > 0 {
 		var b strings.Builder
@@ -128,7 +147,7 @@ func (g *generator) stubs() map[string]string {
 		for _, u := range ups {
 			fmt.Fprintf(&b, "// %s lifts a stored %s v%d → v%d.\nfunc (u *CommandUpcasts) %s(data []byte) ([]byte, error) {\n\tpanic(\"not implemented\")\n}\n\n", u.method, u.command.Name, u.from, u.from+1, u.method)
 		}
-		out["command_upcasts.go"] = b.String()
+		out[stubFiles["CommandUpcasts"]+".go"] = b.String()
 	}
 
 	// look stub: service-wide, at the root in both layouts (one Look
@@ -146,7 +165,7 @@ func (g *generator) stubs() map[string]string {
 				fmt.Fprintf(&b, "func (l *Look) %s(ctx context.Context) (loom.Commands, error) {\n\tpanic(\"not implemented\")\n}\n\n", m.name)
 			}
 		}
-		out["look.go"] = b.String()
+		out[stubFiles["Look"]+".go"] = b.String()
 	}
 
 	// with wire on, the convention does the listing: registry.go only
@@ -157,14 +176,8 @@ func (g *generator) stubs() map[string]string {
 		fmt.Fprintf(&b, "package %s\n\nimport (\n\t\"github.com/go-apis/loom\"\n\n\t%q\n\t%q\n)\n\n", g.cfg.Package, genImport, g.cfg.Module+"/"+filepath.ToSlash(g.cfg.Wire))
 		fmt.Fprintf(&b, "// NewRegistry builds the registry from the implementations %s/ wires by\n// convention: a new aggregate, policy, process or projection edits\n// nothing here. What a convention cannot say goes in a %s.Configure, or\n// below, on the Impl or the registry it becomes. Yours to edit.\n", g.cfg.Wire, wirePkg)
 		fmt.Fprintf(&b, "func NewRegistry(deps %s.Deps) *loom.Registry {\n\timpl := %s.Impl(deps)\n", wirePkg, wirePkg)
-		if len(g.upcastHops()) > 0 {
-			b.WriteString("\timpl.Upcasts = &Upcasts{}\n")
-		}
-		if len(g.commandUpcastHops()) > 0 {
-			b.WriteString("\timpl.CommandUpcasts = &CommandUpcasts{}\n")
-		}
-		if len(g.loopingAggregates()) > 0 {
-			b.WriteString("\timpl.Look = &Look{}\n")
+		for _, field := range g.implFields() {
+			fmt.Fprintf(&b, "\timpl.%s = &%s{}\n", field, field)
 		}
 		fmt.Fprintf(&b, "\treturn %s.NewRegistry(impl)\n}\n", g.genPkg)
 		out["registry.go"] = b.String()
@@ -202,33 +215,31 @@ func (g *generator) stubs() map[string]string {
 	fmt.Fprintf(&b, "// NewRegistry wires implementations into the generated registry. Yours\n// to edit.\nfunc NewRegistry() *loom.Registry {\n\timpl := %s.Impl{", g.genPkg)
 	// what no kind package holds stays a field
 	var fields []string
-	if len(g.upcastHops()) > 0 {
-		fields = append(fields, "Upcasts: &Upcasts{}")
-	}
-	if len(g.commandUpcastHops()) > 0 {
-		fields = append(fields, "CommandUpcasts: &CommandUpcasts{}")
-	}
-	if len(g.loopingAggregates()) > 0 {
-		fields = append(fields, "Look: &Look{}")
+	for _, field := range g.implFields() {
+		fields = append(fields, fmt.Sprintf("%s: &%s{}", field, field))
 	}
 	b.WriteString(strings.Join(fields, ", ") + "}\n")
 	// every declaration binds through its method on Impl (ADR 0008)
+	bind := func(dir, kind, name string) {
+		names := g.names()[declared{kind, name}]
+		fmt.Fprintf(&b, "\timpl.%s(%s)\n", names.bind, g.qualify(dir, names.stub))
+	}
 	for _, r := range g.s.Policies {
-		fmt.Fprintf(&b, "\timpl.%s(%s)\n", g.implField(r.Name), g.qualify(kindPolicies, exported(r.Name)))
+		bind(kindPolicies, "policy", r.Name)
 	}
 	for _, r := range g.s.Processes {
-		fmt.Fprintf(&b, "\timpl.%s(%s)\n", g.implField(r.Name), g.qualify(kindProcesses, exported(r.Name)))
+		bind(kindProcesses, "process", r.Name)
 	}
 	for _, p := range g.s.Projections {
 		if p.Fold {
-			fmt.Fprintf(&b, "\timpl.%s(%s)\n", g.implField(p.Name), g.qualify(kindProjections, exported(p.Name)))
+			bind(kindProjections, "projection", p.Name)
 		}
 	}
 	for _, a := range g.s.Aggregates {
-		fmt.Fprintf(&b, "\timpl.%s(%s)\n", a.Name, g.qualify(kindAggregates, a.Name))
+		bind(kindAggregates, "aggregate", a.Name)
 	}
 	for _, r := range g.s.Records {
-		fmt.Fprintf(&b, "\timpl.%s(%s)\n", r.Name, g.qualify(kindRecords, r.Name))
+		bind(kindRecords, "record", r.Name)
 	}
 	fmt.Fprintf(&b, "\treturn %s.NewRegistry(impl)\n}\n", g.genPkg)
 	out["registry.go"] = b.String()

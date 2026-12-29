@@ -287,9 +287,10 @@ func (g *generator) ownerRegistration(b *strings.Builder, o owner) {
 	if o.rec != nil {
 		kind, field = "record", "Records"
 	}
-	bindMethod(b, o.name, fmt.Sprintf("the %s %s's handlers", kind, o.name), o.name+"Handlers", kind+":"+o.name)
+	bind := g.names()[declared{kind, o.name}].bind
+	bindMethod(b, bind, fmt.Sprintf("the %s %s's handlers", kind, o.name), o.name+"Handlers", kind+":"+o.name)
 	b.WriteString("func init() {\n")
-	fmt.Fprintf(b, "\tloomRegister(loomOwner{kind: %q, name: %q, bind: %q, register: func(impl Impl, h any, r *loom.Registry) {\n", kind, o.name, o.name)
+	fmt.Fprintf(b, "\tloomRegister(loomOwner{kind: %q, name: %q, bind: %q, register: func(impl Impl, h any, r *loom.Registry) {\n", kind, o.name, bind)
 	var cmdUps []string // a command's hops are methods of the service-wide CommandUpcasts
 	for i, c := range o.commands() {
 		if len(c.Upcasts) == 0 {

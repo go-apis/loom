@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/go-apis/loom/schema"
@@ -43,11 +44,17 @@ func (g *generator) projectionDef(b *strings.Builder, open string, p *schema.Pro
 		b.WriteString("\t\t\t\tEntityID: func(evt *loom.Event) uuid.UUID { return evt.AggregateID },\n")
 	}
 	if p.Fold {
-		fmt.Fprintf(b, "\t\t\t\tFold: func(state loom.EntityState, evt *loom.Event) error {\n\t\t\t\t\tswitch data := evt.Data.(type) {\n")
+		b.WriteString("\t\t\t\tFold: func(state loom.EntityState, evt *loom.Event) error {\n")
+		if len(p.Subscriptions) > 0 {
+			b.WriteString("\t\t\t\t\tswitch data := evt.Data.(type) {\n")
+		}
 		for _, sub := range p.Subscriptions {
 			fmt.Fprintf(b, "\t\t\t\t\tcase *%s:\n\t\t\t\t\t\treturn %s.On%s(state.(*%s), evt, data)\n", sub.Event, folds, sub.Event, p.Entity)
 		}
-		fmt.Fprintf(b, "\t\t\t\t\t}\n\t\t\t\t\treturn fmt.Errorf(\"projection %s: unroutable event %%s\", evt.Type)\n\t\t\t\t},\n", p.Name)
+		if len(p.Subscriptions) > 0 {
+			b.WriteString("\t\t\t\t\t}\n")
+		}
+		fmt.Fprintf(b, "\t\t\t\t\treturn fmt.Errorf(\"projection %s: unroutable event %%s\", evt.Type)\n\t\t\t\t},\n", p.Name)
 	}
 	b.WriteString("\t\t\t},\n")
 }
@@ -116,7 +123,8 @@ var (
 )
 
 `)
-	bind := g.implField(x.name)
+	names := g.names()[declared{x.kind, x.name}]
+	bind := names.bind
 	if x.p != nil && !x.p.Fold {
 		// a projection loom folds itself needs no implementation: its
 		// definition alone
@@ -126,7 +134,7 @@ var (
 		return b.String()
 	}
 	if x.p != nil {
-		iface := exported(x.name) + "Folds"
+		iface := names.iface + "Folds"
 		fmt.Fprintf(&b, "type %s interface {\n", iface)
 		for _, sub := range x.p.Subscriptions {
 			fmt.Fprintf(&b, "\tOn%s(state *%s, evt *loom.Event, data *%s) error\n", sub.Event, x.p.Entity, sub.Event)
@@ -135,12 +143,15 @@ var (
 		bindMethod(&b, bind, fmt.Sprintf("the projection %s's folds", x.name), iface, "projection:"+x.name)
 		b.WriteString("func init() {\n")
 		fmt.Fprintf(&b, "\tloomRegister(loomOwner{kind: \"projection\", name: %q, bind: %q, register: func(impl Impl, h any, r *loom.Registry) {\n", x.name, bind)
-		fmt.Fprintf(&b, "\t\tfolds, _ := h.(%s) // nil under NewPartialRegistry when nothing is bound\n\t\tr.Projections = append(r.Projections,\n", iface)
+		if len(x.p.Subscriptions) > 0 {
+			fmt.Fprintf(&b, "\t\tfolds, _ := h.(%s) // nil under NewPartialRegistry when nothing is bound\n", iface)
+		}
+		b.WriteString("\t\tr.Projections = append(r.Projections,\n")
 		g.projectionDef(&b, "&loom.ProjectionDef{", x.p, "folds")
 		b.WriteString("\t\t)\n\t}})\n}\n")
 		return b.String()
 	}
-	iface := exported(x.name) + "Reactions"
+	iface := names.iface + "Reactions"
 	fmt.Fprintf(&b, "type %s interface {\n", iface)
 	for _, v := range reactionsOf(x.r) {
 		for _, sub := range v.Subscriptions {
@@ -155,7 +166,10 @@ var (
 	bindMethod(&b, bind, fmt.Sprintf("the %s %s's reactions", x.kind, x.name), iface, x.kind+":"+x.name)
 	b.WriteString("func init() {\n")
 	fmt.Fprintf(&b, "\tloomRegister(loomOwner{kind: %q, name: %q, bind: %q, register: func(impl Impl, h any, r *loom.Registry) {\n", x.kind, x.name, bind)
-	fmt.Fprintf(&b, "\t\treactions, _ := h.(%s) // nil under NewPartialRegistry when nothing is bound\n\t\tr.%s = append(r.%s,\n", iface, field, field)
+	if hasMethods(x.r) {
+		fmt.Fprintf(&b, "\t\treactions, _ := h.(%s) // nil under NewPartialRegistry when nothing is bound\n", iface)
+	}
+	fmt.Fprintf(&b, "\t\tr.%s = append(r.%s,\n", field, field)
 	g.reactorDef(&b, x.r)
 	b.WriteString("\t\t)\n\t}})\n}\n")
 	return b.String()
@@ -215,14 +229,26 @@ func reactionContract(b *strings.Builder, v *schema.Reaction) {
 	}
 }
 
+// hasMethods reports whether a reactor reacts to an event, at any version.
+func hasMethods(r *schema.Reactor) bool {
+	return slices.ContainsFunc(reactionsOf(r), func(v *schema.Reaction) bool { return len(v.Subscriptions) > 0 })
+}
+
 // reactFunc renders one version's React, which calls the method of each event.
+// A version that names none has no switch, whose variable nothing would use.
 func reactFunc(b *strings.Builder, name string, v *schema.Reaction) {
-	fmt.Fprintf(b, "\t\t\t\tReact: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {\n\t\t\t\t\tswitch data := evt.Data.(type) {\n")
+	b.WriteString("\t\t\t\tReact: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {\n")
+	if len(v.Subscriptions) > 0 {
+		b.WriteString("\t\t\t\t\tswitch data := evt.Data.(type) {\n")
+	}
 	for _, sub := range v.Subscriptions {
 		fmt.Fprintf(b, "\t\t\t\t\tcase *%s:\n", sub.Event)
 		fmt.Fprintf(b, "\t\t\t\t\t\tcmds, err := reactions.%s(ctx, evt, data)\n", reactMethod(sub.Event, v.Version))
 		fmt.Fprintf(b, "\t\t\t\t\t\tif err != nil {\n\t\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t\t}\n")
 		fmt.Fprintf(b, "\t\t\t\t\t\treturn cmds, checkDispatches(%q, %q, %s, cmds)\n", name, sub.Event, stringSlice(sub.Dispatches))
 	}
-	b.WriteString("\t\t\t\t\t}\n\t\t\t\t\treturn nil, fmt.Errorf(\"unroutable event %s\", evt.Type)\n\t\t\t\t},\n")
+	if len(v.Subscriptions) > 0 {
+		b.WriteString("\t\t\t\t\t}\n")
+	}
+	b.WriteString("\t\t\t\t\treturn nil, fmt.Errorf(\"unroutable event %s\", evt.Type)\n\t\t\t\t},\n")
 }

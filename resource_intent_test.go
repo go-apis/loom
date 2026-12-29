@@ -351,13 +351,13 @@ func TestResourceRollback(t *testing.T) {
 		t.Run("lease lost after the intent was written", func(t *testing.T) {
 			in, _, notes := seed(t)
 			store := &loseLeaseStore{Storage: h.db, id: in.id}
-			h.db = store
-			defer func() { h.db = store.Storage }()
+			g02SetStorage(t, h.Client, store)
+			defer g02SetStorage(t, h.Client, store.Storage)
 			lost(t, in, notes, "", func(context.Context) ([]Command, error) { return h.commands(in, false), nil })
 			if !store.fired {
 				t.Fatal("no intent had been written")
 			}
-			h.db = store.Storage
+			g02SetStorage(t, h.Client, store.Storage)
 			recovers(t, in, notes)
 		})
 

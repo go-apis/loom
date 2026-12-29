@@ -55,6 +55,27 @@ type WorkflowOpen struct {
 	Effects []OpenItem `json:"effects,omitempty"`
 }
 
+func (o WorkflowOpen) own() WorkflowOpen {
+	o.Waits = slices.Clone(o.Waits)
+	for _, items := range []*[]OpenItem{&o.Approvals, &o.Agents, &o.Resources, &o.Operations, &o.Commands, &o.Effects} {
+		*items = slices.Clone(*items)
+		for i := range *items {
+			item := &(*items)[i]
+			item.Asked, item.Deadline = copied(item.Asked), copied(item.Deadline)
+		}
+	}
+	return o
+}
+
+// copied is a pointer to a copy of what p points to.
+func copied[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 // WorkflowInspection is an instance with all that is open on it.
 type WorkflowInspection struct {
 	LoopDue

@@ -99,7 +99,9 @@ process notify @v(2) @retry(5, 1s..1m) {
 - A declaration without `@in` belongs to every version.
 - Once `@v` is declared, every generated method names its version: `LookItemV1`,
   `LookItemV2`, and no `LookItem`. Changing the current version can then never
-  put old code behind the new number: it does not compile.
+  put old code behind the new number: it does not compile. The check of the
+  schema refuses two loops that make one name, as `Item @v(2)` and an `ItemV2`
+  without a version.
 - `loom compat` reports a removed version, a changed declaration that a carried
   version uses, and a first `@v` above 1.
 - A policy revision is the product's own string, so it is not in the schema.

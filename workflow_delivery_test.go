@@ -318,18 +318,38 @@ func TestWorkflowVersionDeliveryKeepsItsVersion(t *testing.T) {
 			r.letters(0)
 		})
 
+		t.Run("a build that only carries", func(t *testing.T) {
+			r := newDeliveryRig(t, store)
+			r.deploy(r.process(r.reaction(1, "Paid")))
+			first := r.pay()
+			r.say = killed
+			r.stepDies("Paid@1")
+
+			// version 2 reacts to nothing, and version 1 only finishes
+			second := r.pay()
+			r.deploy(r.process(r.reaction(2), r.reaction(1, "Paid")))
+			r.say = func(context.Context, int, *Event) error {
+				r.open(shopDelivery(first, 1))
+				return nil
+			}
+			r.step("Paid@1")
+			r.open()
+			r.passed(second)
+			r.letters(0)
+		})
+
 		t.Run("its row goes with the checkpoint", func(t *testing.T) {
 			r := newDeliveryRig(t, store)
 			p := r.process(r.reaction(1, "Paid"))
 			r.deploy(p)
 			seq := r.pay()
 			whole := r.db
-			r.db = brokenDelete{whole}
+			g02SetStorage(t, r.Client, brokenDelete{whole})
 			if _, err := r.take(ctx); err == nil {
 				t.Fatal("the step went on")
 			}
 			r.ran("Paid@1")
-			r.db = whole
+			g02SetStorage(t, r.Client, whole)
 			if at, err := r.readCheckpoint(ctx, "process:notify"); err != nil || at >= seq {
 				t.Fatalf("the checkpoint moved alone, to %d (%v)", at, err)
 			}

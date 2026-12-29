@@ -61,7 +61,7 @@ type OperationAdvance struct {
 	// use: nil, or UnsupportedChild(reason). Each turn asks it about every
 	// unfinished child before it computes a start, a stop or a deadline, and
 	// one unsupported child holds the operation. Any other error fails the
-	// turn. It only reads its arguments. Nil supports every child.
+	// turn. Its arguments are copies. Nil supports every child.
 	Supports func(policy OperationPolicy, child OperationChild) error
 	// PolicyRevisions is the policy revisions that this build reads besides the
 	// one a plan was frozen with. An operation that a migration moved to a
@@ -96,6 +96,13 @@ type OperationFinish struct {
 	Result     json.RawMessage  `json:"result,omitempty"`
 	Failure    *WorkflowFailure `json:"failure,omitempty"`
 	SkipReason string           `json:"skip_reason,omitempty"`
+}
+
+func (f *OperationFinish) own() *OperationFinish {
+	if f = copied(f); f != nil {
+		f.Result, f.Failure = slices.Clone(f.Result), copied(f.Failure)
+	}
+	return f
 }
 
 // OperationChildRun is the current state of a planned child. Attempt is zero
@@ -316,6 +323,7 @@ func operationCommands(actions []OperationAction, build func(OperationAction) (C
 		if build == nil {
 			return time.Time{}, nil, errors.New("loom: operation action needs a command builder")
 		}
+		action.Child.Finish = action.Child.Finish.own() // the run has this one
 		cmd, err := build(action)
 		if err != nil {
 			return time.Time{}, nil, unsupportedAt(action.Child.ID, err)

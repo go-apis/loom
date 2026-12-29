@@ -176,7 +176,7 @@ func (c *Client) CompareOperationPolicy(ctx context.Context, parent ChildRef, op
 // command is what the product's builder makes of an action under a policy.
 func (t OperationPolicyTrial) command(policy OperationPolicy, a recordedAction) ([]ComparedCommand, error) {
 	_, cmds, err := operationCommands([]OperationAction{a.OperationAction}, func(action OperationAction) (Command, error) {
-		return t.Build(policy, action)
+		return t.Build(policy.own(), action)
 	})
 	var described []ComparedCommand
 	if err == nil {

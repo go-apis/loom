@@ -161,7 +161,8 @@ for _, child := range got.Children {
   policy. A change of the code of `Build` itself does not show here: use
   [Compare two builds](#compare-two-builds) for that.
 - **Nothing is dispatched or written.** As in a replay, Loom cannot stop a `Build`, a `Supports` or a migration
-  that makes a call of its own. They must only compute.
+  that makes a call of its own. They must only compute. Each call gets a copy of the policy and the action, so one
+  that works in place hides no difference.
 - `Unsupported` names every child that `Supports` refuses under the new policy. In a live run
   one such child holds the whole operation while it is unfinished. Here only its own commands are missing.
 - `Ignore` takes paths as `Compare` does, such as `"commands.data.run_id"`. A command that contains the

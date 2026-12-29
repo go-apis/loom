@@ -13,15 +13,10 @@ import (
 // no version (0) keeps the plain name; one that does has no plain name, so a
 // change of the current version cannot put old code behind the new number: it
 // does not compile (ADR 0022).
-func versioned(name string, version int) string {
-	if version == 0 {
-		return name
-	}
-	return fmt.Sprintf("%sV%d", name, version)
-}
+func versioned(name string, version int) string { return schema.VersionedName(name, version) }
 
 func lookMethod(a *schema.Aggregate, version int) string {
-	return versioned("Look"+exported(a.Name), version)
+	return a.LookMethod(version)
 }
 
 func migrateMethod(a *schema.Aggregate, m schema.Migration) string {
@@ -53,21 +48,6 @@ func lookMethods(a *schema.Aggregate) []loopMethod {
 		out = append(out, loopMethod{name, fmt.Sprintf("%s moves one instance from version %d to %d, when an operator asks for it.", name, mig.From, mig.To)})
 	}
 	return out
-}
-
-// checkLookMethods refuses two loops that would add one method to Look: Item at
-// @v(2) and an aggregate ItemV2 without a version are both LookItemV2.
-func (g *generator) checkLookMethods() error {
-	from := map[string]string{}
-	for _, a := range g.loopingAggregates() {
-		for _, m := range lookMethods(a) {
-			if other, ok := from[m.name]; ok {
-				return fmt.Errorf("aggregates %s and %s both generate the method %s of Look: rename one, or declare @v on both", other, a.Name, m.name)
-			}
-			from[m.name] = a.Name
-		}
-	}
-	return nil
 }
 
 // reactionsOf are a reactor's versions, the current one first.

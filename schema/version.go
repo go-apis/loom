@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Migration is a registered move of a loop's instances from one version to
@@ -38,6 +39,38 @@ func checkVersion(v int) error {
 		return fmt.Errorf("%d is not a version (a whole number from 1)", v)
 	}
 	return nil
+}
+
+// GoName is the exported Go name that the generated code gives a declaration.
+func GoName(name string) string {
+	parts := strings.Split(name, "_")
+	var b strings.Builder
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if p == "id" {
+			b.WriteString("Id")
+			continue
+		}
+		b.WriteString(strings.ToUpper(p[:1]) + p[1:])
+	}
+	return b.String()
+}
+
+// VersionedName is the name of a method for one version of a loop or a process,
+// and the plain name if it declares none (0).
+func VersionedName(name string, version int) string {
+	if version == 0 {
+		return name
+	}
+	return fmt.Sprintf("%sV%d", name, version)
+}
+
+// LookMethod is the method of Look for one version of the loop, or for the one
+// that declares no version (0).
+func (a *Aggregate) LookMethod(version int) string {
+	return VersionedName("Look"+GoName(a.Name), version)
 }
 
 // Versions are the versions of the loop that a build carries, in order. A loop

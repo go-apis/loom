@@ -71,13 +71,16 @@ type workflowMigrating struct {
 	keep Keeping
 }
 
-// Migrating is what the running migration is about. ok is false in a look.
+// Migrating is what the running migration is about. Each call answers a copy of
+// its own, so to change it changes no record. ok is false in a look.
 func Migrating(ctx context.Context) (m WorkflowMigrating, ok bool) {
 	s, _ := ctx.Value(lookSaidKey{}).(*lookSaid)
 	if s == nil || s.migrating == nil {
 		return m, false
 	}
-	return s.migrating.WorkflowMigrating, true
+	m = s.migrating.WorkflowMigrating
+	m.Open = m.Open.own()
+	return m, true
 }
 
 // KeepOpen names open work that a migration keeps. A migration must name

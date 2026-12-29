@@ -1,6 +1,7 @@
 package loom
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -470,5 +471,127 @@ func TestReplayComparisonDispatchesNothing(t *testing.T) {
 		if !maps.Equal(r.calls, live) {
 			t.Errorf("the fakes counted %v, and %v before the comparison", r.calls, live)
 		}
+	})
+}
+
+// overwrite puts another text of the same length into the bytes it was given,
+// as product code may that works in place.
+func overwrite(raw []byte, old, new string) {
+	copy(raw, bytes.ReplaceAll(raw, []byte(old), []byte(new)))
+}
+
+// TestCompareSeesAnInPlaceMigration: the product's functions change the policy,
+// the child and the finish that they are given. A comparison still has every
+// difference, and a migration and a look record what they would have without.
+func TestCompareSeesAnInPlaceMigration(t *testing.T) {
+	inPlace := OperationMigration{Aggregate: "Item", From: "1", To: "2", Migrate: func(plan OperationPlan, policy OperationPolicy) (json.RawMessage, error) {
+		overwrite(plan.Policy, "zone", "lost")
+		overwrite(policy.Policy, "zone", "area")
+		return policy.Policy, nil
+	}}
+	build := opBuild{kinds: strings.Fields(opKindsBuild + " area"), policies: []string{"2"}, migrations: []OperationMigration{inPlace}}
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		start := time.Now().UTC().Truncate(time.Microsecond)
+		begun := func(t *testing.T, b opBuild, children ...string) *operationRig {
+			r := newOperationRig(t, store, start, opPlan(t, start.Add(7*24*time.Hour), children...), policyDispatch)
+			r.deploy(b)
+			r.ref = r.begin("Item")
+			r.lookNow()
+			return r
+		}
+		want := []string{"a start 1: run zone, run area", "b start 1: run zone, run area"}
+
+		t.Run("the migration", func(t *testing.T) {
+			r := begun(t, build, "a zone", "b zone a", "c dns b")
+			r.finishAll()
+			got := r.compare(r.Client, OperationPolicyTrial{To: "2"})
+			wantDifferences(t, got, want...)
+			if r.kindOf(got.Tried.Policy, "a") != "area" {
+				t.Errorf("tried %s", got.Tried.Policy)
+			}
+			r.planIsFrozen()
+		})
+
+		t.Run("the command builder", func(t *testing.T) {
+			r := begun(t, build, "a zone", "b zone a", "c dns b")
+			r.fails("a", true)
+			r.finishAll()
+			got := r.compare(r.Client, OperationPolicyTrial{To: "2", Build: func(policy OperationPolicy, a OperationAction) (Command, error) {
+				cmd, err := r.command(policy, a)
+				overwrite(policy.Policy, "zone", "lost")
+				overwrite(policy.Policy, "area", "lost")
+				return cmd, err
+			}})
+			wantDifferences(t, got, want[0], "a start 2: run zone, run area", want[1])
+			if r.kindOf(got.Tried.Policy, "a") != "area" {
+				t.Errorf("tried %s", got.Tried.Policy)
+			}
+		})
+
+		t.Run("the question what is supported", func(t *testing.T) {
+			r := begun(t, build, "a zone", "b zone a", "c dns b")
+			r.finishAll()
+			got := r.compare(r.Client, OperationPolicyTrial{To: "2", Supports: func(policy OperationPolicy, child OperationChild) error {
+				if r.kindOf(policy.Policy, child.ID) == "lost" {
+					return UnsupportedChild("lost")
+				}
+				overwrite(policy.Policy, "area", "lost")
+				return nil
+			}})
+			wantDifferences(t, got, want...)
+			if r.kindOf(got.Tried.Policy, "a") != "area" {
+				t.Errorf("tried %s", got.Tried.Policy)
+			}
+		})
+
+		t.Run("a finish, by the command builder", func(t *testing.T) {
+			r := begun(t, build, "a zone", "b dns")
+			r.fails("a", true)
+			r.opts.Close = &OperationClose{Mode: OperationCloseTransfer, Owner: "people"} // before the second attempt
+			r.lookNow()
+			seen := 0
+			got := r.compare(r.Client, OperationPolicyTrial{To: "1", Build: func(policy OperationPolicy, a OperationAction) (Command, error) {
+				if a.Child.Finish != nil && a.Child.Finish.Failure != nil {
+					seen++
+					a.Child.Finish.Failure.Code += "+"
+				}
+				return r.command(policy, a)
+			}})
+			if wantDifferences(t, got); seen == 0 {
+				t.Error("no action had a finish")
+			}
+		})
+
+		t.Run("a migration of the operation", func(t *testing.T) {
+			r := begun(t, build, "a zone", "b zone a", "c dns b")
+			var twice bool
+			dry, err := r.migrate(func(req *OperationMigrationRequest) { req.DryRun = true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, supports := range []func(OperationPolicy, OperationChild) error{nil, func(policy OperationPolicy, child OperationChild) error {
+				twice = twice || r.kindOf(policy.Policy, child.ID) == "lost"
+				overwrite(policy.Policy, "area", "lost")
+				return nil
+			}} {
+				again, err := r.migrate(func(req *OperationMigrationRequest) { req.DryRun, req.Supports = true, supports })
+				if again.At = dry.At; err != nil || !reflect.DeepEqual(again, dry) {
+					t.Errorf("a dry run says\n%+v, %v\nand said\n%+v", again, err, dry)
+				}
+			}
+			if twice {
+				t.Error("one child's question changed the policy of the next")
+			}
+			got := r.migrated(nil)
+			if got.FromDigest == got.ToDigest || got.FromDigest != dry.FromDigest || got.ToDigest != dry.ToDigest || r.kindOf(got.Policy, "a") != "area" {
+				t.Errorf("migrated %+v, the dry run said %+v", got, dry)
+			}
+			if records := r.records(); len(records) != 1 || !reflect.DeepEqual(records[0], got) {
+				t.Errorf("records %+v, want %+v", records, got)
+			}
+			r.planIsFrozen()
+			r.finishAll()
+			wantDifferences(t, r.compare(r.Client, OperationPolicyTrial{To: "1"}), "b start 1: run area, run zone")
+		})
 	})
 }

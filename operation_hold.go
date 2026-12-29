@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -51,6 +52,12 @@ type OperationHold struct {
 type OperationPolicy struct {
 	Revision string
 	Policy   json.RawMessage
+}
+
+// own is the policy for one call of the product's code, which may write to it.
+func (p OperationPolicy) own() OperationPolicy {
+	p.Policy = slices.Clone(p.Policy)
+	return p
 }
 
 type unsupportedChildError struct{ child, reason string }
@@ -110,7 +117,8 @@ func (o OperationAdvance) eachUnsupported(plan OperationPlan, policy OperationPo
 			if !state.Status.unfinished() {
 				continue
 			}
-			err := unsupportedAt(child.ID, o.Supports(policy, child))
+			child.DependsOn = slices.Clone(child.DependsOn)
+			err := unsupportedAt(child.ID, o.Supports(policy.own(), child))
 			var no *unsupportedChildError
 			switch {
 			case errors.As(err, &no):

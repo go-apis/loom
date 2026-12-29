@@ -133,6 +133,23 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   there: each poll dispatched the first command of a chunk again and then failed, and the others never ran. Such a
   batch goes on within about 2 minutes of the upgrade, and its first command runs once more. As on PostgreSQL, each command runs at
   least once: again if the service stops after it and before its outcome is recorded.
+- **`Rewrap` ends with a `KeyWrapper` that opens a key in place.** It tried the same key without end.
+- **`loom generate` writes Go that compiles for a process, a policy, a `@fold` projection without an `on`, and for an
+  aggregate or a record without a command.** The schema was accepted, and the build failed.
+- **A process, a policy or a `@fold` projection may have a name that is taken**: `look`, `upcasts` or `commandUpcasts`
+  in a schema with a `@loop` or an `upcast`, that of one of another kind, and in the flat layout that of an aggregate or a
+  record. The generated Go did not compile. The method that binds it now ends in its kind, as `impl.LookProcess(…)`,
+  and in a number if that is taken too. No name changes in code that compiled.
+- **Two implementations no longer get one file.** `process shipOrder` beside `process shiporder`, and in the flat layout
+  a `process registry` or an aggregate and a reactor whose names differ only in case, wrote one file over the other, and
+  the generated Go did not compile. The second one now has a file of its own, as `shiporder_2.go`. No other file
+  changes its name.
+- **A known limit**, as in `v0.223.0`: the check of the schema does not prove that Go accepts every name and type in it.
+  Two processes of one name, or a type that holds itself, pass the check, and `go build` refuses the generated Go. A
+  declaration whose name starts with an underscore can be missing from a service that builds
+  ([the limit](docs/adr/0006-a-reactor-named-after-an-aggregate.md#names-and-types-that-go-refuses)).
+- An event that a process, a policy, a `@fold` projection or one with a `key(…)` names twice is now an error of the
+  schema. The code for it never compiled.
 
 ### Added
 
