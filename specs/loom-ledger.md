@@ -99,6 +99,9 @@ ledger Credits {
 - **A unit and its scale never change** once a transfer is posted: `Migrate` and `Start` refuse a build that
   declares others. The old numbers would mean other amounts. Another scale is a new ledger.
 - **Yearly totals** are declared too. Section 9 has them.
+- **`fields` hold facts that compare exactly:** an id, a text, a whole number, a boolean, a date and time, a declared enum, and a list of one of these, each
+  required or not. Two calls with the same `TransferID` are then the same or not, without doubt. Free JSON, maps, objects, bytes, numbers with a
+  fraction and Go types of the product's own are refused. Such data belongs to the product, which names it here by its id.
 - **Refused by the parser, with file and line:** `@pii` in `fields` (the steps are permanent, so they
   hold ids and never names), an account or transfer declared twice, an unknown account, `from`
   and `to` the same account without an id, and a `timeout` on `instant`.
