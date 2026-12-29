@@ -90,6 +90,9 @@ func TestAnOldBuildCannotLeaveAHold(t *testing.T) {
 	if os.Getenv("LOOM_TEST_PG") == "" {
 		t.Fatal("this test needs a PostgreSQL server at LOOM_TEST_PG")
 	}
+	// It waits for PostgreSQL's own limits, in real time, so its cases run
+	// beside each other and beside other tests.
+	t.Parallel()
 	const instances, before = 10, 2 // before C is stopped, it holds two
 	for name, tc := range map[string]struct {
 		stop  func(sql string) bool // where C stops
@@ -103,6 +106,7 @@ func TestAnOldBuildCannotLeaveAHold(t *testing.T) {
 		"before it claims":                   {stop: isClaim, nth: 1, holds: 0},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			store := e2e.ResourceStore{DB: checkpointPG(t, nil)}
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 			defer cancel()

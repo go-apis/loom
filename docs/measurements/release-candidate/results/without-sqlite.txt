@@ -1,0 +1,31 @@
+compare.sh FULL WITHOUT_SQLITE SQLITE, all three of this code, 2026-12-29
+
+full:           5420 passed, cf79adaba6cf3494827d4f37f19d776ec94b59a1, code tree d3fa08a8c2e414084f4793a832b2dd30f5e51082
+WITHOUT_SQLITE: 3673 passed, cf79adaba6cf3494827d4f37f19d776ec94b59a1, code tree d3fa08a8c2e414084f4793a832b2dd30f5e51082
+sqlite:         3982 passed, cf79adaba6cf3494827d4f37f19d776ec94b59a1, code tree d3fa08a8c2e414084f4793a832b2dd30f5e51082
+passed by the two together: 5420
+passed by both of the two:  2235
+only by the two: 0
+missing from the two: 0
+exit 0
+
+compare.sh FULL WITHOUT_SQLITE SQLITE RENAMED, with the full run of the code before F11 (cf79adab, from a copy: its commit is another)
+RENAMED:
+  s# TestResourceEndingRecovery/(postgres|sqlite)/fault_schedules/schedules/replay_safe=false# TestResourceFaultSchedules/\1#
+  s# TestResourceEndingRecovery/(postgres|sqlite)/fault_schedules/schedules/replay_safe=true# TestResourceFaultSchedulesReplaySafe/\1#
+  s# TestResourceEndingRecovery/(postgres|sqlite)/fault_schedules(/schedules)?$# TestResourceFaultSchedules/\1#
+  s#(internal/e2e) TestAHeldResourceWithoutALoopIsReported/(postgres|sqlite)/no_alarm#\1 TestAHeldResourceWithALoopRaisesNoAlarm/\2/no_alarm#
+
+full:           5419 passed, 43f25368ba65295e4fcd8767e884908ebb60b534, code tree 3cd14d1b405cc9e1225b28c1f75dac0c5751f872
+WITHOUT_SQLITE: 3673 passed, cf79adaba6cf3494827d4f37f19d776ec94b59a1, code tree d3fa08a8c2e414084f4793a832b2dd30f5e51082
+sqlite:         3982 passed, cf79adaba6cf3494827d4f37f19d776ec94b59a1, code tree d3fa08a8c2e414084f4793a832b2dd30f5e51082
+passed by the two together: 5420
+passed by both of the two:  2235
+only by the two: 5
+  github.com/go-apis/loom TestResourceFaultSchedules
+  github.com/go-apis/loom TestResourceFaultSchedulesReplaySafe
+  github.com/go-apis/loom/internal/e2e TestAHeldResourceWithALoopRaisesNoAlarm
+  github.com/go-apis/loom/internal/e2e TestAHeldResourceWithALoopRaisesNoAlarm/postgres
+  github.com/go-apis/loom/internal/e2e TestAHeldResourceWithALoopRaisesNoAlarm/sqlite
+missing from the two: 0
+exit 0

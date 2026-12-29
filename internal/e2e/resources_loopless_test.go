@@ -126,7 +126,13 @@ func TestAHeldResourceWithoutALoopIsReported(t *testing.T) {
 				}
 			})
 		}
+	})
+}
 
+// The other half of TestAHeldResourceWithoutALoopIsReported, as a test of its
+// own so that two shards of this package can share them.
+func TestAHeldResourceWithALoopRaisesNoAlarm(t *testing.T) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		// quiet wants no report, and no such next action, while time passes. The
 		// check runs every LoopEvery.
 		quiet := func(t *testing.T, h *heldLease, c *loom.Client, logs *lockedBuffer, d time.Duration) {

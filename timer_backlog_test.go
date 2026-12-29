@@ -285,41 +285,169 @@ func TestATimerThatCannotGoOnKeepsTheOrder(t *testing.T) {
 
 // With every slot taken and more instances than slots, each of which has a
 // backlog, the instances still take turns: a fire goes on with its own only if
-// no other waits for the slot.
+// no other waits for the slot (handOver), and a free slot goes to the instance
+// whose last start is the longest ago. So none whose fire has just ended starts
+// again while another was already waiting. And as the test has the fires end in the
+// order in which they began, on PostgreSQL, none runs far more often than another.
+//
+// There is one exception, once a fire is slow. A and B fire, and C waits:
+//
+//	B ends, C starts    B waits
+//	C ends, B starts    C waits
+//	A ends, A starts    C still waits, but has had a turn since A's last
+//
+// That is allowed only there, and only from a slot that is free: a fire never
+// goes on with its own meanwhile.
 func TestTimerBacklogsTakeTurnsForTheSlots(t *testing.T) {
 	const timers, instances, slots = 90, 3, 2
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		var mu sync.Mutex
-		ran := map[uuid.UUID]int{}
-		cfg := timerConfig(store)
-		notes := cfg.Registry.Aggregates[0].Commands
-		notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			ran[cmd.(*timerNote).AggregateID]++
-			least, most := timers, 0
+		for _, slow := range []bool{false, true} {
+			if slow && !store.Postgres() {
+				continue // commands run one at a time there
+			}
+			var mu sync.Mutex
+			ran := map[uuid.UUID]int{}
+			gates := map[string]chan struct{}{} // by key: what a command waits for, on PostgreSQL
+			gate := func(key string) chan struct{} {
+				mu.Lock()
+				defer mu.Unlock()
+				if gates[key] == nil {
+					gates[key] = make(chan struct{})
+				}
+				return gates[key]
+			}
+			cfg := timerConfig(store)
+			notes := cfg.Registry.Aggregates[0].Commands
+			notes[len(notes)-1].Handle = func(ctx context.Context, _ AggregateState, cmd Command) ([]any, error) {
+				mu.Lock()
+				ran[cmd.(*timerNote).AggregateID]++
+				least, most := timers, 0
+				for n := range instances {
+					least, most = min(least, ran[timerBacklogInstance(n)]), max(most, ran[timerBacklogInstance(n)])
+				}
+				mu.Unlock()
+				if !slow && most-least > slots+1 {
+					t.Errorf("one instance had %d turns and another %d", most, least)
+				}
+				if store.Postgres() {
+					select {
+					case <-gate("n" + cmd.(*timerNote).Name):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return []any{&intentEvent{}}, nil
+			}
+			c := openTimerTest(t, cfg, faultschedule.NewClock(timerTestStart))
+			timerBacklogOf(t, c, timers, instances, timerTestStart.Add(-time.Hour))
+			r := timersOf(t, c, slots)
+
+			var began []string          // the keys that have started, in that order
+			var fired [instances]int    // how many each has started
+			var last [instances]int     // when each last did: its place in began
+			var waiting [instances]bool // after the free slots were last filled
+			exceptions := 0
+			// look compares what fires now with what did when it last looked.
+			// Since then a fire went on with its own (goesOn), or free slots were
+			// filled.
+			look := func(goesOn bool) {
+				t.Helper()
+				number := func(key string) int {
+					x, err := strconv.Atoi(strings.TrimPrefix(key, "n"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return x
+				}
+				var firing [instances]bool
+				var starts []string
+				for key := range r.firing {
+					firing[number(key)%instances] = true
+					if !slices.Contains(began, key) {
+						starts = append(starts, key)
+					}
+				}
+				slices.SortFunc(starts, func(a, b string) int { return number(a) - number(b) })
+				for _, key := range starts {
+					of := number(key) % instances
+					for other := range instances {
+						if !waiting[other] || firing[other] {
+							continue
+						}
+						longer := last[of] < last[other] || fired[of] == 0 // since its last start
+						switch {
+						case waiting[of] && longer:
+						case slow && !goesOn && longer:
+							exceptions++
+						case waiting[of]:
+							t.Errorf("slow %t: instance %d started before %d, whose last start is longer ago; so far %v", slow, of, other, fired)
+						default:
+							t.Errorf("slow %t: instance %d started again while %d was waiting; so far %v", slow, of, other, fired)
+						}
+					}
+					began = append(began, key)
+					fired[of]++
+					last[of] = len(began)
+				}
+				if goesOn {
+					return // what has just ended is not waiting yet
+				}
+				for n := range instances {
+					waiting[n] = !firing[n] && fired[n] < timers/instances
+				}
+			}
+			// goOn lets one command end: that which began first. With slow it is the
+			// one that began last, and the first only every fifth time.
+			var open string
+			ends := 0
+			goOn := func() {
+				if _, still := r.firing[open]; still || !store.Postgres() {
+					return
+				}
+				order := slices.Clone(began)
+				if ends++; slow && ends%5 != 0 {
+					slices.Reverse(order)
+				}
+				for _, key := range order {
+					if _, fires := r.firing[key]; fires {
+						open = key
+						close(gate(key))
+						return
+					}
+				}
+			}
+			r.step()
+			look(false)
+			for len(r.firing) > 0 && !t.Failed() {
+				goOn()
+				var f timerFired
+				select {
+				case f = <-r.done:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("slow %t: no fire ended; so far %v", slow, fired)
+				}
+				if f.err != nil {
+					t.Fatal(f.err)
+				}
+				r.finished(f)
+				look(true)
+				r.refill()
+				look(false)
+			}
+			if t.Failed() {
+				return // the end of the test's context ends what still fires
+			}
+			if left := countResource(t, c, `SELECT count(*) FROM loom_timers`); left > 0 {
+				t.Fatalf("%d timers did not fire", left)
+			}
+			if slow && exceptions == 0 {
+				t.Error("the exception did not come up, so this does not show that it is one")
+			}
 			for n := range instances {
-				least, most = min(least, ran[timerBacklogInstance(n)]), max(most, ran[timerBacklogInstance(n)])
+				if got := ran[timerBacklogInstance(n)]; got != timers/instances || fired[n] != got {
+					t.Errorf("instance %d: %d commands ran and %d fires began, want %d", n, got, fired[n], timers/instances)
+				}
 			}
-			if most-least > slots+1 {
-				t.Errorf("one instance had %d turns and another %d", most, least)
-			}
-			return []any{&intentEvent{}}, nil
-		}
-		c := openTimerTest(t, cfg, faultschedule.NewClock(timerTestStart))
-		timerBacklogOf(t, c, timers, instances, timerTestStart.Add(-time.Hour))
-		r := timersOf(t, c, slots)
-		r.step()
-		for len(r.firing) > 0 && !t.Failed() {
-			f := <-r.done
-			if f.err != nil {
-				t.Fatal(f.err)
-			}
-			r.finished(f)
-			r.refill()
-		}
-		if left := countResource(t, c, `SELECT count(*) FROM loom_timers`); left > 0 && !t.Failed() {
-			t.Fatalf("%d timers did not fire", left)
 		}
 	})
 }
