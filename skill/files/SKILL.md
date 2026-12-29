@@ -354,9 +354,6 @@ return loom.Issue(&loomgen.PostPay{
 })
 ```
 
-**This version does not time a transfer out yet:** one with a `timeout`
-stays pending until a command settles or fails it.
-
 - Run `Migrate` before the first transfer, and after each change of a
   `min`: a transfer obeys the minimum that the store keeps.
 - The same `TransferID` again does nothing. With other content it is a
@@ -378,6 +375,11 @@ stays pending until a command settles or fails it.
   `loom.Transfer(ctx, "Payouts", namespace, id)`: they read in the
   transaction that is under way. Do not guard a limit with them: another
   transfer may come between. Declare a `min`.
+- A `timeout` fails a transfer that is still pending that long after it was
+  recorded, with the reason `loom.ReasonTimedOut`. Do not write a timer for it. Never
+  declare one where a bank may still pay. Without it a transfer waits
+  for ever: list those with `Client.PendingTransfers(ctx, olderThan, after, limit)`, and
+  alarm on the gauge `loom.ledger.pending`.
 - To pay again, post a new transfer with `Replaces`, once the old one
   failed or came back in full.
 - Amounts are whole numbers of the smallest part: 1250 at scale 2 is

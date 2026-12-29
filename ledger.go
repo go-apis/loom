@@ -113,14 +113,15 @@ func (r *Registry) ledgerForCommand(cmdName string) *LedgerDef {
 				return l
 			}
 		}
-		if cmdName == l.Settle.Command || cmdName == l.Fail.Command || cmdName == l.Return.Command {
+		if cmdName == l.Settle.Command || cmdName == l.Fail.Command || cmdName == l.Return.Command || cmdName == timeoutCommand(l.Name) {
 			return l
 		}
 	}
 	return nil
 }
 
-// newLedgerCommand is an empty command of that name, nil if no ledger has it.
+// newLedgerCommand is an empty command of that name that a caller may give, nil if no ledger
+// has it.
 func (r *Registry) newLedgerCommand(cmdName string) Command {
 	l := r.ledgerForCommand(cmdName)
 	if l == nil {

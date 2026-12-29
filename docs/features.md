@@ -530,16 +530,17 @@ in one transaction, once for each `TransferID`, and takes no account below its `
 settles or fails, and a settled one comes back, all of it or in parts. These steps report what has happened, so no minimum refuses one:
 `Client.OverdrawnAccounts` lists who has less than they must keep. `Client.Balance`, `Client.BalanceAt` and `Client.Statement` read an account now, at a date
 (also as it was known at an earlier position of the log) and step by step. In a handler or a policy, `loom.Balance` and `loom.Transfer` read in the
-transaction that is under way. **This version does not time a transfer out yet**: one with
-a `timeout` stays pending until a command settles or fails it.
+transaction that is under way. A transfer with a `timeout` that is still
+pending after that time, counted from when it was recorded, fails with the reason `timed_out`. One without waits for ever:
+`Client.PendingTransfers` lists those older than a given age, and the gauge `loom.ledger.pending` counts them.
 
 A `total … by year("<zone>")` keeps what came into each account in a calendar year. What comes back later is taken off in the year in which
 it was counted. `Client.Total` and `Client.Totals` read it, also as it was known when a form was filed, and `Client.TotalChanges` lists what has changed a year since.
 `loom ledger rebuild` fills a total that is declared after transfers were posted ([more](../README.md#yearly-totals)).
 
 Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
-changes the other side of a transfer; a list of the transfers that were counted already; a table of
-balances for each day; a yearly sum for a tax form in a table or a materialized view of the service.
+changes the other side of a transfer; a list of the transfers that were counted already; a job that looks for
+payments that got stuck; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service.
 
 ```
 // before: one number, changed by hand

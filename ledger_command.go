@@ -153,6 +153,9 @@ func saysText(raw []byte) bool {
 // what is lost here would be lost for good, and a repeat would not be the same.
 func (r *Registry) readStoredLedger(name string, raw []byte) (Command, error) {
 	cmd := r.newLedgerCommand(name)
+	if cmd == nil {
+		cmd = &transferTimeout{} // Loom's own, which no caller gives
+	}
 	err := readLedgerCommand(raw, cmd)
 	if err == nil {
 		err = r.saysAll(cmd, raw)

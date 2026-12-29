@@ -93,6 +93,13 @@ var ledgerStatements = map[string]map[string]int{
 	},
 }
 
+// waitingStatements is what loom_ledger_pending has added since, for a ledger with a total and without
+// one: its table and index, its row when a transfer is posted that waits, and the end of that row.
+var waitingStatements = map[string]map[string]int{
+	"sqlite":   {"first post": 1, "post": 1, "settle": 1, "fail": 1},
+	"postgres": {"migrate": 2, "migrate again": 1, "first post": 1, "post": 1, "settle": 1, "fail": 1},
+}
+
 // TestLedgerTotals: a ledger without a total sends no more statements than before there were any.
 func TestLedgerTotals(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
@@ -117,8 +124,9 @@ func TestLedgerTotals(t *testing.T) {
 				t.Fatalf("%s: %v", name, err)
 			}
 			sent := counted.take()
-			if want, ok := ledgerStatements[store][name]; !ok || len(sent) > want {
-				t.Errorf("%s sent %d statements, and %d before there were totals:\n  %s", name, len(sent), want, strings.Join(sent, "\n  "))
+			want, ok := ledgerStatements[store][name]
+			if want += waitingStatements[store][name]; !ok || len(sent) > want {
+				t.Errorf("%s sent %d statements, and %d without what totals add:\n  %s", name, len(sent), want, strings.Join(sent, "\n  "))
 			}
 		}
 		jar := uuid.New()

@@ -639,6 +639,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	c.registerGauges()
 	c.registerResourceGauge()
+	c.registerLedgerGauge()
 	if cfg.ArchiveStore != nil {
 		c.archiveCache.init(cfg.ArchiveCacheBytes, cfg.ArchiveCacheTTL)
 	}

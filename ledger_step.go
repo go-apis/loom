@@ -67,12 +67,20 @@ type laterStep struct {
 	to     TransferState // settled, failed, or returned for a part as well
 	// at is nil if the caller gave no date (posting.at)
 	at *time.Time
+	// ifPending is a step that is not reported by anybody: it does nothing if the transfer
+	// is not pending any more
+	ifPending bool
 }
 
 // readLaterStep takes the step out of its generated command. One that cannot be written
 // down is refused here, as a new transfer is (readPosting).
 func readLaterStep(l *LedgerDef, cmd Command) (*laterStep, error) {
 	s := &laterStep{ledger: l}
+	if t, ok := cmd.(*transferTimeout); ok {
+		s.Namespace, s.TransferID, s.Reason = t.Namespace, t.TransferID, ReasonTimedOut
+		s.def, s.to, s.ifPending = l.Fail, TransferFailed, true
+		return s, nil
+	}
 	switch name := cmd.LoomCommand(); name {
 	case l.Settle.Command:
 		s.def, s.to = l.Settle, TransferSettled
@@ -233,6 +241,9 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	if err := stalePlan(ctx, cmd, len(was.steps)); err != nil {
 		return nil, err
 	}
+	if s.ifPending && was.state != TransferPending {
+		return nil, nil
+	}
 	// a repeat gets its first answer, whatever has happened since
 	if step := s.before(was); step != nil {
 		if differs := s.differsFrom(step); len(differs) > 0 {
@@ -282,7 +293,7 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	more["amount"], more["at"], more["counts_from"] = amount, at, countsFrom
 	evt := &Event{
 		Service: c.reg.Service, Namespace: s.Namespace, AggregateType: l.Name, AggregateID: s.TransferID, Version: last.evt.Version + 1,
-		At: recorded, Meta: meta, Command: cmd.LoomCommand(),
+		At: recorded, Meta: meta, Command: s.def.Command,
 	}
 	if err := c.appendStep(ctx, tx, evt, s.def.Event, first.evt.raw, more); err != nil {
 		return nil, err
@@ -294,6 +305,9 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	})
 	if err == nil {
 		err = c.countStep(ctx, tx, totals, l, was, s.to, entry, amount)
+	}
+	if err == nil && was.state == TransferPending {
+		err = c.endsWaiting(ctx, tx, l, &first)
 	}
 	if err != nil {
 		return nil, err

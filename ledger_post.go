@@ -320,6 +320,11 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 	if err := c.countPosted(ctx, tx, totals, p, entry); err != nil {
 		return nil, err
 	}
+	if !p.transfer.Instant {
+		if err := c.startsWaiting(ctx, tx, p, evt); err != nil {
+			return nil, err
+		}
+	}
 	return evt, nil
 }
 

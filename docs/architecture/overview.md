@@ -58,6 +58,7 @@ limits separate from normal project loading. For schema branches see
 | A transfer: lock, look up, append, add | [posting](../../ledger_post.go) | `postTransfer` |
 | A later step: settle, fail and return, and what a repeat is | [steps](../../ledger_step.go) | `takeStep` |
 | Balance, balance at a date, statement, and what a handler sees of a ledger | [reads](../../ledger_read.go) | `BalanceAt` |
+| Transfers that wait: their timeout, their list and their gauge | [pending](../../ledger_pending.go) | `PendingTransfers` |
 | Accounts that have less than their minimum | [overdrawn](../../ledger_overdrawn.go) | `OverdrawnAccounts` |
 | Entries and balances, and the checks in the statement | [ledger store](../../ledger_store.go) | `writeLedgerStep` |
 | Unit, scale and minimums as the store keeps them | [ledger store](../../ledger_store.go) | `migrateLedgers` |

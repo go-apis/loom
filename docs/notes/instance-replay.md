@@ -57,7 +57,7 @@ kind of store. `loom.FixtureOmissions()` gives this list to a program.
 | `loom_resource_audit` entries that name no instance | who bound and trusted the installation |
 | `loom_entities` | projections fold them again |
 | `loom_records` | not part of a workflow instance |
-| `loom_ledgers`, `loom_ledger_accounts`, `loom_ledger_entries`, `loom_ledger_balances`, `loom_ledger_total_rules`, `loom_ledger_total_steps`, `loom_ledger_totals` | not part of a workflow instance |
+| `loom_ledgers`, `loom_ledger_accounts`, `loom_ledger_entries`, `loom_ledger_balances`, `loom_ledger_pending`, `loom_ledger_total_rules`, `loom_ledger_total_steps`, `loom_ledger_totals` | not part of a workflow instance |
 | `loom_dedup`, `loom_dedup_blocks` | receipts of other services' events |
 | `loom_idempotency` | callers' keys, linked to no instance |
 | `loom_event_floors`, `loom_instances`, `loom_timer_files` | facts of the store and its processes |

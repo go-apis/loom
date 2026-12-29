@@ -154,13 +154,14 @@ func (b *ledgerBooks) lines(query string) []string {
 	return out
 }
 
-// everything is all that a transfer writes: events, entries and balances.
+// everything is all that a transfer writes: events, entries, balances and what is pending.
 func (b *ledgerBooks) everything() string {
 	b.t.Helper()
 	return strings.Join(slices.Concat(
 		b.lines(`SELECT 'event', type, CAST(aggregate_id AS text), version FROM loom_events ORDER BY global_seq`),
 		b.lines(`SELECT 'entry', account, CAST(account_id AS text), unit, global_seq, available, balance, pending_in, pending_out, moved_in, moved_out FROM loom_ledger_entries ORDER BY global_seq, account, account_id`),
 		b.lines(`SELECT 'balance', account, CAST(account_id AS text), unit, available, balance, pending_in, pending_out, moved_in, moved_out FROM loom_ledger_balances ORDER BY account, account_id, unit`),
+		b.lines(`SELECT 'pending', ledger, transfer, CAST(transfer_id AS text), global_seq FROM loom_ledger_pending ORDER BY global_seq`),
 	), "\n")
 }
 
@@ -200,8 +201,8 @@ func (b *ledgerBooks) refusedBy(c *loom.Client, want string, cmds ...loom.Comman
 }
 
 // sound checks what holds after anything: the balances are the sums of the
-// entries, those of a unit add up to zero, every step has its two entries, and
-// SQLite kept whole numbers.
+// entries, those of a unit add up to zero, every step has its two entries, what is
+// pending is what has no step after that one, and SQLite kept whole numbers.
 func (b *ledgerBooks) sound() {
 	b.t.Helper()
 	if off := b.lines(`
@@ -226,6 +227,13 @@ func (b *ledgerBooks) sound() {
 	if off := b.lines(`SELECT n.global_seq, n.account FROM loom_ledger_entries n
 		WHERE NOT EXISTS (SELECT 1 FROM loom_events e WHERE e.global_seq=n.global_seq AND e.aggregate_id=n.transfer_id)`); len(off) > 0 {
 		b.t.Errorf("entries whose event is gone: %v", off)
+	}
+	waits := b.lines(`
+		SELECT DISTINCT e.ledger, e.transfer, CAST(e.transfer_id AS text), e.global_seq, e.recorded_at FROM loom_ledger_entries e
+		WHERE e.step='pending' AND NOT EXISTS (SELECT 1 FROM loom_ledger_entries n WHERE n.ledger=e.ledger AND n.namespace=e.namespace
+			AND n.transfer_id=e.transfer_id AND n.version=2) ORDER BY e.global_seq`)
+	if got := b.lines(`SELECT ledger, transfer, CAST(transfer_id AS text), global_seq, recorded_at FROM loom_ledger_pending ORDER BY global_seq`); !slices.Equal(got, waits) {
+		b.t.Errorf("pending are %q\nwant %q", got, waits)
 	}
 	b.whole()
 }
@@ -1043,6 +1051,19 @@ func (s *statements) take() []string {
 
 func (*statements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// tracedPool is a pool on the store that records what it sends.
+func tracedPool(t *testing.T, store e2e.ResourceStore) (*pgxpool.Pool, *statements) {
+	t.Helper()
+	cfg, sent := store.DB.Config(), &statements{}
+	cfg.ConnConfig.Tracer = sent
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool, sent
+}
+
 // kindsOf says what each statement is for, and leaves out those that are none of a
 // ledger's.
 func kindsOf(sent []string) []string {
@@ -1051,6 +1072,7 @@ func kindsOf(sent []string) []string {
 		for _, kind := range [][2]string{
 			{"pg_advisory_xact_lock", "lock"}, {"INSERT INTO loom_events", "append"},
 			{"INSERT INTO loom_ledger_balances", "zero"}, {"UPDATE loom_ledger_balances", "add"}, {"INSERT INTO loom_ledger_entries", "entry"},
+			{"INSERT INTO loom_ledger_pending", "waits"}, {"DELETE FROM loom_ledger_pending", "waits no more"}, {"INSERT INTO loom_timers", "timer"}, {"DELETE FROM loom_timers", "no timer"},
 			{"FROM loom_events", "read the transfer"}, {"FROM loom_ledger_entries", "read its entries"}, {"FROM loom_ledger", "read the declaration"}, {" FROM ", "read something else"},
 		} {
 			if !strings.Contains(line, kind[0]) {
@@ -1069,14 +1091,7 @@ func kindsOf(sent []string) []string {
 // testPostOrder: the log lock, then what is read, then the event, then the
 // balances in the order of their keys, whichever way the money goes.
 func testPostOrder(t *testing.T, b *ledgerBooks) {
-	cfg := b.store.DB.Config()
-	sent := &statements{}
-	cfg.ConnConfig.Tracer = sent
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool, sent := tracedPool(t, b.store)
 	c, err := loom.New(loom.Config{DB: pool, Registry: books.NewRegistry()})
 	if err != nil {
 		t.Fatal(err)

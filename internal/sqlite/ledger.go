@@ -61,6 +61,19 @@ CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	moved_out   bigint NOT NULL DEFAULT 0,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, unit)
 );
+
+CREATE TABLE IF NOT EXISTS loom_ledger_pending (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	ledger      text NOT NULL,
+	transfer_id text NOT NULL,
+	transfer    text NOT NULL,
+	global_seq  bigint NOT NULL,
+	recorded_at timestamp NOT NULL,
+	PRIMARY KEY (service, namespace, ledger, transfer_id)
+);
+
+CREATE INDEX IF NOT EXISTS loom_ledger_pending_seq ON loom_ledger_pending (service, global_seq);
 `
 
 // LedgerTotalDDL — see the PostgreSQL schema.

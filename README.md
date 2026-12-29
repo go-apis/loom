@@ -608,14 +608,14 @@ ledger Payouts {
 
 A `ledger` declares accounts and the transfers between them
 ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
-**This version does not time a transfer out yet**: one with a `timeout` stays pending until a command settles or fails it.
 
 - `unit credit` is one fixed unit. With `unit currency` each transfer gives its own, such as `USD`. `scale`
   is the number of decimals, 0 to 8 and 0 if unset. An amount is a whole number of the smallest part: 1250 at scale 2 is 12.50.
 - An account with `(id: uuid)` is one account for each id. Without it, a namespace has one. `min` is the balance
   that no new transfer may take the account below.
-- A transfer waits as pending until it settles or fails. `timeout` makes it fail after that time, and
-  `instant` settles it at once. `fields` are what else its command and events carry. They are permanent, so
+- A transfer waits as pending until it settles or fails. `timeout` makes it fail after that time, with the reason `timed_out`
+  (`loom.ReasonTimedOut`), and `instant` settles it at once. Never give a `timeout` to a payout that a bank may still make: the money
+  would be free to spend again. `fields` are what else its command and events carry. They are permanent, so
   `@pii` and `@secret` are refused there. A field is a `uuid`, `string`, `int`, `bool`, `timestamp` or a declared enum, or a list
   of one of these: two calls can then be told apart without doubt. `any`, `map`, `file`, `bytes`, `float`, objects and your own types are
   refused. Keep such data in the product, and name it here by its id.
@@ -642,6 +642,12 @@ several transfers in one dispatch are all posted or none, and a refused transfer
   `*loom.TransferMismatchError` with the `Step`. A step whose date you left out is repeated without a date.
 - **`At` is when it happened, and may lie in the past**, also before the step that came earlier. The event keeps it as `at`, and `counts_from` is that
   date, or the `counts_from` of the step before if that is later. The event's own time is when Loom recorded it.
+- **A `timeout` runs from when Loom recorded the transfer**, not from its `At`. It is a timer, stored with the transfer, so it outlives a restart, and it
+  is looked at with each poll of a started client. Whatever ends the transfer first wins, also after the time is up: a timeout then does nothing. A settle that comes after the
+  timeout is a `*loom.TransferStateError`. If a policy refuses the failure, the transfer stays pending and the timer becomes a dead letter. A changed `timeout` is for new transfers:
+  those that wait keep the one that the build that posted them declared, or none.
+- **Without a `timeout` a transfer waits for ever.** `Client.PendingTransfers(ctx, olderThan, after, limit)` lists those of all ledgers that were recorded that long ago or
+  before, page by page: pass the `GlobalSeq` of the last one as `after`. The gauge `loom.ledger.pending` counts all that are pending by ledger and transfer. Watch both.
 - **`Replaces`** names the transfer that a new one is posted in place of: one of the same ledger and namespace that failed or came back in full. The
   step that ends the old one and the new transfer can go in one dispatch, in this order. Loom does not refuse a second transfer that replaces the same one.
 - **No minimum refuses a step**, so an account may end below its `min`. `Client.OverdrawnAccounts(ctx, after, limit)` lists the accounts that have less available than
@@ -2336,8 +2342,9 @@ Metrics mirror the `/stats` and `/runners` numbers: counters
 `loom.runner.step.duration`), and DB-observed gauges on the SDK's
 collection cycle (`loom.outbox.depth`, `.oldest_age`,
 `loom.dead_letters.depth`, `loom.timers.pending`, `loom.effects.running`,
-`.failed`, and `loom.runner.lag` per runner — the stuck-runner alarm as a
-metric).
+`.failed`, `loom.runner.lag` per runner — the stuck-runner alarm as a
+metric — and, for a service with a ledger, `loom.ledger.pending` by ledger
+and transfer).
 
 Logs go through whatever `slog` handler you put in `Config.Logger`. On
 Google Cloud, wire `loom.CloudLogHandler` — a plain JSON handler writes

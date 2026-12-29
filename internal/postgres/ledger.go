@@ -9,6 +9,7 @@ package postgres
 // and is only ever added to: what the step adds to each counter of the
 // account. Its key is the order of a statement. loom_ledger_balances has the
 // sums. account_id is all zeros for an account that is declared without an id.
+// loom_ledger_pending has one row for each transfer that is pending, and only for as long.
 const LedgerDDL = `
 CREATE TABLE IF NOT EXISTS loom_ledgers (
 	service text NOT NULL,
@@ -69,6 +70,19 @@ CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	moved_out   bigint NOT NULL DEFAULT 0,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, unit)
 );
+
+CREATE TABLE IF NOT EXISTS loom_ledger_pending (
+	service     text NOT NULL,
+	namespace   text NOT NULL,
+	ledger      text NOT NULL,
+	transfer_id uuid NOT NULL,
+	transfer    text NOT NULL,
+	global_seq  bigint NOT NULL,
+	recorded_at timestamptz NOT NULL,
+	PRIMARY KEY (service, namespace, ledger, transfer_id)
+);
+
+CREATE INDEX IF NOT EXISTS loom_ledger_pending_seq ON loom_ledger_pending (service, global_seq);
 `
 
 // LedgerTotalDDL is what a service with a yearly total stores as well. Migrate adds it

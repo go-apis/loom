@@ -167,7 +167,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   nothing, and with other content it is a `*loom.TransferMismatchError`. A transfer that would take an account below its
   `min` is a `*loom.InsufficientError`, and one that would take a balance past half of 64 bits, or all that moved through an
   account past 64 bits, a `*loom.LedgerRangeError`. `DeleteStream` refuses the id of a transfer with `loom.ErrTransferStays`, which the API
-  answers with 409. **Run `Migrate` first**: it adds four tables for a service that declares a ledger, and
+  answers with 409. **Run `Migrate` first**: it adds five tables for a service that declares a ledger, and
   writes each ledger's unit, scale and minimums, which every build then obeys. Once a transfer is posted, `Migrate` and `Start`
   refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare.
 - **A transfer settles, fails and comes back** with `Settle<Ledger>`, `Fail<Ledger>` and `Return<Ledger>`. Each step is an event, two
@@ -175,8 +175,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `*loom.TransferStateError`. The same step again does nothing, also after later steps, and one that was reported in another way is a
   `*loom.TransferMismatchError`, which now says the `Step` and the `ReturnID`. No minimum refuses a step: `Client.OverdrawnAccounts` lists the accounts that have less
   than theirs. `At` may lie before the step that came earlier. The event keeps it, and `counts_from` says from when it counts.
-  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full. **A `timeout` does nothing yet**: such a
-  transfer stays pending until it is settled or failed.
+  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full.
+- **A transfer does not wait unseen.** One with a `timeout` that is still pending fails with the reason `timed_out` (`loom.ReasonTimedOut`), once, that long after Loom
+  recorded it, whatever its `At` says. A settle that comes first wins. The timeout is a timer that is stored with the transfer, so it outlives a restart. Without a `timeout` a
+  transfer waits for ever: `Client.PendingTransfers` lists those older than a given age, page by page, and the gauge `loom.ledger.pending` counts them by ledger and
+  transfer.
 - **Balances and statements of a ledger are read** with `Client.Balance`, `Client.BalanceAt` and `Client.Statement`. `BalanceAt` counts the steps that
   count from a date or before, as far as they are known now, or with `RecordedBy` as they were known at a position in the log. A statement has the steps of an account in the
   order in which they were recorded, page by page, each with its dates. A handler or a policy reads a balance and a transfer with `loom.Balance` and

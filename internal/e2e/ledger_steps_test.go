@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/e2e"
@@ -86,8 +85,14 @@ func (b *ledgerBooks) lastEvent(payload any) {
 func (b *ledgerBooks) ledgerClock(now time.Time) (*loom.Client, *faultschedule.Clock) {
 	b.t.Helper()
 	clock := faultschedule.NewClock(now)
+	return b.onClock(clock, books.NewRegistry()), clock
+}
+
+// onClock is a client of that build on a clock that the test moves.
+func (b *ledgerBooks) onClock(clock *faultschedule.Clock, reg *loom.Registry) *loom.Client {
+	b.t.Helper()
 	c, err := faultschedule.OpenController[loom.Config, loom.Client](loom.Config{
-		DB: b.store.DB, SQLitePath: b.store.SQLitePath, Registry: books.NewRegistry(), Logger: slog.New(slog.DiscardHandler),
+		DB: b.store.DB, SQLitePath: b.store.SQLitePath, Registry: reg, Logger: slog.New(slog.DiscardHandler),
 	}, clock)
 	if err != nil {
 		b.t.Fatal(err)
@@ -99,7 +104,7 @@ func (b *ledgerBooks) ledgerClock(now time.Time) (*loom.Client, *faultschedule.C
 			b.t.Error(err)
 		}
 	})
-	return c, clock
+	return c
 }
 
 // TestLedgerSteps: how a transfer goes on after it was posted, and what is refused.
@@ -931,14 +936,7 @@ func testStepProcesses(t *testing.T, b *ledgerBooks) {
 // testStepStatements: a step takes the log lock, reads, appends, and then changes the
 // balances in the order of their keys.
 func testStepStatements(t *testing.T, b *ledgerBooks) {
-	cfg := b.store.DB.Config()
-	sent := &statements{}
-	cfg.ConnConfig.Tracer = sent
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool, sent := tracedPool(t, b.store)
 	c, err := loom.New(loom.Config{DB: pool, Registry: books.NewRegistry()})
 	if err != nil {
 		t.Fatal(err)
@@ -964,6 +962,9 @@ func testStepStatements(t *testing.T, b *ledgerBooks) {
 		want := []string{"lock", "read the declaration", "read the transfer", "lock", "append"}
 		for _, account := range []string{tc.first, tc.second} {
 			want = append(want, "zero ["+account+"]", "add ["+account+"]", "entry")
+		}
+		if tc.first == "org" { // these two were pending
+			want = append(want, "waits no more")
 		}
 		if got := kindsOf(all); !slices.Equal(got, want) {
 			t.Errorf("%s sent %q\nwant %q\nin full:\n%s", tc.cmd.LoomCommand(), got, want, strings.Join(all, "\n"))

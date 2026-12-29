@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // OverdrawnAccount is an account that has less available than its minimum.
@@ -38,7 +39,7 @@ func (c *Client) OverdrawnAccounts(ctx context.Context, after OverdrawnAccount, 
 		ORDER BY b.namespace, b.ledger, b.account, b.account_id, b.unit LIMIT $7`,
 		c.reg.Service, after.Namespace, after.Account.Ledger, after.Account.Name, after.Account.ID, after.Unit, limit)
 	if err != nil {
-		return nil, overdrawnError(err)
+		return nil, noLedgerError("overdrawn accounts", err)
 	}
 	defer rows.Close()
 	var out []OverdrawnAccount
@@ -49,14 +50,14 @@ func (c *Client) OverdrawnAccounts(ctx context.Context, after OverdrawnAccount, 
 		}
 		out = append(out, o)
 	}
-	return out, overdrawnError(rows.Err())
+	return out, noLedgerError("overdrawn accounts", rows.Err())
 }
 
-// overdrawnError says of a store that has no ledger what to do. That is no empty list: the
-// accounts were not looked at.
-func overdrawnError(err error) error {
+// noLedgerError says of a store that has no ledger what to do. That is no empty list: nothing
+// was looked at.
+func noLedgerError(what string, err error) error {
 	if missingTable(err) {
-		return errors.New("loom: overdrawn accounts: the store has no ledger yet: run Migrate")
+		return fmt.Errorf("loom: %s: the store has no ledger yet: run Migrate", what)
 	}
 	return err
 }

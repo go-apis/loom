@@ -8,8 +8,7 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code, posting a transfer, its later steps, reading them and yearly totals are built. **A `timeout` is not yet**: such a transfer stays
-pending until a command settles or fails it.
+in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them and yearly totals are built.
 
 ## Context
 
@@ -77,7 +76,7 @@ transfer reads them after it has that lock. It obeys what it reads there, whatev
 its first transfer, and by `Migrate` and `Start` once a transfer is posted. `Start` lets a build in that `Migrate` has not run for, since
 `Migrate` may be called through the running service; it posts nothing until then. `Migrate` of a build with an older
 `Config.Release` leaves the minimums alone, so a rollback does not remove one. `Reset` keeps both tables.
-A service without a ledger gets none of the four tables.
+A service without a ledger gets none of the five tables.
 
 ### The later steps
 
@@ -108,6 +107,24 @@ what a new transfer is measured by, with the minimum that the store keeps. Nothi
 wrong, and an account leaves it with the step or transfer that brings it back. A step is bounded by the 64 bits alone. It
 always fits, as the section above says, unless something other than Loom has changed the balance: then it is refused, since SQLite
 would turn the sum into a float.
+
+### What waits
+
+**A timeout is a timer of Loom's**, a row of `loom_timers` that is written in the transaction that posts the transfer. It is due the declared time after that of the event, which is when Loom
+recorded it. So a restart, a stopped client, a slow or a refused firing are those of any timer, with their tests: another client takes it over, and what fails three times is a dead letter.
+The timer decides nothing. It asks for a failure that is dropped if the transfer is not pending any more, and that is decided as each later step is, from the log and under its lock. So a
+transfer fails once, however often its timer fires, and whatever ends it first wins, also after the time is up. The command that ends a transfer deletes its timer in the
+same transaction. If its build declares no timeout for the transfer, the timer stays, and does nothing when it is due.
+
+The time is that which the build declared that posted the transfer. The store does not keep it, as it does a minimum: a declaration that changes later is for new transfers, and a build from before it posts
+without one. Such a transfer is in the list below. The timer's command has a name that no schema can declare, and what comes over HTTP is not read as one: nobody but Loom says that the time is up.
+
+**`loom_ledger_pending` has one row for each pending transfer**, written and deleted in the transactions of its steps. It costs a pending transfer one statement, and its end another. The entries say the same, but a
+transfer that waits looks there like the many that have settled since, and to find the few would mean to read all of them, for each collection of the gauge. The row has only what the list is
+ordered, filtered and counted by. Accounts, amount and date come from the entries, and no decision about money reads it.
+
+**The list goes by position**, as a statement does. A transfer that settles between two pages moves no other one to a page that was read. The age is
+measured from the time of recording, so a transfer with an old `At` is not old. The gauge has a zero for each declared transfer that can wait, and no number if it could not look.
 
 ### Reading
 
@@ -223,6 +240,7 @@ work. A read asks in one statement for the rows and whether the total is filled.
 
 ## Alternatives
 
+- **The leader looks for transfers whose time is up.** It would need its own claims, retries, dead letters and share of the pool, all of which timers have.
 - **Balances as a projection.** It runs after the commit, so a minimum could only be checked against an old
   number, and two transfers could spend the same money.
 - **A stream for each account.** One transfer would append to two streams, and every transfer of a busy account would
