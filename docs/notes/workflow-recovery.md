@@ -1072,7 +1072,7 @@ loop name="Item" version=2 open=1 held=1
 operation name="Item" version=1 open=1
 ```
 
-An `operation` is one that has not joined. A loop version that is not listed
+An `operation` is one that has not joined, also if its plan was frozen and no look has advanced it yet, or if its instance has ended. A loop version that is not listed
 has no open work. A `delivery` line counts the unfinished deliveries to a process, with those that are dead letters
 or wait for a retry. One from before versions, or of a process that declares no `@v`, counts at version 1 if it left
 a dead letter, a retry or an effect. `Client.WorkflowVersions` gives the same. Both read all recorded effects of the
@@ -1105,14 +1105,15 @@ $ shop-ops workflow migrate --namespace ns --aggregate Item --id "$ID" --to 2 --
 ```
 
 The dry run runs the function, prints the record with what is open before and after, and rolls all of it
-back. Its `token` stands for the instance as it was. `loom workflow inspect --open` prints the token and the
+back. Its `token` stands for the instance as it was: after any later event it is refused. `loom workflow inspect --open` prints the token and the
 open work without the application. In Go these are `Client.MigrateWorkflow` and `Client.InspectWorkflow`.
 
 - **One transaction** has the commands, the changed waits, the releases, the new version, the end of a hold, and the
-  record. An operation that is kept goes on with the look of the new version. Its frozen plan stays.
+  record. An operation that is kept goes on with the look of the new version. Its frozen plan stays. A plan that no look has
+  advanced yet is open too, with the revision 0, and has to be named.
 - **The function runs under the lease**, once for each call, a dry run too. So it only reads and
   says. Events, messages, notes and expired waits are left for the first look at the new version, which is due at
-  once.
+  once. It is told of an event also if a build without the loop had appended it, which notes none on the instance.
 - **Refused, and nothing changes but the record of the refusal** (`ErrWorkflowMigrationRefused`): no actor, reason or
   token; a build without the migration or the target version; an instance that has changed (also
   `ErrWorkflowChanged`), is being looked at, or is ending; open work that was left out, which the error names; an
@@ -1264,11 +1265,13 @@ retry, a crash, a dead letter and a redrive go on with the reaction of that vers
 so with the names of its effects. A build that has no such reaction runs no other: the
 delivery becomes a **dead letter** of its process, with the class `dependency`, the code
 `no_workflow_handler` and the owner `operators`. This is so too if the build no longer
-subscribes to the event, or no longer has the process.
+subscribes to the event, or no longer has the process. And it is so for an event of the service's own log that
+the build now has as another service's: there the failure says to redrive the letter, which that build can do.
 
 - **To resolve it, deploy a build that carries the version, then redrive the letter.** Nothing
   redrives it by itself, and the redrive ladder leaves it alone. On a build without the version a
-  redrive is refused with the same failure.
+  redrive is refused with the same failure. If the build has the version, and only the subscription is gone, the
+  failure says so: deploy a build that subscribes again, or go on with one of the next two. This also goes for a process without `@v`.
 - **Or redrive it as another version** that reacts to the event: `Client.RedriveDeadLetterAs`, or
   `workflow redrive --letter 7 --to 2 --actor ada --reason "version 1 is gone"` in the application's
   operator binary. It is a migration of the delivery, with a record. It is refused while an effect is in

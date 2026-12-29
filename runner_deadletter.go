@@ -467,7 +467,7 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 	evt, undecodable := c.openEnvelope(ctx, c.db, raw, c.letterSealed(claim.id, raw))
 	if of != nil && !of.replay {
 		var at *ReactorDef
-		at, a, err = c.resumeDelivery(ctx, p, *of, of.parkedAt, claim.claimed)
+		at, a, err = c.resumeDelivery(ctx, p, *of, envelopeType(raw), of.parkedAt, claim.claimed)
 		if lost := settledDelivery(err); lost != nil && lost.dismissed {
 			return nil, fmt.Errorf("%w: it was another one of the same delivery", ErrDeadLetterDismissed)
 		}
@@ -485,6 +485,9 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 	}
 	if undecodable != nil {
 		return nil, undecodable
+	}
+	if !contains(p.Events, evt.Type) { // a letter that names no delivery: the others were asked above
+		return nil, fmt.Errorf("loom: process %s does not react to %s in this build", process, evt.Type)
 	}
 	err = func() error {
 		if a != nil {

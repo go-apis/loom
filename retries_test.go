@@ -48,8 +48,8 @@ func TestClientRetries(t *testing.T) {
 		var script func(context.Context) error
 		react := func(ctx context.Context, _ *Event) ([]Command, error) { return nil, script(ctx) }
 		policy := &RetryPolicy{Max: 2, Min: time.Minute, MaxBackoff: time.Hour}
-		look := &ReactorDef{Name: "look", React: react, Retry: policy}
-		other := &ReactorDef{Name: "other", React: react, Retry: policy}
+		look := &ReactorDef{Name: "look", Events: []string{"LeaseNoted"}, React: react, Retry: policy}
+		other := &ReactorDef{Name: "other", Events: []string{"LeaseNoted"}, React: react, Retry: policy}
 		cfg.Registry.Processes = []*ReactorDef{look, other}
 		c := openTimerTest(t, cfg, clock)
 		arm := func(t *testing.T, p *ReactorDef, evt *Event, cause error, attempts int) {

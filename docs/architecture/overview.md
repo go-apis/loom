@@ -185,9 +185,9 @@ together. The local drivers are
 [process groups](../../providers/proc/README.md) and
 [Podman](../../providers/podman/README.md); the runtime imports neither.
 
-Pass `newLoopVersion` in every insert that can create a row of `loom_loop_due`, never
+Pass `newLoopVersion` by `newLoopVersionSQL` in every insert that can create a row of `loom_loop_due`, never
 in the update of an existing one, and call `keepVersionFloor` before the transaction.
-A plan's row is never updated.
+The plan and the version in a plan's row are never updated. Only a migration sets its `advanced_by`, before the first run.
 
 Resource storage and look settlement call no driver. Pass
 `trustedResourceBinding` in the same transaction before opening or claiming

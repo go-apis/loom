@@ -349,7 +349,7 @@ func TestForeignReactionCanCheckpointDuringShutdownDrain(t *testing.T) {
 	life, stop := context.WithCancel(ctx)
 	defer stop()
 	entered, finish := make(chan struct{}), make(chan struct{})
-	p := &ReactorDef{Name: "react", React: func(ctx context.Context, _ *Event) ([]Command, error) {
+	p := &ReactorDef{Name: "react", Events: []string{"Remote"}, React: func(ctx context.Context, _ *Event) ([]Command, error) {
 		close(entered)
 		select {
 		case <-finish:

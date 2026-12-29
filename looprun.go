@@ -129,7 +129,7 @@ func (c *Client) noteLoopEvents(ctx context.Context, tx Tx, evts []*Event) error
 		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, event_version, outside_version, definition_version)
-			VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END, 1, CASE WHEN $6 THEN 1 ELSE 0 END, $7)
+			VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), CASE WHEN $6 THEN clock_timestamp() END, 1, CASE WHEN $6 THEN 1 ELSE 0 END, `+c.newLoopVersionSQL(e.AggregateType, "$7")+`)
 			ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
 			SET event_at = clock_timestamp(),
 			    event_version = COALESCE(loom_loop_due.event_version, 1) + 1,
@@ -597,6 +597,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		agg = state
 	}
 	turn := StartLook(l.state, l.fired, def.Deadlines, agg, start)
+	turn.said.version = l.version
 	// what AskAgent needs to know, beside whatever the deadlines said
 	turn.Mesh(def.Agents, c.mesh != nil, c.meshTenant)
 	told := &turn.Told
@@ -860,7 +861,8 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 		return after, err
 	}
 	if made && lookErr == nil && said != nil && said.plan != nil {
-		if err := c.writeOperationPlan(ctx, tx, l, said.plan); err != nil {
+		advances := slices.ContainsFunc(said.operations, func(d operationRunDraft) bool { return d.id == said.plan.id && d.raw != nil })
+		if err := c.writeOperationPlan(ctx, tx, l, said.plan, advances); err != nil {
 			return after, err
 		}
 	}

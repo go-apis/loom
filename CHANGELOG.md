@@ -193,6 +193,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   A delivery that was held because its process is gone, and then dismissed, stays finished when
   a later build has the process again. A dead letter names the version too (`delivery_version` in its
   envelope).
+- **A retry or a dead letter of an event that its process no longer subscribes to is kept**, also in a service without `@v`. Before, the
+  reaction answered nothing, that counted as a success, and the retry or the letter was gone. Now the retry becomes a dead letter with the code
+  `no_workflow_handler`, and `RedriveDeadLetter` refuses. Subscribe again and redrive it, or dismiss it
+  ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
 - **One event no longer runs twice because several attempts at it meet**: the log runner, a redrive, a `@retry` and
   the bus. Redriving a dead letter whose delivery has finished meanwhile now runs nothing and only removes the letter, also for a
   process without `@v`, and a process does not run an event again that a redrive or a retry finished
@@ -220,7 +224,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `migrate @from(1) @to(2)` of the schema under the instance's lease. That must name every open wait, approval,
   agent request, resource and operation (`loom.KeepOpen`, `StopWaiting`, `WaitFor`, `Release`), and one that it leaves out is a
   refusal that names it. The commands, waits, version, end of a hold and record commit together. It takes the
-  token of the inspection that was reviewed (`Client.InspectWorkflow`, `loom workflow inspect --open`), and
+  token of the inspection that was reviewed (`Client.InspectWorkflow`, `loom workflow inspect --open`), refuses it after any later event, and
   `--dry-run` prints the record and rolls back. `Client.WorkflowRecords` reads the records, with the refusals.
   **Migrate down on the newer build before you roll back**
   ([guide](docs/notes/workflow-recovery.md#migrating-an-instance-to-another-version)).
@@ -245,8 +249,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   versions. Before, they were rescheduled every minute unseen. On PostgreSQL this
   needs a generation. Without one they are still rescheduled, and logged.
 - The store records versions. A loop instance keeps the version that was current when its
-  row was created, and an operation plan that of the look that froze it. No version means 1,
-  as for all rows from before. `Migrate` adds seven nullable columns, to `loom_loop_due`,
+  row was created, and an operation plan that of the look that froze it, also before its first run and after
+  `LookDone`: an instance that begins again goes on at the version of a plan that it left open. `loom workflow versions` counts such a plan. No version means 1,
+  as for all rows from before. `Migrate` adds eight nullable columns, to `loom_loop_due`,
   `loom_operation_plans`, `loom_operation_runs` and `loom_effects`, one partial index and four empty tables:
   `loom_delivery_versions`, `loom_delivery_attempts`, `loom_operation_migrations` and `loom_workflow_audit`. Run it before
   the new build starts. `v0.223.0` can go on running beside it on PostgreSQL. A service that

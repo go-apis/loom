@@ -96,12 +96,14 @@ Rules enforced at parse/validate time:
   They land on `AggregateDef.Version`, `.Looks` and `.Migrations`, and on
   `ReactorDef.Version` and `.Carried`. The insert that creates a loop's row
   pins the current version (`loom_loop_due.definition_version`,
-  `newLoopVersion`), and a plan takes that of the look that froze it
-  (`loom_operation_plans.definition_version`). Only a migration changes the first, and
+  `newLoopVersion`), or that of a plan that the instance left open as it ended
+  (`newLoopVersionSQL`). A plan takes that of the look that froze it
+  (`loom_operation_plans.definition_version`), and no look of another advances it. Only a migration changes the first, and
   none changes the second. Null means version 1. `Client.MigrateWorkflow`
   (`workflow_migration.go`) runs the registered function under the row's lease, with the
-  lock on the row only where a look settles, and compares there what it read before. An operation goes on at
-  `loom_operation_runs.advanced_by`. `loom_workflow_audit` has the record. `runLook` takes the look, deadlines, agents and resources of that version
+  lock on the row only where a look settles, and compares there what it read before. It is refused after an event that its inspection
+  did not have, and tells the next look of one that is not on the row. An operation goes on at
+  `loom_operation_runs.advanced_by`, or before its first run at that of its plan. `loom_workflow_audit` has the record. `runLook` takes the look, deadlines, agents and resources of that version
   (`AggregateDef.ForVersion`). If the build has none, it holds the row
   (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
   said before, for the build that releases it. Election does not look at versions.
@@ -120,7 +122,7 @@ Rules enforced at parse/validate time:
   attempt's version, so an attempt whose delivery was moved or settled gets `ErrDeliveryLost`,
   and a move is refused while an attempt that has acted has not ended
   (`workflow_attempt.go`). Retries and redrives take the reaction and
-  effects of that version (`ReactorDef.reactionAt`). If the build has none, the delivery
+  effects of that version (`ReactorDef.reactionTo`). If the build has none, or it does not subscribe to the event, or an event of the log is another service's there (`reactsToLogged`), the delivery
   is a dead letter with the code `no_workflow_handler`. `Client.RedriveDeadLetterAs`
   (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt.
   A dismissal before the checkpoint has passed the event leaves version 0 there, and a later

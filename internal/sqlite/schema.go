@@ -695,12 +695,13 @@ const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_wor
 // See the PostgreSQL schema: NULL means version 1, or what the plan says.
 // The index needs its column, so it is made after the columns are added.
 const (
-	LoopVersionColumnDDL   = `ALTER TABLE loom_loop_due ADD COLUMN definition_version int;`
-	LoopHoldColumnDDL      = `ALTER TABLE loom_loop_due ADD COLUMN version_hold text;`
-	LoopHeldIndexDDL       = `CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;`
-	PlanVersionColumnDDL   = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
-	RunAdvancedByColumnDDL = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
-	RunPolicyColumnDDL     = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
-	EffectVersionColumnDDL = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
-	EffectEndedColumnDDL   = `ALTER TABLE loom_effects ADD COLUMN ended int;`
+	LoopVersionColumnDDL    = `ALTER TABLE loom_loop_due ADD COLUMN definition_version int;`
+	LoopHoldColumnDDL       = `ALTER TABLE loom_loop_due ADD COLUMN version_hold text;`
+	LoopHeldIndexDDL        = `CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;`
+	PlanVersionColumnDDL    = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
+	PlanAdvancedByColumnDDL = `ALTER TABLE loom_operation_plans ADD COLUMN advanced_by int;`
+	RunAdvancedByColumnDDL  = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
+	RunPolicyColumnDDL      = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
+	EffectVersionColumnDDL  = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
+	EffectEndedColumnDDL    = `ALTER TABLE loom_effects ADD COLUMN ended int;`
 )

@@ -161,7 +161,8 @@ type OperationAction struct {
 // transition commands from that turn's look to commit them with the join.
 // Outcome evaluates the proposed child states before the turn settles. Held is
 // set if this build cannot run a child of the operation, or does not read the
-// policy revision that a migration gave it. The turn then changes
+// policy revision that a migration gave it, or if the plan is at another version
+// than the look (NoWorkflowHandler). The turn then changes
 // nothing else: Run is as it was stored, and a Close passed to the turn is not
 // taken, so pass it again.
 type OperationTurn struct {
@@ -200,7 +201,7 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	if slices.ContainsFunc(said.operations, func(d operationRunDraft) bool { return d.id == operationID }) {
 		return OperationTurn{}, fmt.Errorf("loom: operation %q already advanced in this turn", operationID)
 	}
-	plan, ok, err := said.operationPlan(ctx, operationID)
+	plan, at, ok, err := said.operationPlan(ctx, operationID)
 	if err != nil {
 		return OperationTurn{}, err
 	}
@@ -245,7 +246,13 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 	}
 	// Nothing is computed until the product was asked about every unfinished
 	// child, and nothing of it is kept if a command cannot be built after all.
-	held := opts.unreadPolicy(plan, run)
+	var held *OperationHold
+	if look := versionOf(said.version); !run.Joined && at != look {
+		held = &OperationHold{Code: NoWorkflowHandler, Reason: otherVersion(at, look),
+			Remedy: "migrate the instance to a version that this build has a migration to: that moves the operation too"}
+	} else {
+		held = opts.unreadPolicy(plan, run)
+	}
 	if held == nil {
 		var policy OperationPolicy
 		if policy, err = c.operationPolicy(ctx, parent, plan, run.PolicyRevision); err == nil {
@@ -290,6 +297,13 @@ func AdvanceOperation(ctx context.Context, operationID string, opts OperationAdv
 		said.waits = append(said.waits, wait)
 	}
 	return OperationTurn{Run: run.OperationRun, Joining: joining && run.Joined, Outcome: outcome, Held: run.Hold}, nil
+}
+
+// otherVersion is why a look does not advance an operation that is at another version. The
+// row of its instance has the plan's version, but for a few cases (newLoopVersionSQL): v0.223.0
+// has made it, or the event came just as the look that froze the plan ended.
+func otherVersion(plan, look int) string {
+	return fmt.Sprintf("its plan was frozen at version %d or moved to it, and this look is that of version %d", plan, look)
 }
 
 // queuedChildren is the children of a run before its first turn.

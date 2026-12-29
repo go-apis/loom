@@ -349,7 +349,7 @@ func LoadOperationPolicy(ctx context.Context, operationID string) (OperationPoli
 	if !ok || !looking {
 		return OperationPolicy{}, false, errors.New("loom: LoadOperationPolicy needs a runtime look context")
 	}
-	plan, found, err := said.operationPlan(ctx, operationID)
+	plan, _, found, err := said.operationPlan(ctx, operationID)
 	if err != nil || !found {
 		return OperationPolicy{}, false, err
 	}
@@ -382,13 +382,20 @@ func (s *lookSaid) samePolicy(operationID string, policy OperationPolicy) error 
 	return nil
 }
 
-// operationPlan is the plan staged by this look, or else the committed one.
-func (s *lookSaid) operationPlan(ctx context.Context, operationID string) (plan OperationPlan, found bool, err error) {
+// operationPlan is the plan staged by this look, or else the committed one, with the version
+// that it is at. A staged one is taken for the look's own: writeOperationPlan finds out if it
+// was frozen before.
+func (s *lookSaid) operationPlan(ctx context.Context, operationID string) (plan OperationPlan, at int, found bool, err error) {
 	if s.plan != nil && s.plan.id == operationID {
 		err = json.Unmarshal(s.plan.raw, &plan)
-		return plan, err == nil, err
+		return plan, versionOf(s.version), err == nil, err
 	}
-	return LoadOperationPlan(ctx, operationID)
+	c, ok := ctx.Value(readerKey{}).(*Client)
+	if !ok {
+		return plan, 0, false, errors.New("loom: reading an operation plan needs a runtime look context")
+	}
+	l := LookingAt(ctx)
+	return c.operationPlanAt(ctx, l.Aggregate, l.Namespace, l.ID, operationID)
 }
 
 // policyInUse is the revision of the policy that the run is at.

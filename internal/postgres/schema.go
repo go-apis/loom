@@ -241,8 +241,11 @@ CREATE TABLE IF NOT EXISTS loom_operation_plans (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
 -- the version of the look that froze the plan. Not part of plan, whose bytes
--- an exact replay compares. The row is never updated
+-- an exact replay compares. Neither is ever updated
 ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS definition_version int;
+-- the version that a migration of the instance moved the plan to before its first
+-- run. NULL means none did. Once it has a run, that one's advanced_by comes first
+ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS advanced_by int;
 
 CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	service        text NOT NULL,

@@ -205,7 +205,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	evt, undecodable := c.openEnvelope(ctx, c.db, rec.Event, envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
 	// Whatever began it, and also if this build declares no version: the delivery
 	// may have been moved to another one, or settled, since the retry was armed.
-	at, a, err := c.resumeDelivery(ctx, p, *of, rec.Version, d.claimed)
+	at, a, err := c.resumeDelivery(ctx, p, *of, envelopeType(rec.Event), rec.Version, d.claimed)
 	if lost := settledDelivery(err); lost != nil {
 		return c.dropRetry(ctx, d, lost)
 	}

@@ -165,7 +165,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 						begins = max(begins, 1) // its letter can be moved while this runs
 					}
 				}
-				at, a, err := c.beginDelivery(ctx, p, d, begins, d.notPassed)
+				at, a, err := c.beginDelivery(ctx, p, d, evt.Type, begins, d.notPassed)
 				if err == nil && at == nil {
 					return c.holdDeliveryNow(ctx, d, a.version, c.undecodedEnvelope(ctx, evt), 0)
 				}
@@ -391,14 +391,14 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if begins == 0 && stored.traced {
 			begins = 1
 		}
-		if p.Version == 0 && begins == 1 && p.React != nil {
+		if p.Version == 0 && begins == 1 && p.reactionTo(1, env.Type) != nil {
 			// The row that a retry or a redrive has or left. This attempt does without, as one
 			// that finds none: if nobody has the row any more it goes (sweepDeliveries).
 			begins = 0
 		}
 		// Also if it cannot be decoded: its dead letter is one of
 		// this version, and not one from before versions.
-		at, a, err := c.beginDelivery(ctx, p, d, begins, nil)
+		at, a, err := c.beginDelivery(ctx, p, d, env.Type, begins, nil)
 		if settledDelivery(err) != nil {
 			return nil
 		}

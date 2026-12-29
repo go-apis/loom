@@ -31,9 +31,11 @@ import (
 //     do to each other is in workflow_attempt.go.
 //   - The effects of a delivery keep its version (loom_effects), so that a fork's
 //     copy of it is at that version too and finds them (ForkStream).
-//   - A version that no reaction of the build fits runs nothing. The delivery
-//     becomes a dead letter (holdDelivery) and keeps its row, for a redrive on
-//     a build that has the version, or as another one (workflow_redrive.go).
+//   - A version that no reaction of the build fits runs nothing, and neither does
+//     one whose reaction no longer subscribes to the event (reactionTo), or gets it
+//     only from another service now (reactsToLogged). The delivery becomes a dead
+//     letter (holdDelivery) and keeps its row, for a redrive on a build that has the
+//     version, or as another one (workflow_redrive.go).
 //   - A new leader reads the rows before its processes step (resumeDeliveries).
 //     Only so does it learn of a delivery whose event the build no longer
 //     subscribes to: the walk over the log would pass it.
@@ -74,6 +76,27 @@ func (p *ReactorDef) reactionAt(version int) *ReactorDef {
 	return &def
 }
 
+// reactionTo is reactionAt for a delivery of an event of that type. It is nil too if the
+// reaction of the version does not subscribe to the event: it would answer nothing, and
+// that would count as a success of what an older build has begun. p may be nil.
+func (p *ReactorDef) reactionTo(version int, event string) *ReactorDef {
+	if p == nil {
+		return nil
+	}
+	if at := p.reactionAt(version); at != nil && contains(at.Events, event) {
+		return at
+	}
+	return nil
+}
+
+// reactsToLogged reports that a reaction of p to an event of the service's own log is there and
+// that the walk over the log brings it the event. It brings none that the build has as an event
+// of another service (splitSubscriptions), also if a process reacts to that. p may be nil.
+func (c *Client) reactsToLogged(p *ReactorDef, version int, event string) bool {
+	local, _ := c.splitEvents([]string{event})
+	return len(local) > 0 && p.reactionTo(version, event) != nil
+}
+
 // carriedReactions are the versions that this build has a reaction of.
 func (p *ReactorDef) carriedReactions() []int {
 	carries := []int{max(p.Version, 1)}
@@ -102,16 +125,31 @@ func (p *ReactorDef) onlyCarried(event string) bool {
 	return !contains(p.Events, event) && contains(p.allEvents(), event)
 }
 
-// noReaction is the failure of a delivery that no reaction fits.
-func (c *Client) noReaction(process string, version int) *WorkflowFailure {
-	has := "this build has no process " + process
-	if p := c.process(process); p != nil {
-		has = fmt.Sprintf("this build carries %s at %v", process, p.carriedReactions())
+// noReaction is the failure of a delivery that no reaction fits. raw is its event as a
+// dead letter keeps it.
+func (c *Client) noReaction(process string, version int, raw []byte) *WorkflowFailure {
+	var remedy string
+	switch p := c.process(process); {
+	case p == nil:
+		remedy = fmt.Sprintf("this build has no process %s: deploy a build that carries version %d, then redrive the dead letter, or redrive it as another version", process, version)
+	case p.reactionAt(version) == nil:
+		remedy = fmt.Sprintf("this build carries %s at %v: deploy a build that carries version %d, then redrive the dead letter, or redrive it as another version", process, p.carriedReactions(), version)
+	case envelopeType(raw) == "":
+		remedy = "its event cannot be read, not even its type: look at the envelope of the dead letter, then dismiss it"
+	case p.reactionTo(version, envelopeType(raw)) != nil: // see reactsToLogged
+		event := envelopeType(raw)
+		remedy = fmt.Sprintf("this build has %s as an event of %s, and does not bring %s one from the service's own log: redrive the dead letter, or dismiss it", event, c.reg.eventDef(event).Service, process)
+	default:
+		remedy = fmt.Sprintf("version %d of %s in this build does not react to %s: deploy a build in which it does, then redrive the dead letter, or redrive it as another version, or dismiss it", version, process, envelopeType(raw))
 	}
-	return &WorkflowFailure{
-		Class: FailureDependency, Code: NoWorkflowHandler, Owner: LoopParkedOwner,
-		Remedy: fmt.Sprintf("%s: deploy a build that carries version %d, then redrive the dead letter, or redrive it as another version", has, version),
-	}
+	return &WorkflowFailure{Class: FailureDependency, Code: NoWorkflowHandler, Owner: LoopParkedOwner, Remedy: remedy}
+}
+
+// envelopeType is the type of the event in the envelope of a dead letter or a retry, or "".
+func envelopeType(raw []byte) string {
+	var evt letterEvent
+	_ = json.Unmarshal(raw, &evt)
+	return evt.Type
 }
 
 // endDismissed is closeDelivery for a dismissal. Nobody finished the reaction, so
@@ -236,7 +274,7 @@ func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version in
 		c.reg.Service, "process:"+d.process, d.service, d.seq).Scan(&parked); err != nil || parked {
 		return err
 	}
-	failure := c.noReaction(d.process, version)
+	failure := c.noReaction(d.process, version, raw)
 	failureRaw, err := workflowFailureJSON(failure)
 	if err != nil {
 		return err
@@ -274,7 +312,7 @@ func (c *Client) holdDeliveryNow(ctx context.Context, d delivery, version int, r
 // holdLetter has the letter of a delivery that no reaction fits say so, if it
 // was parked for another failure. It answers that failure.
 func (c *Client) holdLetter(ctx context.Context, claim redriveClaim, d delivery, version int, raw []byte) error {
-	failure := c.noReaction(d.process, version)
+	failure := c.noReaction(d.process, version, raw)
 	failureRaw, err := workflowFailureJSON(failure)
 	if err != nil {
 		return err
@@ -601,18 +639,24 @@ func (c *Client) readDeliveries(ctx context.Context, o *openDeliveries) error {
 			}
 		case parked[id]:
 			local[id] = openDelivery{delivery: d.delivery, version: d.version, parked: true}
-		case p != nil && p.reactionAt(d.version) != nil:
-			local[id] = openDelivery{delivery: d.delivery, version: d.version}
 		case p == nil && !c.holdsRemovedLoops():
 			c.log.WarnContext(ctx, "delivery to a process that this build does not have; without a generation a newer build may have it", "process", d.process, "event", d.key(), "version", d.version)
 		default:
+			evt, err := c.loggedEvent(ctx, d.delivery)
+			if err != nil {
+				return err
+			}
+			if evt != nil && c.reactsToLogged(p, d.version, evt.Type) {
+				local[id] = openDelivery{delivery: d.delivery, version: d.version}
+				continue
+			}
 			if slices.Contains(adopted, d.delivery) {
 				// Until now it ran without versions, and may be under way there still.
 				if err := (&attempt{delivery: d.delivery, c: c}).unlisted(ctx, c.db); err != nil {
 					return err
 				}
 			}
-			held, err := c.holdLogged(ctx, d.delivery, d.version)
+			held, err := c.holdLogged(ctx, d.delivery, d.version, evt)
 			if err != nil {
 				return err
 			}
@@ -628,19 +672,25 @@ func (c *Client) readDeliveries(ctx context.Context, o *openDeliveries) error {
 	return err
 }
 
-// holdLogged is holdDelivery for an event of this service's log. If the event
-// is there no more, nothing is left to react to.
-func (c *Client) holdLogged(ctx context.Context, d delivery, version int) (held bool, err error) {
+// loggedEvent is the event of a delivery as this service's log has it, or nil if it is
+// there no more.
+func (c *Client) loggedEvent(ctx context.Context, d delivery) (*Event, error) {
 	events, err := c.queryEvents(ctx, c.db, `
 		SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, `+eventPayloadSQL+`
 		FROM loom_events WHERE service=$1 AND global_seq=$2`, c.reg.Service, d.seq)
-	if err != nil {
-		return false, err
+	if err != nil || len(events) == 0 {
+		return nil, err
 	}
-	if len(events) == 0 {
+	return events[0], nil
+}
+
+// holdLogged is holdDelivery for an event of this service's log (loggedEvent). If it is
+// there no more, nothing is left to react to.
+func (c *Client) holdLogged(ctx context.Context, d delivery, version int, evt *Event) (held bool, err error) {
+	if evt == nil {
 		return false, c.dropDeliveryNow(ctx, d)
 	}
-	return true, c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, events[0]), 0)
+	return true, c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, evt), 0)
 }
 
 // holdForked holds the deliveries of a fork's copies that this build has no
@@ -656,10 +706,17 @@ func (c *Client) holdForked(ctx context.Context, open []delivery) error {
 		if err != nil {
 			return err
 		}
-		if p := c.process(d.process); version <= 0 || p != nil && p.reactionAt(version) != nil {
+		if version <= 0 {
 			continue
 		}
-		if _, err := c.holdLogged(ctx, d, version); err != nil {
+		evt, err := c.loggedEvent(ctx, d)
+		if err != nil {
+			return err
+		}
+		if evt != nil && c.reactsToLogged(c.process(d.process), version, evt.Type) {
+			continue
+		}
+		if _, err := c.holdLogged(ctx, d, version, evt); err != nil {
 			return err
 		}
 	}

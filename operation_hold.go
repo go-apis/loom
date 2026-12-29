@@ -24,7 +24,8 @@ import (
 
 // UnsupportedOperationChild is the OperationHold.Code of an operation with a
 // child that the build cannot run. The other codes are UnreadPolicyRevision, and
-// NoWorkflowHandler: no look of the build fits the whole instance.
+// NoWorkflowHandler: no look of the build fits the whole instance, or the plan was
+// frozen at another version than the look has.
 const UnsupportedOperationChild = "unsupported_child"
 
 // OperationHold is why nothing of an operation is advanced, and who is to act.

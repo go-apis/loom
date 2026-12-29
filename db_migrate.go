@@ -94,6 +94,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_loop_due", "definition_version", sqlitedialect.LoopVersionColumnDDL},
 			{"loom_loop_due", "version_hold", sqlitedialect.LoopHoldColumnDDL},
 			{"loom_operation_plans", "definition_version", sqlitedialect.PlanVersionColumnDDL},
+			{"loom_operation_plans", "advanced_by", sqlitedialect.PlanAdvancedByColumnDDL},
 			{"loom_operation_runs", "advanced_by", sqlitedialect.RunAdvancedByColumnDDL},
 			{"loom_operation_runs", "policy_revision", sqlitedialect.RunPolicyColumnDDL},
 			{"loom_effects", "definition_version", sqlitedialect.EffectVersionColumnDDL},

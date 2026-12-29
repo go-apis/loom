@@ -352,8 +352,10 @@ func LookingAt(ctx context.Context) Looking {
 
 // lookSaid is what a look says beside the commands it returns.
 type lookSaid struct {
-	done  bool
-	again time.Duration
+	// version is the instance's, which its look has: see dueLook.version
+	version *int
+	done    bool
+	again   time.Duration
 	// sent is how many commands the look answered with, and sentAs what
 	// stands for them (LookTurn.Sent)
 	sent   int

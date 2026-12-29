@@ -991,30 +991,30 @@ func (c *Client) waitForUnversioned(ctx context.Context, tx Tx) error {
 // run it. If the process declares versions, or begins names one, it records the
 // version first: that of the row if there is one, else that of the effects that the
 // delivery left, else begins, and 0 for that is a new delivery. at is nil if no
-// reaction fits. A delivery that is settled or dismissed answers ErrDeliveryLost.
+// reaction fits the version and the event, which is the type. A delivery that is settled or dismissed answers ErrDeliveryLost.
 //
 // may is what a new row takes: see mayBegin.
-func (c *Client) beginDelivery(ctx context.Context, p *ReactorDef, d delivery, begins int, may mayBegin) (at *ReactorDef, a *attempt, err error) {
+func (c *Client) beginDelivery(ctx context.Context, p *ReactorDef, d delivery, event string, begins int, may mayBegin) (at *ReactorDef, a *attempt, err error) {
 	if d.itself {
-		return c.beginItself(ctx, p, d, max(begins, p.Version))
+		return c.beginItself(ctx, p, d, event, max(begins, p.Version))
 	}
-	if p.Version == 0 && begins == 0 {
+	if p.Version == 0 && begins == 0 && contains(p.Events, event) {
 		return p, &attempt{delivery: d, c: c, began: c.workflowNow()}, nil
 	}
 	if begins == 0 {
-		begins = p.Version
+		begins = max(p.Version, 1)
 	}
 	if a, err = c.pinDelivery(ctx, d, begins, may); err != nil {
 		return nil, nil, err
 	}
-	return p.reactionAt(a.version), a, nil
+	return p.reactionTo(a.version, event), a, nil
 }
 
 // beginItself is beginDelivery for one that has no row (delivery.itself). It runs with the version
 // of the effects that it left, else said. The attempt has no version, but if no reaction fits it says which.
-func (c *Client) beginItself(ctx context.Context, p *ReactorDef, d delivery, said int) (at *ReactorDef, a *attempt, err error) {
+func (c *Client) beginItself(ctx context.Context, p *ReactorDef, d delivery, event string, said int) (at *ReactorDef, a *attempt, err error) {
 	a = &attempt{delivery: d, c: c, began: c.workflowNow()}
-	if p != nil && said == 0 {
+	if p != nil && said == 0 && contains(p.Events, event) {
 		return p, a, nil
 	}
 	version, err := c.startedAt(ctx, d, said)
@@ -1028,7 +1028,8 @@ func (c *Client) beginItself(ctx context.Context, p *ReactorDef, d delivery, sai
 		return nil, nil, a.lostTo(s)
 	}
 	if p != nil {
-		at = p.reactionAt(version)
+		version = max(version, 1)
+		at = p.reactionTo(version, event)
 	}
 	if at == nil {
 		a.version = version
@@ -1127,7 +1128,7 @@ func (c *Client) pinDelivery(ctx context.Context, d delivery, begins int, may ma
 // began before: said is the version that its letter or record names, and 1 stands
 // for none, also on a build without versions. p is nil if the build has no such
 // process, and then at is nil and the version 0 if none is known.
-func (c *Client) resumeDelivery(ctx context.Context, p *ReactorDef, d delivery, said int, may mayBegin) (at *ReactorDef, a *attempt, err error) {
+func (c *Client) resumeDelivery(ctx context.Context, p *ReactorDef, d delivery, event string, said int, may mayBegin) (at *ReactorDef, a *attempt, err error) {
 	s, err := c.deliveryState(ctx, c.db, d)
 	if err != nil {
 		return nil, nil, err
@@ -1140,18 +1141,16 @@ func (c *Client) resumeDelivery(ctx context.Context, p *ReactorDef, d delivery, 
 		if p != nil && p.Version > 0 {
 			said = max(said, 1)
 		}
-		return c.beginItself(ctx, p, d, said)
+		return c.beginItself(ctx, p, d, event, said)
 	case !s.kept && p != nil:
-		return c.beginDelivery(ctx, p, d, max(said, 1), may)
+		return c.beginDelivery(ctx, p, d, event, max(said, 1), may)
 	case !s.kept:
 		if a.version, err = c.startedAt(ctx, d, said); err == nil && a.version > 0 {
 			a, err = c.pinDelivery(ctx, d, a.version, may)
 		}
 		return nil, a, err
-	case p == nil:
-		return nil, a, nil
 	}
-	return p.reactionAt(a.version), a, nil
+	return p.reactionTo(a.version, event), a, nil
 }
 
 // eventDelivery is the delivery of an event to the process of a runner that has just been handed

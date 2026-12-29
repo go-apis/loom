@@ -111,7 +111,8 @@ operation name="Item" version=1 open=1
 You may remove the code of a version when **all three** hold:
 
 - it is not the current one, and no instance of a build where it was is still running;
-- no line of that name has it: neither `loop`, nor `operation`, nor `delivery`;
+- no line of that name has it: neither `loop`, nor `operation`, nor `delivery`. An `operation` line also counts a plan that was
+  frozen and never advanced, also after `LookDone`: advance it to its end, or [migrate](#migrate) the instance;
 - you will not roll back to a build at which work would begin at it again.
 
 A `delivery` line counts dead letters and waiting retries too, also those from before the process declared `@v`: they have no
@@ -125,6 +126,10 @@ version for at least 7 days after the last one began. Migrating the last instanc
 
 If you drop one too early, nothing is lost: the work is held, and the build that carries it releases it.
 
+**End the older instances before you deploy a build that no longer subscribes to an event.** A delivery that one of them begins just after
+the new build took over, and dies in, is held by nobody
+([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+
 ## Find and resolve what is held
 
 `loom workflow versions` counts held instances. `loom workflow status` and `inspect` name them.
@@ -134,7 +139,8 @@ If you drop one too early, nothing is lost: the work is held, and the build that
 | [An instance](workflow-recovery.md#an-instance-that-no-handler-fits), its version or its loop is not in the build | `next_action=resolve_version`, owner `operators`, a review date | Loom, within 30 seconds after a build that carries the version becomes the newest, or you, by [migrating](#migrate) it |
 | [An operation](workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run) with a child that the build cannot run | `hold=unsupported_child` and the child, owner of the operation | Loom, at the next look of a build that supports it, or you, by migrating the policy |
 | [An operation](workflow-recovery.md#migrating-the-policy-of-an-operation) under a policy revision that the build does not list | `hold=policy_revision` | The same, or you, by going back to the frozen revision |
-| [A delivery](workflow-recovery.md#a-delivery-that-no-handler-fits) | a dead letter with the code `no_workflow_handler` | **You**: redrive it on a build that carries the version. Nothing does that by itself. |
+| [An operation](workflow-recovery.md#migrating-an-instance-to-another-version) whose plan is at another version than its instance ([when](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)) | `hold=no_workflow_handler` on the operation, and not on the instance | You, by [migrating](#migrate) the instance |
+| [A delivery](workflow-recovery.md#a-delivery-that-no-handler-fits), its version is not in the build or does not subscribe to the event there | a dead letter with the code `no_workflow_handler` | **You**: redrive it on a build that carries the version and subscribes. Nothing does that by itself. |
 
 Three rules for deliveries were corrected in review, since an outside call could be repeated under the name that
 another version has for it ([ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#corrections-found-in-review)):

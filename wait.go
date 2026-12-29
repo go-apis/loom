@@ -189,12 +189,16 @@ func (c *Client) endWaitTx(ctx context.Context, tx Tx, aggregate, namespace stri
 
 func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, create bool, change func(LoopState) (LoopState, bool)) error {
 	if create {
-		// due a minute on unless a wait or an event says sooner
+		// Due a minute on unless a wait or an event says sooner. The last event in the log is
+		// noted and observed, with its own time, so that neither the look nor a release takes it
+		// for a new one (eventMissed). The zero time says that there was none.
+		const last = `coalesce((SELECT at FROM loom_events
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 ORDER BY version DESC LIMIT 1), $7::timestamptz)`
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, looked_at, definition_version)
-			VALUES ($1,$2,$3,$4, clock_timestamp() + $5 * interval '1 microsecond', clock_timestamp(), $6)
+			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, looked_at, event_at, event_observed_at, event_version, definition_version)
+			VALUES ($1,$2,$3,$4, clock_timestamp() + $5 * interval '1 microsecond', clock_timestamp(), `+last+`, `+last+`, 0, `+c.newLoopVersionSQL(aggregate, "$6")+`)
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, aggregate, namespace, id, LoopEvery.Microseconds(), c.newLoopVersion(aggregate)); err != nil {
+			c.reg.Service, aggregate, namespace, id, LoopEvery.Microseconds(), c.newLoopVersion(aggregate), time.Time{}); err != nil {
 			return err
 		}
 	}

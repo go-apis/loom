@@ -153,7 +153,7 @@ func TestTimersOfOneInstanceKeepTheirOrder(t *testing.T) {
 		at := func(n int) time.Time { return timerTestStart.Add(time.Duration(n-100) * time.Second) }
 		// Commands take turns on SQLite, so what fires beside one here is not
 		// a command: a durable retry.
-		react := &ReactorDef{Name: "react", Retry: &RetryPolicy{Max: 3, Min: time.Second, MaxBackoff: time.Second}}
+		react := &ReactorDef{Name: "react", Events: []string{"LeaseNoted"}, Retry: &RetryPolicy{Max: 3, Min: time.Second, MaxBackoff: time.Second}}
 		retry := func(t *testing.T, c *Client, seq int64, id uuid.UUID, due time.Time) string {
 			evt := &Event{Service: "Lease", Namespace: "ns", AggregateType: "Lease", AggregateID: id, GlobalSeq: seq,
 				Version: 1, Type: "LeaseNoted", SchemaVersion: 1, Data: &intentEvent{}}

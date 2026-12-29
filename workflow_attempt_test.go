@@ -531,7 +531,7 @@ func TestDeliveryKeepsItsVersionUntilPassed(t *testing.T) {
 			r.step("Paid@1")
 			r.say = bank.pay
 			// it had read the event, and stalled
-			if _, _, err := old.beginDelivery(ctx, p, d, 0, d.notPassed); !errors.Is(err, ErrDeliveryLost) {
+			if _, _, err := old.beginDelivery(ctx, p, d, "Paid", 0, d.notPassed); !errors.Is(err, ErrDeliveryLost) {
 				t.Fatalf("it began: %v", err)
 			}
 			r.kept(0)
@@ -1667,7 +1667,7 @@ func TestOnlyOneAttemptOfADeliveryActs(t *testing.T) {
 				var lost error
 				r.say = func(ctx context.Context, _ int, _ *Event) error {
 					other := r.another(r.process(r.reaction(1, "Billed")))
-					_, a, err := other.beginDelivery(ctx, other.reg.Processes[0], delivery{process: "notify", service: "billing", seq: 7}, 1, nil)
+					_, a, err := other.beginDelivery(ctx, other.reg.Processes[0], delivery{process: "notify", service: "billing", seq: 7}, "Billed", 1, nil)
 					r.ok(err)
 					tx, err := other.db.Begin(ctx)
 					r.ok(err)

@@ -121,7 +121,8 @@ All of it is additive, and the same on PostgreSQL and SQLite.
 | `loom_delivery_versions` (new) | The version of a delivery, by process and event. Written before the reaction. Whoever settles the delivery changes it to its negative, and the row stays until the checkpoint has passed the event and [nothing names the delivery](#one-attempt-at-a-delivery-acts). For an event of another service the receipt says the same, so the row is deleted with it. For processes that declare `@v`, and for the retries, redrives and moves of any process. Version 0 is the mark of a [dismissal](#corrections-found-in-review) that came before the checkpoint. |
 | `loom_delivery_attempts` (new), `loom_effects.ended` | Which attempts at a delivery have acted and have not ended, so that nobody moves it meanwhile ([rules](#one-attempt-at-a-delivery-acts)). |
 | `loom_effects.definition_version` | The version of the delivery that the effect is of, if the process declares `@v`. A fork copies it with the effect. |
-| `loom_operation_plans.definition_version` | The look's version when it froze the plan, in the same insert. **The row is never updated.** It is a column because an exact replay compares the bytes of `plan`. |
+| `loom_operation_plans.definition_version` | The look's version when it froze the plan, in the same insert. **Neither it nor `plan` is ever updated.** It is a column because an exact replay compares the bytes of `plan`. |
+| `loom_operation_plans.advanced_by` | The version now in use, if a migration moved the plan before its first run. |
 | `loom_operation_runs.advanced_by`, `.policy_revision` | The version and policy revision now in use, if a migration changed them. Null means those of the plan. |
 | `loom_operation_history.delta` | Two more optional fields: a hold set or cleared, and a policy migration. `RebuildOperationView` reads only this table and the plan. |
 | `loom_operation_migrations` (new) | One record for each migration of a policy. |
@@ -204,7 +205,7 @@ version, and may have been cut off by a crash. So declare `@v(1)` one deploy bef
 `@v(2)`. `loom compat` warns otherwise.
 
 A new leader reads the open rows of `loom_delivery_versions` when it takes the lease.
-Those that no handler fits go to dead letters, even if the new version no longer
+Those that no handler fits go to dead letters, also if the build has the version and its reaction no longer
 subscribes to the event. `ReplayProcess` is a new pass, at the current version.
 
 ### Corrections found in review
@@ -264,6 +265,26 @@ of deliveries, so a dead letter or a retry from before versioning was not in it,
 could be dropped while they needed it. They count at version 1 now, and so does an effect of a delivery that
 nothing finished: whatever the rule above for deliveries from before versioning calls a trace. A service that declares no
 version sees its dead letters there too.
+
+**A delivery is held if its version no longer subscribes to the event.** The rule above was applied only where the build
+lacked the version. If it had the version, and the subscription was gone from it, the reaction answered nothing, and that counted as a success: what an older
+build had begun was forgotten. Now "fits" means for a delivery that the reaction of its version is there **and subscribes to the event**. For an event of the service's own log it must also be one that the walk over the log brings, and it brings none that the build has as another service's event (`reactsToLogged`). A new leader, a retry whose
+time has come, a redrive, the bus and a fork's copy all ask that (`reactionTo`), with and without `@v`. The dead letter says which version does not react to which event. Redrive it on a build in
+which it does, or as another version, or dismiss it (`TestADroppedSubscriptionHoldsTheDelivery`).
+
+**A frozen plan keeps its version from the moment it is frozen.** That was so only once it had a run. A plan that no look had advanced yet was in no count and no migration, and went on
+under whichever look came next. After `LookDone`, the next event began the instance at the current version, and that look took the old plan. Now:
+
+- A plan without a run counts as an open operation at its version, also after `LookDone`. `loom workflow versions` and the inspection show it, with the revision 0. **A migration must name it**, and records
+  the new version in the plan's row (`advanced_by`).
+- An instance that begins again after `LookDone` begins at the version of the plan that it left open, and not at the current one. If it left none, it begins at the current one.
+- `AdvanceOperation` compares the two versions. If they differ, the operation is held with the code `no_workflow_handler`, and nothing of it is advanced. A look that freezes the same plan again and
+  advances it in one turn fails instead. A migration of the instance ends both (`TestAFrozenPlanKeepsItsVersion`).
+
+**A migration takes in the events that the row does not have.** A build without the loop appends events, and notes none on the instance's row. A release looked for them, and a
+migration did not: the next look was not told of them, and the token of an inspection from before them was still good. Now the token has the version of the instance's last event, so **a token from before
+an event is refused** (`ErrWorkflowChanged`). The transaction of the migration takes the log lock before it looks, so an event that is appended while the function runs is refused as well, and none can come between that and
+the commit. If the last event is not on the row, the first look after the migration is told of an event, as after a release (`TestAMigrationSeesNewEvents`).
 
 ## Operations
 
@@ -418,7 +439,7 @@ with a record.
 **`Client.MigrateWorkflow`** and `loom workflow migrate` move one instance:
 
 1. The caller gives the target version, a reason and the token of the inspection they
-   reviewed. A changed row is refused.
+   reviewed. A changed row is refused, and so is an event since then that is not on the row.
 2. The generated `MigrateItemV1ToV2(ctx)` runs as a look under the lease. It can
    return commands and change waits. It must name every open wait, approval, agent
    request, resource and operation. One it leaves out is a refusal that names it.
@@ -471,8 +492,13 @@ longest work lasts. B remains possible later: the recorded versions are what it 
 - An instance's beat is one statement, as before. It now also reads how old its own last beat was.
 - **One migration**: nullable columns, which on PostgreSQL rewrite nothing but take a
   short exclusive lock, and four empty tables.
+- A read of a plan also reads its run, by primary key: 10 to 15 µs more, of 70 µs before on a local PostgreSQL and 13 µs on SQLite.
+- An open row of `loom_delivery_versions` costs a takeover one more read, of its event.
 - No generated code changes and no new setting. Only instances of a removed loop
   behave differently: they are held.
+
+A loop that declares `@v` looks for an open plan of the instance in the statement that creates its row. An instance has few plans, and they are read by
+the first columns of the primary key. With 20 plans that took 35 to 45 µs, on a local PostgreSQL and on SQLite. A loop without `@v` sends the statement of before.
 
 A service that declares `@v` on a process pays one insert and one delete for each
 delivery. One from the bus also reads the receipt again after the insert, and a dispatch that the reaction makes
@@ -656,6 +682,8 @@ runner just then, the delivery is recorded as settled by itself, for at most 5 s
 **Moving events or instances between versions is not ready for production.** No service declares a version yet. The limits
 of the second list are to be closed before one does.
 
+**The general case for an event of the service's own log**: a delivery's row that is written or left open after the new leader has read the open deliveries, and whose event its walk over the log does not bring, is passed and removed.
+
 **A service that declares no version, and moves nothing**, can meet these:
 
 - **A reaction can start a second time just after a takeover.** It needs a process without versions, effects and a retry policy. Such a
@@ -671,6 +699,13 @@ of the second list are to be closed before one does.
   effect, or its own `Dispatch`, began before the dismissal committed, it goes through, and the answer may not name it. So do the commands that the reaction
   to an event of the service's own log returns. That takes a second
   attempt at an event that is parked already: the bus brought it twice, or a leader that was only thought dead still has it. Its next step is refused. `v0.223.0` has the same two attempts, and refuses neither.
+- **A reaction that a crash cut off is passed by if the next build no longer subscribes to the event**, or has it as another service's. A process without versions writes no row for a delivery, so the new build
+  does not know that it was begun, and nobody is told. That needs a deploy that takes the subscription, or the process, away while the older build is in the middle of the reaction, and the older one must not finish it. If it had made a call with
+  `loom.Once`, `loom workflow versions` counts that at version 1. A delivery with a retry or a dead letter is held. `v0.223.0` passes by all of them. End the open work of a process
+  before you take a subscription away, or declare `@v(1)`: then each delivery has a row.
+- **The look after a hold may not be told of an event.** The instances of a loop that a build no longer has are held also without versions, and that build notes no event on them. The release looks for such an event, and can
+  miss one in the cases that the second list names: it was appended after the release, it was made before an answer and committed after it, a clock was behind, a fork brought it with its old time, or a look came between and `v0.223.0` had made the row for a wait. The look still comes and reads the state with the event in it, but `Looking.Event` is false.
+  `v0.223.0` notes none of these events either.
 - **An old letter can lack the name of its delivery.** `v0.223.0` parked a retry that it could not read, or whose process it did not have, without its key. Of an event that
   could not be written as JSON, as one from the bus with a time zone of 24 hours, its letter has only the type. Dismissing such a
   letter marks no delivery as handled, ends no attempt that is running, and names none of its calls. A letter that this release parks has the name. If the bus brings the event again to a build that has the process, or that has yet to pass it in the log, it runs, as with `v0.223.0`.
@@ -681,6 +716,8 @@ of the second list are to be closed before one does.
   a retry that could not be read, is taken for one of the log's event if there is one with the number. A dismissal then marks that event, and leaves no receipt: the event from the bus can run again, and an attempt at it that is running can finish.
 - **An event of the log that the bus brings back to its own service can run once more after a dismissal.** It takes a build that declares the type as another service's, though the log has the very event, as after the type
   went from one service to another. The letter is then one of the log's event, and its dismissal leaves no receipt. If the bus brings the event again, or an attempt that the bus began is running, that reaction goes through. `v0.223.0` reacts to it each time (`runner_process.go:185-216` there).
+  **A delivery that has a row, and that the log began before the type went to another service, is held** as a dead letter, as if the subscription were gone: the log brings the process no event of another service.
+  A redrive on that build runs the reaction. If the bus brings the event too, the reaction runs for that as well, since the two have no record in common. So dismiss the letter if the bus has brought it, and redrive it if not.
 - **Once an event is gone from the log, Loom cannot tell where a letter of it came from.** `DeleteStream` removes the events of a stream and leaves their letters and retries. `Reset` and a
   restore of an older backup replace the letters too, so there it takes an attempt without versions that was running and parks its event afterwards. Loom then takes such a letter, or a retry, for one of an event from
   the bus: it goes by the receipt alone, and no longer by what the log's delivery had in its row. So **a redrive of a letter that is left, or a retry that still waits, runs the reaction again**, also if
@@ -715,12 +752,41 @@ of the second list are to be closed before one does.
 
 - **From no version straight to `@v(2)`, one event can run under both.** The new build begins the deliveries without a trace at 2, also
   one that the older build has under way, or whose dispatch or receipt is not committed yet. Deploy `@v(1)` first.
+- **A delivery that a build without versions began keeps no row on the way to `@v(1)`.** If the first build with `@v(1)` also drops the subscription, it passes by what
+  the older one was cut off in, as above. Drop a subscription one deploy after `@v(1)`.
+- **An instance can begin at another version than its open plan, in two cases.** An event reopens the instance in the very moment in which the look that freezes the plan ends it with `LookDone`: the insert does not see the plan yet. Or `v0.223.0`
+  creates the row, beside this release or after a rollback: it writes no version, which means 1. The plan is not run under the wrong look. The operation is held, or the look fails if it freezes the plan again,
+  and stays so until an operator migrates the instance. For that the build needs a migration between the two versions. Until then the held operation is open, and
+  `LookDone` does not end the instance.
+- **A plan that is frozen and never advanced keeps its version open for ever.** `loom workflow versions` counts it, and the instance begins at that version each time that it begins again. That is
+  so for a plan that the product gave up, too. Advance it to its end, or migrate the instance, before you drop the version. If the version is gone already, the instance is held at its next event.
+- **Of several open plans at different versions, the instance takes the highest version** as it begins again. The operations at the others are held until the instance is migrated, which moves all of them.
+- **`v0.223.0` knows no version of a plan.** Beside it, or after a rollback to it, its one look advances every plan, also one that was moved.
+- **An event can miss the row of an instance whose loop another build does not have.** A release and a migration look for such an event once. One that an older build without the loop appends *after* that is not noted, and the
+  next look is not told that there was an event. The look still comes, within a minute, and reads the state with the event in it. The same goes for an instance that is not held, as without a generation on PostgreSQL: a
+  build that lacks the loop reschedules it and notes nothing. `v0.223.0` does that too. End the instances of a build without the loop first.
+- **Clocks that differ can hide such an event.** Whether the row has it is told by its time, which is that of the instance that appended it, and the row has the time of the store. If the clock of that instance is behind, an event that came less than the difference after
+  the last one noted is taken for noted. If it is ahead, the look after a hold can be told once more of an event that it knew (`Looking.Event` is true). The token does not depend on a clock.
+- **On PostgreSQL such an event can also be committed later than its time says**, with clocks that agree and no fork. An event gets its time as its command makes it, before its dispatch waits for the log's lock and commits. Say a build without the loop dispatches to
+  the instance and stalls between the two. Meanwhile an approval or an agent request is answered, or a child leaves a note, and the row notes the time of that. A look takes it in, and the instance is held. If the stalled dispatch then commits, its event has an earlier time than the row, and
+  is taken for noted. A token from before the commit is refused. **But a migration with a new token, or a release, does not tell the next look of the event** (`Looking.Event` is false). That look comes at once and reads the state with the event in it. `v0.223.0` gives an event its time in the
+  same way, and a build without the loop notes nothing there. End the instances of a build without the loop first, or see that the look goes by the state and not by `Looking.Event`. SQLite has one writer at a time, and does not meet this.
+- **Of a row that a wait made in `v0.223.0`, a release or a migration goes by the last look.** `Client.Wait`, `AskApproval` and an agent request can begin the row of an instance that has events. This release notes the last of them there, `v0.223.0` noted none. Until the next event is noted, an event that a build
+  without the loop appended before the last look counts as known to that look, which has read the state with it. `v0.223.0` does not tell a look of it either.
+- **A fork can bring events that are older than what the instance has noted.** `ForkStream` keeps the times of the events that it copies. An instance can have a row and no event yet, as one that `AskApproval` began, and its row has the time of the answer. If the look has
+  taken that answer in, the instance is then held, and a build without the loop forks a stream into it, the copied events have earlier times than the row, and are taken for noted. A token from before the fork is refused.
+  **But a migration with a new token, or a release, does not tell the next look of them** (`Looking.Event` is false). That look comes at once and reads the state with the events in it. `v0.223.0` keeps the times too, and a build without the loop
+  notes nothing there. Fork with a build that has the loop, or see that the look goes by the state and not by `Looking.Event`.
 - **`v0.223.0` does not see a move.** Beside it, or after a rollback to it, it reacts to a delivery that was moved, and its receipt
   ends the delivery.
 - **An event from the bus that names the receiving service itself has no version of its own.** It runs at the version of the effects that it left, or that its letter or retry
   names, else at the current one. If it had only dispatched and the bus brings it again to a newer build, it begins at the current version. `RedriveDeadLetterAs` refuses to move it.
 - **A retry that is canceled while it runs can leave its delivery to another version.** The cancellation takes the version of another
   service's event along. If that retry had only dispatched, and the bus then brings the event again, it begins at the current version.
+- **A build that no longer subscribes to an event of the service's own log can pass by a delivery that the leader before it began late.** A new leader reads the open deliveries once, as it takes the lease. Say the leader before it was only thought dead, wakes after
+  that, and writes the row of a delivery before the new leader's checkpoint has passed the event. If no version of the process in the new build reacts to the event, or the build has it as another service's, the new leader passes it without a look at the row. If the older leader finishes the reaction, or parks it or arms
+  a retry, nothing is lost. **If it dies in the middle of it, nobody is told**: there is no dead letter, and the next takeover, or the sweep once a minute, removes the row as one that is finished. A call that it made with `loom.Once` and that is still open is counted by
+  `loom workflow versions`. `v0.223.0` passes by every such event. End the older instances before you deploy a build that drops a subscription.
 - **A build without versions can pass by a delivery that an older build began late.** It looks for open rows of other services' events as it starts
   and as it takes over, and with each event only while it knows of one. If an instance that declares versions writes such a row after that and dies, and the new build does
   not react to the event, the bus's next delivery of it is passed by, as `v0.223.0` does with every such event. End the older instances first.
