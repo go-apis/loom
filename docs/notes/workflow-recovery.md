@@ -1279,8 +1279,19 @@ subscribes to the event, or no longer has the process.
 - **Or dismiss it.** Then no later build runs it, also if its process was gone and had not passed the event yet.
 - An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
 - A delivery can finish while it has a dead letter, since a bus may deliver an event again. A redrive
-  of that letter goes on at the version of the delivery's effects, else at the one that the letter names, and
-  finds the calls that were made. Dismiss it instead if nothing is left to do.
+  of that letter runs nothing and removes it, and redriving it as another version is refused. The same holds for one
+  that a redrive or a retry finished before the process had passed the event: no later step or leader runs it again.
+- **Another attempt may be under way when you move or redrive a delivery**: from the log, the bus, a retry or
+  another letter. **If it has made a call or a dispatch, the move is refused until it has ended**: wait for it. If its process
+  has died, that counts for a minute after the last that it did, or until you resolve its only call with the call's result. For a minute after a process without
+  versions has parked one of the service's own events, or an instance that had taken over less than a minute before, a move is refused too, and the error says when to try again. An attempt that has
+  done nothing yet makes no call and no dispatch after a move. It gets
+  `loom.ErrDeliveryLost`, which says why, and leaves no dead letter of its own
+  ([rules](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)).
+  **Before you move a delivery back to a version that it was at, restart the instances that may still have an attempt from before the first move**: one
+  that only stalled would go on ([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+  An older letter or a retry of the delivery goes on at the version that you chose, also on a build without `@v`, which is
+  version 1 and holds what is at another.
 - [A fork](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md) runs the reaction to a copied event at the
   version of the effects that it copied, and is held in the same way.
 - A delivery that waits for a retry becomes a dead letter when its time comes. One from another

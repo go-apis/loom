@@ -80,11 +80,8 @@ type delivery struct {
 	process, service string
 	seq              int64
 	replay           bool
-	recorded         bool // its version is in the store (workflow_delivery.go)
-	parkedAt         int  // the version that its letter says, or 0
+	parkedAt         int // the version that its letter says, or 0
 }
-
-func (d delivery) key() string { return fmt.Sprintf("%s:%d", d.service, d.seq) }
 
 // letterDelivery finds which delivery a letter parked; nil for a timer's
 // command, a projection's event, and what an older release parked as "retry"
@@ -101,15 +98,15 @@ func letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 		return nil
 	}
 	var evt struct {
-		Service   string `json:"service"`
-		GlobalSeq int64  `json:"global_seq"`
-		Version   int    `json:"delivery_version"`
+		Service   *string `json:"service"` // empty if the publisher named none: a delivery all the same
+		GlobalSeq int64   `json:"global_seq"`
+		Version   int     `json:"delivery_version"`
 	}
-	if err := json.Unmarshal(envelope, &evt); err != nil || evt.Service == "" {
+	if err := json.Unmarshal(envelope, &evt); err != nil || evt.Service == nil {
 		return nil
 	}
 	process, replay := strings.CutSuffix(process, " (replay)")
-	return &delivery{process: process, service: evt.Service, seq: evt.GlobalSeq, replay: replay, parkedAt: evt.Version}
+	return &delivery{process: process, service: *evt.Service, seq: evt.GlobalSeq, replay: replay, parkedAt: evt.Version}
 }
 
 // DismissDeadLetter takes a dead letter that nobody will redrive off the list
@@ -212,11 +209,6 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 				return nil, false, err
 			}
 		}
-		if from != nil && !from.replay {
-			if err := c.endDismissed(ctx, tx, *from); err != nil {
-				return nil, false, err
-			}
-		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO loom_dismissed_letters (service, id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure, retry_key, handled, actor, reason)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
@@ -226,6 +218,11 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2`, c.reg.Service, id); err != nil {
 			return nil, false, err
+		}
+		if from != nil && !from.replay {
+			if err := c.endDismissed(ctx, tx, *from); err != nil {
+				return nil, false, err
+			}
 		}
 		if out.EffectsInDoubt, err = c.effectsInDoubt(ctx, tx, from); err != nil {
 			return nil, false, err

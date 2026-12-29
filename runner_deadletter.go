@@ -19,21 +19,60 @@ func (c *Client) park(ctx context.Context, runner string, evt *Event, cause erro
 	return c.parkOn(ctx, c.db, runner, evt, cause, processRetries, 0)
 }
 
+// parkNow is parkOn by itself, for an attempt at a delivery.
+func (c *Client) parkNow(ctx context.Context, runner string, evt *Event, cause error, attempts, version int) error {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := c.parkOn(ctx, tx, runner, evt, cause, attempts, version); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// attemptAt is the attempt that ctx has. If it has none, it is one at version, and
+// for version 0 nil.
+func (c *Client) attemptAt(ctx context.Context, runner string, evt *Event, version int) *attempt {
+	a := attemptOf(ctx)
+	if a == nil && version > 0 {
+		a = &attempt{delivery: eventDelivery(runner, evt), c: c, version: version}
+	}
+	return a
+}
+
 // parkOn is park on a given connection or transaction, with the attempts
-// the runner actually made, and the version of the delivery, 0 for none.
-func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event, cause error, attempts, version int) error {
+// the runner actually made, and the version of the delivery, 0 for none. An attempt
+// that lost its delivery meanwhile parks nothing, and gets ErrDeliveryLost.
+func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Event, cause error, attempts, version int) error {
 	raw := markDelivery(c.sealedEnvelope(ctx, q, evt), version)
-	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
-	c.tel.count(ctx, c.tel.parked, 1, attribute.String("loom.runner", runner))
 	failureData, err := workflowFailureJSON(reactionWorkflowFailure(cause))
 	if err != nil {
 		return err
 	}
-	_, err = q.Exec(ctx, `
+	a := c.attemptAt(ctx, runner, evt, version)
+	if err := a.holds(ctx, q); err != nil {
+		return err
+	}
+	cond, args := a.fence(c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause), failureData)
+	tag, err := q.Exec(ctx, `
 		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause), failureData)
-	return err
+		SELECT $1::text,$2::text,$3::jsonb,$4::text,$5::int,$6::timestamptz,$7::jsonb WHERE `+cond, args...)
+	if err != nil {
+		return err
+	}
+	if a != nil {
+		if tag.RowsAffected() == 0 {
+			return a.lost(ctx, q)
+		}
+		if err := a.ended(ctx, q); err != nil {
+			return err
+		}
+	}
+	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
+	c.tel.count(ctx, c.tel.parked, 1, attribute.String("loom.runner", runner))
+	return nil
 }
 
 // sealedEnvelope is an event as it rests outside the log — a dead letter
@@ -205,14 +244,17 @@ var errRedriveLost = errors.New("loom: the redrive could not keep its claim on t
 // Close waits for it. After Close it returns ErrClosed and leaves the letter.
 //
 // The delivery keeps the version it began with. RedriveDeadLetterAs moves it to
-// another one.
+// another one. If that happens while this runs, with another letter of the same
+// delivery, this one makes no further call or dispatch, stays, and answers
+// ErrDeliveryLost. If the delivery is settled, by another attempt at it, nothing
+// is left to run: the letter goes, and the answer is nil.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 	return c.redriveLetter(ctx, id, nil)
 }
 
 // redriveLetter is RedriveDeadLetter. before runs first, under the claim on the
 // letter, and its error ends the redrive.
-func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, runner string, raw []byte) error) error {
+func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, claim redriveClaim, runner string, raw []byte) error) error {
 	ctx, leave, err := c.enter(ctx, "redrive")
 	if err != nil {
 		return err
@@ -235,15 +277,15 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 	running, end := claim.hold(ctx)
 	defer end()
 	if before != nil {
-		if err := before(running, runner, raw); err != nil {
+		if err := before(running, claim, runner, raw); err != nil {
 			return err
 		}
 	}
 
-	var handled *delivery
+	var handled *attempt
 	switch {
 	case strings.HasPrefix(runner, "process:"):
-		handled, err = c.redriveProcess(running, id, strings.TrimPrefix(runner, "process:"), raw)
+		handled, err = c.redriveProcess(running, claim, strings.TrimPrefix(runner, "process:"), raw)
 	case runner == "timer":
 		var parked struct {
 			Key         string          `json:"timer_key"`
@@ -257,13 +299,21 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 	default:
 		err = fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)
 	}
+	if lost := settledDelivery(err); lost != nil && !lost.dismissed {
+		handled, err = &attempt{delivery: lost.delivery, c: c, settled: true}, nil
+	}
 	if err != nil {
 		if context.Cause(running) == errRedriveLost {
 			return fmt.Errorf("%w: %w", errRedriveLost, err)
 		}
 		return err
 	}
-	return claim.settle(ctx, handled)
+	err = claim.settle(ctx, handled)
+	if handled != nil {
+		handled.done = true
+		handled.leave(ctx)
+	}
+	return err
 }
 
 // redriveClaim is a running redrive's hold on its letter.
@@ -327,11 +377,11 @@ func (r redriveClaim) hold(ctx context.Context) (running context.Context, end fu
 	}
 }
 
-// settle removes the letter of a redrive that succeeded, and the version of its
-// delivery. A delivery from another service parked instead of being marked
-// processed: it is marked now, so a later redelivery no-ops. The redrive has
-// happened, so this is recorded even if ctx has been canceled.
-func (r redriveClaim) settle(ctx context.Context, handled *delivery) error {
+// settle removes the letter of a redrive that succeeded, and settles its delivery.
+// One from another service parked instead of being marked processed: it is marked
+// now, so a later redelivery no-ops. The redrive has happened, so this is recorded
+// even if ctx has been canceled. If the claim was lost nothing is.
+func (r redriveClaim) settle(ctx context.Context, handled *attempt) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	tx, err := r.c.db.Begin(ctx)
@@ -339,74 +389,71 @@ func (r redriveClaim) settle(ctx context.Context, handled *delivery) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if handled != nil {
-		if handled.service != r.c.reg.Service {
-			if err := r.c.markProcessedOn(ctx, tx, handled.process, handled.key()); err != nil {
-				return err
-			}
-		}
-		if handled.recorded {
-			if err := r.c.endDelivery(ctx, tx, *handled); err != nil {
-				return err
-			}
-		}
-	}
 	tag, err := tx.Exec(ctx, `DELETE FROM loom_dead_letters WHERE service=$1 AND id=$2 AND redrive_claim=$3`,
 		r.c.reg.Service, r.id, r.token)
 	if err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
 	if tag.RowsAffected() == 0 {
+		_ = tx.Rollback(ctx) // whyNoLetter may need the connection
 		return fmt.Errorf("%w; it ran to its end all the same: %w", errRedriveLost, r.c.whyNoLetter(ctx, r.id))
 	}
+	if handled != nil {
+		if err := handled.closeDelivery(ctx, tx); err != nil {
+			lost := settledDelivery(err)
+			if lost == nil {
+				return err
+			}
+			// settled by another attempt: only the row may be left to drop
+			if err := (&attempt{delivery: lost.delivery, c: r.c, settled: true}).closeDelivery(ctx, tx); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil || handled == nil {
+		return err
+	}
+	handled.over()
 	return nil
 }
 
-// redriveProcess reacts to a parked event again, at the version of its delivery.
-// It answers the delivery that this finished, if the store keeps anything of it.
-func (c *Client) redriveProcess(ctx context.Context, id int64, process string, raw []byte) (*delivery, error) {
+// redriveProcess reacts to a parked event again, at the version of its delivery,
+// and answers the attempt, or nil for a letter that names no delivery.
+func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process string, raw []byte) (a *attempt, err error) {
 	p := c.process(process)
 	of := letterDelivery("process:"+process, "", raw)
+	// Before the store is asked about the delivery, as in fireRetry.
+	evt, undecodable := c.openEnvelope(ctx, c.db, raw, c.letterSealed(claim.id, raw))
 	if of != nil && !of.replay {
-		version, err := c.deliveryVersion(ctx, *of)
-		if err == nil && version == 0 {
-			version, err = c.startedAt(ctx, *of, of.parkedAt)
-		}
-		if p != nil && p.Version > 0 {
-			version = max(version, 1) // one from before versions, which this letter is the trace of
-		}
-		at := p
-		if err == nil && p != nil {
-			at, version, err = c.beginDelivery(ctx, p, *of, version)
+		var at *ReactorDef
+		at, a, err = c.resumeDelivery(ctx, p, *of, of.parkedAt, claim.claimed)
+		if lost := settledDelivery(err); lost != nil && lost.dismissed {
+			return nil, fmt.Errorf("%w: it was another one of the same delivery", ErrDeadLetterDismissed)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if at == nil && version > 0 {
-			return nil, c.holdLetter(ctx, id, *of, version, raw)
+		if at == nil && a.version > 0 {
+			return nil, c.holdLetter(ctx, claim, *of, a.version, raw)
 		}
-		if at == nil && p != nil {
-			return nil, fmt.Errorf("%w: it was another one of the same delivery", ErrDeadLetterDismissed)
-		}
-		p, of.recorded = at, version > 0
+		p, ctx = at, withAttempt(ctx, a)
 	}
 	if p == nil {
 		return nil, fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
 	}
-	evt, err := c.openEnvelope(ctx, c.db, raw, c.letterSealed(id, raw))
+	if undecodable != nil {
+		return nil, undecodable
+	}
+	err = func() error {
+		if a != nil {
+			defer a.rest()
+		}
+		return c.react(ctx, p, evt)
+	}()
 	if err != nil {
-		return nil, err
+		a.leave(ctx)
 	}
-	if err := c.react(ctx, p, evt); err != nil {
-		return nil, err
-	}
-	if of == nil || evt.Service == c.reg.Service && !of.recorded {
-		return nil, nil
-	}
-	return of, nil
+	return a, err
 }
 
 // process finds a registered process by name; nil when none.

@@ -189,8 +189,8 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 	for old, seq := range res.Seqs {
 		suffix, copied := "/"+c.reg.Service+":"+strconv.FormatInt(old, 10), "/"+c.reg.Service+":"+strconv.FormatInt(seq, 10)
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO loom_effects (service, scope, key, status, result, error, attempts, started_at, settled_at, definition_version)
-			SELECT service, substr(scope, 1, length(scope) - length($2)) || $3, key, status, result, error, attempts, started_at, settled_at, definition_version
+			INSERT INTO loom_effects (service, scope, key, status, result, error, attempts, started_at, settled_at, definition_version, ended)
+			SELECT service, substr(scope, 1, length(scope) - length($2)) || $3, key, status, result, error, attempts, started_at, settled_at, definition_version, attempts
 			FROM loom_effects
 			WHERE service=$1 AND status='done' AND scope LIKE 'process:%' AND length(scope) >= length($2) AND substr(scope, length(scope) - length($2) + 1) = $2
 			ON CONFLICT DO NOTHING`,

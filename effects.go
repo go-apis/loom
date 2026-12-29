@@ -84,9 +84,12 @@ func (e *EffectInDoubtError) Error() string {
 type ReconcileFunc func(ctx context.Context, scope, key string) (result json.RawMessage, executed bool, err error)
 
 type effectScope struct {
-	c      *Client
-	p      *ReactorDef
-	scope  string
+	c     *Client
+	p     *ReactorDef
+	scope string
+	// a is the attempt whose effects these are, which has to be the delivery's
+	// for each of them (workflow_attempt.go). A replay has none.
+	a      *attempt
 	target EffectIntent
 	// plan is set while a plan runs the reaction: the calls it reaches
 	// are noted and not made (plans.go)
@@ -100,13 +103,14 @@ type effectScopeKey struct{}
 
 func withEffectScope(ctx context.Context, c *Client, p *ReactorDef, evt *Event) context.Context {
 	scope := fmt.Sprintf("process:%s/%s:%d", p.Name, evt.Service, evt.GlobalSeq)
+	a := attemptOf(ctx)
 	// a replay's effects are its own: calling the outside world again
 	// is what it is for (replay.go)
 	if id, ok := ctx.Value(replayKey{}).(string); ok {
-		scope = "replay:" + id + "/" + scope
+		scope, a = "replay:"+id+"/"+scope, nil
 	}
 	return context.WithValue(ctx, effectScopeKey{}, &effectScope{
-		c: c, p: p, scope: scope,
+		c: c, p: p, scope: scope, a: a,
 		target: EffectIntent{Namespace: evt.Namespace, AggregateType: evt.AggregateType, AggregateID: evt.AggregateID},
 	})
 }
@@ -246,24 +250,34 @@ func effectName(key string) string {
 // claimEffect wins, replays, or refuses one execution slot. The claim is
 // its own committed write so a crash mid-call leaves evidence.
 func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key string) (replay json.RawMessage, run bool, err error) {
+	var a *attempt
+	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil && es.scope == scope {
+		a = es.a
+	}
+	cond, args := a.fence(c.reg.Service, scope, key, p.effectVersion())
 	tag, err := c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status, definition_version)
-		VALUES ($1,$2,$3,'running',$4)
-		ON CONFLICT DO NOTHING`,
-		c.reg.Service, scope, key, p.effectVersion())
+		INSERT INTO loom_effects (service, scope, key, status, definition_version, ended, started_at)
+		SELECT $1::text,$2::text,$3::text,'running',$4::int,0,clock_timestamp() WHERE `+cond+`
+		ON CONFLICT DO NOTHING`, args...)
 	if err != nil {
 		return nil, false, err
 	}
 	if tag.RowsAffected() == 1 {
+		a.claimed(key)
 		return nil, true, nil
 	}
 
 	var status string
 	var result []byte
 	var providerKey *string
+	var held bool
+	cond, args = a.fence(c.reg.Service, scope, key)
 	err = c.db.QueryRow(ctx, `
-		SELECT status, result, provider_key FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
-		c.reg.Service, scope, key).Scan(&status, &result, &providerKey)
+		SELECT status, result, provider_key, `+cond+` FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
+		args...).Scan(&status, &result, &providerKey, &held)
+	if a != nil && (errors.Is(err, ErrNoRows) || err == nil && !held) {
+		return nil, false, a.lost(ctx, c.db)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -275,13 +289,13 @@ func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key stri
 		return result, false, nil
 	case "failed":
 		// the previous attempt asserted the call did not happen: re-claim
-		return c.reclaimEffect(ctx, scope, key, "failed")
+		return c.reclaimEffect(ctx, a, scope, key, "failed")
 	case "running":
 		// an earlier attempt claimed and never settled: in doubt, unless
 		// the schema or a hook can say what happened
 		if p.idempotentEffect(key) {
 			c.log.InfoContext(ctx, "re-running unsettled @idempotent effect", "scope", scope, "key", key)
-			return c.reclaimEffect(ctx, scope, key, "running")
+			return c.reclaimEffect(ctx, a, scope, key, "running")
 		}
 		hook := c.reconcile[effectName(key)]
 		if hook == nil {
@@ -295,7 +309,7 @@ func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key stri
 		}
 		if !executed {
 			c.log.InfoContext(ctx, "reconcile: unsettled effect did not execute, re-running", "scope", scope, "key", key)
-			return c.reclaimEffect(ctx, scope, key, "running")
+			return c.reclaimEffect(ctx, a, scope, key, "running")
 		}
 		if result == nil {
 			result = json.RawMessage("null")
@@ -312,17 +326,21 @@ func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key stri
 
 // reclaimEffect takes the execution slot back from a row in status from:
 // one more attempt, running again.
-func (c *Client) reclaimEffect(ctx context.Context, scope, key, from string) (replay json.RawMessage, run bool, err error) {
+func (c *Client) reclaimEffect(ctx context.Context, a *attempt, scope, key, from string) (replay json.RawMessage, run bool, err error) {
+	cond, args := a.fence(c.reg.Service, scope, key, from)
 	tag, err := c.db.Exec(ctx, `
-		UPDATE loom_effects SET status='running', attempts=attempts+1, error='', started_at=now(), settled_at=NULL,
+		UPDATE loom_effects SET status='running', ended=coalesce(ended, attempts), attempts=attempts+1, error='', started_at=clock_timestamp(), settled_at=NULL,
 			in_doubt_at=NULL, doubt_notified_at=NULL
-		WHERE service=$1 AND scope=$2 AND key=$3 AND status=$4`,
-		c.reg.Service, scope, key, from)
+		WHERE service=$1 AND scope=$2 AND key=$3 AND status=$4 AND `+cond, args...)
 	if err != nil {
 		return nil, false, err
 	}
 	if tag.RowsAffected() == 1 {
+		a.claimed(key)
 		return nil, true, nil
+	}
+	if err := a.stands(ctx, c.db); err != nil {
+		return nil, false, err
 	}
 	// lost the re-claim race to a concurrent runner
 	return nil, false, &EffectInDoubtError{Scope: scope, Key: key}
@@ -333,8 +351,11 @@ func (c *Client) settleEffect(ctx context.Context, scope, key string, result []b
 	if errMsg != "" {
 		status = "failed"
 	}
+	// A call that fails after an operator answered for it (resolveEffect) can be made
+	// again, and its attempt has yet to end after all.
 	_, err := c.db.Exec(ctx, `
-		UPDATE loom_effects SET status=$4, result=$5, error=$6, settled_at=now(), in_doubt_at=NULL, doubt_notified_at=NULL
+		UPDATE loom_effects SET status=$4, result=$5, error=$6, settled_at=now(), in_doubt_at=NULL, doubt_notified_at=NULL,
+			ended=CASE WHEN $4='failed' AND status='done' AND attempts=1 THEN 0 ELSE ended END
 		WHERE service=$1 AND scope=$2 AND key=$3`,
 		c.reg.Service, scope, key, status, result, errMsg)
 	return err
@@ -480,9 +501,12 @@ func (c *Client) resolveEffect(ctx context.Context, scope, key string, result js
 	var tag CommandTag
 	var err error
 	if result != nil {
+		// The call was made, so nothing is left of it that a move of the delivery has to
+		// wait for (moveDeliveryTo). If there were several, any of them may go on. And
+		// one that was not made yet still can be, by a caller that stalled: that lapses.
 		tag, err = c.db.Exec(ctx, `
 			UPDATE loom_effects SET status='done', result=$4, error='', settled_at=now(),
-				submit_until=NULL, in_doubt_at=NULL, doubt_notified_at=NULL
+				ended=CASE WHEN attempts=1 THEN 1 ELSE ended END, submit_until=NULL, in_doubt_at=NULL, doubt_notified_at=NULL
 			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'
 				AND (submit_until IS NULL OR submit_until <= now())`,
 			c.reg.Service, scope, key, []byte(result))

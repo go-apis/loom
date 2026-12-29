@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // A dead letter redriven as another version (ADR 0022). A delivery keeps the
@@ -28,18 +29,32 @@ type WorkflowRedrive struct {
 // The actor is ctx's Metadata.Actor (WithMeta).
 //
 // A refusal wraps ErrWorkflowMigrationRefused and is recorded: no actor or
-// reason, no such version, or an effect in doubt (settle it with ResolveEffect
-// first). A letter of a timer or of a ReplayProcess has no version, and one
-// that is being redriven answers ErrDeadLetterRedriving, both unrecorded.
+// reason, no such version, an effect in doubt (settle it with ResolveEffect
+// first), a delivery that another attempt has settled, or one at which another
+// attempt has made a call or a dispatch and has not ended. If the process of that
+// attempt died, that counts for a minute after the last that it did, or until its only
+// call is resolved with the call's result. An event of the service's own log is refused for
+// a minute too, and the error says until when, if a process without versions has parked it, or
+// an instance that had taken over less than a minute before: another leader may be at it and have dispatched without a record. A letter of a
+// timer or of a ReplayProcess has no version, and one that is being redriven answers
+// ErrDeadLetterRedriving, both unrecorded.
 //
 // If the record's Outcome is "done" the delivery is at the new version, also if
 // the reaction then failed and an error is answered: the letter stays, and a
 // plain redrive goes on at that version. **An effect that is done under a name
 // that only the old version uses is not known to the new one.** The record's
-// Before.Effects lists them.
+// Before.Effects lists them: they are of attempts that have ended.
+//
+// Another attempt that is under way at the old version and has done nothing yet, from
+// the bus, the log, a retry or another letter, makes no call and no dispatch from then
+// on, and gets ErrDeliveryLost. But if the delivery is moved back to that version while the
+// attempt stalls, the attempt goes on (ADR 0022, known limits).
+//
+// It waits for the dispatches of reactions that are open in the store, at most
+// Config.LogLockWait, and is refused if they take longer. Those that begin meanwhile wait for it.
 func (c *Client) RedriveDeadLetterAs(ctx context.Context, id int64, req WorkflowRedrive) (record WorkflowRecord, err error) {
-	err = c.redriveLetter(ctx, id, func(ctx context.Context, runner string, raw []byte) (err error) {
-		record, err = c.moveDelivery(ctx, id, runner, raw, req)
+	err = c.redriveLetter(ctx, id, func(ctx context.Context, claim redriveClaim, runner string, raw []byte) (err error) {
+		record, err = c.moveDelivery(ctx, claim, runner, raw, req)
 		return err
 	})
 	return record, err
@@ -47,18 +62,18 @@ func (c *Client) RedriveDeadLetterAs(ctx context.Context, id int64, req Workflow
 
 // moveDelivery changes the version of the delivery of a letter that the caller
 // has claimed.
-func (c *Client) moveDelivery(ctx context.Context, id int64, runner string, raw []byte, req WorkflowRedrive) (WorkflowRecord, error) {
+func (c *Client) moveDelivery(ctx context.Context, claim redriveClaim, runner string, raw []byte, req WorkflowRedrive) (WorkflowRecord, error) {
 	of := letterDelivery(runner, "", raw)
 	if of == nil || of.replay {
-		return WorkflowRecord{}, fmt.Errorf("%w: dead letter %d belongs to %s, which has no version", ErrWorkflowMigrationRefused, id, runner)
+		return WorkflowRecord{}, fmt.Errorf("%w: dead letter %d belongs to %s, which has no version", ErrWorkflowMigrationRefused, claim.id, runner)
 	}
 	r := WorkflowRecord{Action: workflowMigrate, Outcome: workflowDone, Instance: envelopeInstance(raw), Process: of.process, Event: of.key(),
 		To: req.To, Actor: MetaFrom(ctx).Actor, Reason: req.Reason, Release: c.release, Generation: max(c.gen.n, 0), At: c.workflowNow()}
-	var err error
-	if r.From, err = c.deliveryVersion(ctx, *of); err != nil {
+	state, err := c.deliveryState(ctx, c.db, *of)
+	if err != nil {
 		return r, err
 	}
-	if r.From == 0 {
+	if r.From = max(state.version, -state.version); r.From == 0 {
 		if r.From, err = c.startedAt(ctx, *of, of.parkedAt); err != nil {
 			return r, err
 		}
@@ -67,7 +82,7 @@ func (c *Client) moveDelivery(ctx context.Context, id int64, runner string, raw 
 	if err := c.keepVersionFloor(ctx); err != nil {
 		return r, err
 	}
-	if err := c.moveDeliveryTo(ctx, id, *of, raw, &r); err != nil {
+	if err := c.moveDeliveryTo(ctx, claim, *of, state, raw, &r); err != nil {
 		return r, c.refuseWorkflow(ctx, &r, err, true)
 	}
 	c.log.InfoContext(ctx, "delivery migrated: its dead letter is redriven as another version", "process", r.Process, "event", r.Event,
@@ -75,7 +90,7 @@ func (c *Client) moveDelivery(ctx context.Context, id int64, runner string, raw 
 	return r, nil
 }
 
-func (c *Client) moveDeliveryTo(ctx context.Context, id int64, d delivery, raw []byte, r *WorkflowRecord) error {
+func (c *Client) moveDeliveryTo(ctx context.Context, claim redriveClaim, d delivery, state deliveryState, raw []byte, r *WorkflowRecord) error {
 	p := c.process(d.process)
 	var evt struct {
 		Type string `json:"type"`
@@ -83,7 +98,10 @@ func (c *Client) moveDeliveryTo(ctx context.Context, id int64, d delivery, raw [
 	if err := json.Unmarshal(raw, &evt); err != nil {
 		return err
 	}
+	settled := errors.New("another attempt has settled the delivery, or it was dismissed: nothing is left to run at another version")
 	switch {
+	case state.over():
+		return settled
 	case !operationPlanKey(r.Actor):
 		return errors.New("it needs an actor (loom.WithMeta)")
 	case !operationPlanKey(r.Reason):
@@ -101,17 +119,77 @@ func (c *Client) moveDeliveryTo(ctx context.Context, id int64, d delivery, raw [
 		return fmt.Errorf("%s at version %d does not react to %s", d.process, r.To, evt.Type)
 	}
 
+	if !state.kept {
+		// An attempt without versions may be under way: a row at its version, before
+		// the move, is what it can find and lock.
+		a, err := c.pinDelivery(ctx, d, r.From, claim.claimed)
+		if settledDelivery(err) != nil {
+			return settled
+		}
+		if err != nil {
+			return err
+		}
+		if a.version != r.From {
+			return fmt.Errorf("the delivery is at version %d by now: look at it again", a.version)
+		}
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT key, status, attempts FROM loom_effects WHERE service=$1 AND scope=$2 ORDER BY key`,
-		c.reg.Service, "process:"+d.process+"/"+d.key())
+	// This first, also if the delivery had a row before: a redrive that failed can have left
+	// it since an attempt without versions asked, whose transaction is open still. What is read
+	// from here on has all that such an attempt did, its receipt too, and nothing is added.
+	if err := c.waitForUnversioned(ctx, tx); err != nil {
+		return err
+	}
+	// The row next: it waits for a call or a dispatch that another attempt just
+	// claims, and from then on every other attempt has lost. So what the effects say
+	// next is all that was done at the old version.
+	// The letter has to be this redrive's still, which locks it.
+	owns, held := claim.claimed(6)
+	tag, err := tx.Exec(ctx, `UPDATE loom_delivery_versions SET version=$4 WHERE service=$1 AND process=$2 AND event_key=$3 AND version=$5 AND `+owns,
+		append([]any{c.reg.Service, d.process, d.key(), r.To, r.From}, held...)...)
 	if err != nil {
 		return err
 	}
-	effects, err := collectRows(rows, func(row ScanRow) (o OpenItem, err error) { return o, row.Scan(&o.Name, &o.Status, &o.Attempt) })
+	now, err := c.deliveryState(ctx, tx, d)
+	if err != nil {
+		return err
+	}
+	if now.over() {
+		return settled
+	}
+	if tag.RowsAffected() == 0 {
+		if now.kept && now.version == r.From {
+			return fmt.Errorf("%w: another one may have the letter by now", errRedriveLost)
+		}
+		return fmt.Errorf("the delivery is at version %d by now: look at it again", now.version)
+	}
+	var open bool
+	var under string
+	var until time.Time
+	err = tx.QueryRow(ctx, `SELECT attempt, alive_until FROM loom_delivery_attempts WHERE service=$1 AND process=$2 AND event_key=$3 AND alive_until > now()
+		ORDER BY CASE WHEN attempt=$4 THEN 1 ELSE 0 END, alive_until DESC LIMIT 1`,
+		c.reg.Service, d.process, d.key(), unlistedAttempt).Scan(&under, &until)
+	if err != nil && !errors.Is(err, ErrNoRows) {
+		return err
+	}
+	open = err == nil && under != unlistedAttempt
+	rows, err := tx.Query(ctx, `SELECT key, status, attempts,
+			CASE WHEN ended IS NULL THEN started_at > (SELECT parked_at FROM loom_dead_letters WHERE service=$1 AND id=$3) ELSE ended <> attempts END
+				AND started_at > now() - $4::bigint * interval '1 microsecond'
+		FROM loom_effects WHERE service=$1 AND scope=$2 ORDER BY key FOR UPDATE`, c.reg.Service, d.scope(), claim.id, c.attemptLease.Microseconds())
+	if err != nil {
+		return err
+	}
+	effects, err := collectRows(rows, func(row ScanRow) (o OpenItem, err error) {
+		var goesOn bool // or an older Loom made the call after the letter was parked
+		err = row.Scan(&o.Name, &o.Status, &o.Attempt, &goesOn)
+		open = open || goesOn
+		return o, err
+	})
 	if err != nil {
 		return err
 	}
@@ -126,25 +204,27 @@ func (c *Client) moveDeliveryTo(ctx context.Context, id int64, d delivery, raw [
 	if len(doubt) > 0 {
 		return fmt.Errorf("effect %s is in doubt, and version %d may not find it: resolve it first (ResolveEffect)", strings.Join(doubt, ", "), r.To)
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at) VALUES ($1,$2,$3,$4,$5)
-		ON CONFLICT (service, process, event_key) DO UPDATE SET version = EXCLUDED.version`,
-		c.reg.Service, d.process, d.key(), r.To, r.At); err != nil {
-		return err
+	if open {
+		// If both went on, both versions would act.
+		return fmt.Errorf("an attempt at version %d has made a call or a dispatch, and has not ended: wait for it. If its process has died, that counts for %v more at most", r.From, c.attemptLease)
+	}
+	if under == unlistedAttempt {
+		return fmt.Errorf("another leader, without versions, may still be at the event and have dispatched without a record: try again after %s",
+			until.UTC().Format(time.RFC3339))
 	}
 	// The effects of a delivery all have its version, for a fork of it.
 	if _, err := tx.Exec(ctx, `UPDATE loom_effects SET definition_version=$3 WHERE service=$1 AND scope=$2`,
-		c.reg.Service, "process:"+d.process+"/"+d.key(), r.To); err != nil {
+		c.reg.Service, d.scope(), r.To); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE loom_dead_letters SET envelope=$3 WHERE service=$1 AND id=$2`,
-		c.reg.Service, id, markDelivery(raw, r.To)); err != nil {
+		c.reg.Service, claim.id, markDelivery(raw, r.To)); err != nil {
 		return err
 	}
 	// What the letter says of a version without a handler is no longer so.
 	if _, err := tx.Exec(ctx, `UPDATE loom_dead_letters SET error=$3, workflow_failure=NULL
 		WHERE service=$1 AND id=$2 AND workflow_failure->>'code'=$4`,
-		c.reg.Service, id, fmt.Sprintf("loom: moved from version %d to %d, and not redriven with success since", r.From, r.To), NoWorkflowHandler); err != nil {
+		c.reg.Service, claim.id, fmt.Sprintf("loom: moved from version %d to %d, and not redriven with success since", r.From, r.To), NoWorkflowHandler); err != nil {
 		return err
 	}
 	if err := c.writeWorkflowRecord(ctx, tx, *r); err != nil {

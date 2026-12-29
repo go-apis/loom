@@ -40,6 +40,8 @@ func oneRetry(t *testing.T, c *Client, f RetryFilter) Retry {
 
 func TestClientRetries(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		// Each subtest that fires a retry has an event of its own, as in a log: one
+		// that a retry has settled is not run again.
 		clock := faultschedule.NewClock(timerTestStart)
 		cfg := timerConfig(store)
 		// Both processes do what the subtest scripts.
@@ -205,7 +207,7 @@ func TestClientRetries(t *testing.T) {
 		})
 
 		t.Run("succeeded", func(t *testing.T) {
-			arm(t, look, retryEvent(1, "ns", uuid.New()), NotYet("first"), 1)
+			arm(t, look, retryEvent(2, "ns", uuid.New()), NotYet("first"), 1)
 			r, g := fire(t, func() error { return nil })
 			g.release()
 			r.ends()
@@ -215,7 +217,7 @@ func TestClientRetries(t *testing.T) {
 		})
 
 		t.Run("canceled", func(t *testing.T) {
-			evt := retryEvent(1, "ns", uuid.New())
+			evt := retryEvent(3, "ns", uuid.New())
 			cancel := func() {
 				t.Helper()
 				note := timerNoteTo(t, func(string) error { return nil })
@@ -241,7 +243,7 @@ func TestClientRetries(t *testing.T) {
 
 		t.Run("for longer than its lease", func(t *testing.T) {
 			defer empty(t)
-			arm(t, look, retryEvent(1, "ns", uuid.New()), NotYet("first"), 1)
+			arm(t, look, retryEvent(4, "ns", uuid.New()), NotYet("first"), 1)
 			r, g := fire(t, func() error { return nil })
 			start := clock.Now()
 			clock.Jump(2 * timerLease)
@@ -262,7 +264,7 @@ func TestClientRetries(t *testing.T) {
 				return // the lease alone decides, as above
 			}
 			defer empty(t)
-			arm(t, look, retryEvent(1, "ns", uuid.New()), NotYet("first"), 1)
+			arm(t, look, retryEvent(5, "ns", uuid.New()), NotYet("first"), 1)
 			row, err := c.timerRows(t.Context(), `fire_at > now()`)
 			if err != nil || len(row) != 1 {
 				t.Fatal(row, err)

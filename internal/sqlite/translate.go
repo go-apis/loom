@@ -45,6 +45,7 @@ func Translate(s string) string {
 func Rewrite(s string) string {
 	s = reDollarParam.ReplaceAllString(s, "?$1")
 	s = reForUpdate.ReplaceAllString(s, "")
+	s = reLockTable.ReplaceAllString(s, "SELECT 1")
 	s = reConcurrently.ReplaceAllString(s, "")
 	s = reAdvisoryLock.ReplaceAllString(s, "1")
 	s = reLeast.ReplaceAllString(s, "MIN(")
@@ -71,6 +72,7 @@ var (
 	// and SKIP LOCKED likewise guard against a concurrent claimant that cannot
 	// exist here.
 	reForUpdate    = regexp.MustCompile(`(?i)\s+FOR\s+(?:UPDATE|SHARE)(\s+OF\s+\w+)?(\s+SKIP\s+LOCKED)?`)
+	reLockTable    = regexp.MustCompile(`(?i)^\s*LOCK\s+TABLE\s+\w+\s+IN\s+[\w\s]+\s+MODE\s*$`) // likewise
 	reConcurrently = regexp.MustCompile(`(?i)\bCONCURRENTLY\b`)
 	// pg_(try_)advisory_(xact_)(un)lock(hashtext(...)) all become the
 	// literal that a try-lock reports when it always succeeds: single

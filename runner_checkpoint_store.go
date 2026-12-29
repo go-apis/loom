@@ -113,7 +113,8 @@ func (c *Client) probeCheckpoint(ctx context.Context, q querier, pos *runnerPos,
 		return false, 0, false, false, err
 	}
 	if row != nil {
-		seq, exists = *row, true
+		// one at 0 only says that a leader has come to the first event (touchCheckpoint)
+		seq, exists = *row, *row > 0
 	}
 	return locked, seq, exists, more, nil
 }

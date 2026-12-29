@@ -25,6 +25,7 @@ func closedBank(context.Context, int, *Event) error { return errClosed }
 // A delivery can have more than one dead letter, or finish while it has one: the bus
 // delivers it again. A redrive goes on at the version of the delivery all the same,
 // or it makes the outside call again under the name that another version has for it.
+// Of a delivery that has finished, it only removes the letter.
 func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		ctx := operator(t.Context(), "ada")
@@ -54,7 +55,8 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 			r, bank, id := stale(t, quiet)
 			r.counts(WorkflowVersion{Kind: "delivery", Name: "notify", Version: 2, Open: 1})
 			must(t, r.RedriveDeadLetter(ctx, id))
-			r.ran("Billed@2")
+			r.ran()
+			r.letters(0)
 			bank.made(t)
 			r.counts()
 		})
@@ -63,9 +65,8 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 			if _, err := r.db.Exec(ctx, `DELETE FROM loom_effects`); err != nil {
 				t.Fatal(err)
 			}
-			r.say = bank.quiet
 			must(t, r.RedriveDeadLetter(ctx, id))
-			r.ran("Billed@2")
+			r.ran()
 			bank.made(t, "capture")
 		})
 		t.Run("finished with an effect, letter without a version", func(t *testing.T) {
@@ -79,40 +80,58 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 			}
 			r.counts(WorkflowVersion{Kind: "delivery", Name: "notify", Version: 2, Open: 1})
 			must(t, r.RedriveDeadLetter(ctx, id))
-			r.ran("Billed@2")
+			r.ran()
 			bank.made(t, "capture")
 		})
 		t.Run("on a build that lacks the version", func(t *testing.T) {
 			r, bank, id := stale(t, quiet)
 			r.deploy(r.process(r.reaction(1, "Billed")))
-			if err := r.RedriveDeadLetter(ctx, id); err == nil {
-				t.Error("it ran")
-			}
+			must(t, r.RedriveDeadLetter(ctx, id))
 			r.ran()
+			r.letters(0)
 			bank.made(t)
-			r.held(2, "at [1]")
 		})
 		t.Run("on a build without @v", func(t *testing.T) {
 			r, bank, id := stale(t, quiet)
 			r.deploy(r.process(r.reaction(0, "Billed")))
-			if err := r.RedriveDeadLetter(ctx, id); err == nil {
-				t.Error("it ran")
-			}
+			must(t, r.RedriveDeadLetter(ctx, id))
 			r.ran()
+			r.letters(0)
 			bank.made(t)
 		})
 		t.Run("on a build without the process", func(t *testing.T) {
 			r, bank, id := stale(t, quiet)
 			r.deploy()
-			if err := r.RedriveDeadLetter(ctx, id); err == nil {
-				t.Error("it ran")
-			}
-			r.ran()
-			r.held(2, "no process notify")
-			r.deploy(both(r))
 			must(t, r.RedriveDeadLetter(ctx, id))
-			r.ran("Billed@2")
+			r.ran()
+			r.letters(0)
 			bank.made(t)
+		})
+		t.Run("not finished, on a build that cannot run it", func(t *testing.T) {
+			for _, how := range []string{"lacks the version", "without the process"} {
+				r, bank := newDeliveryRig(t, store), &charges{}
+				r.deploy(both(r))
+				r.say = closedBank
+				must(t, r.deliver(7, "Billed"))
+				id := r.letters(1)[0].ID
+				why := "at [1]"
+				if how == "lacks the version" {
+					r.deploy(r.process(r.reaction(1, "Billed")))
+				} else {
+					r.deploy()
+					why = "no process notify"
+				}
+				r.say, r.runs = bank.pay, nil
+				if err := r.RedriveDeadLetter(ctx, id); err == nil {
+					t.Error("it ran")
+				}
+				r.ran()
+				r.held(2, why)
+				r.deploy(both(r))
+				must(t, r.RedriveDeadLetter(ctx, id))
+				r.ran("Billed@2")
+				bank.made(t, "capture")
+			}
 		})
 		t.Run("before versions, no trace of one", func(t *testing.T) {
 			r, bank := newDeliveryRig(t, store), &charges{}
@@ -128,12 +147,11 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 
 		// two letters of one delivery at 2; one is moved to 1 and finishes there
 		for _, c := range []struct {
-			name   string
-			say    func(*charges) func(context.Context, int, *Event) error
-			second string
-			made   []string
+			name string
+			say  func(*charges) func(context.Context, int, *Event) error
+			made []string
 		}{
-			{"moved to 1, which charges", pays, "Billed@1", []string{"charge"}},
+			{"moved to 1, which charges", pays, []string{"charge"}},
 			{"moved to 1, which makes no call", func(b *charges) func(context.Context, int, *Event) error {
 				return func(ctx context.Context, v int, e *Event) error {
 					if v == 1 {
@@ -141,7 +159,7 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 					}
 					return b.pay(ctx, v, e)
 				}
-			}, "Billed@2", []string{"capture"}}, // the other letter still says 2, and nothing was called yet
+			}, nil}, // the other letter still says 2, but the delivery is over
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				r, bank := newDeliveryRig(t, store), &charges{}
@@ -154,7 +172,8 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 				_, err := r.RedriveDeadLetterAs(ctx, ls[0].ID, WorkflowRedrive{To: 1, Reason: "2 is broken"})
 				must(t, err)
 				must(t, r.RedriveDeadLetter(ctx, ls[1].ID))
-				r.ran("Billed@1", c.second)
+				r.ran("Billed@1")
+				r.letters(0)
 				bank.made(t, c.made...)
 			})
 		}
@@ -171,7 +190,7 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 			_, err := r.RedriveDeadLetterAs(ctx, r.letters(1)[0].ID, WorkflowRedrive{To: 1, Reason: "2 is broken"})
 			must(t, err)
 			r.ran("Billed@1")
-			r.fires(time.Hour, "Billed@1")
+			r.fires(time.Hour)
 			bank.made(t, "charge")
 		})
 		t.Run("a retry that ends as a letter keeps the version", func(t *testing.T) {
@@ -187,7 +206,7 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 			r.open()
 			r.runs = nil
 			must(t, r.RedriveDeadLetter(ctx, r.letters(1)[0].ID))
-			r.ran("Billed@2")
+			r.ran()
 			bank.made(t)
 		})
 		t.Run("a held letter keeps the version", func(t *testing.T) {
@@ -203,7 +222,7 @@ func TestALetterKeepsTheVersionOfItsDelivery(t *testing.T) {
 			must(t, r.deliver(7, "Billed")) // the bus again: it finishes at 2
 			r.open()
 			must(t, r.RedriveDeadLetter(ctx, id))
-			r.ran("Billed@2", "Billed@2")
+			r.ran("Billed@2")
 			bank.made(t)
 		})
 		t.Run("a letter without @v has no version in it", func(t *testing.T) {

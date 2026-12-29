@@ -4,6 +4,9 @@ This is the guide for whoever deploys a service with a `@loop` aggregate or a pr
 change while work is open. The design is
 [ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md).
 
+**This is not ready for production yet.** Do not declare a version in a service before the
+[known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) are closed.
+
 - **Work keeps the version that it began with.** An instance keeps it until it ends, a delivery through its
   retries, and an operation plan with the look that froze it.
 - **One build carries the code of every version still in use.** Nothing runs beside it, and the newest
@@ -133,12 +136,15 @@ If you drop one too early, nothing is lost: the work is held, and the build that
 | [An operation](workflow-recovery.md#migrating-the-policy-of-an-operation) under a policy revision that the build does not list | `hold=policy_revision` | The same, or you, by going back to the frozen revision |
 | [A delivery](workflow-recovery.md#a-delivery-that-no-handler-fits) | a dead letter with the code `no_workflow_handler` | **You**: redrive it on a build that carries the version. Nothing does that by itself. |
 
-Two rules for deliveries were corrected in review, since an outside call could be repeated under the name that
+Three rules for deliveries were corrected in review, since an outside call could be repeated under the name that
 another version has for it ([ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#corrections-found-in-review)):
 
 - **A dismissed delivery stays finished.** If its process was gone and never passed the event, a later build that
   has the process again does not run it. Loom keeps a mark until the process has passed the event.
   `loom workflow versions` does not count it.
+- **A finished delivery stays finished, and a moved one stays moved.** Of several attempts at one delivery, by the log, the
+  bus, a retry or a redrive, only those at its present version make calls or dispatch. The others get
+  [`loom.ErrDeliveryLost`](workflow-recovery.md#a-delivery-that-no-handler-fits).
 - **A fork keeps the version of its effects.** `ForkStream` copies the settled effects of the source with their
   version, and the reaction to the copied event runs at that version, so it finds them. An effect from before
   versions counts as version 1. If the build carries no reaction of the version, the copy is held as a dead
@@ -155,7 +161,7 @@ it leaves a record. It is the exception: carrying the old code needs no decision
 | Move | With | Record |
 | --- | --- | --- |
 | [An instance to another version](workflow-recovery.md#migrating-an-instance-to-another-version) | `workflow migrate`, or `Client.MigrateWorkflow`. Begin with `--dry-run`. | `Client.WorkflowRecords` |
-| [A dead letter to another version](workflow-recovery.md#a-delivery-that-no-handler-fits) | `workflow redrive`, or `Client.RedriveDeadLetterAs`. Refused while an effect is in doubt. | `Client.WorkflowRecords` |
+| [A dead letter to another version](workflow-recovery.md#a-delivery-that-no-handler-fits) | `workflow redrive`, or `Client.RedriveDeadLetterAs`. Refused while an effect is in doubt, or another attempt that made a call or a dispatch has not ended. | `Client.WorkflowRecords` |
 | [An operation's policy to another revision](workflow-recovery.md#migrating-the-policy-of-an-operation) | `Client.MigrateOperation`. Begin with `DryRun`. | `Client.OperationMigrations` |
 
 The two commands need your code, so they are in your own operator binary (`cli/workflow`), not in `loom`.

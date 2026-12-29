@@ -108,9 +108,15 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 }
 
 func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error {
-	_, err := tx.Exec(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2`,
-		c.reg.Service, timerKey(ct.Command, ct.key))
-	return err
+	key := timerKey(ct.Command, ct.key)
+	tag, err := tx.Exec(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2`, c.reg.Service, key)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	if of := letterDelivery("retry", key, nil); of != nil {
+		return c.dropDelivery(ctx, tx, *of, true)
+	}
+	return nil
 }
 
 // timerLease is how long a claimed timer is hidden from other pollers

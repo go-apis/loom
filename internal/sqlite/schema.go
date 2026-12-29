@@ -256,8 +256,11 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
 
--- the version of a delivery that is not finished, by process and event (the
--- event_key of loom_dedup). Only for processes that declare @v
+-- the version of a delivery, by process and event (the event_key of
+-- loom_dedup), for processes that declare @v and for retries and redrives.
+-- Below 0 it was settled at that version, and 0 is not one: the delivery was
+-- dismissed. Such a row goes once its process has passed the event and no dead
+-- letter or retry names it
 CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	service   text NOT NULL,
 	process   text NOT NULL,
@@ -265,6 +268,21 @@ CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	version   int NOT NULL,
 	began_at  timestamp NOT NULL,
 	PRIMARY KEY (service, process, event_key)
+);
+
+-- the attempts at a delivery that have dispatched, or that go on for a while after a
+-- call, and have not ended. With loom_effects.ended it says that nobody may move the
+-- delivery. Each attempt writes, renews and deletes its own row. One that a process left
+-- which died counts until alive_until, and anybody may delete it then. The attempt
+-- 'unlisted' is a marker for all those without versions that may have dispatched without a
+-- row. It lapses, and each new one deletes a few that have
+CREATE TABLE IF NOT EXISTS loom_delivery_attempts (
+	service     text NOT NULL,
+	process     text NOT NULL,
+	event_key   text NOT NULL,
+	attempt     text NOT NULL,
+	alive_until timestamp NOT NULL,
+	PRIMARY KEY (service, process, event_key, attempt)
 );
 
 -- one record for each migration of an operation's policy. revision is the
@@ -684,4 +702,5 @@ const (
 	RunAdvancedByColumnDDL = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
 	RunPolicyColumnDDL     = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
 	EffectVersionColumnDDL = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
+	EffectEndedColumnDDL   = `ALTER TABLE loom_effects ADD COLUMN ended int;`
 )

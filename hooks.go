@@ -172,6 +172,9 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		if errors.Is(cause, ErrDeadLetterRedriving) || errors.Is(cause, ErrDeadLetterDismissed) || errors.Is(cause, ErrNoDeadLetter) {
 			continue // an operator was faster: no step of the ladder was taken
 		}
+		if errors.Is(cause, ErrDeliveryLost) {
+			continue // moved while this ran: the next look goes on at that version
+		}
 		if cause == nil {
 			c.log.InfoContext(ctx, "dead letter healed on redrive", "id", d.id, "redrives", d.redrives+1)
 			continue

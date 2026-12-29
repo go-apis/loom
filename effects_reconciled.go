@@ -249,21 +249,28 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 			return row, nil
 		}
 	}
+	cond, args := e.a.fence(service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.p.effectVersion())
 	tag, err := e.c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, definition_version)
-		VALUES ($1,$2,$3,'running',$4,$5,now() + $6::bigint * interval '1 microsecond',$7)
-		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.p.effectVersion())
+		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, definition_version, ended, started_at)
+		SELECT $1::text,$2::text,$3::text,'running',$4::text,$5::text,now() + $6::bigint * interval '1 microsecond',$7::int,0,clock_timestamp() WHERE `+cond+`
+		ON CONFLICT DO NOTHING`, args...)
 	if err != nil {
 		return row, err
 	}
 	if tag.RowsAffected() == 1 {
 		row.status, e.attempt = "new", 1
+		e.a.claimed(e.key)
 	} else {
 		var storedKey, storedIntent *string
+		var held bool
+		cond, args := e.a.fence(service, e.scope, e.key)
 		err := e.c.db.QueryRow(ctx, `
-			SELECT status, result, attempts, provider_key, intent, submit_until, COALESCE(submit_until > now(), false)
-			FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`, service, e.scope, e.key).
-			Scan(&row.status, &row.result, &e.attempt, &storedKey, &storedIntent, &row.submitUntil, &row.active)
+			SELECT status, result, attempts, provider_key, intent, submit_until, COALESCE(submit_until > now(), false), `+cond+`
+			FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`, args...).
+			Scan(&row.status, &row.result, &e.attempt, &storedKey, &storedIntent, &row.submitUntil, &row.active, &held)
+		if e.a != nil && (errors.Is(err, ErrNoRows) || err == nil && !held) {
+			return row, e.a.lost(ctx, e.c.db)
+		}
 		if err != nil {
 			return row, err
 		}
@@ -288,19 +295,23 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 }
 
 func (e *effectSubmission) reclaim(ctx context.Context, from string) error {
+	cond, args := e.a.fence(e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds())
 	tag, err := e.c.db.Exec(ctx, `
-		UPDATE loom_effects SET status='running', attempts=attempts+1, error='', started_at=now(),
+		UPDATE loom_effects SET status='running', ended=coalesce(ended, attempts), attempts=attempts+1, error='', started_at=clock_timestamp(),
 			settled_at=NULL, in_doubt_at=NULL, doubt_notified_at=NULL,
 			submit_until=now() + $6::bigint * interval '1 microsecond'
-		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status=$5`,
-		e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds())
+		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status=$5 AND `+cond, args...)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
+		if err := e.a.stands(ctx, e.c.db); err != nil {
+			return err
+		}
 		return ErrEffectInProgress
 	}
 	e.attempt++
+	e.a.claimed(e.key)
 	return nil
 }
 

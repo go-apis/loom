@@ -31,6 +31,10 @@ type Validator interface {
 
 // After Close it returns ErrClosed.
 func (c *Client) Dispatch(ctx context.Context, cmds ...Command) error {
+	ctx, err := c.fenceDispatch(ctx)
+	if err != nil {
+		return err
+	}
 	return c.dispatch(ctx, nil, nil, cmds...)
 }
 
@@ -111,6 +115,10 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
 	}
+	of := attemptDispatchOf(ctx)
+	if of != nil {
+		of.asked, of.began = false, c.workflowNow() // an earlier try was rolled back
+	}
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -138,9 +146,24 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 
 	var published, batched bool
 	if run {
+		if of != nil && of.a.version > 0 {
+			if err := of.note(ctx, tx); err != nil {
+				return err
+			}
+		}
 		published, batched, err = c.runUnit(ctx, tx, cmds, meta, nil)
 		if err != nil {
 			return err
+		}
+		if of != nil && !of.asked {
+			if err := of.ask(ctx, tx, `''`); err != nil {
+				return err
+			}
+		}
+		if of != nil {
+			if err := of.commits(ctx, tx); err != nil {
+				return err
+			}
 		}
 	}
 	if settle != nil {

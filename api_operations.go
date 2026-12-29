@@ -89,7 +89,7 @@ func (c *Client) apiRedrive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = c.RedriveDeadLetter(r.Context(), id)
-	if errors.Is(err, ErrDeadLetterRedriving) || errors.Is(err, ErrDeadLetterDismissed) {
+	if errors.Is(err, ErrDeadLetterRedriving) || errors.Is(err, ErrDeadLetterDismissed) || errors.Is(err, ErrDeliveryLost) {
 		apiError(w, http.StatusConflict, err.Error())
 		return
 	}

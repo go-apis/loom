@@ -41,6 +41,9 @@ func (c *Client) splitEvents(events []string) (local, foreign []string) {
 // no pinned connection — a process may be a long external call.
 func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func(ctx context.Context) (int, error) {
 	runner := "process:" + p.Name
+	// The next event may have been tried before: this instance has just begun to
+	// lead, or its last step could not write the checkpoint. Others: openDeliveries.triedBefore.
+	again := true
 	return func(ctx context.Context) (n int, retErr error) {
 		// counted before the lease is read: a leader yielding the lease
 		// clears it, then waits for what was counted (election.go)
@@ -53,6 +56,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			return 0, nil // a follower or stale generation: leave the checkpoint
 		}
 		pos.begin()
+		again = again || !pos.known
 		if err := c.resumeDeliveries(ctx); err != nil {
 			pos.forget()
 			return 0, err
@@ -84,7 +88,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			end(retErr)
 			c.tel.step(ctx, runner, len(events), start, retErr)
 		}()
-		var finished *delivery // the one handled last, if its version is recorded
+		var finished *attempt // at the one handled last, if there is a row of it
 		n, err = processWalk{
 			subscribed: local,
 			leading:    func() bool { return c.leading() && c.newest() },
@@ -92,8 +96,8 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				finished = nil
 				d := delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}
 				open, known := c.deliveries.find(d)
-				if open.parked || !known && p.onlyCarried(evt.Type) {
-					return nil // its dead letter has or had it, or only another version reacts to it
+				if open.parked || (!known || open.waits) && p.onlyCarried(evt.Type) {
+					return nil // its dead letter or retry has or had it, or only another version reacts to it
 				}
 				end, ok, err := c.reactionShare(ctx)
 				if err != nil {
@@ -109,28 +113,81 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				if err != nil {
 					return err
 				}
+				// The event that a leader comes to first may have been tried before,
+				// by another build, and may still be under way elsewhere. So may any that
+				// was in the log as this instance took over, if that build came to it first.
+				// And so may one logged since, if a leader that was only thought dead has gone on:
+				// that one leaves a mark (touchCheckpoint), which the flusher reads.
+				tried, before := again, again || c.deliveries.triedBefore(d) || d.seq <= pos.touched
+				if tried {
+					if err := c.touchCheckpoint(ctx, c.db, d); err != nil {
+						return err
+					}
+				}
 				// a durable retry already owns this event: the
 				// redelivery converges on it rather than reacting twice
-				pending, err := c.retryPending(ctx, p, decoded)
-				if err != nil || pending {
+				owned := c.retryPending
+				if before {
+					owned = c.retryArmed // also if this build has nothing that arms one
+				}
+				var pending bool
+				if !before && p.Version == 0 && p.armsRetries() {
+					// The same look also finds that mark if it is newer, and what was settled.
+					look, err := c.lookLogged(ctx, d)
+					switch {
+					case err != nil:
+						return err
+					case look.passed:
+						return nil // and the checkpoint is read again
+					case look.version != nil && *look.version <= 0:
+						finished = &attempt{delivery: d, c: c, settled: true}
+						return nil
+					}
+					pending, before = look.armed, look.touched || look.version != nil
+				} else if pending, err = owned(ctx, p, decoded); err != nil {
 					return err
 				}
-				at, version, err := c.beginDelivery(ctx, p, d, open.version)
-				if err != nil {
-					return err
-				}
-				if version == dismissedDelivery && p.Version > 0 {
-					finished = &d
+				if again = false; pending {
 					return nil
 				}
-				if at == nil {
-					return c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, evt), 0)
+				begins := open.version
+				if p.Version == 0 && before {
+					// With versions, beginDelivery asks for each event.
+					s, parked, passed, err := c.triedDelivery(ctx, d)
+					if err != nil || passed {
+						return err // if it is passed, the checkpoint is read again
+					}
+					if s.over() {
+						finished = &attempt{delivery: d, c: c, settled: true}
+						return nil
+					}
+					if begins = s.version; parked {
+						begins = max(begins, 1) // its letter can be moved while this runs
+					}
 				}
-				if attempts, err := c.reactWithRetry(ctx, at, decoded, processRetries); err != nil {
-					return c.exhausted(ctx, runner, at, decoded, err, attempts)
+				at, a, err := c.beginDelivery(ctx, p, d, begins, d.notPassed)
+				if err == nil && at == nil {
+					return c.holdDeliveryNow(ctx, d, a.version, c.undecodedEnvelope(ctx, evt), 0)
 				}
-				if version > 0 {
-					finished = &d
+				if err == nil {
+					// If it was tried, a dead letter may be left of that, also
+					// where no row was: finishLogged has to look. One without versions
+					// has looked above, and what is left since is marked (touchCheckpoint).
+					a.fresh, a.tried, a.logged = a.fresh && !before, tried, true
+					if err = c.runDelivery(ctx, runner, at, a, decoded); err == nil && a.done {
+						finished = a
+						return nil
+					}
+					a.leave(ctx)
+				}
+				switch lost := (*lostDelivery)(nil); {
+				case err == nil:
+				case !errors.As(err, &lost):
+					return err
+				case lost.settled:
+					finished = &attempt{delivery: d, c: c, settled: true}
+				default: // its dead letter or retry has it, and keeps its row
+					c.log.InfoContext(ctx, "a delivery went to another attempt while it ran", "error", err)
 				}
 				return nil
 			},
@@ -138,7 +195,8 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			// last left the row
 			save: func(ctx context.Context, seq int64) (bool, error) {
 				if finished != nil {
-					return c.finishLogged(ctx, pos, *finished)
+					defer finished.leave(ctx)
+					return c.finishLogged(ctx, pos, finished)
 				}
 				return c.persist(ctx, c.db, pos, seq)
 			},
@@ -167,20 +225,30 @@ var errProcessGone = errors.New("loom: the process went to another instance")
 
 // reactWithRetry counts reaction attempts that can proceed. A reaction
 // blocked by a live submission lease can resume without spending one.
+//
+// Another attempt can settle the delivery, or an operator move it, while this one
+// waits between two of them. So each but the first asks the store, and the reaction
+// does not run again for a delivery that is lost.
 func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, limit int) (int, error) {
 	var err error
 	for attempt := 0; attempt < limit; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return attempt, err
 		}
-		err = c.react(ctx, p, evt)
+		err = nil
+		if attempt > 0 {
+			err = attemptOf(ctx).stands(ctx, c.db)
+		}
+		if err == nil {
+			err = c.react(ctx, p, evt)
+		}
 		if _, pending := submissionRetryAt(err); pending && !IsPersistent(err) {
 			return attempt, err
 		}
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
 		_, classified := workflowRetryAt(err)
-		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) {
+		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) || errors.Is(err, ErrDeliveryLost) {
 			return attempt + 1, err
 		}
 		if err := c.pauseRetry(ctx, attempt); err != nil {
@@ -188,6 +256,21 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		}
 	}
 	return limit, err
+}
+
+// runDelivery reacts for the log runner or the bus, and parks the event or arms a
+// retry if the reaction fails. It answers an ErrDeliveryLost if the attempt lost.
+func (c *Client) runDelivery(ctx context.Context, runner string, at *ReactorDef, a *attempt, evt *Event) error {
+	ctx = withAttempt(ctx, a)
+	attempts, err := func() (int, error) {
+		defer a.rest()
+		return c.reactWithRetry(ctx, at, evt, processRetries)
+	}()
+	if err != nil {
+		return c.exhausted(ctx, runner, at, evt, err, attempts)
+	}
+	a.done = true
+	return nil
 }
 
 // pauseRetry waits between immediate attempts. A replay does not: nothing
@@ -222,7 +305,7 @@ func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 		CausationID:   fmt.Sprintf("evt:%s:%d", evt.Service, evt.GlobalSeq),
 		Actor:         evt.Meta.Actor,
 	})
-	return c.Dispatch(ctx, cmds...)
+	return c.answer(ctx, cmds)
 }
 
 // subscribeForeign consumes foreign events off the bus for one process:
@@ -264,13 +347,14 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		// An event that the current version does not react to may still be one
 		// that a delivery of another version is under way for.
 		current := contains(foreign, env.Type) && !p.onlyCarried(env.Type)
-		if !current && (env.Service == c.reg.Service || p.Version == 0 && !c.deliveries.mayBeForeign(p.Name)) {
+		if !current && env.Service == c.reg.Service {
 			return nil // not ours; other services' events share the bus
 		}
 		d := delivery{process: p.Name, service: env.Service, seq: env.GlobalSeq}
 		var stored foreignDelivery
 		if !current {
-			if stored, err = c.foreignDelivery(ctx, p, d); err != nil || stored.done || stored.version == 0 && !stored.traced {
+			// without versions that is no statement, unless the process has such a delivery open
+			if stored, err = c.openForeign(ctx, p, d); err != nil || !stored.done && stored.version == 0 && !stored.traced {
 				return err
 			}
 		}
@@ -281,34 +365,43 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 				attribute.String("loom.source", env.Service), attribute.Int64("loom.global_seq", env.GlobalSeq))...)
 		defer func() { end(retErr) }()
 
-		// before it is decoded: one that never could be is handled once its
-		// dead letter is dismissed, and must not park again
-		if current {
+		// The decoding comes before the store is asked: an upcast can take long, and another
+		// attempt can settle the delivery meanwhile. One that never could be decoded is handled
+		// once its dead letter is dismissed, and must not park again, so that counts only after.
+		// Where the row was asked for above, beginDelivery asks again if the process has versions.
+		evt, undecodable := c.eventFromEnvelope(env)
+		if current || p.Version == 0 {
 			if stored, err = c.foreignDelivery(ctx, p, d); err != nil {
 				return err
 			}
 		}
 		if stored.done {
 			c.tel.count(ctx, c.tel.dedupHits, 1, attribute.String("loom.process", p.Name))
+			if stored.version != 0 { // whoever wrote the receipt had no row, or was cut off
+				return c.dropDeliveryNow(ctx, d)
+			}
 			return nil
 		}
+		if stored.armed {
+			return nil // a durable retry owns it, and marks it processed
+		}
 
-		evt, undecodable := c.eventFromEnvelope(env)
 		bare := &Event{Type: env.Type, Service: env.Service, GlobalSeq: env.GlobalSeq}
 		begins := stored.version
 		if begins == 0 && stored.traced {
 			begins = 1
 		}
-		owned := c.retryPending
-		if begins > 0 {
-			owned = c.retryArmed // also if this build has nothing that arms one
+		if p.Version == 0 && begins == 1 && p.React != nil {
+			// The row that a retry or a redrive has or left. This attempt does without, as one
+			// that finds none: if nobody has the row any more it goes (sweepDeliveries).
+			begins = 0
 		}
-		if pending, err := owned(ctx, p, bare); err != nil || pending {
-			return err // a durable retry owns it, and marks it processed
-		}
-		// The version comes before the decoding too: its dead letter is one of
+		// Also if it cannot be decoded: its dead letter is one of
 		// this version, and not one from before versions.
-		at, version, err := c.beginDelivery(ctx, p, d, begins)
+		at, a, err := c.beginDelivery(ctx, p, d, begins, nil)
+		if settledDelivery(err) != nil {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -316,16 +409,27 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			// published events have no @pii fields to seal
 			held := bareEvent(env)
 			held.Data = env.Data
-			return c.holdDeliveryNow(ctx, d, version, c.sealedEnvelope(ctx, c.db, held), 0)
+			return c.holdDeliveryNow(ctx, d, a.version, c.sealedEnvelope(ctx, c.db, held), 0)
 		}
 		if undecodable != nil {
 			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", undecodable)
-			return c.parkOn(ctx, c.db, "process:"+p.Name, bare, undecodable, processRetries, version)
+			return c.parkNow(withAttempt(ctx, a), "process:"+p.Name, bare, undecodable, processRetries, a.version)
 		}
-		if attempts, err := c.reactWithRetry(ctx, at, evt, processRetries); err != nil {
-			return c.exhausted(ctx, "process:"+p.Name, at, evt, err, attempts)
+		if err = c.runDelivery(ctx, "process:"+p.Name, at, a, evt); err == nil && a.done {
+			err = c.finishForeign(ctx, a)
 		}
-		return c.finishForeign(ctx, d, version > 0)
+		a.leave(ctx)
+		var lost *lostDelivery
+		if errors.As(err, &lost) && !lost.gone {
+			// Settled, or moved: then a dead letter has it. The bus is done with it.
+			// If nothing says so (its retry was canceled), the bus has to bring it again.
+			c.log.InfoContext(ctx, "a delivery went to another attempt while it ran", "error", err)
+			if lost.settled && a.version > 0 {
+				return c.dropDeliveryNow(ctx, d) // a receipt may be all that the other one left
+			}
+			return nil
+		}
+		return err
 	})
 }
 

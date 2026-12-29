@@ -215,7 +215,12 @@ func (r *deliveryRig) fires(wait time.Duration, want ...string) {
 }
 
 func (r *deliveryRig) deliver(seq int64, typ string) error {
-	return r.bus.handler(r.t.Context(), &Envelope{Service: "billing", Namespace: "ns", AggregateType: "Bill", AggregateID: uuid.NewString(),
+	return r.deliverFrom("billing", seq, typ)
+}
+
+// deliverFrom is deliver from a service, or from a publisher that names none.
+func (r *deliveryRig) deliverFrom(service string, seq int64, typ string) error {
+	return r.bus.handler(r.t.Context(), &Envelope{Service: service, Namespace: "ns", AggregateType: "Bill", AggregateID: uuid.NewString(),
 		Version: 1, GlobalSeq: seq, Type: typ, SchemaVersion: 1, At: deliveryNow().Format(time.RFC3339Nano), Data: json.RawMessage(`{"n":7}`)})
 }
 
@@ -274,17 +279,23 @@ func (r *deliveryRig) passed(seq int64) {
 }
 
 // brokenDelete is a store on which no delivery's version can be removed.
-type brokenDelete struct{ Storage }
+type brokenDelete struct {
+	Storage
+	settles bool // the row can still be written
+}
 
-type brokenDeleteTx struct{ Tx }
+type brokenDeleteTx struct {
+	Tx
+	settles bool
+}
 
 func (s brokenDelete) Begin(ctx context.Context) (Tx, error) {
 	tx, err := s.Storage.Begin(ctx)
-	return brokenDeleteTx{tx}, err
+	return brokenDeleteTx{tx, s.settles}, err
 }
 
 func (tx brokenDeleteTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
-	if strings.Contains(sql, "DELETE FROM loom_delivery_versions") {
+	if strings.Contains(sql, "DELETE FROM loom_delivery_versions") || !tx.settles && strings.Contains(sql, "UPDATE loom_delivery_versions") {
 		return nil, errors.New("the store is gone")
 	}
 	return tx.Tx.Exec(ctx, sql, args...)
@@ -338,26 +349,33 @@ func TestWorkflowVersionDeliveryKeepsItsVersion(t *testing.T) {
 			r.letters(0)
 		})
 
-		t.Run("its row goes with the checkpoint", func(t *testing.T) {
-			r := newDeliveryRig(t, store)
-			p := r.process(r.reaction(1, "Paid"))
-			r.deploy(p)
-			seq := r.pay()
-			whole := r.db
-			g02SetStorage(t, r.Client, brokenDelete{whole})
-			if _, err := r.take(ctx); err == nil {
-				t.Fatal("the step went on")
-			}
-			r.ran("Paid@1")
-			g02SetStorage(t, r.Client, whole)
-			if at, err := r.readCheckpoint(ctx, "process:notify"); err != nil || at >= seq {
-				t.Fatalf("the checkpoint moved alone, to %d (%v)", at, err)
-			}
-			r.open(shopDelivery(seq, 1))
-			r.step("Paid@1")
-			r.open()
-			r.passed(seq)
-		})
+		for _, settles := range []bool{false, true} {
+			t.Run(fmt.Sprintf("its row goes with the checkpoint, or can be settled %v", settles), func(t *testing.T) {
+				r := newDeliveryRig(t, store)
+				p := r.process(r.reaction(1, "Paid"))
+				r.deploy(p)
+				seq := r.pay()
+				whole := r.db
+				g02SetStorage(t, r.Client, brokenDelete{whole, settles})
+				if _, err := r.take(ctx); err == nil {
+					t.Fatal("the step went on")
+				}
+				r.ran("Paid@1")
+				g02SetStorage(t, r.Client, whole)
+				if at, err := r.readCheckpoint(ctx, "process:notify"); err != nil || at >= seq {
+					t.Fatalf("the checkpoint moved alone, to %d (%v)", at, err)
+				}
+				if settles { // by itself, so the reaction does not run again
+					r.open(shopDelivery(seq, -1))
+					r.step()
+				} else { // the store has no record of the success
+					r.open(shopDelivery(seq, 1))
+					r.step("Paid@1")
+				}
+				r.open()
+				r.passed(seq)
+			})
+		}
 
 		t.Run("a retry, a dead letter and a redrive", func(t *testing.T) {
 			r := newDeliveryRig(t, store)

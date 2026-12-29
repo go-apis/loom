@@ -18,7 +18,11 @@ the symbol alongside its path when moving code.
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
 | Loop and process versions | [schema](../../schema/version.go) | `Migration` |
 | Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
-| Version of a delivery, and the reaction it runs with | [pin](../../workflow_delivery.go) | `beginDelivery` |
+| Version of a delivery, and the reaction it runs with | [pin](../../workflow_attempt.go) | `beginDelivery` |
+| Refusal of an attempt whose delivery was moved or settled | [fence](../../workflow_attempt.go) | `fence` |
+| Which attempts at a delivery are under way | [attempts](../../workflow_attempt.go) | `renew` |
+| Who may delete a delivery's row | [drop](../../workflow_attempt.go) | `dropDelivery` |
+| What says that a delivery is settled, until its event is passed | [settle](../../workflow_attempt.go) | `closeDelivery` |
 | Deliveries under way when a leader takes the lease | [resume](../../workflow_delivery.go) | `resumeDeliveries` |
 | Dead letter of a delivery that no reaction fits | [hold](../../workflow_delivery.go) | `holdDelivery` |
 | Loop handler of an instance's version | [choice](../../workflow_version.go) | `ForVersion` |

@@ -1,0 +1,71 @@
+Base 3e6ccf17ee1f78484a485a580ce9a350739522b0, code tree 94f64618ac7f9c2e0407c0b162fb4b998d3c8a18 (suite.sh --code-tree), 2026-12-29.
+upgrade.sh OLD NEW DIR, the three parts side by side
+
+== sqlite
+ok   v0.223.0 seeded the store and was killed (exit 137) while it fired a timer
+ok   candidate migrated 2 times; 0 more calls failed with a deadlock and were repeated
+ok   Migrate changed no value in 40 tables of 229 rows: loom_checkpoints 1, loom_dead_letters 5, loom_event_floors 1, loom_events 149, loom_keys 27, loom_snapshots 20, loom_timers 26
+ok   20 snapshots of v0.223.0, none with a shape
+ok   all 20 streams fold to the right state, also the one whose snapshot was spoiled
+ok   3 waiting reactions listed with their attempts, and the old reason withheld: "withheld until the next attempt: an older release recorded it, and the event has @pii fields"
+ok   dead letters listed: 3 reactions, 2 timers
+ok   1 rows were claimed by the killed v0.223.0
+ok   the 20 timers that came due fired
+ok   once each map[candidate:20]
+ok   the timer of tomorrow still waits for its time
+ok   claimed, and keeps the end of its lease: Edit/default/ef4b1fed-b36a-5e9e-9e1d-a20d7b184c3a at 2026-12-29 09:16:57.762408 +0000 UTC
+ok   it fires when that has passed (moved to the past here)
+ok   the waiting reactions succeeded and left the list
+ok   one old letter redriven, two dismissed, 2 left
+ok   a dismissed one cannot be redriven: loom: the dead letter was dismissed (dead letter 2)
+ok   the next due write replaced an old snapshot by one with a shape
+ok   the schedule goes on
+ok   backfill planned 19 (19 of another shape), saved 19, and found nothing the second time
+ok   every snapshot has a shape, and the streams load from them
+== postgres
+ok   v0.223.0 seeded the store and was killed (exit 137) while it fired a timer
+ok   candidate migrated 2 times; 0 more calls failed with a deadlock and were repeated
+ok   Migrate changed no value in 40 tables of 228 rows: loom_checkpoints 1, loom_dead_letters 5, loom_event_floors 1, loom_events 148, loom_keys 27, loom_snapshots 20, loom_timers 26
+ok   20 snapshots of v0.223.0, none with a shape
+ok   all 20 streams fold to the right state, also the one whose snapshot was spoiled
+ok   3 waiting reactions listed with their attempts, and the old reason withheld: "withheld until the next attempt: an older release recorded it, and the event has @pii fields"
+ok   dead letters listed: 3 reactions, 2 timers
+ok   1 rows were claimed by the killed v0.223.0
+ok   the 20 timers that came due fired
+ok   once each map[candidate:20]
+ok   the timer of tomorrow still waits for its time
+ok   claimed, and keeps the end of its lease: Edit/default/ef4b1fed-b36a-5e9e-9e1d-a20d7b184c3a at 2026-12-29 09:16:56.458826 +0000 UTC
+ok   it fires when that has passed (moved to the past here)
+ok   the waiting reactions succeeded and left the list
+ok   one old letter redriven, two dismissed, 2 left
+ok   a dismissed one cannot be redriven: loom: the dead letter was dismissed (dead letter 2)
+ok   the next due write replaced an old snapshot by one with a shape
+ok   the schedule goes on
+ok   backfill planned 19 (19 of another shape), saved 19, and found nothing the second time
+ok   every snapshot has a shape, and the streams load from them
+== together
+ok   v0.223.0 migrated 2 times; 0 more calls failed with a deadlock and were repeated
+ok   candidate migrated 1 times; 0 more calls failed with a deadlock and were repeated
+ok   under a running v0.223.0; now each build's Migrate 20 times, to compare
+ok   v0.223.0 migrated 20 times; 0 more calls failed with a deadlock and were repeated
+ok   candidate migrated 20 times; 0 more calls failed with a deadlock and were repeated
+ok   of 11 snapshots of the shared streams the candidate wrote 1 last, v0.223.0 the others
+ok   the candidate served beside it and left, as in a rollback
+ok   v0.223.0 went on alone and stopped
+ok   v0.223.0 folds all 10 shared streams rightly, the longest of 1369 events
+ok   no handler of either build was given a wrong state
+ok   2 dispatches or schedules failed with a deadlock and were repeated
+ok   13117 events = 11875 dispatched map[candidate:1938 v0.223.0:9937] + 1179 timers + 63 schedule ticks
+ok   each of 1179 timers fired once map[candidate:511 v0.223.0:668]
+ok   every event had its reaction, but for the 188 poisoned: 12929 map[candidate:5289 v0.223.0:7640], 0 of them again
+ok   v0.223.0 lists 391 dead letters: 188 poisoned events, 203 refused timers
+ok   no timer and no retry is left over
+ok   candidate folds all 10 shared streams rightly, the longest of 1369 events
+ok   no handler of either build was given a wrong state
+ok   2 dispatches or schedules failed with a deadlock and were repeated
+ok   13117 events = 11875 dispatched map[candidate:1938 v0.223.0:9937] + 1179 timers + 63 schedule ticks
+ok   each of 1179 timers fired once map[candidate:511 v0.223.0:668]
+ok   every event had its reaction, but for the 188 poisoned: 12929 map[candidate:5289 v0.223.0:7640], 0 of them again
+ok   candidate lists 391 dead letters: 188 poisoned events, 203 refused timers
+ok   no timer and no retry is left over
+ok   of 11 snapshots of the shared streams the candidate wrote 0 last, v0.223.0 the others

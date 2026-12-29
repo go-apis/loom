@@ -1,0 +1,29 @@
+Base 3e6ccf17ee1f78484a485a580ce9a350739522b0, code tree 94f64618ac7f9c2e0407c0b162fb4b998d3c8a18 (suite.sh --code-tree), 2026-12-29.
+rollback.sh OLD NEW DIR
+
+== upgrade
+ok   this Loom was killed (exit 137) between the dead letter and the checkpoint
+ok   this Loom: the checkpoint is before the event
+ok   this Loom: the redrive succeeded, and the checkpoint is still before the event
+ok   this Loom served, and passed every event
+     first    ran as 1 this Loom
+     settled  ran as 1 this Loom
+     third    ran as 2 this Loom
+ok   each of the 3 events was reacted to
+ok   the settled delivery ran 1 time(s)
+ok   no dead letter is left
+ok   no row of a delivery is left
+== rollback
+ok   this Loom was killed (exit 137) between the dead letter and the checkpoint
+ok   this Loom: the checkpoint is before the event
+ok   this Loom: the redrive succeeded, and the checkpoint is still before the event
+ok   v0.223.0 served, and passed every event
+ok   this Loom served, and passed every event
+     first    ran as 1 this Loom
+     fourth   ran as 2 this Loom
+     settled  ran as 1 this Loom, then as 0 v0.223.0
+     third    ran as 0 v0.223.0
+ok   each of the 4 events was reacted to
+ok   the settled delivery ran 2 time(s)
+ok   no dead letter is left
+ok   no row of a delivery is left

@@ -83,7 +83,13 @@ func (r *RetryPolicy) allowed() int {
 // exhausted handles a reaction that cannot proceed: park it, or arm a
 // durable retry for an active submission lease or @retry policy. p is the
 // process as the delivery's version has it (reactionAt).
+//
+// An attempt that lost its delivery meanwhile does neither, and answers
+// ErrDeliveryLost.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
+	if errors.Is(cause, ErrDeliveryLost) {
+		return cause
+	}
 	if c.refusedCall(cause) {
 		return nil // where a replay ends for this event
 	}
@@ -91,7 +97,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	requested, classified := workflowRetryAt(cause)
 	switch {
 	case IsPersistent(cause):
-		return c.parkOn(ctx, c.db, runner, evt, cause, attempts, p.Version)
+		return c.parkNow(ctx, runner, evt, cause, attempts, p.Version)
 	case pending:
 		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
 	case p.Retry == nil || (classified && (requested.IsZero() || p.Retry.Max <= 0)):
@@ -99,7 +105,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 			// loud, and once: there is nothing to look again with
 			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
 		}
-		return c.parkOn(ctx, c.db, runner, evt, cause, attempts, p.Version)
+		return c.parkNow(ctx, runner, evt, cause, attempts, p.Version)
 	case IsNotYet(cause):
 		at = c.workflowNow().Add(c.retryBackoff(p, 1))
 		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
@@ -115,21 +121,45 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	if err != nil {
 		return err
 	}
+	a := c.attemptAt(ctx, runner, evt, p.Version)
+	cond, args := a.fence(c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec, at)
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := a.holds(ctx, tx); err != nil {
+		return err
+	}
 	// DO NOTHING: an existing row is the same retry, further along
-	_, err = c.db.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at)
-		VALUES ($1,$2,$3,$4,$5,'{}',$6)
-		ON CONFLICT (service, key) DO NOTHING`,
-		c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec, at)
-	return err
+		SELECT $1::text,$2::text,$3::text,$4::text,$5::jsonb,'{}'::jsonb,$6::timestamptz WHERE `+cond+`
+		ON CONFLICT (service, key) DO NOTHING`, args...)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 { // what it did is noted with the retry
+		if err := a.ended(ctx, tx); err != nil {
+			return err
+		}
+	} else if err := a.stands(ctx, tx); err != nil {
+		return err // and what holds wrote goes too
+	}
+	return tx.Commit(ctx)
 }
 
 // retryPending reports whether a durable retry already owns evt for p.
 func (c *Client) retryPending(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
-	if p.Retry == nil && len(p.Effects) == 0 && !slices.ContainsFunc(p.Carried, func(r ReactionDef) bool { return len(r.Effects) > 0 }) {
+	if !p.armsRetries() {
 		return false, nil
 	}
 	return c.retryArmed(ctx, p, evt)
+}
+
+// armsRetries says whether anything in the build can arm a durable retry for p.
+func (p *ReactorDef) armsRetries() bool {
+	return p.Retry != nil || len(p.Effects) > 0 || slices.ContainsFunc(p.Carried, func(r ReactionDef) bool { return len(r.Effects) > 0 })
 }
 
 // retryArmed is retryPending for a delivery that another build may have begun.
@@ -159,26 +189,32 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	if p == nil && (rec.Version == 0 || of == nil) {
 		return c.parkRetryRaw(ctx, d, rec.Event, "retry for unknown process "+rec.Process)
 	}
-	if of != nil && (rec.Version > 0 || p.Version > 0) {
-		var at *ReactorDef
-		version, err := c.startedAt(ctx, *of, rec.Version)
-		if err != nil {
-			return err
+	if of == nil {
+		// the event names no source service
+		var evt Event
+		if err := json.Unmarshal(rec.Event, &evt); err != nil {
+			return c.parkRetryRaw(ctx, d, rec.Event, err.Error())
 		}
-		version = max(version, 1) // one from before versions is 1
-		if p != nil {
-			if at, version, err = c.beginDelivery(ctx, p, *of, version); err != nil {
-				return err
-			}
-		}
-		if at == nil {
-			return c.holdRetry(ctx, d, rec, *of, version)
-		}
-		p, rec.Version = at, version
+		of = ptr(eventDelivery(runner, &evt))
 	}
-	evt, err := c.openEnvelope(ctx, c.db, rec.Event, envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
+	// Before the store is asked about the delivery, since it can take long, and another
+	// attempt can settle the delivery meanwhile. That it fails counts only if there is a reaction to run.
+	evt, undecodable := c.openEnvelope(ctx, c.db, rec.Event, envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
+	// Whatever began it, and also if this build declares no version: the delivery
+	// may have been moved to another one, or settled, since the retry was armed.
+	at, a, err := c.resumeDelivery(ctx, p, *of, rec.Version, d.claimed)
+	if lost := settledDelivery(err); lost != nil {
+		return c.dropRetry(ctx, d, lost)
+	}
 	if err != nil {
-		return c.parkRetryRaw(ctx, d, rec.Event, err.Error())
+		return err
+	}
+	if at == nil {
+		return c.holdRetry(ctx, d, rec, *of, a.version)
+	}
+	p, rec.Version = at, a.version
+	if undecodable != nil {
+		return c.parkRetryRaw(ctx, d, rec.Event, undecodable.Error())
 	}
 	ctx, end := c.tel.span(ctx, "loom.retry.fire",
 		attribute.String("loom.runner", runner), attribute.String("loom.event", evt.Type),
@@ -189,28 +225,83 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	if rec.LeaseWait && p.Retry == nil {
 		limit = processRetries
 	}
-	attempts, cause := c.reactWithRetry(ctx, p, evt, limit)
+	defer a.leave(ctx)
+	attempts, cause := func() (int, error) {
+		defer a.rest()
+		return c.reactWithRetry(withAttempt(ctx, a), p, evt, limit)
+	}()
+	if err := c.settleRetry(ctx, d, a, rec, evt, runner, p, attempts, cause); err != nil {
+		var lost *lostDelivery
+		switch {
+		case !errors.As(err, &lost):
+			return err
+		case lost.settled:
+			return c.dropRetry(ctx, d, lost)
+		}
+		// Moved while it ran. The retry goes on at the new version, and this
+		// attempt does not count.
+		c.log.InfoContext(ctx, "a delivery was moved while its retry ran", "error", err)
+		at := c.workflowNow()
+		if p.Retry != nil {
+			at = at.Add(c.retryBackoff(p, rec.Attempts+1))
+		}
+		rec.Version = lost.now
+		tx, err := c.db.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		return c.rearmRetry(ctx, tx, d, rec, at)
+	}
+	return nil
+}
 
+// dropRetry removes the timer of a delivery that is over, and what says so if
+// nobody else needs it.
+func (c *Client) dropRetry(ctx context.Context, d dueTimer, lost *lostDelivery) error {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := c.deleteClaimed(ctx, tx, d); err != nil {
+		return err
+	}
+	if err := (&attempt{delivery: lost.delivery, c: c, settled: true}).closeDelivery(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// settleRetry is what follows the reaction of a retry: see fireRetry. It answers
+// ErrDeliveryLost, and has changed nothing, if the attempt lost its delivery.
+func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec retryRecord, evt *Event, runner string, p *ReactorDef, attempts int, cause error) error {
+	if errors.Is(cause, ErrDeliveryLost) {
+		return cause
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	if cause == nil || c.refusedCall(cause) {
-		if evt.Service != c.reg.Service {
-			if err := c.markProcessedOn(ctx, tx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq)); err != nil {
-				return err
-			}
-		}
-		if rec.Version > 0 && cause == nil {
-			if err := c.endDelivery(ctx, tx, *of); err != nil {
-				return err
-			}
-		}
 		if err := c.deleteClaimed(ctx, tx, d); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
+		if cause == nil {
+			if err := a.closeDelivery(ctx, tx); err != nil {
+				return err
+			}
+		} else if evt.Service != c.reg.Service {
+			if err := c.markProcessedOn(ctx, tx, a.process, a.key()); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		a.over()
+		return nil
 	}
 	total := rec.total() + attempts
 	rec.TotalAttempts = &total
@@ -219,6 +310,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	requested, classified := workflowRetryAt(cause)
 	at, pending := submissionRetryAt(cause)
 	rec.LeaseWait = pending && !IsPersistent(cause)
+	ctx = withAttempt(ctx, a)
 	if rec.LeaseWait {
 		return c.rearmRetry(ctx, tx, d, rec, at)
 	}
@@ -228,10 +320,10 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		if IsNotYet(cause) {
 			cause = fmt.Errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
 		}
-		if err := c.parkOn(ctx, tx, runner, evt, cause, total, p.Version); err != nil {
+		if err := c.deleteClaimed(ctx, tx, d); err != nil {
 			return err
 		}
-		if err := c.deleteClaimed(ctx, tx, d); err != nil {
+		if err := c.parkOn(ctx, tx, runner, evt, cause, total, p.Version); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -266,10 +358,11 @@ func (c *Client) holdRetry(ctx context.Context, d dueTimer, rec retryRecord, of 
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err := c.holdDelivery(ctx, tx, of, version, markSealed(rec.Event, sealedWhen{at: d.storedAt}), rec.total()); err != nil {
+	// The timer first, as whoever cancels it.
+	if err := c.deleteClaimed(ctx, tx, d); err != nil {
 		return err
 	}
-	if err := c.deleteClaimed(ctx, tx, d); err != nil {
+	if err := c.holdDelivery(ctx, tx, of, version, markSealed(rec.Event, sealedWhen{at: d.storedAt}), rec.total()); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -281,11 +374,17 @@ func (c *Client) rearmRetry(ctx context.Context, tx Tx, d dueTimer, rec retryRec
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE loom_timers SET command=$5, fire_at=$6
 		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-		c.reg.Service, d.key, d.leasedAt, d.cmd, next, at); err != nil {
+		c.reg.Service, d.key, d.leasedAt, d.cmd, next, at)
+	if err != nil {
 		return err
+	}
+	if a := attemptOf(ctx); a != nil && tag.RowsAffected() > 0 {
+		if err := a.ended(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

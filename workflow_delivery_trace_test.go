@@ -354,6 +354,7 @@ func TestAForkKeepsTheVersionOfItsEffects(t *testing.T) {
 			}
 			r.step("Paid@2", "Paid@2", "Paid@2")
 			r.say = bank.pay
+			r.waits() // the leader had just taken over: until then the letter is not moved
 			if _, err := r.RedriveDeadLetterAs(operator(ctx, "ada"), r.letters(1)[0].ID, WorkflowRedrive{To: 1, Reason: "2 is broken"}); err != nil {
 				t.Fatal(err)
 			}

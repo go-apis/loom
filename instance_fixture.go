@@ -89,6 +89,7 @@ var fixtureOmissions = []FixtureOmission{
 	{"loom_checkpoints", "", "only the rows of projections are left out: a replay folds the captured events again"},
 	{"loom_effects", "", "only those of reactions to other events are left out: a journal entry names its event and no instance"},
 	{"loom_delivery_versions", "", "only those of deliveries of other events are left out: the row names its event and no instance"},
+	{"loom_delivery_attempts", "", "it is of attempts that are under way in the store, and a loaded instance has none"},
 	{"loom_batch_items", "", "only the items of other instances are left out: loom_batches still counts them"},
 	{"loom_resource_audit", "", "only the entries that name no instance are left out: who bound and trusted the installation"},
 	{"loom_entities", "", "projections write them, and fold them again from the captured events"},

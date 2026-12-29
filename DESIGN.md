@@ -114,8 +114,12 @@ Rules enforced at parse/validate time:
   the policy. Null means that of the plan, also after a return to it. The run's revision
   fences a look that raced it, and an attempt keeps the revision that it began with.
   A process that declares a version writes that of a delivery to
-  `loom_delivery_versions` before the reaction, and removes it with the write that finishes
-  the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and
+  `loom_delivery_versions` before the reaction (`workflow_delivery.go`). Whoever settles the
+  delivery says so in the row, which stays until the checkpoint has passed the event and no dead
+  letter or retry names it. The claim of an effect and a dispatch hold only while the row is at the
+  attempt's version, so an attempt whose delivery was moved or settled gets `ErrDeliveryLost`,
+  and a move is refused while an attempt that has acted has not ended
+  (`workflow_attempt.go`). Retries and redrives take the reaction and
   effects of that version (`ReactorDef.reactionAt`). If the build has none, the delivery
   is a dead letter with the code `no_workflow_handler`. `Client.RedriveDeadLetterAs`
   (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt.

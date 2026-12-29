@@ -109,6 +109,34 @@ go build -o NEW ./$D/testdata/compat
 mkdir OUT && sh $D/upgrade.sh ./old ./NEW OUT sqlite postgres together
 ```
 
+## Settled deliveries, and a rollback
+
+Run on 2026-12-29 for the change that keeps a delivery at one version until its process has passed it
+([ADR 0022](../../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)).
+The rest of this page is of the commit named at the top, this section is of the code tree that its two results name.
+
+[`rollback.sh`](rollback.sh) runs [`testdata/settled`](testdata/settled) on PostgreSQL ([output](results/rollback.txt)).
+This Loom is killed after it parked an event and before it wrote the checkpoint. A redrive then settles the delivery.
+
+- **The next version of this Loom** passes the event and does not run it again. Each of the 3 events had its reaction.
+- **After a rollback to v0.223.0, and back:** each of the 4 events had its reaction, so none is lost. v0.223.0 runs the
+  settled delivery once more, as it always did, since it does not know the row.
+- No dead letter and no row of a delivery is left in either.
+
+[`upgrade.sh`](upgrade.sh) was run again with that code, and all three parts pass
+([output](results/upgrade-deliveries.txt)). With both builds on one database, 13,117 events are accounted for. Each had its
+reaction once, but for the 188 made to fail, and each of the 1,179 timers fired once.
+
+To repeat it, with `OLD` from [above](#upgrade-from-v02230):
+
+```sh
+cp -r $D/testdata/settled OLD/$D/testdata/
+(cd OLD && go build -tags v0223 -o ../old.settled ./$D/testdata/settled)
+go build -o NEW.settled ./$D/testdata/settled
+# createdb of PostgreSQL does. So does ./NEW -mode createdb -pg "..." of testdata/compat.
+mkdir OUT2 && CREATEDB=createdb sh $D/rollback.sh ./old.settled ./NEW.settled OUT2
+```
+
 ## Benchmarks
 
 Median of 6 rounds (lowest to highest, standard deviation as a share of the mean). The two builds took turns,

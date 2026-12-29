@@ -153,6 +153,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- **Moving events or instances between workflow versions is not ready for production.** That is `@v`, `migrate`,
+  `Client.MigrateWorkflow` and `Client.RedriveDeadLetterAs` below. Do not declare a version in a service yet: the
+  [known limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) are to be closed first. A service without `@v` is
+  not affected.
 - A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
   `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
   @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name
@@ -179,14 +183,25 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   same key, so it is not submitted again when a newer version renames it. **A delivery that no reaction
   of the build fits becomes a dead letter** with the code `no_workflow_handler`, also when the
   build no longer subscribes to the event: redrive it on a build that has the version. Each
-  delivery of such a process costs one insert and one delete more. A process without `@v` pays
-  nothing for a reaction. **Declare `@v(1)` one deploy before `@v(2)`**: a delivery from before
+  delivery of such a process costs one insert and one delete more, one from the bus a read too, and one that
+  dispatches by itself another of each. A process without `@v` sends no statement more for an event, with these exceptions: two if its reaction to
+  another service's event calls `Dispatch` and does not return its commands, five or six for the first event after a takeover, one or two for each that was in
+  the log by then, one before each further try of a reaction that failed, and some for an event that is parked or retried
+  ([costs](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)). **Declare `@v(1)` one deploy before `@v(2)`**: a delivery from before
   versions that left no effect, retry or dead letter runs at the current one
   ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
   A delivery that was held because its process is gone, and then dismissed, stays finished when
   a later build has the process again. A dead letter names the version too (`delivery_version` in its
-  envelope), so redriving one whose delivery has finished meanwhile, because the bus delivered it
-  again, makes no second call.
+  envelope).
+- **One event no longer runs twice because several attempts at it meet**: the log runner, a redrive, a `@retry` and
+  the bus. Redriving a dead letter whose delivery has finished meanwhile now runs nothing and only removes the letter, also for a
+  process without `@v`, and a process does not run an event again that a redrive or a retry finished
+  before the checkpoint had passed it. An attempt whose delivery was finished, dismissed, moved to another version or passed by another leader while it ran
+  gets the new `loom.ErrDeliveryLost` from its next `loom.Once`, `loom.OnceReconciled` or `Dispatch`. **Return it like any
+  error**: nothing is parked or retried for it. `RedriveDeadLetterAs` refuses to move an event of the service's own log for a
+  minute after a process without `@v` has parked it, or an instance that had taken over less than a minute before, and says when to try again. A canceled retry (`CancelTimer`) that is running gets it too. A `v0.223.0` beside this release does not take part, and runs such an event
+  again as before
+  ([rules](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)).
 - **`ForkStream` keeps the version of the effects that it copies**, and the reaction to the copied event runs
   at that version, not at the current one. Before, a version that renames an effect did not find
   the recorded one, and made the call again. An effect without a version counts as version 1. If the build
@@ -231,11 +246,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   needs a generation. Without one they are still rescheduled, and logged.
 - The store records versions. A loop instance keeps the version that was current when its
   row was created, and an operation plan that of the look that froze it. No version means 1,
-  as for all rows from before. `Migrate` adds six nullable columns, to `loom_loop_due`,
-  `loom_operation_plans`, `loom_operation_runs` and `loom_effects`, one partial index and three empty tables:
-  `loom_delivery_versions`, `loom_operation_migrations` and `loom_workflow_audit`. Run it before
+  as for all rows from before. `Migrate` adds seven nullable columns, to `loom_loop_due`,
+  `loom_operation_plans`, `loom_operation_runs` and `loom_effects`, one partial index and four empty tables:
+  `loom_delivery_versions`, `loom_delivery_attempts`, `loom_operation_migrations` and `loom_workflow_audit`. Run it before
   the new build starts. `v0.223.0` can go on running beside it on PostgreSQL. A service that
-  declares no version sends no more statements than before.
+  declares no version sends no more statements than before, but for the cases named above.
   **The first release that declares a version cannot be rolled back past**: it writes a floor, and an
   older build that states a release refuses to start with a `*loom.FloorError`. A build
   with no release (`Config.Release` or `LOOM_RELEASE`) is not protected

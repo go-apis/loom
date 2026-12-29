@@ -190,7 +190,14 @@ const defaultLogLockWait = 15 * time.Second
 func (c *Client) lockLog(ctx context.Context, tx Tx) error {
 	lctx, cancel := context.WithTimeout(ctx, c.logLockWait)
 	defer cancel()
-	_, err := tx.Exec(lctx, `SELECT pg_advisory_xact_lock(hashtext('loom_log_' || $1))`, c.reg.Service)
+	var err error
+	if of := attemptDispatchOf(ctx); of != nil && of.a.version == 0 {
+		// a reaction's dispatch asks here what became of its delivery
+		// (workflow_attempt.go), which is no statement more
+		err = of.ask(lctx, tx, `pg_advisory_xact_lock(hashtext('loom_log_' || $1))::text`)
+	} else {
+		_, err = tx.Exec(lctx, `SELECT pg_advisory_xact_lock(hashtext('loom_log_' || $1))`, c.reg.Service)
+	}
 	if err == nil {
 		return nil
 	}

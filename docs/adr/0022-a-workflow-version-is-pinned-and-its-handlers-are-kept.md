@@ -7,6 +7,9 @@ summary: "Accepted by the maintainer on 2026-12-26. A loop instance, a process d
 
 # ADR 0022 — a workflow's version is pinned, and its handlers are kept
 
+**Moving events or instances between versions is not ready for production**: see the [known limits](#known-limits). They are to be
+closed before a service declares a version.
+
 **Accepted by the maintainer on 2026-12-26.** The [work items](#work-items) build
 it one at a time. All of them, V01 to V10, are built: the isolated replay, what the schema
 declares, the store's record of the versions of loops and plans, the choice of a loop's
@@ -115,7 +118,8 @@ All of it is additive, and the same on PostgreSQL and SQLite.
 | --- | --- |
 | `loom_loop_due.definition_version` | The instance's version, written by the insert that creates the row. No later write but a migration changes it. |
 | `loom_loop_due.version_hold` | The hold, and the failure state from before it. A partial index covers held rows only. |
-| `loom_delivery_versions` (new) | The version of an unfinished delivery, by process and event. Written before the reaction, and deleted with the checkpoint, receipt, retry, redrive or dismissal that finishes it. Only for processes that declare `@v`. Version 0 is the mark of a [dismissal](#corrections-found-in-review) that came before the checkpoint. |
+| `loom_delivery_versions` (new) | The version of a delivery, by process and event. Written before the reaction. Whoever settles the delivery changes it to its negative, and the row stays until the checkpoint has passed the event and [nothing names the delivery](#one-attempt-at-a-delivery-acts). For an event of another service the receipt says the same, so the row is deleted with it. For processes that declare `@v`, and for the retries, redrives and moves of any process. Version 0 is the mark of a [dismissal](#corrections-found-in-review) that came before the checkpoint. |
+| `loom_delivery_attempts` (new), `loom_effects.ended` | Which attempts at a delivery have acted and have not ended, so that nobody moves it meanwhile ([rules](#one-attempt-at-a-delivery-acts)). |
 | `loom_effects.definition_version` | The version of the delivery that the effect is of, if the process declares `@v`. A fork copies it with the effect. |
 | `loom_operation_plans.definition_version` | The look's version when it froze the plan, in the same insert. **The row is never updated.** It is a column because an exact replay compares the bytes of `plan`. |
 | `loom_operation_runs.advanced_by`, `.policy_revision` | The version and policy revision now in use, if a migration changed them. Null means those of the plan. |
@@ -233,13 +237,16 @@ version 1 and version 2 calls it `capture`, the fork did not find it, and paid a
   runs at the current version, as a fork's steps past the fork point do.
 
 **A dead letter names the version of its delivery.** The version is removed when the delivery
-finishes, but a dead letter of it can be left: the bus delivered the event again, or the checkpoint
+finished, but a dead letter of it could be left: the bus delivered the event again, or the checkpoint
 was not written. A redrive then found no version, took the delivery for one from before versions, and
-ran version 1. Now a letter has the version in its envelope (`delivery_version`), which an older
+ran version 1. Now a redrive of a delivery that is settled [runs nothing](#one-attempt-at-a-delivery-acts), and
+for one that is not, a letter has the version in its envelope (`delivery_version`), which an older
 Loom ignores. The version of a delivery is that of its row, else of its effects, else what the letter or
 the retry says, else 1. The effects come before the letter, because a redrive as another version moves
 them, and not the other letters. For the same reason a build that holds a delivery writes no letter
 if the row is gone: another instance has finished it.
+
+A leader that adopts a delivery without a row takes the version of the letter too, if no effect names one.
 
 **The first policy migration writes a floor.** The floor above needs a declared `@v`, but a policy can be
 migrated in a service that has none. An older Loom then started there, and ran later children under the frozen
@@ -455,7 +462,7 @@ longest work lasts. B remains possible later: the recorded versions are what it 
 ### What it costs a service that never uses it
 
 - **No more statements** for a dispatch, look, settlement, reaction, effect or operation
-  turn. The new columns travel in statements that run already, as nulls, and a look
+  turn, but for the exceptions below. The new columns travel in statements that run already, as nulls, and a look
   compares one integer.
 - **Seven queries** for held rows in the 30 seconds after an instance takes over: one at once, and one every
   5 seconds. Then none until it takes over again. Each reads an empty partial index. It is **one query**
@@ -463,12 +470,222 @@ longest work lasts. B remains possible later: the recorded versions are what it 
   `TestWorkflowVersionHoldIsReleasedByAFittingBuild` counts them over an hour.
 - An instance's beat is one statement, as before. It now also reads how old its own last beat was.
 - **One migration**: nullable columns, which on PostgreSQL rewrite nothing but take a
-  short exclusive lock, and three empty tables.
+  short exclusive lock, and four empty tables.
 - No generated code changes and no new setting. Only instances of a removed loop
   behave differently: they are held.
 
 A service that declares `@v` on a process pays one insert and one delete for each
-delivery. One that declares any version checks for held rows once a minute, besides those after a takeover.
+delivery. One from the bus also reads the receipt again after the insert, and a dispatch that the reaction makes
+itself costs another insert and delete. `TestDeliveryStatements` has the numbers, with and without versions.
+
+A process without versions sends as many statements for an event as with `v0.223.0`, counted there in the same way: 6 to 10 for
+one from the log, and for one from the bus as many, or one less if the process has a retry policy or an effect: 2 to 5 instead of 3 to 6. Its receipt and
+its retry are read in one statement. But four of those that it sends, and that one,
+[ask more](#one-attempt-at-a-delivery-acts): the look for a retry before the reaction to an event of the log, the claim of an effect,
+the log lock of a dispatch that
+the reaction makes itself, and the receipt of another service's event. Each looks into two or three primary
+keys. That took 25 to 35 µs of a statement that takes 90 to 100 µs without it, and for the look 55 to 60 µs
+of one that takes 75 to 95 µs without it, on a local PostgreSQL. These are the exceptions:
+
+- **A reaction to an event of another service that dispatches by itself, and does not return its commands, costs two
+  statements more**, and so 7 instead of 6 where the look for a retry is saved: the dispatch goes on record in its own transaction, and off it with the receipt. The bus can deliver
+  an event twice at a time, and nothing else would tell an operator who moves the delivery that one of the two has
+  dispatched. A reaction that returns its commands does not pay this.
+- An attempt that fails after a call notes in one statement for each effect that it has ended. Whoever parks a letter or
+  arms a retry sends one more, which locks the delivery or the checkpoint.
+- A reaction that has called or dispatched is renewed every 15 seconds while it runs, with one statement.
+- **The first event after an instance takes the lease costs 5 statements more than with `v0.223.0`, or 6 if the process has neither an effect
+  nor a retry policy**, and with versions 2 or 3 more than its next event. The same goes for the event after a step whose checkpoint was not written, and for one where
+  another leader left its mark. That one event may have been tried before, and still be under way elsewhere:
+  - Before the reaction, one write marks the checkpoint, and one read asks what is left of the delivery. A process without an effect or a retry policy
+    also looks for a retry, which the others do for each event. With versions the insert of the row asks what is left.
+  - With the checkpoint, in one transaction, three statements, each also if there is no row: one settles a row that another attempt may have left, one
+    writes a row if a letter or a retry is there that would run the event again, and one sweeps the settled rows that the checkpoint has passed. With
+    versions the row is settled and swept, and not only deleted.
+  - That is once for each process and takeover, however many events follow. If it is the first event of the instance, the two statements of
+    the sweep that each instance sends once a minute (below) come on top. `TestDeliveryStatementsOfTheFirstEvent` counts all of it: 7 or 8, and with versions 4 or 5.
+- **A reaction that failed asks once more before each further try**, whether the delivery is still its own: one statement for each of the two tries
+  that can follow a failure at once. `v0.223.0` sends none there. They come after a pause of 100 or 200 ms, in which another attempt can settle the delivery.
+- **An event that was in the log as an instance took the lease costs one read more, or two if the process has neither an effect nor a retry
+  policy**, and with versions one read and one write:
+  another build may have come to it first, if it subscribed to other events. One logged since costs no statement more, unless
+  a leader that was only thought dead has [left its mark](#one-attempt-at-a-delivery-acts) there or further on. `TestDeliveryStatementsAfterATakeover` has the numbers.
+- The takeover itself costs three statements for an instance, however many processes it has: the rows of open deliveries, up to 1000 lapsed rows of attempts to delete,
+  and the end of the log. Each process with versions adds one. Rows that are there cost more, but a service without versions has few: those of redrives and retries.
+- Whoever parks a letter or arms a retry of an event from the log without versions writes a marker in `loom_delivery_attempts`, which lapses
+  after a minute, and deletes up to four that have lapsed. That is two statements, or up to two more if the minute's sweep is due. **So markers go faster than they come**, however many events
+  one leader parks. With versions that is so in the first minute after a takeover only. A redrive or a retry that settles the delivery deletes its marker.
+- Each instance deletes up to 100 lapsed rows of that table with one statement a minute, and looks with another one for up to 100 rows of deliveries
+  that nobody has, once an attempt has ended or as it writes
+  a row there. If there were 100, the next attempt goes on and does not wait for the minute, so they go faster than they come. That look takes 1 ms, 10 to 20 ms with 10,000 dead letters, and 65 ms with 30,000. Only one function writes one (`writeAttempt`), and it sweeps first, so no path is left out: a worker that only redrives, and dies
+  each time, sweeps too.
+- A dispatch whose transaction is open for more than 15 seconds goes on record once more, just before it commits.
+- A reaction's own dispatch that appends no event reads once more, since it takes no log lock.
+- An event that the bus brings again after it was settled is decoded before it is passed by, and so is one whose retry or redrive finds
+  that nothing is left to run. That is no statement, unless the event has fields to decrypt.
+- A redrive or a retry writes and settles a row at version 1. Without it nothing could tell an
+  attempt under way that an operator moved the delivery.
+- **An instance that starts or takes over while a process has an open row of another service's event asks once for each event of
+  another service on the bus that this process does not react to**, with one statement. `v0.223.0` passes those by without one. The row may be of an event that only
+  an older build reacted to. The same statement says whether any such row is left, so the cost ends with the first of those events after the last row was
+  settled or removed, and does not wait for the next time that the rows are read. It lasts for as long as a retry waits, or a dead letter lies whose redrive has failed.
+  An instance that finds no such row does not ask. `TestDeliveryStatementsOfUnrelatedEvents` counts them.
+
+One that declares any version checks for held rows once a minute, besides those after a takeover.
+
+## One attempt at a delivery acts
+
+The log runner, a redrive, a durable retry and the bus can each run a delivery, at the same time and on
+several builds. Two gaps let one event run under two versions, and charge twice:
+
+- A redrive or a retry that succeeded removed the version **before the checkpoint had passed the event**. A
+  leader that came to the event then began it anew, at its current version.
+- An attempt that had begun **went on after the delivery was moved** to another version, or settled by another attempt.
+
+**What says that a delivery is settled stays until nothing can run it again.** `n` in the row is a delivery
+that is open at version n, `-n` is one that was settled at n, and 0 is one that was dismissed. A settled row goes with the
+checkpoint that passes the event, unless a dead letter or a retry still names the delivery. Then it goes with the last
+of those. Whoever settles one of the service's own events also sweeps the rows of that process that nobody needs, and so
+does a new leader. A retry that an operator cancels (`CancelTimer`) takes the open row along, unless a dead letter has the delivery or the
+process has yet to pass the event. If the bus brings such an event again it begins anew.
+A retry that is canceled just before the checkpoint passes its event leaves an open row that nobody has. So each instance also
+removes, once a minute, the rows whose event is passed and that no letter, retry or attempt under way names (`sweepDeliveries`), whatever left them.
+`v0.223.0` beside this release takes only the timer as it cancels a retry. For an event of another service it leaves an open row and no receipt. If the
+process declares no version, the same sweep removes such a row once no letter, retry or attempt under way names it: at version 1 it says nothing
+that a delivery without a row does not, and an attempt from the bus does without it. An instance whose build declares versions leaves such a row, since the bus may
+bring the event again. One without versions beside it cannot tell whose row it is ([limit](#known-limits)).
+So there are never more rows than unfinished deliveries, events that the checkpoint has not passed, and what came to lie there since the last sweep.
+A redrive or a retry of a settled delivery runs nothing and answers no error: its letter or timer just goes. It
+cannot be moved.
+All of this also holds for an event whose envelope names no source service, which the bus takes: its key is `:<global_seq>`.
+
+**An attempt acts only while the delivery is its own.** The claim of an effect asks for the row at the
+attempt's version in its own statement, and a dispatch in its own transaction. For an event of another service both also ask
+that there is no receipt: an attempt without versions has no row, and settles with that alone. Both lock the row, and so does a move. So
+either the move comes first, and the attempt gets `loom.ErrDeliveryLost`, which says to which version the
+delivery was moved, or that it was settled or dismissed, or that another leader has passed the event. Or the claim or the dispatch comes first, and **the move is refused until that
+attempt has ended**. Otherwise both versions would act. Each effect says how many of its attempts belong to an attempt at the
+delivery that has ended (`loom_effects.ended`). An attempt that has dispatched, or that goes on for 15 seconds after a call, has a
+row of its own in `loom_delivery_attempts`, and renews it. The renewal starts with the dispatch and not after it, on another
+connection and in a row apart, and each time is that of the statement, not of its transaction. So a dispatch whose transaction is open for minutes counts as under way
+once it has committed. A leader without versions does not
+record a dispatch in its first 15 seconds ([below](#one-attempt-at-a-delivery-acts)). The commands that a reaction *returns* settle
+the delivery in the same transaction. An attempt that lost parks nothing and arms nothing. A reaction that failed
+is tried again up to twice after a short pause, and **asks before each of these tries too**: if the delivery was settled or moved meanwhile, the reaction does not run again. An event is decoded *before* the store is asked, by all four: an upcast can take long, and
+what is settled meanwhile does not run. A retry that finds its delivery
+moved goes on at the new version, and spends no attempt on that.
+
+An attempt whose process died says nothing. It counts as under way for a minute after its last call, dispatch or
+renewal, and then the delivery can be moved. No redrive, by an operator or the ladder, shortens that: they know nothing of the
+other attempts. A call in doubt has to be resolved besides. `ResolveEffect` with the call's result ends the wait for that call, if
+nobody else has claimed the effect. Without a result it does not, since a caller that only stalled could still make the call.
+An attempt that stalled for longer finds the delivery moved before its next effect.
+
+**An attempt may write the row of a delivery only while it owns what it runs from**: the log runner while the checkpoint has not passed
+the event, a retry while its timer is as it claimed it, a redrive while it has the letter. A worker that stalled for longer
+than its lease finds that another one has settled the delivery and that nothing is left of it. It cannot begin it anew.
+
+**Nobody deletes a row because of what it read before.** The statement itself says what makes it right, under a lock on the
+row, so it does not matter who commits just before it:
+
+| Who | What the statement relies on |
+| --- | --- |
+| The log runner that wrote the row, with the checkpoint | The row is as it wrote it. Whoever parks a letter or arms a retry changes `began_at`. If it was changed, the row is settled and stays while a letter or a retry names it. |
+| Whoever settles a delivery | The row is at the version of the attempt. For an event of another service, its receipt is the first: of two that write one, the second has lost, and its commands are rolled back. |
+| The log runner without versions | No other leader has come to the event or further, and none has parked it or armed a retry: the checkpoint row says so (`failing_seq`), in the statement that moves it. |
+| A log runner that cannot move the checkpoint | The delivery is still at its version. It is marked as settled, and the next leader passes the event by. |
+| All others: a canceled retry, a new leader, a dismissal, an attempt that found the delivery settled | `dropDelivery` locks the row. It goes only with a receipt, or if the event is passed and no letter or retry names it. For a canceled retry of another service's event, no letter names it. |
+| The sweep of settled rows | The checkpoint has passed the event, and no letter or retry names it. Nobody adds one to a settled delivery. |
+| The sweep of rows without an owner, once a minute | It finds a row whose event is passed, or that has a receipt, or that is at version 1 for another service's event and a process without versions, and that no letter, retry or live attempt names. Then it locks the row, and the statement that deletes it asks all of that again: a letter or a dispatch may have come. |
+| An operator's move | No transaction is open that asked before the row was there. The row is at the version that was read, and the letter is still this redrive's. |
+| An attempt that ends | Its own row in `loom_delivery_attempts`, and as many of an effect's attempts as it made. Anyone may delete a row that has lapsed. |
+
+**A new leader asks the store about every event that was in the log as it took over**, and not only about the first one: whether it waits for its
+retry, and then, in one statement, whether it is settled or has a letter. Whoever settles it deletes the letter or the retry in the same transaction,
+so there is no moment at which the leader finds neither. Nothing else runs between that and the reaction. The build before may have subscribed to other events, and so have come to a later one first.
+Its retries that wait are among what the leader reads at the takeover (`resumeDeliveries`).
+
+**A leader that was only thought dead can also come to an event that was logged after the takeover.** Whatever it leaves there, it marks
+in the checkpoint row (`failing_seq`), and the mark stays until the checkpoint has passed that event. The new leader finds it, and
+what was settled, without a statement more: with versions, as it writes the row of the delivery. Without, as it looks for a retry before the
+reaction, and as the flusher reads the checkpoints back every `Config.CheckpointEvery`.
+
+**A process without versions** has no row for an event from the log or the bus. Its attempt asks that no row at
+another version, no receipt and no checkpoint says that it is over. A move of a delivery without a row first writes one at version
+1. Then **every move** locks `loom_delivery_versions` against writers, and waits for as long as the statements and dispatches that could have
+missed the row take to end, at most `Config.LogLockWait`. Only after that, and under that lock, does it read the row, the receipt and what
+other attempts did. A row that was there before is no reason to skip this: a redrive that failed can have written it while the
+dispatch of a bus attempt was open. While a move waits, new claims and dispatches of reactions wait behind it, in all services of that store.
+If something is open for longer, the move is refused and changes nothing. A move is an operator's act, and rare.
+
+**The operator pays for what an attempt without versions does not record, not each event.** A leader that was only thought dead can have
+dispatched for an event of the log while another one parks it. So **for a minute after an event of the log was parked by a process without
+versions, `RedriveDeadLetterAs` refuses to move it**, and says when to try again. An instance *with* versions that took over less than a minute
+ago leaves the same marker, since it cannot know who ran before it. A plain redrive is not
+held up. That is enough for an attempt that had begun by then: a dispatch goes without a record only in an attempt's first 15 seconds, and 15 seconds later the
+attempt is on record if it goes on. An attempt that is older records each dispatch at once. A letter's age alone would not be
+enough, since an attempt can stall for longer and then dispatch. **It does not cover a leader that stalls before its attempt begins**, and begins it
+when the marker is gone or was never left: that is a [known limit](#known-limits).
+
+**A success counts also if the leader has lost its place.** If the checkpoint is not where it left it, or cannot be written, or `Close` cancels the
+runner just then, the delivery is recorded as settled by itself, for at most 5 seconds. The next leader passes the event by, and a letter or retry that another one has left runs nothing.
+
+### Known limits
+
+**Moving events or instances between versions is not ready for production.** No service declares a version yet. The limits
+of the second list are to be closed before one does.
+
+**A service that declares no version, and moves nothing**, can meet these:
+
+- **A reaction can start a second time just after a takeover.** It needs a process without versions, effects and a retry policy. Such a
+  process sends no statement before a reaction, and one more for each event is what this avoids. If a leader that was only
+  thought dead has settled an event that was logged *after* the takeover, and the new leader comes there before the flusher has read the mark
+  (`Config.CheckpointEvery`, a second by default), its reaction starts. **Loom refuses each call, each dispatch and the commands that it
+  returns** (`TestDeliveryRowsHaveOneOwner`, "asks for nothing"). What the reaction does without Loom, as a call outside
+  `loom.Once`, Loom cannot refuse.
+- **`v0.223.0` knows none of this.** Beside it, or after a rollback to it, an event whose delivery was settled before the
+  checkpoint passed it runs again there, as it always did. No event is lost, and the effects that it finds under the same name are
+  not repeated. The rows that it leaves are removed by the next leader that knows them.
+- **A success that the store takes no record of is known to nobody.** If it cannot be reached at all, or refuses the row of the
+  delivery itself, the event runs again, at the same version. Effects and a dispatch with an idempotency key are not repeated.
+- `ReplayProcess` is a new pass on purpose, and is not held back. A dispatch into another service's store is checked
+  before its transaction, not in it.
+
+**Only a declared version, or an operator's move, meets these:**
+
+- **From no version straight to `@v(2)`, one event can run under both.** The new build begins the deliveries without a trace at 2, also
+  one that the older build has under way, or whose dispatch or receipt is not committed yet. Deploy `@v(1)` first.
+- **`v0.223.0` does not see a move.** Beside it, or after a rollback to it, it reacts to a delivery that was moved, and its receipt
+  ends the delivery.
+- **A retry that is canceled while it runs can leave its delivery to another version.** The cancellation takes the version of another
+  service's event along. If that retry had only dispatched, and the bus then brings the event again, it begins at the current version.
+- **A build without versions can pass by a delivery that an older build began late.** It looks for open rows of other services' events as it starts
+  and as it takes over, and with each event only while it knows of one. If an instance that declares versions writes such a row after that and dies, and the new build does
+  not react to the event, the bus's next delivery of it is passed by, as `v0.223.0` does with every such event. End the older instances first.
+- **A client without versions can take away the version of another build's delivery.** Its sweep removes an open row at version 1 of another service's event
+  once no letter, retry or live attempt names it. If a build with versions dispatched for that event and its process died, the attempt counts for a minute.
+  If the bus brings the event again only after such a sweep, it begins at the current version, and has dispatched under both. A delivery with an effect goes on at
+  the version of that. End the instances without versions before you deploy a build that declares `@v(2)`.
+- **A move can miss the dispatch of a leader that began late.** A leader without versions is taken for dead just before it begins its attempt at an event of the
+  log, and wakes most of a minute later or after that. The attempt is new, so its first dispatch goes without a record for up to 15 seconds. The leader that
+  replaced it leaves no marker if it declares a version and has led for more than a minute, and one without versions leaves a marker that may lapse in those
+  15 seconds. If it parks the event, and an operator moves the letter to another version within them, the move is allowed, and the event has
+  acted under both versions. From then on the first attempt gets `loom.ErrDeliveryLost`. Before you move an event that was parked soon after a takeover, be sure that
+  the instance that led before has ended.
+- **A call that an operator resolves as not made can still be made.** A caller that stalled between its claim and the call goes on when it wakes, and a
+  move may have been allowed by then. Resolve a call only once you know that its process has ended.
+- **An attempt that stalls while its delivery is moved away and back does not learn of it.** An attempt asks for its version, and not how often the
+  delivery was moved. Say one at version 1 stalls before it has made any call. An operator moves the delivery to 2, whose reaction dispatches and then fails, and moves it back
+  to 1, whose redrive fails too. If the first attempt then wakes, the delivery is at 1 again: its calls, its dispatches and its commands go
+  through, without `ErrDeliveryLost`, beside what version 2 did. The same goes for an attempt without versions, which counts as version 1. Before you move a delivery back, be sure that no
+  attempt from before the first move is left: restart the instances that had it.
+- **The new version does not know an effect that is done under a name that only the old one uses**, and would make that call again.
+  A move after an attempt that has *ended* made a call is allowed. The record says which effects are done.
+- **A move waits for every dispatch of a reaction that is open in the store**, of all its services, and holds up new ones and new claims of effects meanwhile,
+  for up to `Config.LogLockWait` (15 seconds). It is refused if one takes longer.
+- A letter that is *held*, since the build has no reaction of its version, has the marker only if the delivery had no row before that
+  takeover. If it had one, a build with versions had begun it, and from then on every dispatch is on record. One that a leader without
+  versions made just before that is on record 15 seconds later, if its attempt goes on.
 
 ## T04: which part comes first
 

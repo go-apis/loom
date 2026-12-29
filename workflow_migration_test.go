@@ -318,6 +318,7 @@ func TestWorkflowVersionMigrationIsAudited(t *testing.T) {
 			r.ran()
 
 			// it fails, and stays at the new version
+			r.waits() // the leader had just taken over: until then the letter is not moved
 			got, err := r.RedriveDeadLetterAs(operator(ctx, "ada"), letter.ID, WorkflowRedrive{To: 2, Reason: "1 is gone"})
 			if err == nil || errors.Is(err, ErrWorkflowMigrationRefused) || got.Outcome != "done" {
 				t.Fatalf("redriven: %+v, %v", got, err)

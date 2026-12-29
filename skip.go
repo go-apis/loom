@@ -1,6 +1,9 @@
 package loom
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // A process reads the whole log but reacts to a few types of event. It
 // used to write its checkpoint after every event it read, its own or
@@ -158,18 +161,43 @@ func (c *Client) ignoredUntil(ctx context.Context, q querier, after int64, subsc
 // Any write through here means the runner got past where it was, so it
 // clears a projection's stall.
 func passCheckpoint(ctx context.Context, q executor, service, runner string, from, to int64) (bool, error) {
+	return passCheckpointIf(ctx, q, service, runner, from, to, "")
+}
+
+// passUntouched is passCheckpoint for a process that has reacted to the event at to
+// with success. It misses if another leader has come to that event meanwhile or to a later one, or left
+// a dead letter or a retry of it (Client.touchCheckpoint). It asks that of the row that it
+// writes, so it waits for one that is just doing so, and costs nothing.
+func passUntouched(ctx context.Context, q executor, service, runner string, from, to int64) (bool, error) {
+	return passCheckpointIf(ctx, q, service, runner, from, to, " AND %sfailing_seq < $3")
+}
+
+// keepsTouch is the failing_seq of a process whose checkpoint moves to a sequence: the mark
+// of another leader that has come further (Client.touchCheckpoint).
+func keepsTouch(row, to string) string {
+	return "CASE WHEN " + row + "failing_seq > " + to + " THEN " + row + "failing_seq ELSE 0 END"
+}
+
+func passCheckpointIf(ctx context.Context, q executor, service, runner string, from, to int64, and string) (bool, error) {
+	on := func(row string) string { return strings.ReplaceAll(and, "%s", row) }
+	touched := func(row string) string {
+		if !strings.HasPrefix(runner, "process:") {
+			return "0"
+		}
+		return keepsTouch(row, "$3")
+	}
 	const cleared = `global_seq = $3, updated_at = now(),
-			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL`
+			attempts = 0, last_error = '', stalled_since = NULL, failing_seq = `
 	sql := `
-		UPDATE loom_checkpoints SET ` + cleared + `
-		WHERE service=$1 AND runner=$2 AND global_seq = $4`
+		UPDATE loom_checkpoints SET ` + cleared + touched("") + `
+		WHERE service=$1 AND runner=$2 AND global_seq = $4` + on("")
 	if from == 0 {
 		// a runner that has not checkpointed yet has no row to move
 		sql = `
 		INSERT INTO loom_checkpoints AS c (service, runner, global_seq, updated_at)
 		VALUES ($1,$2,$3, now())
-		ON CONFLICT (service, runner) DO UPDATE SET ` + cleared + `
-		WHERE c.global_seq = $4`
+		ON CONFLICT (service, runner) DO UPDATE SET ` + cleared + touched("c.") + `
+		WHERE c.global_seq = $4` + on("c.")
 	}
 	tag, err := q.Exec(ctx, sql, service, runner, to, from)
 	if err != nil {

@@ -53,6 +53,7 @@ kind of store. `loom.FixtureOmissions()` gives this list to a program.
 | `loom_checkpoints` of projections | a replay folds the events again |
 | `loom_effects` of other events | they are not of this instance |
 | `loom_delivery_versions` of other events | they are not of this instance |
+| `loom_delivery_attempts` | it is of attempts that are under way in the store, and a loaded instance has none |
 | `loom_batch_items` of other instances | `loom_batches` still counts them |
 | `loom_resource_audit` entries that name no instance | who bound and trusted the installation |
 | `loom_entities` | projections fold them again |
