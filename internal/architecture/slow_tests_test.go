@@ -477,24 +477,29 @@ func TestTheTimeCheck(t *testing.T) {
 	skipped := func(seconds string) string { return strings.Replace(took(seconds), `"pass"`, `"skip"`, 1) }
 
 	for _, c := range []struct {
-		name, limit, beside, alone, want string
-		fails                            bool
+		name, limit, beside string
+		alone               string // empty if it is not to run again
+		want                string
+		fails               bool
 	}{
 		{"under 5 s", "", took("4.9"), "", `^$`, false},
 		{"over it beside the others only", "", took("60"), took("4.9"), `^in time: TestIt in \./p took 60 s beside the others and 4\.9 s on its own; its limit is 5 s\n$`, false},
-		{"over it by the load of the machine", "", took("6.05"), took("5.62"), `^WARNING: TestIt in \./p took 6\.05 s beside the others and 5\.62 s on its own; its limit is 5 s\n$`, false},
+		{"over it beside the others", "", took("6.05"), "", `^WARNING: TestIt in \./p took 6\.05 s beside the others and was not run again on its own; its limit is 5 s\n$`, false},
+		{"at twice the limit beside the others", "", took("10"), "", `^WARNING: TestIt in \./p took 10 s beside the others and was not run again on its own; its limit is 5 s\n$`, false},
+		{"over twice the limit beside the others only", "", took("10.01"), took("5.62"), `^WARNING: TestIt in \./p took 10\.01 s beside the others and 5\.62 s on its own; its limit is 5 s\n$`, false},
 		{"at twice the limit", "", took("12"), took("10"), `^WARNING: `, false},
 		{"over twice the limit", "", took("12"), took("10.01"), `^TOO SLOW: TestIt in \./p took 12 s beside the others and 10\.01 s on its own; its limit is 5 s\n`, true},
 		{"waits in parallel subtests", "", parallel, parallel, `^TOO SLOW: TestIt in \./p took 12 s beside the others and 12 s on its own; its limit is 5 s\n`, true},
-		{"works before t.Parallel", "", before, before, `^WARNING: TestIt in \./p took 7 s beside the others and 7 s on its own; its limit is 5 s\n$`, false},
+		{"works before t.Parallel", "", before, "", `^WARNING: TestIt in \./p took 7 s beside the others and was not run again on its own; its limit is 5 s\n$`, false},
 		{"works in its cleanup", "", cleanup, cleanup, `^TOO SLOW: TestIt in \./p took 11 s beside the others and 11 s on its own; its limit is 5 s\n`, true},
 		{"within a limit of its own", "20", took("19"), "", `^$`, false},
-		{"over a limit of its own", "20", took("30"), took("40"), `^WARNING: .* its limit is 20 s\n$`, false},
-		{"over twice a limit of its own", "20", took("30"), took("40.1"), `^TOO SLOW: .* its limit is 20 s\n`, true},
+		{"over a limit of its own", "20", took("40"), "", `^WARNING: .* 40 s beside the others and was not run again on its own; its limit is 20 s\n$`, false},
+		{"at twice a limit of its own", "20", took("50"), took("40"), `^WARNING: .* 40 s on its own; its limit is 20 s\n$`, false},
+		{"over twice a limit of its own", "20", took("50"), took("40.1"), `^TOO SLOW: .* its limit is 20 s\n`, true},
 		{"skips at once", "", skipped("0"), "", `^$`, false},
-		{"skips after 6 s", "", skipped("6"), skipped("6"), `^WARNING: TestIt in \./p took 6 s beside the others and 6 s on its own; its limit is 5 s\n$`, false},
+		{"skips after 6 s", "", skipped("6"), "", `^WARNING: TestIt in \./p took 6 s beside the others and was not run again on its own; its limit is 5 s\n$`, false},
 		{"skips after 12 s", "", skipped("12"), skipped("12"), `^TOO SLOW: TestIt in \./p took 12 s beside the others and 12 s on its own; its limit is 5 s\n`, true},
-		{"fails on its own", "", took("6"), failed, `^FAILED: TestIt in \./p took 6 s beside the others and did not pass on its own`, true},
+		{"fails on its own", "", took("11"), failed, `^FAILED: TestIt in \./p took 11 s beside the others and did not pass on its own`, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -509,12 +514,20 @@ func TestTheTimeCheck(t *testing.T) {
 			}
 			cmd := exec.Command("sh", "-euc", `out=$1 module=$2 skip='' limits=$1/limits
 				. ../../docs/measurements/release-candidate/times.sh
-				go() { cat "$out/again"; }
+				go() { echo >> "$out/runs"; cat "$out/again"; }
 				judge rest "$out/beside"
 				verdicts`, "sh", dir, module)
 			out, err := cmd.CombinedOutput()
 			if !regexp.MustCompile(c.want).Match(out) || (err != nil) != c.fails {
 				t.Errorf("printed %q and ended with %v, want %q and failure %v", out, err, c.want, c.fails)
+			}
+			runs, _ := os.ReadFile(filepath.Join(dir, "runs")) // no file if it never ran
+			want := 0
+			if c.alone != "" {
+				want = 1
+			}
+			if len(runs) != want {
+				t.Errorf("run again %d times, want %d", len(runs), want)
 			}
 		})
 	}

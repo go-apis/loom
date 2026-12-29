@@ -56,23 +56,26 @@ runs while the argument of `synctest.Test` is being made, in a function that is 
 ### No test over 5 seconds
 
 A top-level test may take 5 seconds. [`slow-tests.txt`](../measurements/release-candidate/slow-tests.txt) has the known slow ones,
-each with a limit of its own. Many tests are slower beside the others, so `suite.sh` runs one that is over its limit once more on its
-own after all shards, and only that time counts ([`times.sh`](../measurements/release-candidate/times.sh)). It prints a line for each,
-with both times and the limit:
+each with a limit of its own. By its time, only a test that takes more than twice its limit fails the run. Many are slower beside the others, and
+but for chance none is quicker there than on its own. So `suite.sh` runs one again on its own, after all shards, only if it took more than twice
+its limit beside the others, and then only the second time counts ([`times.sh`](../measurements/release-candidate/times.sh)).
+It prints a line for each test that was over its limit beside the others:
 
-| Line | On its own it took | The run |
-|---|---|---|
-| `in time` | no more than its limit | goes on |
-| `WARNING` | up to twice its limit | goes on, and ends with 0 if nothing else is wrong |
-| `TOO SLOW` | more than twice its limit, so more than 10 s without an entry | fails |
-| `FAILED` | it did not pass | fails |
+| Line | Beside the others it took | On its own it took | The run |
+|---|---|---|---|
+| `WARNING`, with one time | more than its limit, up to twice that | it was not run again, and the line says so | goes on, and ends with 0 if nothing else is wrong |
+| `in time` | more than twice its limit | no more than its limit | goes on |
+| `WARNING`, with both times | more than twice its limit | more than its limit, up to twice that | goes on, and ends with 0 if nothing else is wrong |
+| `TOO SLOW` | more than twice its limit, so more than 10 s without an entry | the same | fails |
+| `FAILED` | more than twice its limit | it did not pass | fails |
 
 ```
-WARNING: TestWorkflowT03RiggerPlan in . took 6.05 s beside the others and 5.62 s on its own; its limit is 5 s
+WARNING: TestWorkflowT03RiggerPlan in . took 7.88 s beside the others and was not run again on its own; its limit is 5 s
+WARNING: TestResourceFaultSchedules in . took 16.9 s beside the others and 11.18 s on its own; its limit is 8 s
 ```
 
-A warning is no failure, as it can be the load of the machine: other work on the server put unchanged tests up to 38 percent over
-their limits. The same test in the warnings of several runs has become slower: look at it. So a new test of 6 s only
+A warning is no failure, as it can be the load of the machine: other work on the server put unchanged tests up to 83 percent over
+their limits on their own. The same test in the warnings of several runs has become slower: look at it. So a new test of 6 s only
 warns, and whoever adds it has to see that.
 
 A test that is skipped is judged by its time as well. One that fails beside the others fails the run anyway.
@@ -86,7 +89,9 @@ before they are compared, so one that is over a limit, or over twice the limit, 
 
 The limits are 1.25 times the slowest time seen, rounded up: on its own where the test was run so, else beside the others. They are
 from six full runs on each store on 29 December 2026, the last two of them with this check. A test has one limit for
-both stores, from the slower one. On a busy server the tests that run again took almost 4 minutes on PostgreSQL and 2 on SQLite.
+both stores, from the slower one. A full run on dl360, the server of the [times below](#times), on 29 December 2026, both stores at once and with a
+load of 60 to 70 from other work too, took 5 min 45 s on PostgreSQL and 4 min 34 s on SQLite, of which 2 min 23 s and 1 min 37 s went to running
+tests again: 20 of the 49 over their limit, and 11 of the 20.
 
 An entry whose test no longer exists fails, in the same test in `internal/architecture`.
 

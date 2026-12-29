@@ -3,8 +3,8 @@
 # two long packages in shards that run at the same time. It fails if a test
 # fails, if a top-level test of those two packages gave no result, or if a
 # top-level test takes more than twice as long as it may: 5 seconds, or its limit
-# in slow-tests.txt. One over its limit runs again on its own, and that time counts.
-# Up to twice the limit is only a warning. With -race the times are not judged.
+# in slow-tests.txt. One that took more than that beside the others runs again on its own,
+# and that time counts. Up to twice the limit is only a warning. With -race the times are not judged.
 # Usage, from the repository root:
 #   [LOOM_TEST_STORE=sqlite | WITHOUT_SQLITE=1] sh docs/measurements/release-candidate/suite.sh OUTDIR [-race]
 #   sh docs/measurements/release-candidate/suite.sh --code-tree
