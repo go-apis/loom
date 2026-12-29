@@ -14,6 +14,7 @@ A service that counts money, credits or stock declares a `ledger`. Loom then kee
 3. Nothing is edited or deleted. A failure or a return is a new step with its own date.
 4. An account with a minimum is not taken below it by a new transfer, also when many ask at once.
 5. Every balance can be computed again from the steps, and a command compares the two.
+6. A yearly total that is declared is right as soon as the transfer is recorded (section 9).
 
 It is not accounting software: tax, reports, exchange rates and payment files stay in the product.
 
@@ -97,8 +98,7 @@ ledger Credits {
   Accounts that are below a new minimum are listed as overdrawn.
 - **A unit and its scale never change** once a transfer is posted: `Migrate` and `Start` refuse a build that
   declares others. The old numbers would mean other amounts. Another scale is a new ledger.
-- **There are no yearly totals.** Which year a payment belongs to is a rule of the product (paid,
-  processed, returned later), so it is a projection over the ledger's events.
+- **Yearly totals** are declared too. Section 9 has them.
 - **Refused by the parser, with file and line:** `@pii` in `fields` (the steps are permanent, so they
   hold ids and never names), an account or transfer declared twice, an unknown account, `from`
   and `to` the same account without an id, and a `timeout` on `instant`.
@@ -186,7 +186,7 @@ loomgen.ReturnPayouts{TransferID: id, ReturnID: r, Amount: 125_00000000, Reason:
 ## 6. Not in the first version
 
 Settling a part of a transfer. Exchange between units. Closing a month. More than two accounts in one
-transfer. Transfers between namespaces. Yearly totals. Balances spread over several rows for one
+transfer. Transfers between namespaces. Totals for a month or for a year that does not start in January. Balances spread over several rows for one
 account: the log lock is the limit before that is.
 
 ## 7. Moving a credits service
@@ -239,6 +239,51 @@ What the ledger must be able to say, with the steps of section 1 alone:
   today, until somebody wants it there.
 - Amounts: a fee in percent may be kept without rounding, with eight decimals. Hence
   `scale: 8`, which leaves room for 92 billion in one balance. An amount that does not fit exactly is an error.
-- Yearly earnings stay the service's own, by the year in which a payment was processed. They also decide whether a tax
-  form is asked for, so that decision must not read a projection that is behind.
+- Yearly earnings are a total (section 9) of `Pay`, by the year in which a payment was processed, which is its pending step.
+  They also decide whether a tax form is asked for, so that decision reads the total in the transaction that is under way.
+  Which accounts are one person stays the service's to know: it adds up their totals.
 - The ledger runs beside the old one until every balance agrees.
+
+## 9. Yearly totals
+
+How much came into an account in a calendar year, for example what a payee earned, for a tax form:
+
+```
+ledger Payouts {
+  …
+  total earnings on payee by year("America/New_York") { pending Pay }
+}
+```
+
+- It sums what the listed transfers bring **into** accounts of that kind, for each account and unit. What an account pays out is
+  not in it. `pending` or `settled` in front of the transfers says which step counts, and the date of that step, as section 3 counts it,
+  says the year. An `instant` transfer has both at once.
+- **The zone is required**, because the year ends at a different moment in each. It is a name from the IANA list, and every
+  process gives the same year, also on a machine without zone data.
+- **A failure or a return is taken off in the year in which the transfer was counted**, not in the year in which it came back. So a payment of December
+  that comes back in January lowers the old year. A transfer that fails before it was counted takes nothing off. No total falls below zero.
+- A transfer that replaces another is counted by its own date. The caller who wants it in the old year gives that date as `At`.
+- **It is not a materialized view of the database.** That is behind until it is refreshed, and SQLite has none. The total is a row,
+  changed by adding in the database, in the transaction that records the step, under the same lock and with the same check of 64 bits. It never
+  refuses a transfer for another reason.
+- What was counted and what was taken off are kept apart: a total gives `counted`, `takenOff` and the `net` of the two.
+
+Reading:
+
+- `Client.Total` gives one account, unit and year. A handler or a policy reads it with `loom.Total(ctx, …)` in the transaction that is under way.
+- `Client.Totals` pages through one year, also only those with a net of a given amount or more, or for a list of accounts. Who
+  belongs together, and what limit the law sets, the product knows.
+- `RecordedBy`, a position in the log, gives the total as it was known then, which is what was filed.
+  `Client.TotalChanges` lists the steps that were recorded after such a position and changed a year, with both dates. That finds what
+  needs a corrected form.
+- REST, GraphQL, MCP, the console, `loom ledger verify` and `loom ledger rebuild` treat a total as they treat a balance.
+
+Changing it:
+
+- The store keeps the declaration, as for a minimum: a transfer obeys what is stored, so a build from before a new total keeps it right too.
+- A total that is declared after transfers were posted is filled from the entries by `loom ledger rebuild`, one account at a time, while transfers
+  go on. Until it is complete, reading it is an error that says so, never a number that is too small.
+- The kind of account, the transfers, the step and the zone of a total do not change. `Migrate` and `Start` refuse a build that declares others
+  under the same name. Another rule is another total.
+- The parser refuses, with file and line: a total declared twice, an unknown account, transfer or zone, a transfer that does not go to that kind of
+  account, and a total without transfers.

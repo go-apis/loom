@@ -106,30 +106,30 @@ pass-env: LOOM_TEST_PG
 ## L06 Serve ledgers
 status: todo
 checks: sh specs/loom-held-resources-check.sh '+TestLedgerGateway' . ./internal/e2e ./graphql ./mcp ./cli/... && go vet ./... && git diff --check
-needs: L05
+needs: L05, L12
 files: **
 pass-env: LOOM_TEST_PG
 
 ### Requirements
-1. REST, GraphQL and MCP serve balance, statement and transfer under `@role` and `@allow`. A caller who may not read an account learns nothing of it, not even from an error.
+1. REST, GraphQL and MCP serve balance, statement, transfer and yearly total under `@role` and `@allow`. A caller who may not read an account learns nothing of it, not even from an error.
 2. Commands are closed to outside callers unless the schema opens them. Typed refusals reach the caller as codes. Amounts and balances travel as strings of digits on every surface: 9007199254740993 arrives as itself, and 10.9 is refused.
 3. The console and the ops surface show balances, pending and overdrawn.
 
 ## L07 Prove the balances
 status: todo
 checks: sh specs/loom-held-resources-check.sh '+TestLedgerVerify' . ./internal/e2e ./cli/... ./cmd/loom && go vet ./... && git diff --check
-needs: L05
+needs: L05, L12
 files: **
 pass-env: LOOM_TEST_PG
 
 ### Requirements
-1. `loom ledger verify` compares the log, each entry and each balance in one snapshot, and checks that the balances of each unit add up to zero. It reads only, keeps its memory bounded, runs beside a busy service without a false alarm, and ends with an error if anything differs, also if an entry is wrong and the balance is right.
+1. `loom ledger verify` compares the log, each entry, each balance and each yearly total in one snapshot, and checks that the balances of each unit add up to zero. It reads only, keeps its memory bounded, runs beside a busy service without a false alarm, and ends with an error if anything differs, also if an entry is wrong and the balance is right.
 2. `loom ledger rebuild` writes them again as section 5 says, on request only. A test damages each table, repairs it while transfers go on, and stops the repair in the middle. One gives an account too high a balance: a transfer that only this balance allows is refused while the account is held.
 
 ## L08 Fit the rest of Loom
 status: todo
 checks: sh specs/loom-held-resources-check.sh '+TestLedgerLifecycle' . ./internal/e2e ./cli/... ./loomtest && go vet ./... && git diff --check
-needs: L05
+needs: L05, L12
 files: **
 pass-env: LOOM_TEST_PG
 
@@ -141,7 +141,7 @@ pass-env: LOOM_TEST_PG
 ## L09 Measure and break it
 status: todo
 checks: sh specs/loom-held-resources-check.sh '+TestLedgerCrash +TestLedgerOverlap' . ./internal/e2e && go vet ./... && git diff --check
-needs: L04, L06, L07, L08, L11
+needs: L04, L06, L07, L08, L11, L12
 files: **
 pass-env: LOOM_TEST_PG
 
@@ -177,3 +177,19 @@ this client never records the floor, and an older build can start that should no
 ### Requirements
 1. A client remembers a floor only once a transaction that wrote or saw it has committed. The test appends a new type twice in one dispatch, fails it, appends the type again on the same client, and finds the floor.
 2. A dispatch of types whose floors are known sends no more statements than before.
+
+## L12 Keep yearly totals
+status: todo
+checks: sh specs/loom-held-resources-check.sh '+TestLedgerTotals +TestLedgerTotalsTogether' . ./internal/e2e ./sdl ./gen ./schema && go vet ./... && git diff --check
+needs: L05
+files: **
+pass-env: LOOM_TEST_PG
+
+### Requirements
+1. `total` parses, formats, round-trips and generates as section 9 of the spec shows. Every refusal listed there names the file and line, and has a test. A ledger without a total sends no more statements than before.
+2. Each step changes the totals in its own transaction, by adding in the database, on both stores. Many callers at once on an account and year that has no row yet end with the exact sum, and a rollback leaves nothing behind.
+3. The year follows the declared step, date and zone: a test has a transfer a second before and a second after midnight of the new year in New York, one with an old `At`, one whose settle carries an earlier date than its pending step, and one on a machine without zone data.
+4. A failure and each part of a return is taken off in the year in which the transfer was counted. A test counts in December and returns in January, in parts, and has a transfer that fails before it counted. No total falls below zero.
+5. `Client.Total`, `Client.Totals` with its smallest amount and list of accounts, `RecordedBy` and `Client.TotalChanges` answer as section 9 says, paged and with both dates. A handler sees in the transaction that is under way what it has just posted, also with the smallest pool that Loom allows.
+6. A total that is declared after transfers were posted cannot be read until it is filled. `loom ledger rebuild` fills it while transfers go on, can be stopped and repeated, and ends with the sum of the entries. If L07 has not made that command yet, this item makes the part that it needs.
+7. A build that declares another rule under the same name does not start. Two builds with and without the total on one PostgreSQL database both keep it.
