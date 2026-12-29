@@ -65,11 +65,14 @@ before. In both cases the row is then deleted conditionally:
 ```sql
 DELETE FROM loom_timers
 WHERE service = $1 AND key = $2 AND fire_at = <leased fire_at> AND command = <claimed command>
+  AND meta->>'claimed_until' IS NOT NULL
 ```
 
 A reaction that re-armed the same key has already changed `fire_at` and
 `command` through `writeTimer`'s upsert. That row is the next firing, so the
-delete leaves it alone. The park and the delete for a failed fire commit
+delete leaves it alone. A key can also be armed again for the very microsecond at which the lease ends, with a
+command that reads the same. The upsert takes the mark of the claim out of `meta`, so that row stays too. (Changed 2026-12-29:
+up to v0.223.0 the delete did not look at the mark, and such a timer was lost.) The park and the delete for a failed fire commit
 together.
 
 We chose the lease over the goal statement's `DELETE … RETURNING` claim,
@@ -100,6 +103,90 @@ it has fired. The rest of this decision stands.
 waits for the slot, one statement deletes its row, on the same condition as above, and
 claims the next row of the same aggregate instance. It is autocommitted too, so no transaction is
 open during a fire. If it fails, both rows are due again, and the first goes first.
+
+**Changed 2026-12-28:** the claim itself keeps the order of an aggregate instance
+(`timer_lane.go`). It takes a row only if nothing for that instance goes before it, by the
+command that each row has at that moment. What a runner read before may be out of date: another
+instance has given a row back, or a key was armed again, for another instance or namespace too. The
+index `loom_timers_lane` answers this with one short look, however many rows are due.
+
+- An entry of an index on PostgreSQL has room for about 2,700 bytes, and v0.223.0 stores any namespace beside a key that
+  fits in the primary key. So there the new indexes have a hash for the instance and its namespace, and of a key its first 100 characters and a
+  hash. The statement asks for the whole values too. `loom_timers_order` has the service too, and leaves out one whose name has 1,000 bytes or
+  more: the pages of that one are read by `loom_timers_due`. Timers that are due at the same time, with keys that begin with the
+  same 100 characters, fire in the order of that hash.
+- On PostgreSQL a statement sees what was committed when it began, and so not a claim that is
+  being made. So the claims for one instance take turns, by an advisory lock that lasts as long as the
+  claim. The lock is taken by a statement of its own, before the claim, in the same transaction and
+  the same round trip. That statement also deletes the row that has fired, if there is one. The
+  claim of a row that has just moved to the instance waits for the one that is being made there,
+  and then sees it. SQLite has one writer.
+- The lease counts from when the row is locked, and no lock is waited for after that. If
+  somebody holds the row that has fired, its delete waits before the claim begins.
+- The statement reads from the command's JSON where it goes, as `CommandBase` stores it. That is
+  certain only if the command embeds `CommandBase`, has `CommandTarget` from there and has no JSON
+  methods of its own, as each generated one does. The Go type shows that (`targetInJSON`), and examples could not: a
+  command may look elsewhere for one value and not for another. For any other command
+  all timers of its aggregate, or its record, are one lane: they fire one at a time in due
+  order, as all timers of a client did in v0.223.0. The console, the open work of a workflow, fixtures and
+  replays ask such a command itself (`storedTarget`). An `upcast` of a command has to keep
+  `aggregate_id` and `namespace`, since the lane is read before it runs. A claim in such a lane also passes over what is due
+  earlier in other lanes: with 20,000 of those it took 4 ms on SQLite and 10 ms on PostgreSQL.
+- A command type may have been written by hand when an older build stored a command of it, with a name such as `Namespace`
+  in its JSON, or an ID without hyphens, in capitals, in braces or as a URN. Go reads each of those, and the statement finds
+  something else or nothing. So a client asks once, before it reads any timer, whether a command is stored that does not have
+  both names once and an ID as `CommandBase` writes it. The timers of its aggregate then share one lane too (`widenLanes`), and
+  the console, the open work of a workflow, fixtures and replays ask each command of that type itself (`askedCommands`). That reads the service's
+  timers once: with 100,000 of them it took 0.2 s on PostgreSQL and 0.3 s on SQLite.
+- SQLite cannot parse each command that it stores: it gives up at 1,000 levels of lists and objects, where Go reads 10,000. So the claim, the
+  index and whatever else reads a command there ask first whether SQLite can (`json_valid`). If it cannot, or if the command has no ID, nobody knows for
+  which instance it is. Then all timers of its aggregate are one lane, or all retries if it is one, from when a client first
+  reads such a row, and that client begins its reads again. Whatever `v0.223.0` can have stored as a command or as metadata, on either
+  store, can be migrated, and fires or is parked as there ([each kind](../measurements/release-candidate/results/timer-shapes-v0.223.0.txt)). A row
+  with an empty text as its command stayed due for ever on SQLite, and is parked now.
+- When a client is closed, nothing more starts. What had begun and then ends well is recorded, however
+  long the store takes for that, and does not run again: a command that has committed, an `Every`
+  function, a reaction, a look. So is an event that a process has handled, by its checkpoint, and the client keeps the lead of the processes until that is written, for at most 30 seconds, so that no other
+  client reacts to the event meanwhile ([ADR 0010](0010-a-newer-generation-takes-the-process-lease.md)). `Close` waits for it for as long as its own context allows. A process that
+  ends before is a crash, after which it runs again. A commit under way has 5 seconds from the
+  close. If it is given up then, the command runs again. That holds only for the end of the client: if whoever called `Dispatch` ends its
+  context before the commit, nothing is committed. What ends with an error after the close may have
+  been cut off by it, so it runs again. SQLite rolls a transaction back that is cut off
+  before its commit, and that command runs again too.
+  A look that answers with commands after the close is made again, since none of them may start any more. v0.223.0 makes each look
+  again that has not returned, or is not recorded, when the close comes, also one without commands.
+
+Known limits of when a timer fires, and of the order. v0.223.0 has each of them too, or keeps no such order at all
+([what it does](../measurements/release-candidate/results/timer-limits-v0.223.0.txt)):
+
+- On PostgreSQL a due row that another transaction holds locked, such as one that arms or cancels the same key and does not
+  end, is passed over at each poll until that transaction ends. It has no bound but that. Later commands to the
+  same instance wait for it as well, to keep the order. v0.223.0 passes over the row too, but fires those behind it meanwhile.
+- The row of a claimed timer is what tells other clients that its command is under way. If the key is armed again
+  after the claim, the row is that of a new firing, and if it is cancelled (`CancelTimer`), the row is gone. The claimed command still
+  runs. So another client can start the next command to that instance beside it, or even before it has begun. In one client they keep
+  their order. v0.223.0 does the same: it runs the claimed command as well, and keeps no order between clients.
+- A command commits first, and the row of its timer is deleted after that. If the store refuses the delete, the timer is due again and its command
+  runs once more, also in a client that goes on. On SQLite that happens when other writers keep the database locked for more than 5 seconds. v0.223.0 does
+  the same ([shown here](../measurements/release-candidate/results/timer-again-v0.223.0.txt)).
+- v0.223.0 claims rows without looking at the order. While it runs beside this release on the same
+  database, the order holds only among the clients of this one.
+- Each client asks for itself, when its timers start, whether commands with another spelling are stored, as above, and keeps the
+  lanes that follow from the answer for as long as it lives. So while such commands are stored, or were when some client
+  started, two clients can see different lanes. The same goes for a command whose instance is not known, until each client has read it. Then the order holds within each client only: commands to one instance can
+  fire beside each other in two clients, or the later one first. A client that started before a command with another spelling was stored, by v0.223.0 beside
+  it, does not know of that one at all, and may misplace it on its own too. It ends when all clients have been started again
+  once no such command is stored. v0.223.0 keeps no order between clients.
+- If several clients fire from one lane, one of them can find each row that it claims already fired by another. It then reads for that lane
+  again after the next poll. All of them fire, and the pages that are read for it have a bound (`timer_backlog.go`), but it grows
+  with the claims that are lost. v0.223.0 claims up to 50 rows in one statement and does not read them before.
+- If a client is stopped while a process of it has handled an event, and its checkpoint takes longer than 30 seconds or the connection that has
+  the lead breaks, another client reacts to that event too. v0.223.0 gives the lead up as soon as it is stopped, so
+  there it can happen at each stop, also of one that runs beside this release.
+- SQLite stores a text with bytes that are not valid UTF-8, and a timer whose key has some fires as any other. But a command, and the event of
+  a retry, are stored as JSON, which has U+FFFD in the place of each such byte. So a command to a namespace with one goes to the namespace
+  with U+FFFD, and the retry of a process whose own name has one is parked as a dead letter, since no process has the name that was stored.
+  v0.223.0 does the same ([shown here](../measurements/release-candidate/results/timer-names-v0.223.0.txt)). PostgreSQL refuses to store such a text, in either release.
 
 **Changed 2026-12-26, for SQLite:** the lease is only the fallback there. All clients
 of a SQLite file are on one host, so the kernel can say whether the holder of a claim
@@ -178,8 +265,8 @@ every client on the file has to look in the same one.
 - If a process may not even read the claim files of another, as when two users share a database and the
   file mode of one keeps the other out, it has only the lease to go by: a timer that fires for more than 5 minutes may
   be fired a second time, and one whose process died waits for up to 5 minutes. The log says so.
-- A claim is written as JSON, which cannot hold bytes that are not valid UTF-8. If a timer's key (`WithKey`) or the name
-  of its service has such bytes, Loom does not know the file of its claim again. The timer has only its lease: if it
+- A claim is written as JSON, which cannot hold bytes that are not valid UTF-8. If a timer's key (`WithKey`), or the name
+  of its service, its aggregate or its command type, has such bytes, Loom does not know the file of its claim again. The timer has only its lease: if it
   fires for more than 5 minutes it may be fired a second time, and if its process was killed it waits for up to 5 minutes. After a
   kill the file stays for good. If the path of the database has such bytes, that holds for every timer on it, and Loom does not know its own
   folder either. The log then says that Loom did not make the file, or the folder. A key of more than about 1 MiB has the same effect as

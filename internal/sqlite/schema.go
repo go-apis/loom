@@ -103,7 +103,10 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
 CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
-CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
+-- SQLite cannot read each text that Go stores, and no row with one could be written if an index failed on it (timerSQL)
+CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE CASE WHEN json_valid(meta) THEN meta->>'claimed_until' END IS NOT NULL;
+-- the rows of each lane (timer_lane.go), claimed ones first: a claim asks whether any goes before its own
+CREATE INDEX IF NOT EXISTS loom_timers_lane ON loom_timers (service, (CAST(CASE WHEN json_valid(command) THEN COALESCE(command->>'aggregate_id', command->'event'->>'aggregate_id', '') ELSE '' END AS TEXT)), (CAST(CASE WHEN json_valid(command) THEN COALESCE(command->>'namespace', command->'event'->>'namespace', namespace) ELSE namespace END AS TEXT)), (COALESCE(CASE WHEN json_valid(meta) THEN meta->>'claimed_until' END, 'waits')), fire_at, key);
 
 -- What tells the files of the timer claims from others (timer_files.go): one
 -- row, with id 1, written with the first claim. PostgreSQL has no such files.

@@ -109,10 +109,13 @@ func (c *Client) Retries(ctx context.Context, f RetryFilter) (RetryPage, error) 
 		return page, retryRequestError("loom: not a cursor of this list")
 	}
 
-	record, mark, holder := `command #- '{event,data}'`, timerClaimMark, `''`
+	sealed := `COALESCE(command->'event'->>'data' LIKE '%"` + piiPrefix + `%', false)`
+	record, mark, holder := `CASE WHEN jsonb_typeof(command->'event') = 'object' THEN command #- '{event,data}' ELSE command END`, timerClaimMark, `''`
 	if c.pool == nil {
-		record, mark, holder = `json_remove(command, '$.event.data')`, `fire_at`, `COALESCE(meta->>'`+timerClaimedBy+`', '')`
+		record, mark, holder = `CASE WHEN json_valid(command) THEN json_remove(command, '$.event.data') ELSE command END`, `fire_at`, `COALESCE(`+timerSQLite.by+`, '')`
+		sealed = `CASE WHEN json_valid(command) THEN ` + sealed + ` ELSE CAST(command AS TEXT) LIKE '%"` + piiPrefix + `%' END`
 	}
+	asks := c.timerSQL()
 	args := []any{c.reg.Service, retryTimerType, f.After}
 	where := ""
 	match := func(expr, value string) {
@@ -122,16 +125,16 @@ func (c *Client) Retries(ctx context.Context, f RetryFilter) (RetryPage, error) 
 		}
 	}
 	match(`namespace`, f.Namespace)
-	match(`command->>'process'`, f.Process)
-	match(`command->'event'->>'aggregate_type'`, f.Aggregate)
+	match(asks.process, f.Process)
+	match(asks.eventOf, f.Aggregate)
 	if f.ID != uuid.Nil {
-		match(`command->'event'->>'aggregate_id'`, f.ID.String())
+		match(asks.target, f.ID.String())
 	}
 	args = append(args, f.Limit+1)
 	rows, err := c.db.Query(ctx, `
 		SELECT key, namespace, fire_at, created_at, `+record+`,
-		       COALESCE(command->'event'->>'data' LIKE '%"`+piiPrefix+`%', false),
-		       COALESCE(meta->>'`+timerClaimed+`' = `+mark+`, false), fire_at > now(), `+holder+`
+		       `+sealed+`,
+		       COALESCE(`+asks.until+` = `+mark+`, false), fire_at > now(), `+holder+`
 		FROM loom_timers
 		WHERE service = $1 AND command_type = $2 AND key > $3`+where+`
 		ORDER BY key LIMIT $`+strconv.Itoa(len(args)), args...)

@@ -571,7 +571,7 @@ func (c *Client) WorkflowVersions(ctx context.Context) ([]WorkflowVersion, error
 			UNION ALL
 			SELECT 'delivery', process, version, NULL FROM loom_delivery_versions WHERE service=$1 AND version > 0
 			UNION ALL
-			SELECT 'delivery', process, version, NULL FROM (`+unrecordedDeliveriesSQL+`) unrecorded
+			SELECT 'delivery', process, version, NULL FROM (`+c.unrecordedDeliveriesSQL()+`) unrecorded
 		) work GROUP BY kind, name, version ORDER BY kind, name, version`, c.reg.Service)
 	if err != nil {
 		return nil, err

@@ -90,6 +90,7 @@ projection that can lag the log.
 | Startup | [runners](../../runner.go) | `Start` |
 | Background work and its end | [close](../../close.go) | `Close` |
 | Due timers side by side, and their order | [timers](../../timer_runner.go) | `timerRunner` |
+| Which rows keep an order, and the claim that keeps it | [lanes](../../timer_lane.go) | `claimTimer` |
 | Which due timer is next, whatever the backlog | [backlog](../../timer_backlog.go) | `timerBacklog` |
 | How timers and process steps share the pool, and the least one | [shares](../../pool_shares.go) | `planPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
@@ -127,8 +128,9 @@ On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)),
 is how others tell a claim of a dead process from that of a living client. Others may have
 files in the same folder: only [`timerFiles`](../../timer_files.go) knows
 Loom's own, so open, make and remove none without it.
-Rows that must keep an order share a lane (`timerLane`). Only the runner's goroutine
-touches what it knows of the lanes. Pages are read beside it, and what happened meanwhile (`timerRead`) is
+Rows that must keep an order share a lane (`timerLane`). The statement that claims a row
+checks that order (`firstOf`), for all instances of the service. Sizes of pages are fields (`timerSizes`) so that a test can have small ones. What a runner knows of the lanes
+only tells it what to try, and only its own goroutine touches that. Pages are read beside it, and what happened meanwhile (`timerRead`) is
 weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane (`fireOn`),
 but a schedule's tick may not, since its row stays. Anything new that a client
 keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`

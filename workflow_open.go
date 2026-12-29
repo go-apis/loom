@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -260,6 +261,13 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 			return s, false, err
 		}
 	}
+	args := []any{c.reg.Service, in.namespace, in.id.String(), retryTimerType}
+	bind := func(arg any) string { args = append(args, arg); return "$" + strconv.Itoa(len(args)) }
+	asked, err := c.askedCommands(ctx, q)
+	if err != nil {
+		return s, false, err
+	}
+	isAsked, asks := c.isAsked(asked, bind), c.timerSQL()
 	// One query each: SQLite does not say that a column of a UNION is a time.
 	for _, stored := range []struct {
 		kind, query string
@@ -268,11 +276,12 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 		{"batch", `SELECT i.command_type, i.command_version, NULL FROM loom_batch_items i
 			JOIN loom_batches b ON b.service=i.service AND b.id=i.batch_id AND b.status='running'
 			WHERE i.service=$1 AND i.status IN ('pending','working') AND i.command->>'aggregate_id'=$3 AND i.command->>'namespace'=$2
-			ORDER BY i.command_type, i.batch_id`, nil},
+			ORDER BY i.command_type, i.batch_id`, args[:3]},
 		{"plan", `SELECT command_type, command_version, expires_at FROM loom_plans
-			WHERE service=$1 AND namespace=$2 AND target_id::text=$3 ORDER BY command_type, id`, nil},
+			WHERE service=$1 AND namespace=$2 AND target_id::text=$3 ORDER BY command_type, id`, args[:3]},
 		{"timer", `SELECT command_type, command_version, fire_at FROM loom_timers
-			WHERE service=$1 AND namespace=$2 AND command_type<>$4 AND command->>'aggregate_id'=$3 ORDER BY command_type, key`, []any{retryTimerType}},
+			WHERE service=$1 AND ` + asks.namespace + `=$2 AND command_type<>$4 AND ` + asks.target + `=$3 AND NOT ` + isAsked + `
+			ORDER BY command_type, key`, args},
 	} {
 		var found []OpenItem
 		if err := list(&found, func(row ScanRow, o *OpenItem) error {
@@ -282,10 +291,38 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 				o.Deadline = at(*due)
 			}
 			return err
-		}, stored.query, append([]any{c.reg.Service, in.namespace, in.id.String()}, stored.args...)...); err != nil {
+		}, stored.query, stored.args...); err != nil {
 			return s, false, err
 		}
 		open.Commands = append(open.Commands, found...)
+	}
+	if len(asked) > 0 || c.pool == nil { // each timer of these, since only the command itself says where it goes
+		args = []any{c.reg.Service, in.namespace, in.id.String()}
+		which := asks.target + ` = ''` // the index has these
+		if len(asked) > 0 {
+			which = c.isAsked(asked, bind)
+		}
+		var found []OpenItem
+		if err := list(&found, func(row ScanRow, o *OpenItem) error {
+			var due time.Time
+			var command []byte
+			var is bool
+			if err := row.Scan(&o.Name, &o.Version, &due, &command, &is); err != nil {
+				return err
+			}
+			o.Owner, o.Deadline = "timer", at(due)
+			if namespace, id, ok := c.storedTarget(o.Name, o.Version, command); ok {
+				is = namespace == in.namespace && id == in.id
+			}
+			if !is {
+				*o = OpenItem{}
+			}
+			return nil
+		}, `SELECT command_type, command_version, fire_at, command, `+asks.namespace+`=$2 AND `+asks.target+`=$3 FROM loom_timers
+			WHERE service=$1 AND `+which+` ORDER BY command_type, key`, args...); err != nil {
+			return s, false, err
+		}
+		open.Commands = append(open.Commands, slices.DeleteFunc(found, func(o OpenItem) bool { return o.Name == "" })...)
 	}
 	// Another aggregate may have an instance of the same ID.
 	open.Commands = slices.DeleteFunc(open.Commands, func(o OpenItem) bool {

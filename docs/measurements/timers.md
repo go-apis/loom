@@ -112,6 +112,56 @@ v0.223.0 the test files were copied into its tree, as above.
 go test -run '^$' -bench '^BenchmarkTimerBacklog$' -benchtime 1x .
 ```
 
+### With the order checked by each claim
+
+Since 2026-12-28 the statement that claims a timer also checks that nothing goes before it for
+its instance ([ADR 0002](../adr/0002-no-transaction-across-a-dispatch.md)). `BenchmarkTimerBacklog`
+against the commit before (`c47e15f`), which is "Now" in the table above. Both builds ran at the same
+moment, each on a database of its own, so only their ratio counts. Median (lowest to highest) of 5
+rounds, and of 9 for many instances in memory:
+
+| Store | Due | Instances | After, against before |
+| --- | --- | --- | --- |
+| PostgreSQL | 20,000 | one | 0.94 (0.93 to 0.95) |
+| PostgreSQL | 20,000 | 20,000 | 0.99 (0.99 to 1.00) |
+| PostgreSQL | 100,000 | one | 0.94 (0.94 to 0.95) |
+| PostgreSQL | 100,000 | 100,000 | 0.99 (0.99 to 0.99) |
+| SQLite, on a disk | 20,000 | one | 1.00 (1.00 to 1.00) |
+| SQLite, on a disk | 20,000 | 20,000 | 1.00 (1.00 to 1.01) |
+| SQLite, in memory | 20,000 | one | 1.01 (1.01 to 1.01) |
+| SQLite, in memory | 20,000 | 20,000 | 0.97 (0.95 to 0.97) |
+
+- Timers to one instance on PostgreSQL are about 6% slower, 0.1 ms each, and so 6% slower than
+  in v0.223.0. The statement that deletes the row that has fired and claims the next one is the cause: it takes 0.32 to
+  0.34 ms where it took 0.26, and the other statements of a fire take what they did. It now looks in the index
+  `loom_timers_lane` for what goes first, and takes an advisory lock before that, in a statement of its own, since the look
+  has to see what was committed until then. It takes no round trip more, so with a network in between, which each fire crosses
+  six times, the share is smaller. The server here was on the same host, with its data in memory.
+- That look also passes the entries of the instance's timers that have fired since the last vacuum of
+  `loom_timers`, as PostgreSQL keeps them until then. For each 1,000 of those a claim takes 0.007 ms
+  longer, or 0.01 ms with keys as long as the default ones: 0.14 ms after the first 1,000, 0.26 to 0.35 ms
+  after 20,000, and 0.15 ms again after a `VACUUM`. By default autovacuum comes once a fifth of the table
+  has changed, and looks every minute. Timers to many instances do not pass each other's entries.
+- However many are due, a claim reads that index alone, whatever the planner knows of the table
+  (`TestAClaimReadsItsLaneAlone`).
+- On PostgreSQL the entries of `loom_timers_lane` and `loom_timers_order` have hashes instead of whole namespaces and keys since
+  2026-12-29, so that names of any length fit. A claim takes as long as before for one instance (0.157 ms, the median of 2,800, in 4 rounds
+  in turn), and 0.158 ms instead of 0.146 with an instance for each timer. `BenchmarkTimerBacklog` with 20,000 due gave 0.98 to 1.00 of the
+  timers/s before for one instance and 0.99 for many, in 4 rounds in which both builds ran at the same moment. Pages are read from the
+  index as before (`TestAPageIsReadInTheDueOrder`).
+- A sweep of more than a page counts once, at its end, how many rows are due. With 100,000 that took 9 ms on PostgreSQL and 4 ms on
+  SQLite, beside about 200 pages that it has read. The benchmark gave 0.99 to 1.00 of the timers/s without it, in 3 rounds.
+- SQLite compiles a statement each time it is run, and the longer claim took 0.06 ms more for that. So the claim and the
+  delete after a fire stay compiled (`withSQLiteKept`). Before that, many instances in memory were about 35% slower.
+  They are 3% slower now. Each update of a row also has `loom_timers_lane` to keep, which takes 0.01 to 0.02 ms.
+- Since 2026-12-29 the claim and that index ask on SQLite whether it can parse a command before they do. With 20,000 due on a disk, `BenchmarkTimerBacklog`
+  gave 0.98 to 1.02 of the timers/s without it, for one instance and for many, in 3 rounds in which both builds ran at the same moment. In memory
+  that costs about 0.05 ms for each timer: `BenchmarkTimers` gave 2,418 timers/s instead of 2,747, the mean of 12 rounds in turn. PostgreSQL has no such check, and gave the same.
+- The bound on the pages that a timer which could start waits for is in `timer_backlog.go`, and
+  `TestTimersPastTheFirstPageFire` holds it to that, on pages of 50 rows instead of 500, with 1, 2 and 4 slots, with a poll after each page and with commands
+  that run for longer than all of them. It also has another instance fire a timer between each read and the claim that follows, with 40 and 101 due.
+  A runner that loses all of its claims that way reads about 3 pages for each on PostgreSQL and 7 on SQLite, and every timer fires once.
+
 ## The smallest pool
 
 A client without processes needs the connections it keeps for good, one for each timer that

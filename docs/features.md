@@ -161,7 +161,8 @@ command's `@v`, and a stored command behind the current version is lifted
 through its declared `upcast X @from(n)` hops (the `CommandUpcasts` stub)
 before the handler sees it. `Migrate` refuses, naming the command and the
 stored rows, while one holds a version no hop brings forward. Rows stored
-before the version existed read as v1.
+before the version existed read as v1. A hop must keep `aggregate_id` and
+`namespace`: a timer waits in the order of the instance that its stored form names.
 
 Makes unnecessary: keeping a command's fields additive forever because a
 timer might still hold the old shape; draining timers and waits before a

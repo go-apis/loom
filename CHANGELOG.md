@@ -40,8 +40,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   unless set, or fewer if a small pool has no room for them beside the process steps, and 5 on SQLite. One call that hung held up all of them before. A row is
   claimed only once it can start, so one that waits no longer uses up its lease and
   is not fired twice for it. Commands to the same aggregate instance keep their due
-  order, and instances take turns. With 20,000 and 100,000 due, timers fire as fast as in
-  `v0.223.0` or faster, since due rows are read a page at a time beside the fires. `Migrate` adds two indexes to
+  order, also among several clients and when a key is armed again for another instance or namespace, and instances take turns.
+  While `v0.223.0` runs beside this release, that order holds only among the clients of this one. With 20,000 and 100,000 due,
+  timers to many instances fire more than twice as fast on PostgreSQL as in `v0.223.0`, and those to a single one about 6% slower,
+  since each claim checks the order. If a command type has a `CommandTarget` or JSON methods written by hand,
+  the timers of its whole aggregate fire one at a time, as before. A timer whose key is armed again or cancelled after it was claimed, and one whose row another
+  transaction holds, have [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md), as in `v0.223.0`. Due rows are read a page at a time beside the fires. `Migrate` adds three indexes to
   `loom_timers` for it, and keeps the old one. **Functions and reactions that share memory now have to guard it**, or set
   `TimerConcurrency: 1` to fire everything in turn as before
   ([timers](README.md#timers), [measurements](docs/measurements/timers.md)).
@@ -122,8 +126,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   completes it. Loom does not repeat a dispatch that ends in a deadlock.
 - A service that stops no longer leaves a timer claimed that it did not fire. On PostgreSQL that one, and what waits behind
   it for the same instance, then waited for the end of the claim, up to 5 minutes. `v0.223.0` could leave a whole batch.
-  A timer whose command has committed is now removed also if the service stops at that moment. A stop in the middle
+  A timer whose command has committed is now removed also if the service stops at that moment. On SQLite a stop in the middle
   of the commit itself can still have the command run once more, as before.
+- **After `Client.Close`, or once the context of `Start` has ended, no `Client.Every` function, look, `@retry` reaction or stored command starts.**
+  One that was running and then returns without an error is recorded, however long the store takes for that, and does not run again because of the
+  stop. Nor does a process repeat the commands that it returned for an event: its checkpoint is written also after the stop, and on
+  PostgreSQL it keeps the lead of the processes until then, for at most 30 seconds, so that no other instance repeats them meanwhile. A process or a connection that dies
+  before that is still a crash, after which they are repeated ([limits](docs/adr/0002-no-transaction-across-a-dispatch.md)).
+  `Close` waits for it for as long as its context allows. `v0.223.0` repeated it later. One that returns an error after the stop still runs again, since the stop may have caused it.
+- `GET /timers` and the open work of a workflow show a timer in the namespace of its present command, also if its key was first
+  armed for another one.
+- A timer whose key is armed again for the very microsecond at which the lease of its claim ends, with a command that reads the same,
+  is no longer lost. In `v0.223.0` the end of the earlier firing removed it.
 - **A batch now completes when the service was stopped in the middle of a chunk.** `v0.223.0` looked for
   completion only at the end of a chunk, so such a batch could stay `running` for ever with every item done. The last item
   now completes its batch in its own transaction. Batches that an older build left like that are

@@ -6,7 +6,9 @@ resource calls, timers, batches, the relay, projections, processes, bus
 deliveries, elections, the watchdog, the listener, retention and series
 maintenance. A call that writes and that a caller has under way, such as `Dispatch`
 or `RedriveDeadLetter`, is waited for too, and is not canceled. So whatever it does
-outside is still recorded. Then it closes the SQLite file that `Config.SQLitePath` named, and
+outside is still recorded. So is a timer, a look, a batch item, a process's reaction or a `Client.Every` function that was
+running and ended without an error, however long the store takes for that. The instance that leads the service's processes gives
+the lead up only after that, or after 30 seconds, so no other instance reacts to the same event meanwhile. Then it closes the SQLite file that `Config.SQLitePath` named, and
 last gives up the controller lock of a local resource driver.
 
 ## Order for a server
@@ -45,7 +47,7 @@ pool.Close()
 
 - `nil`: nothing of the client runs any more, and its store is closed.
 - A `*loom.CloseError`: `ctx` ended first. `Running` names what still runs, such
-  as `timers`, `loops`, `redrive` or `process:billing`, and `errors.Is` finds the context's
+  as `timers`, `loops`, `redrive` or `process:billing` (and `process lease` with that, which it still holds for it), and `errors.Is` finds the context's
   error. The store is still open and the controller lock is held, so no second
   controller with a local driver can start. On SQLite no other client takes a timer
   that this one still fires. Call `Close` again to go on waiting.

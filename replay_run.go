@@ -440,11 +440,22 @@ func (r *replayRun) collect(ctx context.Context) error {
 		WHERE service=$1 AND escalated_at IS NULL AND completed_at IS NULL`, named("ending")); err != nil {
 		return err
 	}
-	if err := each(`SELECT namespace, key, command_type, fire_at FROM loom_timers WHERE service=$1`, func(row ScanRow) error {
-		var namespace, key, command string
+	asked, err := r.c.askedCommands(ctx, r.c.db)
+	if err != nil {
+		return err
+	}
+	if err := each(`SELECT `+r.c.timerSQL().namespace+`, `+r.c.timerSQL().target+`, key, command_type, fire_at, command_version, command FROM loom_timers WHERE service=$1`, func(row ScanRow) error {
+		var namespace, target, key, command string
 		var at time.Time
-		if err := row.Scan(&namespace, &key, &command, &at); err != nil {
+		var version int
+		var stored []byte
+		if err := row.Scan(&namespace, &target, &key, &command, &at, &version, &stored); err != nil {
 			return err
+		}
+		if target == "" || slices.Contains(asked, command) { // as isAsked
+			if to, _, ok := r.c.storedTarget(command, version, stored); ok {
+				namespace = to
+			}
 		}
 		add(replay.Instance{Namespace: namespace}, "timer", key, command, at)
 		return nil

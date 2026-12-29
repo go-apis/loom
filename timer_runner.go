@@ -2,8 +2,6 @@ package loom
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -25,8 +23,8 @@ import (
 // (timerLane): that of the aggregate instance its command goes to, that of the
 // instance whose event a durable retry reacts to, or one of its own. A lane
 // fires one row at a time, in due order, also across processes: a claim is
-// marked in the row's meta (timerClaimed), and no process starts a row whose
-// lane holds one that another process fires. On SQLite the file of a claim says
+// marked in the row's meta (timerClaimed), and only the first row of a lane that has
+// no claimed one can be claimed (timer_lane.go). On SQLite the file of a claim says
 // so for as long as it fires, and gives the row back if its process dies
 // (timer_hold.go).
 //
@@ -37,6 +35,7 @@ type timerRow struct {
 	key, lane string
 	at        time.Time
 	writes    bool   // it fires a command: one transaction from end to end
+	marked    bool   // it is claimed, or was when its lease ran out (timerClaimed)
 	claim     string // the last claim on it, on SQLite (timerClaimedBy)
 }
 
@@ -56,8 +55,9 @@ type timerFired struct {
 	// has to be answered: with the row to go on with, or with none, and then the
 	// fire ends as any other.
 	next chan *timerRow
-	// before is a row that was fired, when going on with row failed. It is due again if
-	// it could not be deleted either.
+	// before is a row of the lane that goes before row, which was not fired: one that has
+	// to fire first, or that somebody fires. When going on with row failed it is the one
+	// that was fired. That is due again if it could not be deleted either.
 	before *timerRow
 }
 
@@ -78,18 +78,23 @@ type timerRunner struct {
 
 	reading *timerRead      // the read under way
 	pages   chan *timerRead // has room for it
+	widened int64           // Client.widened when the lanes were read
 	stopped bool            // nothing is read or started until the next poll: a read failed
 }
 
 func (c *Client) newTimerRunner(limit int) *timerRunner {
-	r := &timerRunner{c: c, limit: limit, done: make(chan timerFired, 2*limit), firing: map[string]timerRow{}, handed: map[string]timerRow{}, pages: make(chan *timerRead, 1)}
-	few := max(timerLanesFew, 2*limit)
+	r := &timerRunner{c: c, limit: limit, done: make(chan timerFired, 2*limit), firing: map[string]timerRow{}, handed: map[string]timerRow{}, pages: make(chan *timerRead, 1), widened: c.widened.Load()}
+	sizes := c.timerSizes
+	if sizes == (timerSizes{}) {
+		sizes = timerSizes{timerPage, timerLaneRows, timerLanesFew}
+	}
+	sizes.few = max(sizes.few, 2*limit)
 	if c.pool != nil {
-		r.backlogs = []*timerBacklog{newTimerBacklog(func(bool) bool { return true }, limit, few)}
+		r.backlogs = []*timerBacklog{newTimerBacklog(func(bool) bool { return true }, limit, sizes)}
 	} else {
 		r.backlogs = []*timerBacklog{
-			newTimerBacklog(func(writes bool) bool { return writes }, 1, few),
-			newTimerBacklog(func(writes bool) bool { return !writes }, limit, few),
+			newTimerBacklog(func(writes bool) bool { return writes }, 1, sizes),
+			newTimerBacklog(func(writes bool) bool { return !writes }, limit, sizes),
 		}
 	}
 	r.poll()
@@ -137,6 +142,7 @@ func (r *timerRunner) next() (row timerRow, found bool) {
 	if r.stopped {
 		return timerRow{}, false
 	}
+	r.relane()
 	var from *timerBacklog
 	at := 0
 	for _, b := range r.backlogs {
@@ -175,7 +181,7 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 			return
 		}
 		defer func() { end() }()
-		if !r.c.newest() { // superseded while it waited: it is the newer build's
+		if ctx.Err() != nil || !r.c.newest() { // superseded while it waited: it is the newer build's
 			fired.lost = true
 			return
 		}
@@ -186,16 +192,19 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 		}
 		settled := false
 		defer func() { hold.end(settled) }()
-		past, cancel := pastStop(ctx, timerStopGrace)
+		past, cancel := pastStop(ctx, r.c.stopGrace)
 		defer cancel()
 		d, ok, err := r.c.claimTimer(past, row, hold, nil)
 		if err != nil || !ok {
 			// After an error the row may be claimed all the same.
 			settled, fired.lost, fired.err = err == nil, true, err
+			if err == nil {
+				fired.before = r.c.timerBefore(ctx, row)
+			}
 			return
 		}
 		if r.c.pool != nil && row.goesOn() {
-			r.fireOn(ctx, past, &fired, d, &end)
+			r.fireOn(ctx, &fired, d, &end)
 			return
 		}
 		if fired.err = r.c.fireClaimed(ctx, d); fired.err != nil {
@@ -207,19 +216,19 @@ func (r *timerRunner) start(ctx context.Context, row timerRow) {
 }
 
 // fireOn fires the claimed command of fired.row on PostgreSQL, and then those behind
-// it in its lane for as long as it is handed another (handOver). One statement
-// deletes the row that was fired and claims the next, so a lane alone with its
+// it in its lane for as long as it is handed another (handOver). One round trip
+// deletes the row that was fired and claims the next (claimTimer), so a lane alone with its
 // backlog needs no more of them than if its rows were claimed together, and
 // still none is claimed before it can start.
 //
-// past is ctx for that statement, and for the one that follows if it fails: a stop
-// waits for both together no longer than for one.
-func (r *timerRunner) fireOn(ctx, past context.Context, fired *timerFired, d dueTimer, share *func()) {
+// That statement records a command that has run, so a stop does not cut it off. If one comes
+// meanwhile, the next command does not start and its claim is given back.
+func (r *timerRunner) fireOn(ctx context.Context, fired *timerFired, d dueTimer, share *func()) {
 	c := r.c
 	for {
 		err := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt})
 		var next *timerRow
-		if err == nil && c.newest() {
+		if err == nil && ctx.Err() == nil && c.newest() {
 			// Whoever waits for a share gets this one.
 			(*share)()
 			var ok bool
@@ -238,19 +247,19 @@ func (r *timerRunner) fireOn(ctx, past context.Context, fired *timerFired, d due
 			}
 			return
 		}
-		claimed, ok, err := c.claimTimer(past, *next, nil, &d)
+		claimed, ok, err := c.claimTimer(recording(ctx), *next, nil, &d)
 		before := fired.row
 		fired.row = *next
 		if err != nil {
 			// d has fired, so it is given back only if it cannot be removed either.
-			if c.deleteClaimed(past, c.db, d) != nil {
+			if c.deleteClaimed(recording(ctx), c.db, d) != nil {
 				c.releaseTimer(d)
 			}
 			fired.lost, fired.err, fired.before = true, err, &before
 			return
 		}
 		if !ok {
-			fired.lost = true
+			fired.lost, fired.before = true, c.timerBefore(ctx, *next)
 			return
 		}
 		d = claimed
@@ -261,6 +270,7 @@ func (r *timerRunner) fireOn(ctx, past context.Context, fired *timerFired, d due
 // its lane if that is the only one that could start in its place.
 func (r *timerRunner) handOver(f timerFired) *timerRow {
 	b := r.backlogOf(f.row.lane) // there is one, on PostgreSQL
+	r.relane()
 	if r.stopped || b.first() >= 0 {
 		return nil
 	}
@@ -295,117 +305,10 @@ func (r *timerRunner) finished(f timerFired) {
 		if b.has(f.row.writes) {
 			b.finished(f.row, lost)
 			if f.before != nil {
-				q := b.queue(f.row.lane)
-				q.head, q.more, q.from, q.closed = f.before.key, true, f.row.pos(), true
-				b.settle(q)
+				b.goesFirst(f.row, *f.before)
 			}
 		}
 	}
-}
-
-// timerRows reads rows of the timer table for the runner, without what they
-// would fire.
-func (c *Client) timerRows(ctx context.Context, where string, args ...any) ([]timerRow, error) {
-	rows, err := c.db.Query(ctx, `
-		SELECT key, command_type, fire_at, namespace, COALESCE(command->>'aggregate_id', ''),
-		       COALESCE(command->>'process', ''), COALESCE(command->'event'->>'aggregate_type', ''),
-		       COALESCE(command->'event'->>'aggregate_id', ''), COALESCE(meta->>'`+timerClaimedBy+`', '')
-		FROM loom_timers WHERE service = $1 AND `+where, append([]any{c.reg.Service}, args...)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []timerRow
-	for rows.Next() {
-		var row timerRow
-		var cmdType, namespace, id, process, eventOf, eventID string
-		if err := rows.Scan(&row.key, &cmdType, &row.at, &namespace, &id, &process, &eventOf, &eventID, &row.claim); err != nil {
-			return nil, err
-		}
-		switch cmdType {
-		case tickType:
-			row.lane = timerLane("tick", row.key)
-		case retryTimerType:
-			row.lane = timerLane("retry", process, eventOf, namespace, eventID)
-		default:
-			row.lane, row.writes = timerLane("command", c.commandOwner(cmdType), namespace, id), true
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
-func timerLane(parts ...string) string {
-	raw, _ := json.Marshal(parts)
-	return string(raw)
-}
-
-// commandOwner names the aggregate or the record that a command is for. One
-// that this build does not know is taken for its own.
-func (c *Client) commandOwner(cmdType string) string {
-	if agg, _ := c.reg.aggregateForCommand(cmdType); agg != nil {
-		return "aggregate " + agg.Name
-	}
-	if rec, _ := c.reg.recordForCommand(cmdType); rec != nil {
-		return "record " + rec.Name
-	}
-	return cmdType
-}
-
-// timerClaimed is the key in a row's meta that marks it as claimed, and not
-// just due soon. Its value is the lease, as microseconds: the mark counts only
-// while fire_at is still that, so whatever writes fire_at afterwards needs not
-// know of it. A release without it neither sets nor heeds it.
-const timerClaimed = "claimed_until"
-
-const timerClaimMark = `((extract(epoch FROM fire_at) * 1000000)::bigint)::text`
-
-// claimTimer leases one due row in one autocommitted statement, if it is still
-// as it was read. SKIP LOCKED passes over one that somebody is writing, and the
-// pushed-out fire_at keeps other pollers off it afterwards, with no lock held.
-// hold is what holdTimer answered for the row. fired, on PostgreSQL, is the row
-// before it: the same statement deletes that one, as deleteClaimed does.
-//
-// ctx is not to end at once when the runner stops (pastStop): the claim could
-// commit all the same, and nobody would know that it is to be given back.
-func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, fired *dueTimer) (d dueTimer, ok bool, err error) {
-	d = dueTimer{key: row.key, dueAt: row.at}
-	if c.pool == nil {
-		// one writer, so nothing to skip: the condition on fire_at is enough.
-		// SQLite gives a time in RETURNING no type, so the lease is bound.
-		d.leasedAt = c.workflowNow().Add(timerLease)
-		err = c.db.QueryRow(ctx, `
-			UPDATE loom_timers SET fire_at = $4, meta = json_set(meta, '$.`+timerClaimed+`', $5, '$.`+timerClaimedBy+`', $6)
-			WHERE service = $1 AND key = $2 AND fire_at = $3
-			RETURNING command_type, command_version, command, meta, created_at`,
-			c.reg.Service, row.key, row.at, d.leasedAt, d.leasedAt.UnixMicro(), hold.id).
-			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.storedAt)
-	} else {
-		with, after, args := "", "", []any{c.reg.Service, row.key, row.at, timerLease.Seconds()}
-		if fired != nil {
-			with = `WITH fired AS (DELETE FROM loom_timers WHERE service = $1 AND key = $5 AND fire_at = $6 AND command = $7 RETURNING 1)`
-			// The next row is not locked before the fired one is. A transaction that
-			// cancels or arms both again can hold the fired one, and waits for the
-			// next: with that one locked here, each would wait for the other.
-			after = ` AND (SELECT count(*) FROM fired) >= 0`
-			args = append(args, fired.key, fired.leasedAt, fired.cmd)
-		}
-		err = c.db.QueryRow(ctx, with+`
-			UPDATE loom_timers t SET fire_at = lease.fire_at, meta = t.meta || jsonb_build_object('`+timerClaimed+`', `+
-			strings.ReplaceAll(timerClaimMark, "fire_at", "lease.fire_at")+`)
-			FROM (
-				SELECT service, key FROM loom_timers
-				WHERE service = $1 AND key = $2 AND fire_at = $3`+after+`
-				FOR UPDATE SKIP LOCKED
-			) due, (SELECT now() + make_interval(secs => $4) AS fire_at) lease
-			WHERE t.service = due.service AND t.key = due.key
-			RETURNING t.command_type, t.command_version, t.command, t.meta, t.fire_at, t.created_at`, args...).
-			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.leasedAt, &d.storedAt)
-	}
-	if errors.Is(err, ErrNoRows) {
-		return d, false, nil
-	}
-	return d, err == nil, err
 }
 
 // startTimerRunner fires due timers until ctx ends. Runs on every
@@ -421,6 +324,16 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration, limit
 		}
 		t := c.clock.NewTicker(ctx, poll)
 		defer t.Stop()
+		for err := c.widenLanes(ctx); err != nil; err = c.widenLanes(ctx) {
+			if ctx.Err() == nil {
+				c.log.ErrorContext(ctx, "timer runner failed", "error", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C():
+			}
+		}
 		r := c.newTimerRunner(limit)
 		var ensured time.Time
 		for {

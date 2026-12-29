@@ -51,6 +51,10 @@ const tickType = "loom:tick"
 // up to Config.TimerConcurrency, but never as itself. One that hangs keeps
 // its slot, so give what it calls a deadline.
 //
+// ctx ends when the client is closed. No call begins after that, and one that then
+// returns nil counts as made. One that returns an error counts as cut off, and
+// is made again as soon as a client runs.
+//
 // Call Every before Start. name is the schedule's, unique among the
 // service's schedules and the schema's; it is how the work is told
 // apart in Status and the timer table, so keep it across builds.
@@ -85,7 +89,8 @@ func (c *Client) scheduleDef(key string) *ScheduleDef {
 
 // ensureSchedules makes the timer table hold exactly the registry's
 // schedules. A new one gets a row due now: its first tick is the
-// deploy's. One whose command changed gets the new command. One whose
+// deploy's. One whose command changed gets the new command, and what
+// was claimed was the old one (timerClaimed). One whose
 // interval shrank is pulled in to no later than one interval from now
 // (plus the claim's lease, so a row being fired is left alone). One the
 // schema no longer declares loses its row. Only the newest generation
@@ -116,6 +121,7 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 				command_type = EXCLUDED.command_type,
 				command = EXCLUDED.command,
 				command_version = EXCLUDED.command_version,
+				meta = CASE WHEN loom_timers.command = EXCLUDED.command THEN loom_timers.meta ELSE EXCLUDED.meta END,
 				fire_at = LEAST(loom_timers.fire_at, now() + make_interval(secs => $6))`,
 			c.reg.Service, ns, key, cmdType, raw, (s.Every + timerLease).Seconds(), version)
 		if err != nil {
@@ -187,16 +193,16 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 		meta, _ := json.Marshal(Metadata{Actor: "schedule:" + def.Name})
 		err = c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, meta, sealedWhen{at: d.storedAt})
 	}
+	if cutOff(ctx, err) {
+		return ctx.Err()
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		c.log.ErrorContext(ctx, "scheduled work failed; the next tick tries again",
 			"schedule", def.Name, "command", d.cmdType, "every", def.Every.String(), "error", err)
 	}
 	// only if it is still the row the claim leased: ensureSchedules may
 	// have pulled it in meanwhile, and that time stands
-	_, err = c.db.Exec(ctx, `
+	_, err = c.db.Exec(recording(ctx), `
 		UPDATE loom_timers SET fire_at = now() + make_interval(secs => $4)
 		WHERE service=$1 AND key=$2 AND fire_at=$3`,
 		c.reg.Service, d.key, d.leasedAt, def.Every.Seconds())
@@ -211,6 +217,9 @@ func (c *Client) runTick(ctx context.Context, def *ScheduleDef) (err error) {
 			err = fmt.Errorf("panic: %v", r)
 		}
 	}()
+	if err := ctx.Err(); err != nil { // it may have ended since the timer was claimed
+		return err
+	}
 	return def.Run(ctx)
 }
 

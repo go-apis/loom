@@ -835,7 +835,8 @@ func (c *Client) parkedDeliveries(ctx context.Context, open map[string]bool) (ma
 //
 // A delivery can have several, and counts once. All are read as an effect's scope,
 // "process:<name>/<service>:<global_seq>".
-const unrecordedDeliveriesSQL = `
+func (c *Client) unrecordedDeliveriesSQL() string {
+	return `
 	SELECT process, event_key, version FROM (
 		SELECT substr(scope, 9, strpos(scope, '/') - 9) AS process, substr(scope, strpos(scope, '/') + 1) AS event_key, max(version) AS version
 		FROM (
@@ -847,7 +848,7 @@ const unrecordedDeliveriesSQL = `
 			SELECT substr(retry_key, 12), 1 FROM loom_dead_letters
 			WHERE service=$1 AND runner='retry' AND retry_key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
-			SELECT substr(key, 12), coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=substr(t.key, 12)), (command->>'version')::int, 1) FROM loom_timers t
+			SELECT substr(key, 12), coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=substr(t.key, 12)), (CASE WHEN ` + c.timerSQL().readable + ` THEN command->>'version' END)::int, 1) FROM loom_timers t
 			WHERE service=$1 AND command_type='` + retryTimerType + `' AND key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
 			SELECT scope, version FROM (
@@ -869,6 +870,7 @@ const unrecordedDeliveriesSQL = `
 		) traces GROUP BY scope
 	) begun
 	WHERE NOT EXISTS (SELECT 1 FROM loom_delivery_versions r WHERE r.service=$1 AND r.process=begun.process AND r.event_key=begun.event_key)`
+}
 
 // foreignDelivery is what the store knows of a delivery from another service.
 type foreignDelivery struct {
@@ -967,9 +969,9 @@ func (c *Client) finishForeign(ctx context.Context, a *attempt) error {
 // An attempt without a row, at an event that nobody tried before, does all that in the
 // statement that moves the checkpoint: that one misses if another leader has come to the event.
 //
-// If the checkpoint cannot be moved, since another leader is here, the store failed or the
-// client is being closed, the delivery is settled all the same (settleMissed): what the
-// reaction did stands. If the store does not take that either, the event is tried again, at the
+// If the checkpoint cannot be moved, since another leader is here or the store failed,
+// the delivery is settled all the same (settleMissed): what the
+// reaction did stands. A client that is being closed waits for the checkpoint (processStep). If the store does not take that either, the event is tried again, at the
 // version of its row.
 func (c *Client) finishLogged(ctx context.Context, pos *runnerPos, a *attempt) (moved bool, err error) {
 	if a.version == 0 && !a.settled && !a.tried {
@@ -991,7 +993,7 @@ func (c *Client) finishLogged(ctx context.Context, pos *runnerPos, a *attempt) (
 // could not be moved with that. No other leader runs it again then, nor a letter or a
 // retry that one has left meanwhile.
 func (c *Client) settleMissed(ctx context.Context, a *attempt) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.stopGrace)
 	defer cancel()
 	tx, err := c.db.Begin(ctx)
 	if err != nil {

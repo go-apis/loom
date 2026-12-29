@@ -997,11 +997,15 @@ generated switches, folds from generated assignments.
   holds only its own slot. A row is claimed by the goroutine that fires it,
   once it has a slot and a share of the pool (`pool_shares.go`): one
   autocommitted statement moves its `fire_at` 5 minutes on, if the row is
-  still as it was read (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
+  still as it was read and the first of its lane (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
   separates concurrent pollers only while that statement runs; after it, the
   pushed-out `fire_at` keeps them apart. What waits for a slot is unclaimed
   and spends no lease. Rows of one aggregate instance share a **lane**, which
   fires one at a time in due order, also across processes; lanes take turns.
+  The claim is what keeps that order (`timer_lane.go`): a row's lane is that of
+  the command it has now, also after its key was armed again for another one.
+  All timers of an aggregate share one lane if one of its commands is written by hand with
+  a `CommandTarget` or JSON methods of its own.
   What is due is read a page at a time and a bounded part is remembered, so
   the cost of a fire does not grow with the backlog (`timer_backlog.go`, which
   also says what a row that is written late may wait for). Each claimed timer

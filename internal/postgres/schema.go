@@ -120,9 +120,15 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
 -- the due order, so that a page of a large backlog is read from its place,
--- also where many rows are due at the same time; and the rows that fire
-CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
+-- also where many rows are due at the same time; and the rows that fire.
+-- An entry has room for about 2,700 bytes, so this one has only the beginning of a
+-- key, and a hash of it, and no row of a service with a very long name (timerOrdered):
+-- then it takes what the primary key takes
+CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, (left(key, 100)), (hashtextextended(key, 0))) WHERE octet_length(service) < 1000;
 CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
+-- the rows of each lane (timer_lane.go), claimed ones first: a claim asks whether any goes before its own.
+-- The hash stands for the service, the instance and its namespace, of any length
+CREATE INDEX IF NOT EXISTS loom_timers_lane ON loom_timers ((hashtextextended(service || ' ' || COALESCE(command->>'aggregate_id', command->'event'->>'aggregate_id', '') || ' ' || COALESCE(command->>'namespace', command->'event'->>'namespace', namespace), 0)), (COALESCE(meta->>'claimed_until', 'waits')), fire_at, (left(key, 100)), (hashtextextended(key, 0)));
 
 CREATE TABLE IF NOT EXISTS loom_idempotency (
 	service text NOT NULL,

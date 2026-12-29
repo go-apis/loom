@@ -65,6 +65,31 @@ func TestMigrationResourceDueIndexes(t *testing.T) {
 	}
 }
 
+func TestMigrationTimerLaneIndex(t *testing.T) {
+	pg := newMigrationModel()
+	if err := pg.readDDL(postgres.DDL); err != nil {
+		t.Fatal(err)
+	}
+	const lane = "CREATE INDEX loom_timers_lane ON public.loom_timers USING btree (hashtextextended(((((service || ' '::text) || " +
+		"COALESCE((command ->> 'aggregate_id'::text), ((command -> 'event'::text) ->> 'aggregate_id'::text), ''::text)) || ' '::text) || " +
+		"COALESCE((command ->> 'namespace'::text), ((command -> 'event'::text) ->> 'namespace'::text), namespace)), (0)::bigint), " +
+		"COALESCE((meta ->> 'claimed_until'::text), 'waits'::text), fire_at, \"left\"(key, 100), hashtextextended(key, (0)::bigint))"
+	if !indexMatches(pg.indexes["loom_timers_lane"], catalogObject{definition: lane}, false) {
+		t.Errorf("needs review: %s", lane)
+	}
+	for _, ddl := range []string{
+		strings.Replace(lane, ", namespace)", ", ''::text)", 1),
+		strings.Replace(lane, "'claimed_until'", "'claimed_by'", 1),
+		strings.Replace(lane, ", 100)", ", 10)", 1),
+		strings.Replace(lane, ", \"left\"(key, 100)", ", key", 1),
+		strings.Replace(lane, "(key, (0)", "(key, (1)", 1),
+	} {
+		if indexMatches(pg.indexes["loom_timers_lane"], catalogObject{definition: ddl}, false) {
+			t.Errorf("accepted a different index: %s", ddl)
+		}
+	}
+}
+
 func TestRoadmapMigrationUnsupportedRegistration(t *testing.T) {
 	if _, _, err := (&Registry{Service: "audit"}).MigrationSchema().expected(false, false, false); err != nil {
 		t.Fatal(err)

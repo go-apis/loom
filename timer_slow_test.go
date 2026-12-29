@@ -32,6 +32,8 @@ func timerBlock(ctx context.Context, clock *faultschedule.Clock, g *closeGate) {
 type timerNote struct {
 	CommandBase
 	Name string
+
+	validate func(id uuid.UUID, name string) error // of the build that decodes it, instead of timerNotes
 }
 
 func (*timerNote) LoomCommand() string { return "NoteTimer" }
@@ -39,6 +41,9 @@ func (*timerNote) LoomCommand() string { return "NoteTimer" }
 var timerNotes sync.Map // by instance: func(name string) error
 
 func (c *timerNote) Validate() error {
+	if c.validate != nil {
+		return c.validate(c.AggregateID, c.Name)
+	}
 	if f, ok := timerNotes.Load(c.AggregateID); ok {
 		return f.(func(string) error)(c.Name)
 	}

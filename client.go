@@ -313,6 +313,14 @@ type Client struct {
 	cacheAggregates map[string]bool
 	entityCache     byteCache
 	cacheEntities   map[string]*entityReuse
+	wideLanes       sync.Map // by timerOwner: whether its timers share a lane (timer_lane.go)
+	ownedOnce       sync.Once
+	owned           map[timerOwner][]*CommandDef // the commands of each owner (ownedCommands)
+	widened         atomic.Int64                 // how often an owner was added to those that share a lane (widen)
+	spelled         atomic.Pointer[[]string]     // the commands that say otherwise than CommandBase where they go; nil until asked (askedCommands)
+	timerSizes      timerSizes                   // of a test; zero for those in timer_backlog.go
+	stopGrace       time.Duration                // timerStopGrace, but in a test
+	leaseDrain      time.Duration                // handoverDrain, but in a test
 	db              Storage
 	// pool is the raw pool db wraps, kept for the one piece of Postgres
 	// session machinery (migrateLock) that must key and operate on the
@@ -571,6 +579,8 @@ func New(cfg Config) (*Client, error) {
 		meshTenant:        cfg.MeshTenant,
 		meshSecret:        cfg.MeshHookSecret,
 		timerConcurrency:  cfg.TimerConcurrency,
+		stopGrace:         timerStopGrace,
+		leaseDrain:        handoverDrain,
 		runnerIdlePoll:    cfg.RunnerIdlePoll,
 		checkpointEvery:   cfg.CheckpointEvery,
 		watchers:          map[chan struct{}]bool{},

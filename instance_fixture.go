@@ -400,7 +400,37 @@ func (r *fixtureCapture) deliveries(ctx context.Context) error {
 // plans and batches. A durable retry is a timer too, of the event it is for.
 func (r *fixtureCapture) commands(ctx context.Context) error {
 	service := r.c.reg.Service
+	args := []any{service}
+	bind := func(arg any) string { args = append(args, arg); return "$" + strconv.Itoa(len(args)) }
+	names, err := r.c.askedCommands(ctx, r.tx)
+	if err != nil {
+		return err
+	}
+	if err := r.addIf(ctx, "loom_timers", func(row FixtureRow) bool {
+		var version int
+		_ = json.Unmarshal(row["command_version"], &version) // an older store may lack it
+		name := fixtureText(row["command_type"])
+		if namespace, id, ok := r.c.storedTarget(name, version, []byte(fixtureText(row["command"]))); ok {
+			return r.has(r.target(name), namespace, id.String())
+		}
+		// as timerSQL
+		var stored struct {
+			Namespace *string `json:"namespace"`
+			ID        string  `json:"aggregate_id"`
+		}
+		if fixtureJSON(row["command"], &stored) != nil {
+			return false
+		}
+		if stored.Namespace == nil {
+			stored.Namespace = ptr(fixtureText(row["namespace"]))
+		}
+		return r.has(r.target(name), *stored.Namespace, stored.ID)
+	}, `service=$1 AND `+r.c.isAsked(names, bind), args...); err != nil {
+		return err
+	}
 	for _, namespace := range r.namespaces() {
+		args = []any{service, namespace}
+		asked := r.c.isAsked(names, bind)
 		if err := r.addIf(ctx, "loom_timers", func(row FixtureRow) bool {
 			var stored struct {
 				ID    string `json:"aggregate_id"`
@@ -416,7 +446,7 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 				return r.has(r.target(name), namespace, stored.ID)
 			}
 			return r.has(stored.Event.Aggregate, namespace, stored.Event.ID)
-		}, `service=$1 AND namespace=$2`, service, namespace); err != nil {
+		}, `service=$1 AND `+r.c.timerSQL().namespace+`=$2 AND NOT `+asked, args...); err != nil {
 			return err
 		}
 		if err := r.addIf(ctx, "loom_plans", func(row FixtureRow) bool {

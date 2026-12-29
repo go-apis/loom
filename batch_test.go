@@ -39,7 +39,7 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 					wrong []error
 				)
 				life := t.Context()
-				dying.db = &tappedStorage{dying.db, func() {
+				dying.db = &tappedStorage{dying.db, func() error {
 					mu.Lock()
 					defer mu.Unlock()
 					// A service that is killed here leaves what is committed.
@@ -51,7 +51,9 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 					if calls++; calls > point {
 						stopped = true
 						stop()
+						return errKilled // also of what may go on after a stop
 					}
+					return nil
 				}}
 				_, err := dying.batchStep(ctx)
 				stop()
@@ -75,6 +77,29 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 			}
 			if point < 10 {
 				t.Errorf("stopped at %d points of a chunk only", point-1)
+			}
+		})
+
+		// A client that stops starts no other item, and what has committed does not run again.
+		t.Run("the client stops", func(t *testing.T) {
+			b := newBatchTest(t, store.Another(t))
+			id := b.enqueue(t, 3)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			stops := openResourceTest(t, b.cfg)
+			stops.db = &stopAt{Storage: stops.db, text: "INSERT INTO loom_events", commit: true, after: true, then: stop}
+			if _, err := stops.batchStep(ctx); !errors.Is(err, context.Canceled) {
+				t.Errorf("the step ended with %v", err)
+			}
+			events := func() int { return countResource(t, b.Client, `SELECT count(*) FROM loom_events`) }
+			if n := events(); n != 1 {
+				t.Errorf("%d commands have run", n)
+			}
+			b.expireClaims(t)
+			b.work(t, b.Client)
+			b.completedOnce(t, id, 3)
+			if n := events(); n != 3 {
+				t.Errorf("3 commands have run %d times", n)
 			}
 		})
 
@@ -294,33 +319,42 @@ func together(t *testing.T, do ...func() error) {
 	}
 }
 
-// tappedStorage calls tap before every call to the store, in a transaction too.
+// tappedStorage calls tap before every call to the store, in a transaction too. If tap answers an
+// error the call is not made.
 // Only the notice to other instances is left out: a goroutine of its own sends
 // it, and no item waits for it.
 type tappedStorage struct {
 	Storage
-	tap func()
+	tap func() error
 }
 
 func (s *tappedStorage) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
-	s.tap()
+	if err := s.tap(); err != nil {
+		return nil, err
+	}
 	return s.Storage.Query(ctx, sql, args...)
 }
 
 func (s *tappedStorage) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	s.tap()
+	if err := s.tap(); err != nil {
+		return faultRow{}
+	}
 	return s.Storage.QueryRow(ctx, sql, args...)
 }
 
 func (s *tappedStorage) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
 	if !strings.Contains(sql, "pg_notify") {
-		s.tap()
+		if err := s.tap(); err != nil {
+			return nil, err
+		}
 	}
 	return s.Storage.Exec(ctx, sql, args...)
 }
 
 func (s *tappedStorage) Begin(ctx context.Context) (Tx, error) {
-	s.tap()
+	if err := s.tap(); err != nil {
+		return nil, err
+	}
 	tx, err := s.Storage.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -330,30 +364,40 @@ func (s *tappedStorage) Begin(ctx context.Context) (Tx, error) {
 
 type tappedTx struct {
 	Tx
-	tap func()
+	tap func() error
 }
 
 func (x *tappedTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
-	x.tap()
+	if err := x.tap(); err != nil {
+		return nil, err
+	}
 	return x.Tx.Query(ctx, sql, args...)
 }
 
 func (x *tappedTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	x.tap()
+	if err := x.tap(); err != nil {
+		return faultRow{}
+	}
 	return x.Tx.QueryRow(ctx, sql, args...)
 }
 
 func (x *tappedTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
-	x.tap()
+	if err := x.tap(); err != nil {
+		return nil, err
+	}
 	return x.Tx.Exec(ctx, sql, args...)
 }
 
 func (x *tappedTx) Commit(ctx context.Context) error {
-	x.tap()
+	if err := x.tap(); err != nil {
+		return err
+	}
 	return x.Tx.Commit(ctx)
 }
 
 func (x *tappedTx) CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, rows pgx.CopyFromSource) (int64, error) {
-	x.tap()
+	if err := x.tap(); err != nil {
+		return 0, err
+	}
 	return x.Tx.CopyFrom(ctx, table, columns, rows)
 }

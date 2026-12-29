@@ -363,7 +363,7 @@ func (c *Client) restoreTimer(ctx context.Context, files timerFiles, id string) 
 	// A row that was fired, canceled or armed again meanwhile has no such claim.
 	tag, err := c.db.Exec(ctx, `
 		UPDATE loom_timers SET fire_at = $4
-		WHERE service = $1 AND key = $2 AND meta->>'`+timerClaimedBy+`' = $3 AND meta->>'`+timerClaimed+`' = fire_at`,
+		WHERE service = $1 AND key = $2 AND `+timerSQLite.by+` = $3 AND `+timerSQLite.until+` = fire_at`,
 		claim.Service, claim.Key, claim.ID, time.UnixMicro(claim.DueAt).UTC())
 	if err != nil {
 		return timerClaim{}, false, err

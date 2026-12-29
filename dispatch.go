@@ -183,7 +183,10 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	// on the log lock. Other instances are told after commit, coalesced
 	// (notifyLog); a crash between commit and that notify leaves them to
 	// their poll, as for any lost wake.
-	if err := tx.Commit(ctx); err != nil {
+	commit, cancel := c.committing(ctx)
+	err = tx.Commit(commit)
+	cancel()
+	if err != nil {
 		return err
 	}
 	c.broadcastLog() // local fast path
@@ -273,6 +276,9 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 					if !contains(p.Events, evt.Type) {
 						continue
 					}
+					if err := ctx.Err(); err != nil {
+						return false, false, err
+					}
 					followups, err := p.React(ctx, evt)
 					if err != nil {
 						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
@@ -310,6 +316,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil { // it may have ended while the state was read
+		return nil, err
+	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", cmdName, err)
@@ -425,6 +434,9 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil { // it may have ended while the state was read
+		return nil, err
+	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", def.Name, err)

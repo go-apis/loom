@@ -101,7 +101,7 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at, command_version)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (service, key)
-		DO UPDATE SET command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version,
+		DO UPDATE SET namespace = EXCLUDED.namespace, command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version,
 			created_at = now()`,
 		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, c.fireAt(sc), c.commandVersion(sc.LoomCommand()))
 	return err
@@ -175,7 +175,14 @@ type dueTimer struct {
 //     this cycle. Documented, not changed.
 
 // fireClaimed fires one leased timer. Nothing here runs inside the claim.
+//
+// Once ctx has ended nothing starts, and the claim is to be given back. What has begun by
+// then and runs to its end is recorded all the same (recording). What it answers with an error
+// after the stop may be the stop's doing (cutOff), so it is given back too, and runs again.
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if d.cmdType == retryTimerType { // a durable reaction retry (retry.go)
 		return c.fireRetry(ctx, d)
 	}
@@ -187,10 +194,14 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 
 // settleFired records how the command of a leased timer ended.
 func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) error {
+	if cutOff(ctx, fireErr) {
+		return ctx.Err()
+	}
+	// Nothing cancels this one before the return. But with a context that cannot be canceled,
+	// timers to many instances fired 4% slower on SQLite in memory.
+	ctx, cancel := context.WithCancel(recording(ctx))
+	defer cancel()
 	if fireErr == nil {
-		// Its command has committed, so it is removed also if the runner stops now.
-		ctx, cancel := pastStop(ctx, timerStopGrace)
-		defer cancel()
 		return c.deleteClaimed(ctx, c.db, d) // one statement, so no transaction around it
 	}
 	tx, err := c.db.Begin(ctx)
@@ -208,16 +219,32 @@ func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) err
 	return tx.Commit(ctx)
 }
 
-// timerStopGrace is how long the bookkeeping of a timer may go on after its runner
-// was told to stop.
+// recording is ctx for the record of work that has ended: it goes on when ctx ends, for as long
+// as the store takes. Given up, the work would run again, and only because its runner
+// stopped. Nor does the runner wait for it any longer than it is asked to: that is up to the
+// context of Close.
+func recording(ctx context.Context) context.Context { return context.WithoutCancel(ctx) }
+
+// timerStopGrace is how long a claim, or the commit of a command, may go on after its runner
+// was told to stop, and how long it may take to give a claim back. Only a test has another (Client.stopGrace).
 const timerStopGrace = 5 * time.Second
 
-// pastStop is ctx for a short statement that is not to be cut off when ctx ends: it
+// cutOff says that work which ended with err may have done so because ctx has ended. Ask as
+// soon as it has returned.
+func cutOff(ctx context.Context, err error) bool { return err != nil && ctx.Err() != nil }
+
+// pastStop is ctx for a claim or a commit. What it is for has not taken effect yet, so it may
+// be given up, but not at once when ctx ends: it could take effect all the same. It
 // has grace from then on. While ctx lives there is no limit, as there is none on
 // ctx: a statement that waits for a lock has not failed.
 func pastStop(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	return pastStopOf(ctx, ctx, grace)
+}
+
+// pastStopOf is that if it is run whose end is the stop. The end of ctx is not heeded.
+func pastStopOf(ctx, run context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
 	past, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	end := context.AfterFunc(ctx, func() {
+	end := context.AfterFunc(run, func() {
 		late := time.NewTimer(grace)
 		defer late.Stop()
 		select {
@@ -230,15 +257,19 @@ func pastStop(ctx context.Context, grace time.Duration) (context.Context, contex
 }
 
 // deleteClaimed deletes a fired timer only if it is still the row the
-// claim leased: a same-key re-arm (writeTimer's upsert) changed fire_at
-// and command, and is the next firing — not this one's to clear.
+// claim leased (stillClaimed): a same-key re-arm (writeTimer's upsert) is the
+// next firing, and not this one's to clear.
 func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) error {
-	_, err := q.Exec(ctx, `
-		DELETE FROM loom_timers
-		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-		c.reg.Service, d.key, d.leasedAt, d.cmd)
+	_, err := q.Exec(withSQLiteKept(ctx), timerDelete, c.reg.Service, d.key, d.leasedAt, d.cmd)
 	return err
 }
+
+const timerDelete = `DELETE FROM loom_timers WHERE ` + stillClaimed
+
+// stillClaimed is the condition that a row is as a claim left it. Arming a key again changes fire_at and
+// command, but not if it is for the end of the lease, to the microsecond, with a command that reads the same. It always
+// takes the mark of the claim away.
+const stillClaimed = `service=$1 AND key=$2 AND fire_at=$3 AND command=$4 AND meta->>'` + timerClaimed + `' IS NOT NULL`
 
 // releaseTimer hands a claim back (the runner is stopping, or a fire's
 // bookkeeping failed), restoring its due time so the next poll takes it
@@ -246,11 +277,10 @@ func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) erro
 // leaves the lease to expire, or on SQLite the claim to be found by the next
 // pass.
 func (c *Client) releaseTimer(d dueTimer) (released bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), c.stopGrace)
 	defer cancel()
 	if _, err := c.db.Exec(ctx, `
-		UPDATE loom_timers SET fire_at=$5
-		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
+		UPDATE loom_timers SET fire_at=$5 WHERE `+stillClaimed,
 		c.reg.Service, d.key, d.leasedAt, d.cmd, d.dueAt); err != nil {
 		c.log.WarnContext(ctx, "timer release failed; lease will expire", "key", d.key, "error", err)
 		return false
@@ -305,7 +335,11 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 }
 
 func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string, cmdVersion int, cmdRaw []byte, stored time.Time, cause error) error {
-	envelope, _ := json.Marshal(map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": json.RawMessage(cmdRaw)})
+	var command any = json.RawMessage(cmdRaw)
+	if !json.Valid(cmdRaw) {
+		command = string(cmdRaw)
+	}
+	envelope, _ := json.Marshal(map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": command})
 	envelope = markSealed(envelope, sealedWhen{at: stored})
 	_, err := q.Exec(ctx, `
 		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)

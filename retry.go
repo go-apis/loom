@@ -233,6 +233,10 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		defer a.rest()
 		return c.reactWithRetry(withAttempt(ctx, a), p, evt, limit)
 	}()
+	if cutOff(ctx, cause) && !IsNotYet(cause) { // which is an answer, and no error
+		return ctx.Err()
+	}
+	ctx = recording(ctx)
 	if err := c.settleRetry(ctx, d, a, rec, evt, runner, p, attempts, cause); err != nil {
 		var lost *lostDelivery
 		switch {

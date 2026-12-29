@@ -177,12 +177,44 @@ func (c *Client) goClocked(ctx context.Context, name string, f func(context.Cont
 // untilClose is ctx for work of this client that also ends when it is closed.
 func (c *Client) untilClose(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(c.ownWork(ctx))
+	ctx = c.withRun(ctx, ctx)
 	w := &c.work
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.prepare()
 	forget := context.AfterFunc(w.stopped, cancel)
 	return ctx, func() { forget(); cancel() }
+}
+
+// clientRun is what a context says of the run of a client that it belongs to. The run ends with ctx: when the
+// client is closed, or the context of its Start ends.
+type clientRun struct {
+	c   *Client
+	ctx context.Context
+}
+
+type clientRunKey struct{}
+
+// withRun is ctx for work that the client does by itself as part of run.
+func (c *Client) withRun(ctx, run context.Context) context.Context {
+	return context.WithValue(ctx, clientRunKey{}, clientRun{c, run})
+}
+
+// committing is ctx for the commit of a command. One that the end of the client's run cuts off may have
+// taken effect. Its runner would not know, and do all of it again, so it goes on for a while
+// (pastStop). Whoever else ends ctx, such as the caller of Dispatch, ends the commit.
+func (c *Client) committing(ctx context.Context) (context.Context, context.CancelFunc) {
+	run, _ := ctx.Value(clientRunKey{}).(clientRun)
+	if run.c != c || ctx.Err() != nil && run.ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	past, cancel := pastStopOf(ctx, run.ctx, c.stopGrace)
+	end := context.AfterFunc(ctx, func() {
+		if run.ctx.Err() == nil {
+			cancel()
+		}
+	})
+	return past, func() { end(); cancel() }
 }
 
 // prepare needs the mutex.

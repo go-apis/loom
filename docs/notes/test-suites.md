@@ -189,6 +189,8 @@ deadline or the end of a backoff, the test checks how far ahead that is by its o
 - `TestAnOldBuildCannotLeaveAHold`: PostgreSQL's own timeout ends the transaction. Its cases run beside each other.
 - Runbook "Unknown outcome": the driver call has a real limit, `resourceCallTimeout`.
 - `TestDismissRacesARedrive`: a lease is renewed in real time while a call goes on.
+- `TestAHandedOverLeaseIsWhole`: somebody holds a row for 3 s, by the clock of PostgreSQL, from which the lease counts. Its two stores
+  run beside each other.
 - `TestAWatchedExitWakesTheLoop`, `TestResourcesOnRealTime`: whole controllers on real time are their subject.
 - `TestSchedulesKeepTicking`: the ticks are PostgreSQL's `now()`.
 

@@ -306,6 +306,9 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 	}
 
 	for _, it := range chunk {
+		if err := ctx.Err(); err != nil { // no command starts after a stop
+			return 0, err
+		}
 		var dispatchErr error
 		for range keyAttempts { // more than one only if the stream is shredded meanwhile
 			ctx, _ := c.trackKeys(ctx)
@@ -323,19 +326,28 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 				break
 			}
 		}
+		if cutOff(ctx, dispatchErr) {
+			return 0, ctx.Err()
+		}
 		status, msg := "done", ""
 		counter := "done"
 		if dispatchErr != nil {
 			status, msg, counter = "failed", dispatchErr.Error(), "failed"
 		}
 		c.tel.count(ctx, c.tel.batchItems, 1, attribute.String("loom.status", status))
-		if err := c.markBatchItem(ctx, it.batchID, it.seq, status, msg, counter); err != nil {
+		if err := c.batchItemEnded(ctx, it.batchID, it.seq, status, msg, counter); err != nil {
 			return 0, err
 		}
 	}
 
 	c.broadcastLog() // progress watchers wake like everything else
 	return len(chunk), nil
+}
+
+// batchItemEnded is markBatchItem for an item whose command has ended, also if the runner
+// stops now: it would run again otherwise.
+func (c *Client) batchItemEnded(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string) error {
+	return c.markBatchItem(recording(ctx), batchID, seq, status, msg, counter)
 }
 
 // markBatchItem records how a claimed item ended and counts it, once. The last

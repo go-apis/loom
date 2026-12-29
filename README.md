@@ -730,16 +730,20 @@ Commands to the same aggregate instance keep their due order and never
 overlap, across instances of the service too, and so do the events of one
 aggregate instance that one process retries. (Another instance can tell only
 while all run this release, and on PostgreSQL only for the 5 minutes of the
-lease.) A key never overlaps itself in a process.
+lease. It cannot if a timer's key is armed again or cancelled after the timer was claimed: the earlier command still
+runs, and may do so beside the next one.) A key never overlaps itself in a process. On PostgreSQL a timer whose row
+another transaction holds locked waits until that ends
+([known limits](docs/adr/0002-no-transaction-across-a-dispatch.md)).
 
 Instances take turns, so one with a large backlog delays no other for long. However many
 timers are due, the runner reads them 500 at a time, remembers a bounded number, and
 goes on firing while it reads. An instance whose first timer is due behind n others
 is found after n/500 of those reads, among others. Only a timer that is written late, due
-before more than 500 that cannot start, may wait until the runner has saved up for going through all of them again.
+behind more than 500 that cannot start, may wait until the runner has saved up for going through all of them again.
 
 If a process dies, what it was firing is fired again: at least once, so what a
-timer does has to bear repeating. On PostgreSQL that, and later commands to the
+timer does has to bear repeating. The same goes for a timer that has run and whose row the store then
+fails to delete, as when SQLite stays locked for more than 5 seconds. On PostgreSQL what a dead process was firing, and later commands to the
 same aggregate instance, wait for the lease to end, since another instance may
 hold the row. On SQLite the next poll of any client on the file fires them, in
 their old order. Loom can tell because every timer that fires there has a locked

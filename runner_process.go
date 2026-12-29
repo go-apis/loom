@@ -192,8 +192,10 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				return nil
 			},
 			// an applied event is written at once, from where the runner
-			// last left the row
+			// last left the row. A stop does not cut that off: the event has been
+			// handled, and the next leader would do it again (recording)
 			save: func(ctx context.Context, seq int64) (bool, error) {
+				ctx = recording(ctx)
 				if finished != nil {
 					defer finished.leave(ctx)
 					return c.finishLogged(ctx, pos, finished)
@@ -290,6 +292,9 @@ func (c *Client) pauseRetry(ctx context.Context, attempt int) error {
 func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 	ctx = withReader(ctx, c)
 	ctx = withEffectScope(ctx, c, p, evt)
+	if err := ctx.Err(); err != nil { // it may have ended while the store was asked about the delivery
+		return err
+	}
 	cmds, err := p.React(ctx, evt)
 	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil && es.refused != nil {
 		return es.refused // a replay goes no further than the call it refused
@@ -326,6 +331,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			return err
 		}
 		defer leave()
+		ctx = c.withRun(ctx, lifetime)
 		if ready != nil {
 			select {
 			case <-ready:

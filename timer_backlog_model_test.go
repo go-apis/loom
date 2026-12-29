@@ -219,7 +219,7 @@ func newTimerModel(t *testing.T, seed uint64, postgres bool, limit int) *timerMo
 }
 
 func timerModelLane(n int) string {
-	return timerLane("command", "aggregate Lease", "ns", fmt.Sprint(n))
+	return timerLane("command", ownerAggregate, "Lease", "ns", fmt.Sprint(n))
 }
 
 // TestTimerBacklogKeepsTheOrder interleaves the steps of the runner, of its reads and of
@@ -288,7 +288,7 @@ func TestTimerSweepKeepsWhatIsDueBefore(t *testing.T) {
 		{[]int{2, 3}, []int{1, 2, 3}, []int{1, 2, 3}},
 		{[]int{1, 2, 4}, []int{3, 4}, []int{1, 2}}, // and a refill from 3 on
 	} {
-		b := newTimerBacklog(func(bool) bool { return true }, 1, timerLanesFew)
+		b := newTimerBacklog(func(bool) bool { return true }, 1, timerSizes{timerPage, timerLaneRows, timerLanesFew})
 		q := b.queue(timerModelLane(1))
 		for _, n := range is.known {
 			b.refill(q, row(n))

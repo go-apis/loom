@@ -565,7 +565,8 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	// Bound cooperative work to the remaining lease. Reserve the last
 	// fifth for recording failure on the parent context. Use the store's
 	// time difference to tolerate clock skew.
-	work, cancel := c.clock.WithDeadline(ctx, entered.Add(l.leaseTo.Sub(start)*4/5))
+	limit := entered.Add(l.leaseTo.Sub(start) * 4 / 5)
+	work, cancel := c.clock.WithDeadline(ctx, limit)
 	defer cancel()
 	var (
 		parent *ChildRef // the instance's supervisor, when it declares one
@@ -663,8 +664,15 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return err
 		}
 		cmds, err := def.Look(lctx)
-		if err == nil {
-			err = work.Err()
+		// If the client was stopped meanwhile no command starts, so a look that answers with
+		// any is made again. One without has ended, and is recorded. The client's own context
+		// may have a deadline too: the earlier of the two is the one that work has.
+		// Work is asked once, or the stop could come between two answers.
+		first, _ := work.Deadline()
+		ended := work.Err()
+		stopped := errors.Is(ended, context.Canceled) || ended != nil && first.Before(limit)
+		if err == nil && !(stopped && len(cmds) == 0 && len(turn.said.operationCommands) == 0) {
+			err = ended
 		}
 		if err == nil {
 			err = turn.Validate()
@@ -745,7 +753,11 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	} else {
 		turn.settle(lookErr)
 		var err error
-		after, err = c.looked(ctx, l, start, turn.Told, turn.said, turn.Fired, true, lookErr, parent, len(turn.Told.ChildNotes))
+		record := ctx
+		if lookErr == nil { // it has ended, and its commands have committed
+			record = recording(ctx)
+		}
+		after, err = c.looked(record, l, start, turn.Told, turn.said, turn.Fired, true, lookErr, parent, len(turn.Told.ChildNotes))
 		if errors.Is(err, errOperationRunChanged) {
 			c.releaseLooks([]dueLook{l})
 			return nil
