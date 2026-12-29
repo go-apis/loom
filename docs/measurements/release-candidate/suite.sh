@@ -3,14 +3,21 @@
 # two long packages in shards that run at the same time. It fails if a test
 # fails, or if a top-level test of those two packages gave no result.
 # Usage, from the repository root:
-#   [LOOM_TEST_STORE=sqlite] sh docs/measurements/release-candidate/suite.sh OUTDIR [-race]
+#   [LOOM_TEST_STORE=sqlite | WITHOUT_SQLITE=1] sh docs/measurements/release-candidate/suite.sh OUTDIR [-race]
 #   sh docs/measurements/release-candidate/suite.sh --code-tree
 # JOBS can name some of the shards, to spread them over calls with the same
 # OUTDIR where -race on all at once is too much for the machine. The last call's
-# counts are of all of them. A shard may open some 20 connections.
+# counts are of all of them.
+# WITHOUT_SQLITE=1 leaves out the subtests called sqlite, for a run on PostgreSQL
+# beside one with LOOM_TEST_STORE=sqlite, which has them all. Alone it is no full
+# run: docs/notes/test-suites.md.
+# It stops before the first test if PostgreSQL has too few connections to spare
+# for the shards. The run with LOOM_TEST_STORE=sqlite needs some too. A run holds
+# what it needs until it ends, so a second one on the same server counts it.
 # The job `again`, on its own, runs the listed tests that have not passed or been
 # skipped, because a shard was cut off or they failed. It keeps the names of
-# those that had failed in OUTDIR/failed-first.
+# those that had failed in OUTDIR/failed-first. It has no more than three
+# processes at once: first with those of the root package, then with one e2e test each.
 set -eu
 out=$1
 race=${2:-}
@@ -30,31 +37,91 @@ code_tree() {
 if [ "$out" = --code-tree ]; then code_tree; exit; fi
 : "${LOOM_TEST_PG:?provide an isolated PostgreSQL test database}"
 jobs=${JOBS:-root-0 root-1 root-2 root-3 root-4 e2e-0 e2e-1 e2e-2 rest}
+skip=''
+case "${WITHOUT_SQLITE:-}" in
+'') ;;
+1)
+	[ "${LOOM_TEST_STORE:-}" != sqlite ] || { echo "WITHOUT_SQLITE=1 with LOOM_TEST_STORE=sqlite leaves nothing to test" >&2; exit 1; }
+	skip='-skip=/^(?i:sqlite)$'
+	;;
+*) echo "WITHOUT_SQLITE is 1 or not set" >&2; exit 1 ;;
+esac
+module=$(go list -m)
+unfinished() { # name of the list, import path
+	jq -r --arg p "$2" 'select(.Package == $p and .Test != null and (.Test | contains("/") | not) and (.Action | IN("pass", "skip"))) | .Test' \
+		"$out"/json/* | sort > "$out/done"
+	sort "$out/$1.list" | comm -23 - "$out/done" > "$out/$1.again"
+}
+lanes() { # name of the list: how many of the three processes have a test
+	awk 'END { print NR < 3 ? NR : 3 }' "$out/$1.again"
+}
+# The connections that the shards may open (docs/notes/test-suites.md). Which shard has
+# the widest tests changes with the tests, so the numbers are in order: the first shard
+# in JOBS, whichever it is, is allowed what the widest is, the next what the second is.
+# Both stores together come to less than the 600 of the server that they run on. With
+# -parallel it is the same on every machine. The processes of `again` have any of the
+# tests, so each of them is allowed as many as the widest.
+if [ -z "${LOOM_SUITE_HOLDS:-}" ]; then
+	if [ "${LOOM_TEST_STORE:-}" = sqlite ]; then
+		root='47 25 25 25 25' e2e='38 25 25' rest=12
+	else
+		root='70 43 23 17 13' e2e='65 49 42' rest=20
+	fi
+	need=0
+	for job in $jobs; do
+		case "$job" in
+		root-*) need=$((need + ${root%% *})) && root=${root#* } ;;
+		e2e-*) need=$((need + ${e2e%% *})) && e2e=${e2e#* } ;;
+		rest) need=$((need + rest)) ;;
+		again)
+			unfinished root "$module"
+			unfinished e2e "$module/internal/e2e"
+			first=$(($(lanes root) * ${root%% *})) then=$(($(lanes e2e) * ${e2e%% *}))
+			need=$((need + (first > then ? first : then)))
+			;;
+		esac
+	done
+	export LOOM_SUITE_HOLDS=$need
+	exec go run ./internal/e2e/pgroom "$need" sh "$0" "$@"
+fi
 mkdir -p "$out/json"
 for job in $jobs; do rm -f "$out/json/$job"; done
 code="$(git rev-parse HEAD), code tree $(code_tree)"
 [ "$(ls "$out/json" | wc -l)" = 0 ] || [ "$(cat "$out/commit")" = "$code" ] || { echo "the code differs from that of the other shards" >&2; exit 1; }
 echo "$code" | tee "$out/commit"
 go build $race -o /dev/null ./...
-module=$(go list -m)
 
-pids=''
-run() { # name, then the arguments of go test
+# The slowest tests of the root package are dealt out first, back and forth, so that
+# no shard gets several of them by chance. All others follow in turn.
+slow='TestALetterKeepsTheVersionOfItsDelivery TestWorkflowVersionsCountsOldLetters TestTimersAndStepsShareThePool
+	TestDismissRacesARedrive TestWorkflowVersionLegacyDelivery TestResourceDueQueryPlan TestWorkflowVersionDeliveryKeepsItsVersion
+	TestResourceLaunchClaims TestTimerPollsReadNoBacklogAgain TestTwoLettersOfADeliveryMakeOneCall'
+deal() { # list, number of shards, shard
+	awk -v n="$2" -v i="$3" -v slow="$(echo $slow)" '
+		BEGIN { for (k = split(slow, names, " "); k > 0; k--) { at = (k - 1) % n; shard[names[k]] = int((k - 1) / n) % 2 ? n - 1 - at : at } }
+		($1 in shard ? shard[$1] : ++others % n) == i' "$1"
+}
+pids='' failed=0
+finish() { # what runs now
+	for pid in $pids; do wait "$pid" || failed=1; done
+	pids=''
+}
+gotest() { # name, then the arguments of go test
 	name=$1
 	shift
-	go test -json $race -count=1 -timeout=9m "$@" > "$out/json/$name" 2> "$out/$name.err" &
+	go test -json $race -count=1 -timeout=9m -parallel=8 $skip "$@" > "$out/json/$name" 2> "$out/$name.err"
+}
+run() { # the same, beside the others
+	gotest "$@" &
 	pids="$pids $!"
 }
 shard() { # name, package, number of shards
 	i=${1##*-}
 	list=$out/${1%-*}.list
 	go test $race -list . "$2" | grep -E '^(Test|Fuzz|Example)' > "$list"
-	run "$1" -run "^($(awk -v n="$3" -v i="$i" 'NR % n == i' "$list" | paste -sd '|' -))\$" "$2"
+	run "$1" -run "^($(deal "$list" "$3" "$i" | paste -sd '|' -))\$" "$2"
 }
-unfinished() { # name of the list, import path
-	jq -r --arg p "$2" 'select(.Package == $p and .Test != null and (.Test | contains("/") | not) and (.Action | IN("pass", "skip"))) | .Test' \
-		"$out"/json/* | sort > "$out/done"
-	sort "$out/$1.list" | comm -23 - "$out/done" > "$out/$1.again"
+forget() { # the results of the tests in the list
 	jq -r --arg p "$2" 'select(.Package == $p and .Test != null and .Action == "fail") | .Test' "$out"/json/* >> "$out/failed-first"
 	for file in "$out"/json/*; do
 		jq -c --arg p "$2" --rawfile a "$out/$1.again" '($a | split("\n")) as $again |
@@ -62,14 +129,23 @@ unfinished() { # name of the list, import path
 		mv "$out/kept" "$file"
 	done
 }
+one_by_one() {
+	bad=0
+	for test in "$@"; do gotest "again-$test" -parallel=6 -run "^$test\$" ./internal/e2e || bad=1; done
+	return $bad
+}
 again() {
-	unfinished root "$module"
-	unfinished e2e "$module/internal/e2e"
+	forget root "$module"
+	forget e2e "$module/internal/e2e"
 	for i in 0 1 2; do
 		tests=$(awk -v i="$i" 'NR % 3 == i' "$out/root.again" | paste -sd '|' -)
 		[ -z "$tests" ] || run "again-root-$i" -run "^($tests)\$" .
 	done
-	for test in $(cat "$out/e2e.again"); do run "again-$test" -parallel=6 -run "^$test\$" ./internal/e2e; done
+	finish
+	for i in 0 1 2; do
+		tests=$(awk -v i="$i" 'NR % 3 == i' "$out/e2e.again")
+		[ -z "$tests" ] || { one_by_one $tests & pids="$pids $!"; }
+	done
 }
 for job in $jobs; do
 	case "$job" in
@@ -80,8 +156,7 @@ for job in $jobs; do
 	*) echo "no job $job" >&2; exit 1 ;;
 	esac
 done
-failed=0
-for pid in $pids; do wait "$pid" || failed=1; done
+finish
 
 cat "$out"/json/* > "$out/all.json"
 cat "$out"/*.list | sort > "$out/listed"

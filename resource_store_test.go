@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/internal/faultschedule"
 	"github.com/go-apis/loom/internal/postgres"
 	sqlitedialect "github.com/go-apis/loom/internal/sqlite"
 	"github.com/google/uuid"
@@ -102,6 +103,25 @@ func inResourceTx(t testing.TB, c *Client, f func(Tx) error) error {
 }
 
 func newResourceTestInstance() loopInstance { return loopInstance{"Lease", "ns", uuid.New()} }
+
+// openResourceTestOn is openResourceTest with the controller's time, and its
+// store's, on a simulated clock. The store is migrated.
+func openResourceTestOn(clock *faultschedule.Clock) func(testing.TB, Config) *Client {
+	return func(t testing.TB, cfg Config) *Client {
+		t.Helper()
+		c, err := newSimulatedClient(cfg, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, ok := c.db.(*workflowTestStorage).store.(*sqliteStorage); ok {
+			t.Cleanup(func() { _ = s.db.Close() })
+		}
+		if err := c.Migrate(context.WithValue(t.Context(), workflowMigrationKey{}, true)); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+}
 
 func tryOpenResource(t testing.TB, c *Client, in loopInstance, name string, barrier int64) (a resourceAttempt, err error) {
 	t.Helper()

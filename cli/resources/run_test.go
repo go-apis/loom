@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/cli/resources"
@@ -59,6 +60,11 @@ type taken struct{}
 
 func (*taken) LoomEvent() string { return "LeaseTaken" }
 
+// ample is the time for a start or a stop. It includes the store's own writes,
+// which a busy machine can make slow. A test that needs one to run out says that
+// it passes, or shortens it.
+const ample = time.Minute
+
 type service struct {
 	t            *testing.T
 	store        e2e.ResourceStore
@@ -84,9 +90,6 @@ func newServiceOf(t *testing.T, store e2e.ResourceStore, installation, lease uui
 		Scope: loom.ResourceScope{InstallationID: s.installation.String(), Service: "lease", Driver: "fake"},
 	})}
 	s.holds.Store(true)
-	// The time for a start or a stop includes the store's own writes, which a
-	// busy machine can make slow. A test that needs one to run out shortens it.
-	const ample = time.Minute
 	registry := &loom.Registry{
 		Service: "lease",
 		Events:  []*loom.EventDef{{Name: "LeaseTaken", SchemaVersion: 1, New: func() any { return &taken{} }}},
@@ -189,6 +192,66 @@ func (s *service) until(what string, ok func() bool) {
 	}
 }
 
+// passed moves a time of attempt n back by d, as if it had been so long ago.
+// It does nothing while the attempt is in work, or if held is set, while it is
+// not: who works on it writes back what it read. It returns whether it did.
+func (s *service) passed(n int, column string, d time.Duration, held bool) bool {
+	s.t.Helper()
+	query := fmt.Sprintf(`UPDATE loom_resources SET %[1]s=%[1]s - %[2]d WHERE aggregate_id='%[3]s' AND attempt=%[4]d AND (claim_id IS NOT NULL)=%[5]t`,
+		column, d.Microseconds(), s.lease.AggregateID, n, held)
+	var moved int64
+	var err error
+	if s.store.DB != nil {
+		var tag pgconn.CommandTag
+		tag, err = s.store.DB.Exec(s.t.Context(), strings.Replace(query, " WHERE", " * interval '1 microsecond' WHERE", 1))
+		moved = tag.RowsAffected()
+	} else {
+		var db *sql.DB
+		if db, err = sql.Open("sqlite", "file:"+s.store.SQLitePath+"?_pragma=busy_timeout(5000)"); err == nil {
+			defer db.Close()
+			var result sql.Result
+			if result, err = db.ExecContext(s.t.Context(), query); err == nil {
+				moved, err = result.RowsAffected()
+			}
+		}
+	}
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return moved > 0
+}
+
+// inTime fails if more than until's limit has gone by since from, with the time
+// that passed was told of.
+func (s *service) inTime(what string, from time.Time, passed time.Duration) {
+	s.t.Helper()
+	if took := time.Since(from) + passed; took > 2*loom.LoopEvery {
+		s.t.Fatalf("%s took %s, of which %s were passed over", what, took, passed)
+	}
+}
+
+// overdue waits until attempt n, whose start got no answer, is unknown. Then it
+// has the time for a start pass, once, after which an operator has to resolve it.
+func (s *service) overdue(n int) {
+	s.t.Helper()
+	early, moved, from := true, false, time.Now()
+	s.until("the start to need an operator", func() bool {
+		r, _ := s.attempt(n)
+		if r.Status != loom.ResourceUnknown {
+			return false
+		}
+		resolve := r.NextAction == loom.ResourceActionResolve
+		if resolve && early {
+			s.t.Fatalf("an operator is asked before the time for the start is over: %+v", r)
+		}
+		if early = false; !resolve && !moved {
+			moved = s.passed(n, "first_start_at", ample, false)
+		}
+		return resolve
+	})
+	s.inTime("the start to need an operator", from, ample)
+}
+
 // audited is every operator decision on record, as "action outcome".
 func (s *service) audited() (all []string) {
 	s.t.Helper()
@@ -242,7 +305,7 @@ func without(args []string, flag string, n int) []string {
 
 func TestResourceCLI(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		s := newService(t, store, startWithin(15*time.Second))
+		s := newService(t, store)
 		ctx := t.Context()
 		id := s.lease.AggregateID.String()
 
@@ -366,11 +429,7 @@ func TestResourceCLI(t *testing.T) {
 		s.refused("refused_barrier", reauthorize...)
 
 		// The next start gets no answer. Its epoch moves with every lookup.
-		// Its deadline can pass before the first lookup says unknown.
-		s.until("the start to need an operator", func() bool {
-			r, _ := s.attempt(2)
-			return r.Status == "unknown" && r.NextAction == loom.ResourceActionResolve
-		})
+		s.overdue(2)
 		s.holds.Store(false)
 		var list loom.ResourceList
 		if s.must(&list, "list", "--status", "unknown", "--driver", "fake", "--namespace", "ns", "--json"); list.Total != 1 || list.Items[0].Attempt != 2 {

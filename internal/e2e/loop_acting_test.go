@@ -26,8 +26,7 @@ import (
 // The service is told once. An event from outside is still looked at
 // within the second, ends the spell, and a new spell is told again.
 func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-	defer cancel()
+	ctx := t.Context()
 
 	var (
 		mu   sync.Mutex
@@ -38,7 +37,7 @@ func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
 		defer mu.Unlock()
 		return append([]loom.LoopActing(nil), told...)
 	}
-	cli, pool := loopClockWith(t, ctx, true, loom.Config{
+	cli, pool, at := simulatedLoopClock(t, loom.Config{
 		OnLoopActing: func(_ context.Context, acting loom.LoopActing) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -56,7 +55,7 @@ func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
 	// settled waits for look n to have ended: made, and its row written
 	settled := func(n int) loom.LoopDue {
 		t.Helper()
-		waitFor(t, ctx, "the look to end", func() bool {
+		at.waitFor(t, "the look to end", func() bool {
 			if made, _ := clock.KilnLooks(kiln.AggregateID.String()); made < n {
 				return false
 			}
@@ -81,10 +80,10 @@ func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
 				looked_at = looked_at - w.by, event_at = event_at - w.by,
 				outside_at = outside_at - w.by, next_look = next_look - w.by,
 				event_observed_at = event_observed_at - w.by, outside_observed_at = outside_observed_at - w.by
-			FROM (SELECT next_look - clock_timestamp() AS by FROM loom_loop_due
+			FROM (SELECT next_look - $2::timestamptz AS by FROM loom_loop_due
 			      WHERE service='clock' AND aggregate_id=$1) w
 			WHERE d.service='clock' AND d.aggregate_id=$1 AND d.leased_until IS NULL AND w.by > interval '0'
-			RETURNING extract(epoch FROM w.by)::float8`, kiln.AggregateID).Scan(&by)
+			RETURNING extract(epoch FROM w.by)::float8`, kiln.AggregateID, at.Now()).Scan(&by)
 		if err != nil && err != pgx.ErrNoRows {
 			t.Fatal(err)
 		}
@@ -147,26 +146,26 @@ func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
 	// an event nobody's look caused is not held back: the next look is
 	// within the second, a minute's backoff or not
 	before := dueOf(t, ctx, cli, kiln)
-	if wait := time.Until(before.NextLook); wait < 30*time.Second {
+	if wait := before.NextLook.Sub(at.Now()); wait < 30*time.Second {
 		t.Fatalf("before the outside event the next look is %s away, want it backed off to about the minute", wait)
 	}
 	if err := cli.Dispatch(ctx, &clockgen.StokeKiln{CommandBase: kiln}); err != nil {
 		t.Fatal(err)
 	}
-	if wait := time.Until(dueOf(t, ctx, cli, kiln).NextLook); wait > loom.LoopSoon {
+	if wait := dueOf(t, ctx, cli, kiln).NextLook.Sub(at.Now()); wait > loom.LoopSoon {
 		t.Fatalf("after an outside event the next look is %s away, want within %s", wait, loom.LoopSoon)
 	}
 	// it ends the spell: the look it brings starts a run of its own, and
 	// when that run is a spell too the service is told of it, once more
-	waitFor(t, ctx, "the look for the outside event", func() bool {
+	at.waitFor(t, "the look for the outside event", func() bool {
 		made, _ := clock.KilnLooks(kiln.AggregateID.String())
 		return made > looks
 	})
-	waitFor(t, ctx, "the service being told of the new spell", func() bool { return len(hooked()) == 2 })
+	at.waitFor(t, "the service being told of the new spell", func() bool { return len(hooked()) == 2 })
 	if due := settled(looks + 2); due.Acting < loom.LoopActingFrom || due.Acting > 3 {
 		t.Fatalf("after the outside event the run stands at %d, want it started over", due.Acting)
 	}
-	time.Sleep(500 * time.Millisecond)
+	at.pass(t, 500*time.Millisecond)
 	if n := len(hooked()); n != 2 {
 		t.Fatalf("OnLoopActing was called %d times over two spells, want twice", n)
 	}
@@ -177,11 +176,10 @@ func TestALoopThatKeepsActingWithoutProgressIsBackedOff(t *testing.T) {
 // records nothing for it between them. It is not a poller: each look
 // follows the one before within the second, and nobody is told.
 func TestALoopThatTakesADifferentStepEachLookIsNotBackedOff(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	var mu sync.Mutex
 	told, step := 0, 0
-	cli, _ := loopClockWith(t, ctx, true, loom.Config{
+	cli, _, at := simulatedLoopClock(t, loom.Config{
 		OnLoopActing: func(context.Context, loom.LoopActing) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -202,7 +200,7 @@ func TestALoopThatTakesADifferentStepEachLookIsNotBackedOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen := map[time.Time]bool{}
-	waitFor(t, ctx, "five steps", func() bool {
+	at.waitFor(t, "five steps", func() bool {
 		due, ok, err := cli.LoopDue(ctx, "Kiln", kiln.Namespace, kiln.AggregateID)
 		if err != nil || !ok || due.Looked.IsZero() || seen[due.Looked] {
 			return len(seen) >= 5

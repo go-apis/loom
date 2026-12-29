@@ -82,7 +82,7 @@ func (s ResourceStore) Own(t *testing.T) ResourceStore {
 // a few of them to many short cases. The caller bounds how many it opens.
 func (s ResourceStore) Another(t *testing.T) ResourceStore {
 	t.Helper()
-	if s.DB == nil {
+	if !s.Postgres() {
 		return ResourceStore{SQLitePath: filepath.Join(t.TempDir(), "loom.db")}
 	}
 	return ResourceStore{DB: newPostgres(t, 4)}

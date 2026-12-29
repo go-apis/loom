@@ -118,6 +118,7 @@ func TestAStopLeavesNoTimerClaimed(t *testing.T) {
 			if claimed > 0 {
 				t.Errorf("stop %d left %d timers claimed", stop, claimed)
 			}
+			cfg.DB.Close() // or the connections of all 20 are open at the end
 		}
 	})
 }

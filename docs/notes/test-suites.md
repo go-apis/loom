@@ -1,0 +1,132 @@
+# The full test runs
+
+`go test ./... -count=1`, once with `LOOM_TEST_PG` and once with `LOOM_TEST_STORE=sqlite`, is the full
+run. [`suite.sh`](../measurements/release-candidate/suite.sh) runs the same tests with the two long
+packages in shards, and fails if a listed test gave no result.
+
+## The PostgreSQL run without the SQLite halves
+
+Most tests have a subtest for each store, `postgres` and `sqlite`. The run with
+`LOOM_TEST_STORE=sqlite` has the `sqlite` ones, and the PostgreSQL run has both. `WITHOUT_SQLITE=1`
+has `suite.sh` leave them out there, with `-skip '/^(?i:sqlite)$'`:
+
+```sh
+WITHOUT_SQLITE=1 sh docs/measurements/release-candidate/suite.sh OUT/pg
+LOOM_TEST_STORE=sqlite sh docs/measurements/release-candidate/suite.sh OUT/sqlite
+```
+
+Only the two together are a full run. Without the setting nothing is left out. The pattern takes the
+second level of names, `sqlite` and `SQLite`. The one SQLite case that it does not reach is
+`TestALocalDriverRefusesAnElection/persisted_host_mismatch/sqlite`, 0.08 s.
+
+[`compare.sh`](../measurements/release-candidate/compare.sh) `FULL WITHOUT_SQLITE SQLITE` compares the names of
+all tests and subtests that the two passed with those of a full run, and fails if one is missing. None is, against
+the full run of the same code and against that of the code before: [the result](../measurements/release-candidate/results/without-sqlite.txt).
+
+## Connections
+
+Before its first test `suite.sh` asks the server how many connections it has to spare, and stops with both numbers if its
+shards may open more. It holds what it needs with an advisory lock until it ends (`internal/e2e/pgroom`). To spare is what
+the server allows, less all connections that are open, less all that other runs hold. What a run under way has open counts
+twice, as nothing tells whose a connection is. Start two runs together, with the same database in `LOOM_TEST_PG`, before either
+has opened many: a later one can be refused although there is room.
+
+A known limit: only runs that use the same database of a server are sure to be counted together. The lock that lets one run
+decide at a time is of one database. A run in another database is counted once it holds its connections, but two that start at the
+same moment in different databases can both be let in, though there is room for only one. Give them the same database, or a
+server with room for both. v0.223.0 has no such check at all.
+
+`-parallel=8` keeps the need the same on every machine. The allowance is what was seen on a server that logged every connection,
+and some more:
+
+| | PostgreSQL run: seen | allowed | `LOOM_TEST_STORE=sqlite`: seen | allowed |
+|---|---|---|---|---|
+| root shards, the widest first | 67, 40, 20, 14, 10 | 70, 43, 23, 17, 13 | 43, the others 21 or fewer | 47, the others 25 |
+| e2e shards, the widest first | 62, 46, 39 | 65, 49, 42 | 34, 21, 21 | 38, 25, 25 |
+| rest | 16 | 20 | 10 | 12 |
+| all at once | 173 | 342 | 54 | 247 |
+
+Which shard is the widest changes with the tests. So with `JOBS` the first of a package, whichever it is, is allowed what the
+widest is, the second what the next one is, and so on: any two root shards are allowed 113, and the two widest opened 107.
+
+Both runs at once had 175 open, and hold 589 of the 597 that a server with `max_connections=600` has to give. The two that
+hold them have a connection each, which leaves 6.
+
+`JOBS=again` looks first which tests are left. It runs those of the root package in up to three processes, and when they are
+over those of e2e, up to three at once with one test each. Any test can be in any of them, so each is allowed what the widest
+shard is: together 210 at most on PostgreSQL and 141 on SQLite.
+
+These are allowances, not a limit that is enforced on each test: one that opens far more has to raise them. A server with the
+default of 100 can run one shard at a time (`JOBS`).
+
+## Times
+
+Seconds for each shard, both stores at once. Before is commit `cf79adab`. The server is shared and never idle, so the runs
+were taken in turn, one before and one after, three times within 35 minutes. The comparison is between those,
+and the times alone say little. Its 96 processors had the load in the last row; the tests use 8 for each process.
+
+| Shard | PostgreSQL, before | after | SQLite, before | after |
+|---|---|---|---|---|
+| root-0 | 239 / 229 / 237 | 78 / 80 / 80 | 155 / 143 / 140 | 35 / 37 / 39 |
+| root-1 | 77 / 74 / 75 | 96 / 100 / 98 | 37 / 36 / 38 | 53 / 55 / 57 |
+| root-2 | 95 / 90 / 93 | 89 / 95 / 91 | 44 / 43 / 44 | 41 / 43 / 45 |
+| root-3 | 100 / 96 / 99 | 87 / 91 / 88 | 62 / 60 / 61 | 52 / 54 / 56 |
+| root-4 | 94 / 91 / 93 | 80 / 86 / 82 | 45 / 43 / 44 | 36 / 39 / 40 |
+| e2e-0 | 106 / 103 / 106 | 98 / 103 / 98 | 86 / 84 / 85 | 91 / 95 / 92 |
+| e2e-1 | 127 / 126 / 127 | 100 / 106 / 102 | 113 / 119 / 120 | 82 / 88 / 82 |
+| e2e-2 | 101 / 108 / 107 | 90 / 102 / 89 | 108 / 109 / 109 | 84 / 85 / 88 |
+| rest | 64 / 64 / 64 | 34 / 36 / 35 | 43 / 43 / 43 | 34 / 36 / 36 |
+| all, with the build | 265 / 253 / 262 | 143 / 146 / 145 | 181 / 167 / 165 | 131 / 134 / 134 |
+| load of the server | 14 to 31 / 8 to 22 / 15 to 39 | 12 to 28 / 15 to 45 / 18 to 44 | the same runs | the same runs |
+
+After these runs only the limits in four tests of resources, and a comment, were changed. A run since then took no longer in any shard.
+
+The ten slowest tests of the root package are dealt out over its shards first, by the list `slow` in `suite.sh`.
+
+## Tests that waited
+
+Each checks what it did, and where the clock is simulated, at the exact time. The limit on a wait of the loop tests is
+15 s, as it was, now simulated: a look that only the minute's poll brings is too late. Before the clock moves to just before a
+deadline or the end of a backoff, the test checks how far ahead that is by its own number, and after it the look has 1 s.
+
+| Test | Before | Now |
+|---|---|---|
+| `TestResourceFaultSchedules`, `TestResourceFaultSchedulesReplaySafe` (were in `TestResourceEndingRecovery`) | After each simulated kill the dead controller went on trying to record its answer for 5 s of real time. | Its error is one that ends those tries at once. The schedules and their names are the same. |
+| `TestResourceEndingRecovery`, "a crash after the stop" and "a crash before the last release lands"; `TestResourceReleaseDuringStart`, "a crash after the late arrival was stopped" | As above. | As above. |
+| `TestAProvenRefusalSurvivesALostCommit`, "only for the try it is of" | The commit was lost for 5 s. | The answer is refused once, by the same kill. |
+| `TestResourceObservationLoss`, "subscriptions" | A call that hangs ended within 7 s of real time. | It has not ended a millisecond before the limit of 5 s on the simulated clock, and has at it. Each of the four calls still has to end within 7 s of real time from its start, the steps of the clock included. |
+| The same, "shutdown while reconnecting" and "superseded" | Three tries came within 20 s. The controller was watched for 2 s. | Exactly three tries in 3 s of simulated time. The same 2 s, simulated. |
+| `TestABackwardStoreClockDoesNotStallResources`, "an abandoned claim" | With the lease shortened to 0.2 s, taken over after at least 4 s and within 20 s. | With the same lease, not taken over a millisecond before 5.2 s of simulated time, and taken over within a second after it. |
+| The same, "a holder that still works" | The claim was bounded to between a minute and two. A hint at the runner's start could arrive after the answer and fail the test. | It is bounded to exactly 65 s, a number of the test's own. The runner's start is over before the answer. |
+| `TestALoopThatKeepsActingWithoutProgressIsBackedOff`, `TestALoopThatTakesADifferentStepEachLookIsNotBackedOff`, `TestLoopBacksOffAndCountsFailures`, `TestLoopParksPastTheFailureLimit`, `TestALoopKeepsItsDeclaredDeadline`, `TestWaitExpiredCallsItsLoop` | The loop's polls and waits took real time, 15 s at most for each. | The same checks and the same limits on the simulated clock. `TestLoopBacksOffAndCountsFailures`, `TestALoopKeepsItsDeclaredDeadline` and `TestWaitExpiredCallsItsLoop` also check the exact length of each backoff and deadline that they wait for, and that nothing has happened a millisecond before it is over. |
+| `TestResourceCLI`; runbook "Manual resolution" | 15 s passed until an operator was asked, 2 minutes at most. | The start is moved back once, by its limit of a minute. That minute counts towards the same 2 minutes. Also checked: nobody is asked before. |
+| Runbook "Stale claim" | 20 s passed until the claim of a dead controller ran out, 2 minutes at most. | The claim's end is moved back by 65 s, which count towards the same 2 minutes. Also checked: it is not taken over while it is live. |
+
+## Tests that wait in real time
+
+- `TestAProvenRefusalSurvivesALostCommit`, two cases: the limit on the tries, `resourceClaimMargin`, is a real
+  one in the product. They run beside each other.
+- `TestAnOldBuildCannotLeaveAHold`: PostgreSQL's own timeout ends the transaction. Its cases run beside each other.
+- Runbook "Unknown outcome": the driver call has a real limit, `resourceCallTimeout`.
+- `TestDismissRacesARedrive`: a lease is renewed in real time while a call goes on.
+- `TestAWatchedExitWakesTheLoop`, `TestResourcesOnRealTime`: whole controllers on real time are their subject.
+- `TestSchedulesKeepTicking`: the ticks are PostgreSQL's `now()`.
+
+The other tests of 5 s and more are at work and do not wait. Tests of loops that wait for less than 5 s are as they were,
+as each would save little: `TestLoopLooksAtEveryLiveInstance`, `TestAParentIsToldItsChildIsParkedAndRestartsIt`,
+`TestApprovalTakesItsDeadlineAction`, `TestAParentIsToldItsChildFinishedOrItsWaitExpired`,
+`TestAnAgentThatNeverAnswersExpires` and `TestEveryCallsAFunctionOnAnInterval`, about 4 s each.
+
+## A test that was wrong
+
+`TestTimerBacklogsTakeTurnsForTheSlots` failed about once in 16 runs. It counted how many commands of each of three
+instances had run, and allowed a difference of three. With two slots, one slow fire lets the other two take turns on the
+other slot, which is right. One of 0.3 s was enough to fail it.
+
+It still counts the commands that ran for each instance, with the same limit, but now has the fires end in the order in
+which they began, so that no slow machine can upset it. At the end each instance has run all of its commands, once. It also
+checks each start: an instance whose fire has just ended may not start again while another was already waiting.
+
+A second case keeps a fire slow, and allows the one exception. A and B fire, and C waits. B ends and C starts; C ends and B
+starts; now A ends. A starts, though C was waiting, as C has had a turn since A's last. The runner gives a free slot to the
+instance whose last start is the longest ago. A fire never goes on with its own backlog meanwhile (`handOver`).
