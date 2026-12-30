@@ -89,6 +89,51 @@ func TestResourceDriver(t *testing.T) {
 	t.Cleanup(func() { _ = legacy.db.(*sqliteStorage).db.Close() })
 }
 
+// A runner's drivers can do nothing without an installation, whether or not a
+// resource names them.
+func TestProductGapG01(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		config := func(change func(*Config)) Config {
+			cfg := resourceTestConfig(store, &resourceTestDriver{})
+			cfg.Logger = slog.New(slog.DiscardHandler)
+			cfg.Registry = &Registry{Service: "test"}
+			cfg.ResourceRunner, cfg.ResourceInstallationID = true, uuid.Nil
+			change(&cfg)
+			return cfg
+		}
+		for name, change := range map[string]func(*Config){
+			"no aggregates": func(*Config) {},
+			"no resources":  func(cfg *Config) { cfg.Registry.Aggregates = []*AggregateDef{{Name: "Lease"}} },
+			"a declared resource": func(cfg *Config) {
+				cfg.Registry.Aggregates = []*AggregateDef{{Name: "Lease", Resources: []ResourceDef{{Name: "pod", Driver: "fake"}}}}
+			},
+			// These registrations are dropped without a word otherwise.
+			"an unusable name": func(cfg *Config) {
+				cfg.ResourceDrivers = map[string]ResourceDriver{"": &resourceTestDriver{}}
+			},
+			"an unusable service": func(cfg *Config) { cfg.Registry.Service = "" },
+		} {
+			c, err := New(config(change))
+			if err == nil || !strings.Contains(err.Error(), "Config.ResourceInstallationID") {
+				t.Errorf("%s: New answered %v, want an error that names Config.ResourceInstallationID", name, err)
+			}
+			if c != nil && c.pool == nil {
+				_ = c.db.(*sqliteStorage).db.Close()
+			}
+		}
+
+		var absent *resourceTestDriver
+		for name, change := range map[string]func(*Config){
+			"no drivers":      func(cfg *Config) { cfg.ResourceDrivers = nil },
+			"a nil driver":    func(cfg *Config) { cfg.ResourceDrivers["fake"] = absent },
+			"not a runner":    func(cfg *Config) { cfg.ResourceRunner = false },
+			"an installation": func(cfg *Config) { cfg.ResourceInstallationID = uuid.New() },
+		} {
+			t.Run(name, func(t *testing.T) { openResourceTest(t, config(change)) })
+		}
+	})
+}
+
 func TestASpecIsLimited(t *testing.T) {
 	driver := &resourceTestDriver{}
 	c := Client{resourceDrivers: map[string]ResourceDriver{"test": driver}}

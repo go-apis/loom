@@ -222,7 +222,8 @@ type Config struct {
 	ResourceDrivers map[string]ResourceDriver
 	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
 	// in one installation. Required when the service declares resources, and
-	// for any driver to be called.
+	// for any driver to be called: New refuses a client with ResourceRunner
+	// and a driver, but without it, also when no resource is declared.
 	ResourceInstallationID uuid.UUID
 	// ResourceStateDir is the trusted, persistent host-local directory shared
 	// by every controller for this installation and service on this host.

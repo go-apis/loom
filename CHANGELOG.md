@@ -123,6 +123,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - Every driver in `Config.ResourceDrivers` is now in use, also one that no
   resource names: `TrustResources` and the sweep ask for its inventory too.
   `New` still warns of it. Remove a registration that serves nothing.
+- `New` refuses a client with `Config.ResourceRunner` and a registered driver but no
+  `Config.ResourceInstallationID`, also when the schema declares no resource. It
+  used to drop the drivers and start without a runner.
 - A runner tries for five seconds to record what a driver answered, and uses a kept
   proof that nothing started when it reconciles a held attempt. A driver that
   panics in `Find` counts as a failed lookup. After the store's clock steps back,

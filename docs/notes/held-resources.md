@@ -263,7 +263,7 @@ that knew at `Start` does.
 | `loom.Config` field | Meaning | Default |
 | --- | --- | --- |
 | `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one. It warns of one no resource names, which only serves [what is still held](#change-the-schema-a-driver-or-the-build) | required with resources |
-| `ResourceInstallationID` | A UUID that is this installation's alone and never changes | required with resources |
+| `ResourceInstallationID` | A UUID that is this installation's alone and never changes. `New` refuses `ResourceRunner` with a driver and without it, also if the schema declares no resource | required with resources, and with `ResourceRunner` and a driver |
 | `ResourceRunner` | Lets this client call the drivers. At least one running client needs it ([which replicas](#which-replicas-need-resourcerunner)). Without any, intents are only recorded, and a loop that holds a started resource cannot end | off |
 | `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock | required with a local driver |
 | `ResourceHostID` | This host's name, stable and unique | required with a local driver on PostgreSQL |

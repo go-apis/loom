@@ -265,7 +265,8 @@ func safeResourceError(code string) string {
 // registeredResourceDrivers checks that every declared driver is registered,
 // and answers those and the others that are: the store may hold attempts of a
 // resource that the schema no longer declares. Those others can do nothing
-// without an installation.
+// without an installation: a runner that has any is refused, and another
+// client goes on without them.
 func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 	var used map[string]ResourceDriver
 	for _, aggregate := range cfg.Registry.Aggregates {
@@ -296,6 +297,13 @@ func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 	}
 	if len(used) != 0 && cfg.ResourceInstallationID == uuid.Nil {
 		return nil, errors.New("loom: resources require a nonzero Config.ResourceInstallationID")
+	}
+	if cfg.ResourceRunner && cfg.ResourceInstallationID == uuid.Nil {
+		for _, driver := range cfg.ResourceDrivers {
+			if !nilResourceDriver(driver) {
+				return nil, errors.New("loom: Config.ResourceRunner with Config.ResourceDrivers requires a nonzero Config.ResourceInstallationID")
+			}
+		}
 	}
 	if cfg.ResourceInstallationID != uuid.Nil && resourceid.ValidLabel(cfg.Registry.Service) {
 		for name, driver := range cfg.ResourceDrivers {
