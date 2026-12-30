@@ -305,7 +305,8 @@ func (c *Client) streamLoop(ctx context.Context, sse *sseWriter, step func() err
 }
 
 // GET /events/stream — live log tail. Starts after ?after_seq, the
-// Last-Event-ID reconnect header, or "now". Same filters as /events.
+// Last-Event-ID reconnect header, or "now". Same filters as /events,
+// without its time range, before_seq and order.
 func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query()
 	q := LogQuery{

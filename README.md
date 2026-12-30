@@ -2019,7 +2019,8 @@ SVG), auth is whatever wraps the mount.
 Filters are `field=value` with `.gte .lte .gt .lt .ne .like` suffixes,
 compiled to parameterized jsonb SQL; `order` and `limit` shape a page,
 and `after_id` with `after_value` (or `after_null=1`) reads the page
-past a row.
+past a row. `/events` pages newest first: `before_seq` with the last
+`global_seq` of a page reads the next one (`LogQuery.BeforeSeq` in Go).
 These per-service surfaces are ops-private by design — keep them off the
 public edge (the gateway carries the public authorization model).
 

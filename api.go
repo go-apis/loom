@@ -22,7 +22,7 @@ import (
 //	POST /series/{Series}/retract       delete observations by identity (body: namespace, rows[]) — idempotent
 //	GET  /series/{Series}?namespace=    time-range read (since, until, order=asc|desc, filters, limit, offset)
 //	GET  /series/{Series}/buckets       bucketed aggregates (bucket=day|all&value=col&by=dim,dim&p=50,95 + range/filters)
-//	GET  /events                        log browser (type, aggregate_id, correlation_id, since, until, after_seq)
+//	GET  /events                        log browser (type, aggregate_id, correlation_id, since, until, after_seq, before_seq)
 //	GET  /events/stats?since=           counts by event type
 //	GET  /effects?status=               effect journal (running = in doubt if sustained)
 //	POST /effects/resolve               settle an in-doubt effect (body: scope, key, result?)

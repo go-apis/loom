@@ -491,7 +491,8 @@ type LogQuery struct {
 	AggregateType string
 	AggregateID   string
 	CorrelationID string
-	AfterSeq      int64
+	AfterSeq      int64 // exclusive lower bound on GlobalSeq; 0 is none
+	BeforeSeq     int64 // exclusive upper bound on GlobalSeq; 0 is none
 	Since         time.Time
 	Until         time.Time
 	Limit         int
@@ -516,7 +517,8 @@ type LogEntry struct {
 }
 
 // QueryLog browses the event log. Time-range scans ride the BRIN index —
-// the log is the timeseries.
+// the log is the timeseries. To page newest first, set BeforeSeq to the last
+// GlobalSeq of each page: events of one timestamp are neither lost nor repeated.
 func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
 	return c.queryLog(ctx, q, true)
 }
@@ -553,6 +555,9 @@ func (c *Client) queryLog(ctx context.Context, q LogQuery, presize bool) ([]LogE
 	}
 	if q.AfterSeq > 0 {
 		and("global_seq>", q.AfterSeq)
+	}
+	if q.BeforeSeq != 0 {
+		and("global_seq<", q.BeforeSeq)
 	}
 	if !q.Since.IsZero() {
 		and("at>=", q.Since)

@@ -152,6 +152,9 @@ func (c *Client) apiEvents(w http.ResponseWriter, r *http.Request) {
 	if v := p.Get("after_seq"); v != "" {
 		q.AfterSeq, _ = strconv.ParseInt(v, 10, 64)
 	}
+	if v := p.Get("before_seq"); v != "" {
+		q.BeforeSeq, _ = strconv.ParseInt(v, 10, 64)
+	}
 	if v := p.Get("since"); v != "" {
 		q.Since, _ = time.Parse(time.RFC3339, v)
 	}
