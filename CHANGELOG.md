@@ -102,6 +102,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A plan notes every outside call that a reaction makes side by side, as with `loom.Once` in goroutines. Before, it could miss some of
+  them, and the race detector reported it.
 - **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
   panic as its reason, a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
   attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).

@@ -330,8 +330,10 @@ func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 		return errProcessGone
 	}
 	cmds, err := p.React(ctx, evt)
-	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil && es.refused != nil {
-		return es.refused // a replay goes no further than the call it refused
+	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil {
+		if refused := es.refusal(); refused != nil {
+			return refused // a replay goes no further than the call it refused
+		}
 	}
 	if err != nil {
 		return err

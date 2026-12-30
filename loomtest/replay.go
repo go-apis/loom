@@ -61,7 +61,9 @@ func OpenReplay(ctx context.Context, cfg loom.Config, f *loom.InstanceFixture) (
 
 // Run does all the work that comes due in the next span of the replay's time:
 // projections, processes, timers, looks and batches, one after another and
-// always in the same order. Zero does what is due now. What a look or a
+// always in the same order. It ends at that time, with all of it done that does
+// not fail, also what the last of it led to. Zero does what is due now. The span is cut to
+// whole microseconds, and a replay can go 292 years from the capture. What a look or a
 // runner fails with is in the record, not in the error.
 func (r *Replay) Run(ctx context.Context, span time.Duration) error { return r.driver.Run(ctx, span) }
 

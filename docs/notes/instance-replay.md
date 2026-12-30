@@ -38,6 +38,10 @@ treats an instance that is not in the fixture as one with no events.
 `At` is the time of the capture, where a replay starts. It is now unless you set
 it, for example when you capture from a backup.
 
+Stored commands (timers, batch items and the dead letters of timers) are asked for their `CommandTarget`, as they are when they run.
+Capture with a build that can read them: of one that it cannot, only the fields `namespace` and
+`aggregate_id` of its JSON are looked at, and if they do not name the instance it is left out.
+
 An aggregate with `@table` cannot be captured. The capture reads all timers of
 the namespace and the whole effect journal of the service to find the instance's
 rows, so on a large store prefer a copy.
@@ -54,7 +58,7 @@ kind of store. `loom.FixtureOmissions()` gives this list to a program.
 | `loom_effects` of other events | they are not of this instance |
 | `loom_delivery_versions` of other events | they are not of this instance |
 | `loom_delivery_attempts` | it is of attempts that are under way in the store, and a loaded instance has none |
-| `loom_batch_items` of other instances | `loom_batches` still counts them |
+| `loom_batch_items` of other instances | `loom_batches` still counts them, so a batch with unfinished ones among them never completes in a replay |
 | `loom_resource_audit` entries that name no instance | who bound and trusted the installation |
 | `loom_entities` | projections fold them again |
 | `loom_records` | not part of a workflow instance |
@@ -91,13 +95,31 @@ instance looks once a minute, so four hours of two instances took 6 seconds on
 SQLite and 21 on PostgreSQL. To see a deadline that is days away, set `f.At`
 shortly before it.
 
+- **It ends at that time**, once everything due by then is done, also what the last step led to. `Run(ctx, 0)` does
+  what is due now.
+- **The span is cut to whole microseconds**, as the stores keep times: 1 second and 1 nanosecond is 1 second, and
+  999 nanoseconds are 0, however often you ask for them. `r.Now()` is the time it came to.
+- All runs of a replay together can go 292 years from the capture. A run that would end later, and a negative
+  span, is an error and changes nothing.
+- **What was under way at the capture goes on when its claim lapses**, as after a crash of the live process: a batch item
+  2 minutes after it was claimed, a look, a timer or a redrive at the end of its lease. Batches that an
+  older release left with every item done complete at once.
+- What a resource driver or the watchdog's hooks (`OnDeadLetter`, `OnRunnerLag`, `OnEffectInDoubt`) are due to be asked is refused at the
+  next time that something else is due, or at the end of the run. The clock does not stop for these calls alone, as nothing comes of them. All that are due by the end
+  of the run are refused and counted, however many.
+- A runner that fails is in `Record.Failures`, once for each time of the replay. It is tried again while others still have work at
+  that time, and then when something else is due or at the end of the run. What only fails is still
+  undone when `Run` returns.
+- A build that keeps making work for itself with no delay ends the run with an error, after 10,000 rounds at one time.
+
 ### What is refused
 
-Each refused call is counted in `Record.Refused` by kind, name and key.
+Each refused call is counted in `Record.Refused` by kind, name and key. The refusal stands where the call
+would be made, or in place of what would be called, so nothing that changes in the replay's store meanwhile lets one through.
 
 | Call | What happens |
 | --- | --- |
-| `Once`, `Do`, `OnceReconciled` | a settled effect returns its **recorded result**; any other is refused, and the reaction ends there |
+| `Once`, `Do`, `OnceReconciled` | a settled effect returns its **recorded result**; any other is refused, and the reaction ends there, whatever it does with the error. Calls that it makes side by side are all refused and counted |
 | Mesh | an offer is refused, and the request stays open |
 | Resource drivers | every call to the backend is refused, and the attempt stays as it was; specs are still checked |
 | Bus | publishing and subscribing are refused |
@@ -107,6 +129,10 @@ Each refused call is counted in `Record.Refused` by kind, name and key.
 Archive stores and caches are not used, and nothing is archived. `Client.Every`
 functions and schedules do not run. The replay's client reads the store, but
 `Start` refuses.
+
+A replay writes nothing to the journal for a call that it refuses. A reaction that
+does not wait for a call it makes in a goroutine can answer before that is refused. Its commands are then dispatched, as
+they are in the live service, and the call is refused and counted all the same.
 
 ### What Loom cannot refuse
 

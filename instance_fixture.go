@@ -407,24 +407,7 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 		return err
 	}
 	if err := r.addIf(ctx, "loom_timers", func(row FixtureRow) bool {
-		var version int
-		_ = json.Unmarshal(row["command_version"], &version) // an older store may lack it
-		name := fixtureText(row["command_type"])
-		if namespace, id, ok := r.c.storedTarget(name, version, []byte(fixtureText(row["command"]))); ok {
-			return r.has(r.target(name), namespace, id.String())
-		}
-		// as timerSQL
-		var stored struct {
-			Namespace *string `json:"namespace"`
-			ID        string  `json:"aggregate_id"`
-		}
-		if fixtureJSON(row["command"], &stored) != nil {
-			return false
-		}
-		if stored.Namespace == nil {
-			stored.Namespace = ptr(fixtureText(row["namespace"]))
-		}
-		return r.has(r.target(name), *stored.Namespace, stored.ID)
+		return r.goesTo(row, fixtureText(row["namespace"]))
 	}, `service=$1 AND `+r.c.isAsked(names, bind), args...); err != nil {
 		return err
 	}
@@ -457,8 +440,7 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 	}
 	batches := map[string]bool{}
 	if err := r.addIf(ctx, "loom_batch_items", func(row FixtureRow) bool {
-		var stored CommandBase
-		if fixtureJSON(row["command"], &stored) != nil || !r.has(r.target(fixtureText(row["command_type"])), stored.Namespace, stored.AggregateID.String()) {
+		if !r.goesTo(row, "") {
 			return false
 		}
 		batches[fixtureText(row["batch_id"])] = true
@@ -467,6 +449,32 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 		return err
 	}
 	return r.addIf(ctx, "loom_batches", func(row FixtureRow) bool { return batches[fixtureText(row["id"])] }, `service=$1`, service)
+}
+
+// goesTo says whether the command that a row stores is for a captured instance.
+func (r *fixtureCapture) goesTo(row FixtureRow, namespace string) bool {
+	var version int
+	_ = json.Unmarshal(row["command_version"], &version) // an older store may lack it
+	return r.commandGoesTo(fixtureText(row["command_type"]), version, []byte(fixtureText(row["command"])), namespace)
+}
+
+// commandGoesTo asks a stored command itself, as whoever dispatches it does. If this build
+// cannot read it, its JSON has to say it, as in timerSQL: namespace is for one that names none.
+func (r *fixtureCapture) commandGoesTo(name string, version int, command []byte, namespace string) bool {
+	if namespace, id, ok := r.c.storedTarget(name, version, command); ok {
+		return r.has(r.target(name), namespace, id.String())
+	}
+	var stored struct {
+		Namespace *string `json:"namespace"`
+		ID        string  `json:"aggregate_id"`
+	}
+	if json.Unmarshal(command, &stored) != nil {
+		return false
+	}
+	if stored.Namespace == nil {
+		stored.Namespace = &namespace
+	}
+	return r.has(r.target(name), *stored.Namespace, stored.ID)
 }
 
 // target names the aggregate that a stored command is for, if it is one.
@@ -482,17 +490,18 @@ func (r *fixtureCapture) target(command string) string {
 func (r *fixtureCapture) letters(ctx context.Context) error {
 	ours := func(row FixtureRow) bool {
 		var parked struct {
-			Aggregate   string      `json:"aggregate_type"`
-			Namespace   string      `json:"namespace"`
-			ID          string      `json:"aggregate_id"`
-			CommandType string      `json:"command_type"`
-			Command     CommandBase `json:"command"`
+			Aggregate   string          `json:"aggregate_type"`
+			Namespace   string          `json:"namespace"`
+			ID          string          `json:"aggregate_id"`
+			CommandType string          `json:"command_type"`
+			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
+			Command     json.RawMessage `json:"command"`
 		}
 		if fixtureJSON(row["envelope"], &parked) != nil {
 			return false
 		}
 		if parked.CommandType != "" {
-			return r.has(r.target(parked.CommandType), parked.Command.Namespace, parked.Command.AggregateID.String())
+			return r.commandGoesTo(parked.CommandType, parked.Version, parked.Command, "")
 		}
 		return r.has(parked.Aggregate, parked.Namespace, parked.ID)
 	}

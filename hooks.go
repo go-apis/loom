@@ -156,15 +156,23 @@ func collectRows[T any](rows Rows, scan func(ScanRow) (T, error)) ([]T, error) {
 // step or leave the letter for notifyDeadLetters. If the lead is lost meanwhile (whileLeading),
 // no reaction begins, and what is due is left to the next leader.
 func (c *Client) redriveDue(ctx context.Context) error {
+	_, err := c.stepLadder(ctx)
+	return err
+}
+
+// stepLadder is redriveDue, and answers how many letters it took a step with. Each of
+// those has gone, or is due at another time or never.
+func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 	if len(c.ladder) == 0 {
-		return nil
+		return 0, nil
 	}
 	rows, err := c.db.Query(ctx, `
 		SELECT id, redrives, redrive_at FROM loom_dead_letters
 		WHERE service=$1 AND redrive_at <= now()
+			AND (redriving_until IS NULL OR redriving_until <= now()) -- or those that another redrive has could fill the page
 		ORDER BY id LIMIT 50`, c.reg.Service)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	type due struct {
 		id       int64
@@ -176,12 +184,12 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		return d, r.Scan(&d.id, &d.redrives, &d.at)
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, d := range letters {
 		cause := c.RedriveDeadLetter(ctx, d.id)
 		if errors.Is(cause, errProcessGone) {
-			return nil
+			return stepped, nil
 		}
 		if errors.Is(cause, ErrDeadLetterRedriving) || errors.Is(cause, ErrDeadLetterDismissed) || errors.Is(cause, ErrNoDeadLetter) {
 			continue // an operator was faster: no step of the ladder was taken
@@ -194,6 +202,7 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		}
 		if cause == nil {
 			c.log.InfoContext(ctx, "dead letter healed on redrive", "id", d.id, "redrives", d.redrives+1)
+			stepped++
 			continue
 		}
 		var next *time.Time
@@ -212,22 +221,31 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		}
 		failure, err := workflowFailureJSON(keptFailure(cause))
 		if err != nil {
-			return err
+			return stepped, err
 		}
-		if _, err := c.db.Exec(ctx, `
+		tag, err := c.db.Exec(ctx, `
 			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5, workflow_failure=$8
 			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7 AND redrive_claim IS NULL`,
-			c.reg.Service, d.id, redrives, keptText(cause), next, d.redrives, d.at, failure); err != nil {
-			return err
+			c.reg.Service, d.id, redrives, keptText(cause), next, d.redrives, d.at, failure)
+		if err != nil {
+			return stepped, err
 		}
+		stepped += int(tag.RowsAffected())
 	}
-	return nil
+	return stepped, nil
 }
 
 // notifyDeadLetters calls OnDeadLetter once for each letter off the ladder.
 func (c *Client) notifyDeadLetters(ctx context.Context) error {
+	_, err := c.tellDeadLetters(ctx)
+	return err
+}
+
+// tellDeadLetters is notifyDeadLetters, and answers how many letters it has dealt with. It
+// takes a page of them. There may be more unless it answers none.
+func (c *Client) tellDeadLetters(ctx context.Context) (int, error) {
 	if c.onDeadLetter == nil {
-		return nil
+		return 0, nil
 	}
 	rows, err := c.db.Query(ctx, `
 		UPDATE loom_dead_letters SET notified_at=now()
@@ -238,7 +256,7 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 			FOR UPDATE SKIP LOCKED)
 		RETURNING id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure`, c.reg.Service)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	letters, err := collectRows(rows, func(r ScanRow) (DeadLetter, error) {
 		var d DeadLetter
@@ -250,7 +268,7 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 		return d, err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, d := range letters {
 		// the hooks before this one may have taken long enough for it to be
@@ -262,7 +280,7 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 		}
 		c.callHook(ctx, "OnDeadLetter", func() { c.onDeadLetter(ctx, d) })
 	}
-	return nil
+	return len(letters), nil
 }
 
 // checkLag measures each checkpointed runner: its lag is how long ago the
@@ -358,8 +376,14 @@ func (c *Client) markInDoubt(ctx context.Context, scope, key string) {
 
 // notifyInDoubt calls OnEffectInDoubt once for each effect still in doubt.
 func (c *Client) notifyInDoubt(ctx context.Context) error {
+	_, err := c.tellInDoubt(ctx)
+	return err
+}
+
+// tellInDoubt is notifyInDoubt, and answers how many effects it has told of, as tellDeadLetters does.
+func (c *Client) tellInDoubt(ctx context.Context) (int, error) {
 	if c.onEffectInDoubt == nil {
-		return nil
+		return 0, nil
 	}
 	rows, err := c.db.Query(ctx, `
 		UPDATE loom_effects SET doubt_notified_at=now()
@@ -370,14 +394,14 @@ func (c *Client) notifyInDoubt(ctx context.Context) error {
 			FOR UPDATE SKIP LOCKED)
 		RETURNING scope, key, status, result, error, attempts, started_at, settled_at, COALESCE(provider_key,''), in_doubt_at`, c.reg.Service)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	effects, err := collectRows(rows, scanEffectRecord)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, e := range effects {
 		c.callHook(ctx, "OnEffectInDoubt", func() { c.onEffectInDoubt(ctx, e) })
 	}
-	return nil
+	return len(effects), nil
 }
