@@ -219,7 +219,7 @@ func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string)
 		if err == nil {
 			// Before the transaction, since it may ask a KMS for the key.
 			if kept, err = c.protectLetter(ctx, letter.DeadLetter, c.letterSealed(id, letter.Envelope)); err != nil {
-				return nil, fmt.Errorf("loom: dead letter %d is not dismissed, since its @pii fields cannot be protected: %w", id, err)
+				return nil, errorf("loom: dead letter %d is not dismissed, since its @pii fields cannot be protected: %w", id, err)
 			}
 		}
 		out, again, err := c.dismiss(ctx, id, letter.DeadLetter, kept, actor, reason)
@@ -384,6 +384,8 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		Service     string    `json:"service"`
 		GlobalSeq   int64     `json:"global_seq"`
 		At          time.Time `json:"at"`
+		TargetSpace string    `json:"command_namespace"` // beside a command that is sealed as a whole (parkTimer)
+		TargetID    uuid.UUID `json:"command_aggregate_id"`
 	}
 	withheld := func() DeadLetter {
 		d.Error, d.Failure = storedTexts(d.Error, d.Failure, false)
@@ -403,7 +405,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	readable, unread := true, false // unread: which fields the log has sealed is not known
 	defer func() {
 		r := recover()
-		if r == nil && !errors.Is(err, errShielded) { // which has caught it where it was
+		if r == nil && !errors.Is(asked(err), errShielded) { // which has caught it where it was
 			return
 		}
 		if r != nil {
@@ -416,6 +418,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	if d.Runner == "timer" {
 		body, fields = "command", c.reg.piiForCommand(head.CommandType)
 		shape, unknown = c.commandType(head.CommandType)
+		head.Namespace, head.AggregateID = head.TargetSpace, head.TargetID
 		_ = json.Unmarshal(top[body], &head) // the target is in the command
 	} else {
 		if def := c.reg.eventDef(head.Type); def != nil {
@@ -437,22 +440,34 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 			}
 		}
 	}
-	fields = withSealed(fields, top[body])
+	rests, whole, err := c.openWhole(ctx, c.db, head.Namespace, head.AggregateID, top[body], sealed)
+	if errors.Is(asked(err), errWholeErased) {
+		return withheld(), nil
+	}
+	if err != nil {
+		return d, err
+	}
+	if !whole { // else what is sealed in it is known: the @pii fields of a command, and nothing of an event
+		fields = withSealed(fields, rests)
+	}
 	if len(fields) == 0 {
 		return d, nil
 	}
 	var doc map[string]json.RawMessage
-	_ = json.Unmarshal(top[body], &doc)
+	_ = json.Unmarshal(rests, &doc)
 	if doc == nil { // it could not be decoded, and the error may quote it
 		return withheld(), nil
 	}
 	plain := false
 	for _, name := range fields {
 		raw, ok := doc[name]
-		plain = plain || ok && !isSealed(raw) && string(raw) != "null"
+		plain = plain || !whole && ok && !isSealed(raw) && string(raw) != "null"
 	}
-	letter, err := c.openValues(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields, shape, sealed)
-	if unopened := (*unopenedError)(nil); errors.As(err, &unopened) && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil {
+	letter := &knownValues{fields: fields, shape: shape, doc: doc}
+	if !whole || d.Runner == "timer" || d.Runner == "retry" { // whose fields can be sealed in it too (sealStored)
+		letter, err = c.openValues(ctx, c.db, head.Namespace, head.AggregateID, rests, fields, shape, sealed)
+	}
+	if unopened := (*unopenedError)(nil); errors.As(asked(err), &unopened) && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil {
 		// An older release parked it, without saying since when the command had
 		// rested. If the stream's key was replaced this takes nothing from it:
 		// the record keeps the ciphertext.
@@ -499,7 +514,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		top[body], err = json.Marshal(doc)
 	} else {
 		// With that key, also if it is shredded by now: then nothing opens it.
-		top[body], err = key.sealFields(top[body], fields)
+		top[body], err = key.sealFields(top[body], unsealed(top[body], fields))
 	}
 	if err != nil {
 		return d, err

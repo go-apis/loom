@@ -88,7 +88,7 @@ func TestCloseWaitsForARedrive(t *testing.T) {
 				if test.timer {
 					raw, err := json.Marshal(noteLease())
 					if err == nil {
-						err = c.parkTimer(t.Context(), c.db, "tick", "NoteLease", 1, raw, time.Now(), errors.New("down"))
+						err = c.parkTimer(t.Context(), c.db, "tick", "NoteLease", 1, raw, nil, time.Now(), errors.New("down"))
 					}
 					if err != nil {
 						t.Fatal(err)

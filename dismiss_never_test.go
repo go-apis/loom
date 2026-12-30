@@ -59,7 +59,7 @@ func (r *deliveryRig) parksTimer(namespace string) {
 	r.t.Helper()
 	cmd, err := json.Marshal(&recordClose{CommandBase{Namespace: namespace, AggregateID: uuid.New()}})
 	r.ok(err)
-	r.ok(r.parkTimer(r.t.Context(), r.db, "k", "RecordClose", 1, cmd, r.clock.Now(), errClosed))
+	r.ok(r.parkTimer(r.t.Context(), r.db, "k", "RecordClose", 1, cmd, nil, r.clock.Now(), errClosed))
 }
 
 // comes has the event come once more, from the log or the bus.

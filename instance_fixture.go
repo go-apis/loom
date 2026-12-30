@@ -508,11 +508,17 @@ func (r *fixtureCapture) letters(ctx context.Context) error {
 			CommandType string          `json:"command_type"`
 			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
 			Command     json.RawMessage `json:"command"`
+			// Beside a command that is sealed as a whole (parkTimer).
+			TargetNamespace string    `json:"command_namespace"`
+			TargetID        uuid.UUID `json:"command_aggregate_id"`
 		}
 		if fixtureJSON(row["envelope"], &parked) != nil {
 			return false
 		}
 		if parked.CommandType != "" {
+			if isSealed(parked.Command) {
+				return r.has(r.target(parked.CommandType), parked.TargetNamespace, parked.TargetID.String())
+			}
 			return r.commandGoesTo(parked.CommandType, parked.Version, parked.Command, "")
 		}
 		return r.has(parked.Aggregate, parked.Namespace, parked.ID)

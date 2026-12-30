@@ -59,7 +59,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	for i, cmd := range cmds {
 		names[i] = cmd.LoomCommand()
 		if v, ok := cmd.(Validator); ok {
-			if err := asked(v.Validate()); err != nil {
+			if err := v.Validate(); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}
 		}
@@ -79,12 +79,14 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	stored := keyUseOf(ctx) != nil // the commands were opened, by a caller who can do it again
 	for attempt, replaced := 0, 0; attempt <= c.retries; attempt++ {
 		err = c.dispatchOnce(ctx, cmds, prepare, settle)
-		if replaced++; errors.Is(err, errKeyReplaced) && !stored && replaced < keyAttempts {
+		// dispatchOnce answers this one as it is. An error of the service is not asked what it is: it can answer the caller only once.
+		if replaced++; err == errKeyReplaced && !stored && replaced < keyAttempts {
 			attempt--
 			continue
 		}
+		said := asked(err)
 		var stuck *LogLockError
-		if errors.As(err, &stuck) {
+		if errors.As(said, &stuck) {
 			// the unit's transaction is rolled back and its connection
 			// returned: name the holder now, loudly
 			stuck.Holder = c.logLockHolder()
@@ -94,7 +96,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 			return err
 		}
 		var conflict *ConflictError
-		if !errors.As(err, &conflict) {
+		if !errors.As(said, &conflict) {
 			return err
 		}
 		c.tel.count(ctx, c.tel.conflicts, 1)
@@ -110,7 +112,6 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 		if err != nil && use.lost() { // however the handler put it
 			err = errKeyReplaced
 		}
-		err = asked(err) // of a handler, a fold, or what decodes or encodes
 	}()
 	meta := MetaFrom(ctx)
 	if meta.CorrelationID == "" {
@@ -282,7 +283,7 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 					}
 					followups, err := p.React(ctx, evt)
 					if err != nil {
-						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, asked(err))
+						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
 					}
 					planned.decided("policy", p.Name, followups)
 					for _, f := range followups {
@@ -323,7 +324,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", cmdName, asked(err))
+		return nil, fmt.Errorf("%s: %w", cmdName, err)
 	}
 
 	events := make([]*Event, 0, len(payloads))
@@ -428,7 +429,7 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 		if data, err = c.decryptFields(ctx, tx, namespace, id, data, rec.StatePII, sealedWhen{at: updated}); err != nil {
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
-		if err := asked(json.Unmarshal(data, state)); err != nil {
+		if err := json.Unmarshal(data, state); err != nil {
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
 	}
@@ -441,7 +442,7 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", def.Name, asked(err))
+		return nil, fmt.Errorf("%s: %w", def.Name, err)
 	}
 
 	events := make([]*Event, 0, len(payloads))

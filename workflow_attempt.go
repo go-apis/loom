@@ -132,6 +132,7 @@ type attempt struct {
 	claims map[string]int // of its effects, by key, how often it has claimed them
 	id     string         // of its row in loom_delivery_attempts
 	listed bool           // that row may be there
+	other  *lostDelivery  // how it lost, once a statement has found that another one settled its delivery
 	timer  *time.Timer    // renews it, from the first call or dispatch on
 	rested bool           // it acts no more
 
@@ -520,7 +521,20 @@ func (a *attempt) lost(ctx context.Context, q querier) error {
 		lost.settled, lost.gone = false, false // that it has no row says nothing
 	}
 	lost.unclaimed = a.redrive != nil && !lost.settled && lost.now == a.version
+	if lost.settled {
+		a.mu.Lock()
+		a.other = lost
+		a.mu.Unlock()
+	}
 	return lost
+}
+
+// settledByAnother is the loss that lost has found, however the reaction put it, or nil. So the
+// error of the reaction is not asked: a caller can get it, and it can answer only once.
+func (a *attempt) settledByAnother() *lostDelivery {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.other
 }
 
 // stands is nil unless the attempt has lost. In a transaction it holds: until that

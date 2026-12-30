@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -702,6 +703,99 @@ func TestAnOldSnapshotOutlivesADamagedKey(t *testing.T) {
 	})
 }
 
+// namesState is the names that the stream was told, which are sealed nowhere.
+type namesState struct {
+	Names string `json:"names"`
+}
+
+func (s *namesState) Fold(_ string, data any) error { s.Names += data.(*tinTold).Name; return nil }
+
+// eachRead has at see every statement that reads, just before it runs.
+type eachRead struct {
+	querier
+	at func(sql string)
+}
+
+func (q eachRead) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	q.at(sql)
+	return q.querier.Query(ctx, sql, args...)
+}
+
+func (q eachRead) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	q.at(sql)
+	return q.querier.QueryRow(ctx, sql, args...)
+}
+
+// TestAnOldSnapshotIsJoinedToItsOwnStream deletes a stream and makes it again while a load takes its old snapshot, since an event does
+// not open: before it reads the snapshot, or between that and the events. The state is of the one stream or of the other. The key is read after the events, and that of
+// the new stream does not open them: then it is an error, as in v0.223.0.
+func TestAnOldSnapshotIsJoinedToItsOwnStream(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		ctx := t.Context()
+		client := func() replacedStore {
+			s := replacedClient(t, store, 2)
+			agg := s.reg.Aggregates[0]
+			agg.StatePII, agg.NewState = nil, func() AggregateState { return new(namesState) }
+			agg.Commands[0].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+				return []any{&tinTold{Tin: cmd.(*tinCmd).Tin, Name: cmd.(*tinCmd).Name}}, nil
+			}
+			return s
+		}
+		reads, older := client(), client()
+		older.db = olderBuild{older.db}
+		told := func(id uuid.UUID, name string, n int) {
+			for range n {
+				older.ok(older.Dispatch(ctx, &tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, "123-45-6789", name}))
+			}
+		}
+		load := func(id uuid.UUID, inTx bool, at func(sql string)) string {
+			t.Helper()
+			var q querier = reads.db
+			if inTx {
+				tx, err := reads.db.Begin(ctx)
+				reads.ok(err)
+				defer tx.Rollback(ctx)
+				q = tx
+			}
+			state, version, err := reads.fresh().loadState(ctx, eachRead{q, at}, reads.reg.Aggregates[0], "default", id)
+			if err != nil {
+				return err.Error()
+			}
+			return fmt.Sprint(state.(*namesState).Names, version)
+		}
+		const oldSnapshot = "COALESCE(shape_version, 0) <> version"
+		for _, inTx := range []bool{false, true} {
+			if inTx && older.pool == nil {
+				continue // it holds SQLite's write lock, so that nobody else deletes
+			}
+			for when, want := range map[string]string{"never": "aaa3", "before the snapshot": "bbbb4", "after the snapshot": ""} {
+				t.Run(fmt.Sprintf("%s, in a transaction %t", when, inTx), func(t *testing.T) {
+					id := uuid.New()
+					told(id, "a", 3) // with a snapshot of the second
+					older.damage("loom_events", "data", "aggregate_id=$1 AND version=1", id)
+					taken, made := false, false
+					got := load(id, inTx, func(sql string) {
+						old := strings.Contains(sql, oldSnapshot)
+						if !made && (when == "before the snapshot" && old || when == "after the snapshot" && taken) {
+							made = true
+							_, err := older.DeleteStream(ctx, "default", id)
+							older.ok(err)
+							told(id, "b", 4)
+						}
+						taken = taken || old
+					})
+					if !taken {
+						t.Fatal("it took no old snapshot")
+					}
+					if got != want && (want != "" || got != "aaa3" && got != "bbbb4" && !strings.Contains(got, "message authentication failed")) {
+						t.Errorf("loaded %s", got)
+					}
+				})
+			}
+		}
+	})
+}
+
 // damage changes one character of the sealed tin or tins in a document.
 func (s replacedStore) damage(table, column, where string, args ...any) (repair func()) {
 	s.t.Helper()
@@ -925,7 +1019,8 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				s.ok(err)
 				cmd := &tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, tin, "timer"}
 				s.ok(s.Schedule(ctx, WithKey(After(cmd, time.Hour), "k")))
-				sealedEvent := s.sealedEnvelope(ctx, s.db, event)
+				sealedEvent, err := s.sealedEnvelope(ctx, s.db, event)
+				s.ok(err)
 				armed := nowUTC()
 
 				s.ok(s.park(ctx, "process:react", event, cause)) // before the shred
@@ -936,10 +1031,10 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				s.fresh().tell(id, "c")
 				// Parked after the new key, with a ciphertext of before it.
 				d := timerRow("k")
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, cause))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.meta, d.storedAt, cause))
 				s.ok(s.parkRetryRaw(ctx, dueTimer{key: "gone", storedAt: armed}, sealedEvent, cause.Error()))
 				// As v0.223.0 parks them, which does not say how old they are.
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, time.Time{}, cause))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.meta, time.Time{}, cause))
 				s.ok(s.parkRetryRaw(ctx, dueTimer{key: "gone"}, sealedEvent, cause.Error()))
 
 				letters := openLetters(t, s.Client)
@@ -977,7 +1072,7 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				pagingExec(t, s.db, `UPDATE loom_dead_letters SET envelope=$1, parked_at=$2 WHERE id=(SELECT max(id) FROM loom_dead_letters)`, sealedEvent, armed.Add(-time.Second))
 				s.ok(s.RedriveDeadLetter(ctx, letters[1]))
 				s.fresh().loads("default", id, "c", 3)
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, cause))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.meta, d.storedAt, cause))
 				// but not of one whose age is not known
 				if err := s.RedriveDeadLetter(ctx, letters[3]); err == nil || !strings.Contains(err.Error(), "message authentication failed") {
 					t.Errorf("redriven: %v", err)
@@ -1004,7 +1099,7 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				cmd.Tin = "987-65-4321"
 				s.ok(s.Schedule(ctx, WithKey(After(cmd, time.Hour), "k")))
 				d = timerRow("k")
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, errors.New("bad "+cmd.Tin)))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.meta, d.storedAt, errors.New("bad "+cmd.Tin)))
 				letter := openLetters(t, s.Client)[0]
 				repair := s.damage("loom_dead_letters", "envelope", "id=$1", letter)
 				before = s.everything()
@@ -1024,7 +1119,7 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 		junk := piiPrefix + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 40))
 		raw, err := json.Marshal(tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, junk, ""})
 		s.ok(err)
-		s.ok(s.parkTimer(ctx, s.db, "k", "Tell", 1, raw, time.Time{}, cause))
+		s.ok(s.parkTimer(ctx, s.db, "k", "Tell", 1, raw, nil, time.Time{}, cause))
 		if _, err := s.DismissDeadLetter(ctx, openLetters(t, s.Client)[0], "x"); err == nil {
 			t.Error("dismissed a damaged letter of a stream that was never shredded")
 		}
@@ -1221,5 +1316,171 @@ func TestAnErasedValueIsNotSealedAgain(t *testing.T) {
 			}
 			clean(t, id, "", 2)
 		})
+	})
+}
+
+// refusingState refuses the third event, if it is asked to.
+type refusingState struct {
+	toldState
+	refusal error
+}
+
+func (s *refusingState) Fold(typ string, data any) error {
+	if s.N == 2 && s.refusal != nil {
+		return s.refusal
+	}
+	return s.toldState.Fold(typ, data)
+}
+
+// numberedKeys is a KMS that is down, and says so in another way each time.
+type numberedKeys struct {
+	KeyWrapper
+	said []error
+}
+
+func (k *numberedKeys) Unwrap(context.Context, []byte) ([]byte, error) {
+	k.said = append(k.said, fmt.Errorf("refusal %d", len(k.said)+1))
+	return nil, k.said[len(k.said)-1]
+}
+
+// TestAnOldSnapshotSaysWhyItDoesNotLoad: if neither the events nor a snapshot of v0.223.0 can be loaded, the caller gets what v0.223.0 answers, which loads the
+// snapshot and what comes after it.
+func TestAnOldSnapshotSaysWhyItDoesNotLoad(t *testing.T) {
+	refusal, down := errors.New("no third one"), errors.New("the KMS is down")
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		ctx := t.Context()
+		s := replacedClient(t, store, 2)
+		person, id := s.reg.Aggregates[0], uuid.New()
+		s.tell(id, "a")
+		s.tell(id, "b")
+		s.tell(id, "c")
+		fails := func(what, text string, cause error) {
+			t.Helper()
+			_, _, loaded := s.fresh().Load(ctx, "Person", "default", id)
+			dispatched := s.fresh().Dispatch(ctx, &tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, "d", "Ada"})
+			for way, err := range map[string]error{"Load": loaded, "Dispatch": dispatched} {
+				if err == nil || err.Error() != text || !errors.Is(err, cause) {
+					t.Errorf("%s, %s:\n%v, want\n%s", what, way, err, text)
+				}
+			}
+		}
+		unwrap := fmt.Sprintf("loom: unwrap data key for default/%s: the KMS is down", id)
+		pagingExec(t, s.db, `UPDATE loom_snapshots SET shape=NULL, shape_version=NULL`)
+		s.keys.down = down
+		fails("a sealed snapshot", fmt.Sprintf("snapshot Person/%s: %s", id, unwrap), down)
+
+		s.keys.down = nil
+		for way, load := range map[string]func() error{
+			"Load": func() error { _, _, err := s.Load(ctx, "Person", "default", id); return err },
+			"Dispatch": func() error {
+				return s.Dispatch(ctx, &tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, "d", "Ada"})
+			},
+		} {
+			was, keys := s.keys.KeyWrapper, &numberedKeys{}
+			s.keys.KeyWrapper = keys
+			s.fresh()
+			if err := load(); len(keys.said) != 1 || !errors.Is(err, keys.said[0]) {
+				t.Errorf("%s: the KeyWrapper has said %v, and the caller got %v", way, keys.said, err)
+			}
+			s.keys.KeyWrapper = was
+		}
+		s.keys.down = down
+
+		// This one can be read, and so can the event after it, which has nothing sealed.
+		sealed := *person
+		person.StatePII, person.NewState = nil, func() AggregateState { return &refusingState{refusal: refusal} }
+		pagingExec(t, s.db, `UPDATE loom_snapshots SET state='{"n":2}'`)
+		pagingExec(t, s.db, `UPDATE loom_events SET data='{"name":"Ada"}' WHERE version=3`)
+		fails("a fold after the snapshot", "fold Told at version 3: no third one", refusal)
+
+		*person = sealed
+		pagingExec(t, s.db, `DELETE FROM loom_snapshots`)
+		fails("no snapshot", unwrap, down)
+	})
+}
+
+// onceError gives its cause to the first who asks, and to nobody after that. It counts too how often it was asked for its text by name, and not by
+// fmt, which is what wraps it.
+type onceError struct {
+	cause error
+	asked int
+	said  int
+}
+
+func (e *onceError) Error() string              { e.said++; return "refused" }
+func (e *onceError) Format(s fmt.State, _ rune) { _, _ = io.WriteString(s, "refused") }
+func (e *onceError) Unwrap() error {
+	if e.asked++; e.asked > 1 {
+		return nil
+	}
+	return e.cause
+}
+
+// refusedQuery is a store that answers err to a query for rows.
+type refusedQuery struct {
+	querier
+	err error
+}
+
+func (q refusedQuery) Query(context.Context, string, ...any) (Rows, error) { return nil, q.err }
+
+// TestALoadAsksNoErrorOfTheService: whether an old snapshot may help is for Loom's own decryption to say. The error of a fold, a decoder, a KeyWrapper or the store is not
+// asked, whatever it holds, and the caller of Load is the first to do so, as in v0.223.0.
+func TestALoadAsksNoErrorOfTheService(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		ctx := t.Context()
+		replacedClient(t, store, 2)
+		cause := errors.New("the cause")
+		for i, way := range []struct {
+			name   string
+			refuse func(s replacedStore, id uuid.UUID, err error)
+		}{
+			{"a fold", func(s replacedStore, _ uuid.UUID, err error) {
+				s.reg.Aggregates[0].NewState = func() AggregateState { return &unfoldedState{err: err} }
+			}},
+			{"a fold after an old snapshot", func(s replacedStore, id uuid.UUID, err error) {
+				s.damage("loom_events", "data", "aggregate_id=$1 AND version=1", id)
+				s.reg.Aggregates[0].StatePII = nil
+				s.reg.Aggregates[0].NewState = func() AggregateState { return &unfoldedState{err: err} }
+			}},
+			{"a decoder of an event", func(s replacedStore, _ uuid.UUID, err error) {
+				s.reg.Events[0].New = func() any { return &unreadTold{err: err} }
+			}},
+			{"a KeyWrapper", func(s replacedStore, _ uuid.UUID, err error) { s.keys.down = err }},
+			{"a decoder of an old snapshot", func(s replacedStore, id uuid.UUID, err error) {
+				s.damage("loom_events", "data", "aggregate_id=$1 AND version=1", id)
+				s.reg.Aggregates[0].NewState = func() AggregateState { return &unreadState{err: err} }
+			}},
+		} {
+			t.Run(way.name, func(t *testing.T) {
+				s := replacedService(t, store, 2, fmt.Sprint("once", i))
+				id := uuid.New()
+				for _, tin := range []string{"a", "b", "c"} {
+					s.tell(id, tin)
+				}
+				pagingExec(t, s.db, `UPDATE loom_snapshots SET shape=NULL, shape_version=NULL WHERE service=$1`, s.reg.Service) // as v0.223.0 leaves one
+				err := &onceError{cause: cause}
+				way.refuse(s, id, err)
+				check := func(how string, got error) {
+					t.Helper()
+					if err.asked+err.said != 0 {
+						t.Errorf("%s: Loom asked the error %d times for its cause and %d times for its text", how, err.asked, err.said)
+					}
+					if !errors.Is(got, cause) {
+						t.Errorf("%s: the caller got %v, without its cause", how, got)
+					}
+					err.asked = 0
+				}
+				_, _, got := s.fresh().Load(ctx, "Person", "default", id)
+				check("Load", got)
+				tx, failed := s.db.Begin(ctx)
+				s.ok(failed)
+				defer tx.Rollback(ctx)
+				_, _, got = s.fresh().loadState(ctx, tx, s.reg.Aggregates[0], "default", id)
+				check("in a transaction", got)
+				_, _, got = s.loadState(ctx, refusedQuery{tx, err}, s.reg.Aggregates[0], "default", id)
+				check("from the store", got)
+			})
+		}
 	})
 }

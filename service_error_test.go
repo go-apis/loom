@@ -9,7 +9,6 @@ import (
 	"maps"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +38,7 @@ func (e moodyError) name() string {
 	return name
 }
 
-// unguarded is no method: each of them panics where nothing would catch it.
+// unguarded is no method: each of them panics unless Loom calls it in a guard.
 const unguarded = "unguarded"
 
 var errOfTheService = errors.New("what it is")
@@ -56,7 +55,7 @@ func (e *moodyError) in(method string) {
 	}
 }
 
-// caughtHere reports whether a panic here is caught before it comes to the code that has the error: by guarded. That fmt catches one is not enough.
+// caughtHere reports whether Loom has expected a panic here: it is in guarded. That fmt catches one is not enough.
 func caughtHere() bool {
 	at := make([]uintptr, 100)
 	frames := runtime.CallersFrames(at[:runtime.Callers(2, at)])
@@ -78,7 +77,10 @@ func (e *moodyError) Unwrap() error        { e.in("Unwrap"); return nil }
 
 // What a service declares, which refuses with an error where its name says.
 type (
-	unreadTold   struct{ err error }
+	unreadTold struct {
+		tinTold
+		err error
+	}
 	unwrittenOne struct {
 		tinTold
 		err error
@@ -123,7 +125,6 @@ type entrance struct {
 	refuse func(s replacedStore, err error)
 	letter bool // it takes an event that is parked, and no command
 	card   bool // it takes the command of the record
-	panics bool // it can only panic: then a batch ends the process, as in v0.223.0
 	direct bool // a dispatch comes to it too
 	snap   bool // the past has a snapshot
 	says   string
@@ -141,12 +142,12 @@ var beforeDispatch = map[string]entrance{
 	"the upcast of a command": {refuse: func(s replacedStore, err error) {
 		s.reg.Aggregates[0].Commands[0].SchemaVersion, s.reg.Aggregates[0].Commands[0].Upcasts = 2, refusedUpcast(err)
 	}},
-	"the constructor of a command": {panics: true, says: withheldError, refuse: func(s replacedStore, err error) {
+	"the constructor of a command": {says: withheldError, refuse: func(s replacedStore, err error) {
 		s.reg.Aggregates[0].Commands[0].New = func() Command { panic(err) }
 	}},
 	"the key of a command": {refuse: func(s replacedStore, err error) { s.keys.down = err }},
 	"the decoder of a parked event": {letter: true, says: "decode Told", refuse: func(s replacedStore, err error) {
-		s.reg.Events[0].New = func() any { return &unreadTold{err} }
+		s.reg.Events[0].New = func() any { return &unreadTold{err: err} }
 	}},
 	"the upcast of a parked event": {letter: true, refuse: func(s replacedStore, err error) {
 		s.reg.Events[0].SchemaVersion, s.reg.Events[0].Upcasts = 2, refusedUpcast(err)
@@ -176,7 +177,7 @@ var inDispatch = map[string]entrance{
 		s.reg.Aggregates[0].NewState = func() AggregateState { return &unreadState{err: err} }
 	}},
 	"the decoder of an event of the past": {direct: true, says: "decode Told", refuse: func(s replacedStore, err error) {
-		s.reg.Events[0].New = func() any { return &unreadTold{err} }
+		s.reg.Events[0].New = func() any { return &unreadTold{err: err} }
 	}},
 	"the upcast of an event of the past": {direct: true, refuse: func(s replacedStore, err error) {
 		s.reg.Events[0].SchemaVersion, s.reg.Events[0].Upcasts = 2, refusedUpcast(err)
@@ -212,7 +213,8 @@ func TestAnErrorOfTheServiceIsAskedInADispatch(t *testing.T) {
 	testEntrances(t, inDispatch, moods()...)
 }
 
-// An error can answer when it comes in, and panic later. So Loom never calls a method of it where nothing catches that.
+// An error can answer when it comes in, and panic later, wherever it is asked. The failure is recorded all the same: the error is asked for the record in a
+// guard, and a panic on the way there is recorded as one.
 func TestAnErrorOfTheServiceIsNotTrustedLater(t *testing.T) {
 	testEntrances(t, allEntrances(), moodyError{panics: unguarded}, moodyError{panics: "Error", from: 3})
 }
@@ -256,7 +258,6 @@ func testEntrance(t *testing.T, s replacedStore, at entrance, mood moodyError) {
 	s.ladder = []time.Duration{time.Hour, time.Hour}
 	ctx, service := t.Context(), s.reg.Service
 	err, method := &mood, mood.panics
-	answers := method == "" || method == unguarded
 	base := tinCmd{CommandBase{AggregateID: uuid.New(), Namespace: "default"}, "123-45-6789", "Ada"}
 	var cmd Command = &base
 	if at.card {
@@ -268,7 +269,8 @@ func testEntrance(t *testing.T, s replacedStore, at entrance, mood moodyError) {
 		if says == "" {
 			says = "refused by the service"
 		}
-		if text == "" || method != "Error" && !strings.Contains(text, says) {
+		onTheWay := method == unguarded && strings.Contains(text, " panicked: ") // caught around the whole work
+		if text == "" || method != "Error" && !strings.Contains(text, says) && !onTheWay {
 			t.Errorf("%s: %s says %q", method, what, text)
 		}
 	}
@@ -288,22 +290,20 @@ func testEntrance(t *testing.T, s replacedStore, at entrance, mood moodyError) {
 		}
 		s.ok(s.Dispatch(ctx, cmd)) // the past
 		s.ok(s.Schedule(ctx, At(cmd, nowUTC().Add(-time.Hour))))
-		if !at.panics {
-			id, err := s.EnqueueBatch(ctx, "default", []Command{cmd})
-			s.ok(err)
-			batch = id
-		}
+		id, err := s.EnqueueBatch(ctx, "default", []Command{cmd})
+		s.ok(err)
+		batch = id
 	}
 	at.refuse(s, err)
 	s.fresh()
 
-	if at.direct {
+	if at.direct && method == "" { // a caller asks the error itself, so that one that panics does so there
 		got := s.Dispatch(ctx, cmd)
-		if got == nil || got.Error() == "" || mood.from == 0 && errors.Is(got, errOfTheService) != answers {
-			t.Errorf("%s: the dispatch answers %v", method, got)
+		if got == nil || !strings.Contains(got.Error(), "refused by the service") || !errors.Is(got, errOfTheService) {
+			t.Errorf("the dispatch answers %v", got)
 		}
-		if moody := (*moodyError)(nil); mood.from == 0 && errors.As(got, &moody) != answers {
-			t.Errorf("%s: the dispatch leads to %v", method, moody)
+		if moody := (*moodyError)(nil); !errors.As(got, &moody) || moody != err {
+			t.Errorf("the dispatch leads to %v", moody)
 		}
 	}
 	if batch != uuid.Nil {
@@ -338,10 +338,12 @@ func TestAskedErrorKeepsItsClass(t *testing.T) {
 	until := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	doubt := &EffectInDoubtError{Scope: "s", Key: "k"}
 	pending := &effectSubmissionPending{doubt: doubt, until: until}
+	own := []error{errKeyReplaced, errPanicked, errProcessGone, errRedriveLost, ErrDeliveryLost, ErrDeadLetterRedriving, ErrDeadLetterDismissed,
+		ErrNoDeadLetter, ErrLiveCallRefused, ErrClosed, context.Canceled, context.DeadlineExceeded}
 	for _, method := range []string{"", "Error", "Is", "As", "Unwrap", unguarded} {
 		moody := &moodyError{panics: method}
 		with := func(err error) error { return asked(errors.Join(err, moody)) }
-		for _, own := range ownErrors {
+		for _, own := range own {
 			if err := with(own); !errors.Is(err, own) || errors.Is(err, errors.New("another")) {
 				t.Errorf("%s: %v is %v no more", method, err, own)
 			}
@@ -368,12 +370,8 @@ func TestAskedErrorKeepsItsClass(t *testing.T) {
 		if at, ok := submissionRetryAt(with(pending)); !ok || !at.Equal(until) {
 			t.Errorf("%s: the submission is pending until %v, %t", method, at, ok)
 		}
-		err := with(doubt)
-		if leads := errors.Is(err, errOfTheService); leads != (method == "" || method == unguarded) {
+		if leads := errors.Is(with(doubt), errOfTheService); leads != (method != "Is") {
 			t.Errorf("%s: it leads to the error of the service: %t", method, leads)
-		}
-		if kept := new(askedError); errors.As(err, &kept) && slices.Contains(kept.is, error(moody)) {
-			t.Errorf("%s: it holds the error of the service", method)
 		}
 	}
 	if asked(nil) != nil {
@@ -397,22 +395,6 @@ func TestAskedErrorAnswersForGood(t *testing.T) {
 	var none *moodyError
 	if err := asked(none); err.Error() == "" {
 		t.Error("an error that is a nil pointer has no text")
-	}
-}
-
-// An error that has no code of the service is given back as it is.
-func TestAskedLeavesAnErrorOfNoService(t *testing.T) {
-	plain := errors.New("x")
-	for _, err := range []error{plain, fmt.Errorf("a: %w", plain), errors.Join(plain, context.Canceled), fmt.Errorf("%w, %w", plain, plain), Persistent(plain),
-		&ConflictError{}, &UpcastError{Err: plain}, &WorkflowFailure{Cause: plain}, context.DeadlineExceeded} {
-		if asked(err) != err {
-			t.Errorf("%T became %T", err, asked(err))
-		}
-	}
-	for _, err := range []error{fmt.Errorf("a: %w", &moodyError{}), &WorkflowFailure{Cause: &moodyError{}}, errors.Join(plain, &moodyError{}), (*ConflictError)(nil)} {
-		if asked(err) == err {
-			t.Errorf("%T is trusted", err)
-		}
 	}
 }
 
@@ -449,9 +431,9 @@ func TestAnErrorOfAReadModelIsAsked(t *testing.T) {
 				}
 			}
 			for _, fields := range [][]string{nil, {"tin"}} {
-				reg := &Registry{Events: []*EventDef{{Name: "Told", SchemaVersion: 1, PII: fields, New: func() any { return &unreadTold{err} }}}}
+				reg := &Registry{Events: []*EventDef{{Name: "Told", SchemaVersion: 1, PII: fields, New: func() any { return &unreadTold{err: err} }}}}
 				_, got := (&Client{reg: reg}).decode("Told", 1, []byte(`{"tin":"x"}`))
-				if got == nil || !strings.Contains(got.Error(), "decode Told") || fields != nil && !strings.Contains(got.Error(), "(*loom.moodyError)") {
+				if got == nil || !strings.Contains(got.Error(), "decode Told") || fields != nil && !strings.Contains(keptText(got), "is refused (*loom.moodyError)") {
 					t.Errorf("an event with the fields %v, whose decoder's error panics in %q: %v", fields, mood.panics, got)
 				}
 			}

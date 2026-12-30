@@ -653,7 +653,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	lctx := turn.Context(withReader(work, c))
 	var atomicAfter *lookedAs
 	var sent []string // the commands the look answered with, by type
-	lookErr := func() (err error) {
+	lookErr := asked(func() (err error) {
 		// a look that panics has failed; it does not take the process
 		defer func() {
 			if r := recover(); r != nil {
@@ -666,7 +666,6 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			return err
 		}
 		cmds, err := def.Look(lctx)
-		err = asked(err)
 		// If the client was stopped meanwhile no command starts, so a look that answers with
 		// any is made again. One without has ended, and is recorded. The client's own context
 		// may have a deadline too: the earlier of the two is the one that work has.
@@ -733,7 +732,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			}, cmds...)
 		}
 		return err
-	}()
+	}())
 	// a look that failed started and ended nothing: what it said is
 	// dropped with it, and the waits it was told had expired are told
 	// again

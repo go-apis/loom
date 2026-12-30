@@ -236,7 +236,10 @@ func TestDismissDeadLetter(t *testing.T) {
 			// A durable retry that could not be fired has no process as its runner.
 			evt := retryEvent(9, "ns", aggregate)
 			evt.Service = "billing"
-			raw := c.sealedEnvelope(t.Context(), c.db, evt)
+			raw, err := c.sealedEnvelope(t.Context(), c.db, evt)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := c.parkRetryRaw(t.Context(), dueTimer{key: retryKey("gone", evt)}, raw, "retry for unknown process gone"); err != nil {
 				t.Fatal(err)
 			}

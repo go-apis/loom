@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -107,6 +108,13 @@ func timerKey(cmd Command, explicit string) string {
 	return cmd.LoomCommand() + "/" + ns + "/" + id.String()
 }
 
+// timerMeta is the meta of a timer. OwnEncoder is that the command was written by an encoder of its own type (writesItself). Whoever parks it
+// cannot ask that type: the registry may make another one.
+type timerMeta struct {
+	Metadata
+	OwnEncoder bool `json:"own_encoder,omitempty"`
+}
+
 func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, meta Metadata) error {
 	data, err := json.Marshal(sc.Command)
 	if err != nil {
@@ -115,7 +123,8 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 	if data, err = c.sealCommand(ctx, tx, sc.Command, data); err != nil {
 		return err
 	}
-	metaRaw, err := json.Marshal(meta)
+	own := len(c.reg.piiForCommand(sc.LoomCommand())) > 0 && writesItself(reflect.TypeOf(sc.Command), nil)
+	metaRaw, err := json.Marshal(timerMeta{meta, own})
 	if err != nil {
 		return err
 	}
@@ -224,7 +233,7 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 
 var errPanicked = errors.New("panicked")
 
-// caught has a panic in a timer's work end that work with an error (errPanicked), and not the process. A
+// caught has a panic in the work of a timer or of a batch end that work with an error (errPanicked), and not the process. A
 // process that has gone would leave the row, and the next one would come to the same panic. Defer it as it is.
 func (c *Client) caught(ctx context.Context, what string, err *error) {
 	if r := recover(); r != nil {
@@ -234,7 +243,7 @@ func (c *Client) caught(ctx context.Context, what string, err *error) {
 			// It can quote any value that the work has read, and not only those of its own command or event. v0.223.0 stored no panic.
 			*err = fmt.Errorf("loom: %s %w: a %T, which the log has", what, errPanicked, r)
 		}
-		c.log.ErrorContext(ctx, "a timer's work panicked", "work", what, "panic", text, "stack", string(debug.Stack()))
+		c.log.ErrorContext(ctx, "work panicked", "work", what, "panic", text, "stack", string(debug.Stack()))
 	}
 }
 
@@ -256,7 +265,7 @@ func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) err
 	}
 	defer tx.Rollback(ctx)
 	c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
-	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
+	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, d.storedAt, fireErr); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {
@@ -369,7 +378,7 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 			return err
 		}
 		lastErr = send(meta)
-		for again := 1; errors.Is(lastErr, errKeyReplaced) && again < keyAttempts; again++ {
+		for again := 1; lastErr == errKeyReplaced && again < keyAttempts; again++ {
 			if err := open(); err != nil {
 				return err
 			}
@@ -388,24 +397,39 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 	return lastErr
 }
 
-func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string, cmdVersion int, cmdRaw []byte, stored time.Time, cause error) error {
-	var command any = json.RawMessage(cmdRaw)
+// parkTimer keeps the command of a timer as it was stored, with its @pii fields sealed. It is sealed as a whole if the type that it was armed
+// with, or the registry's, has an encoder of its own (writesItself). It is an error if there is no key for that now: the timer stays, and is due again.
+func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte, storedAt time.Time, cause error) error {
+	command := json.RawMessage(cmdRaw)
 	if !json.Valid(cmdRaw) {
-		command = string(cmdRaw)
+		command, _ = json.Marshal(string(cmdRaw))
 	}
-	envelope, _ := json.Marshal(map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": command})
-	envelope = markSealed(envelope, sealedWhen{at: stored})
-	_, err := q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
-		VALUES ($1,'timer',$2,$3,$4,$5)`,
-		c.reg.Service, envelope, keptText(cause), processRetries, c.firstRedrive("timer", cause))
+	doc := map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": command}
+	if fields := c.reg.piiForCommand(cmdType); len(fields) > 0 {
+		var target CommandBase
+		_ = json.Unmarshal(cmdRaw, &target)
+		var meta timerMeta
+		_ = json.Unmarshal(metaRaw, &meta)
+		shape, unknown := c.commandType(cmdType)
+		sealed, err := c.sealStored(ctx, q, target.Namespace, target.AggregateID, command, fields, meta.OwnEncoder || writesItself(shape, unknown))
+		if err != nil {
+			return errorf("loom: the command %s cannot be sealed for its dead letter: %w", cmdType, asked(err))
+		}
+		if doc["command"] = sealed; isSealed(sealed) {
+			doc["command_namespace"], doc["command_aggregate_id"] = target.Namespace, target.AggregateID
+		}
+	}
+	envelope, _ := json.Marshal(doc)
+	envelope = markSealed(envelope, sealedWhen{at: storedAt})
+	cause = asked(cause)
+	_, err := c.writeLetter(ctx, q, nil, newLetter{runner: "timer", envelope: envelope, text: keptText(cause), attempts: processRetries, redriveAt: c.firstRedrive("timer", cause)})
 	return err
 }
 
 func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
 	if empty := c.newCommand(cmdType); empty != nil {
 		cmd := empty()
-		return cmd, asked(json.Unmarshal(raw, cmd))
+		return cmd, json.Unmarshal(raw, cmd)
 	}
 	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
 }

@@ -86,5 +86,9 @@ func workflowFailureJSON(failure *WorkflowFailure) ([]byte, error) {
 	if failure == nil {
 		return nil, nil
 	}
-	return json.Marshal(failure)
+	kept := *failure
+	for _, text := range []*string{(*string)(&kept.Class), &kept.Code, &kept.Remedy, &kept.Owner} {
+		*text = storableText(*text)
+	}
+	return json.Marshal(kept)
 }

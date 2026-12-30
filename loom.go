@@ -306,7 +306,7 @@ type TableIndex struct {
 func JSONValue(v any) any {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("loom: JSONValue: %w", asked(err))
+		return errorf("loom: JSONValue: %w", err)
 	}
 	return json.RawMessage(raw)
 }

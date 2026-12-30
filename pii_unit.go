@@ -128,7 +128,7 @@ func (k *dataKey) sealField(raw json.RawMessage) (json.RawMessage, error) {
 }
 
 // sealFields seals fields of a document with this key, whether the stream still
-// has it or not.
+// has it or not, as encryptFields does.
 func (k *dataKey) sealFields(data []byte, fields []string) ([]byte, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(data, &doc); err != nil {
@@ -136,7 +136,7 @@ func (k *dataKey) sealFields(data []byte, fields []string) ([]byte, error) {
 	}
 	for _, f := range fields {
 		raw, ok := doc[f]
-		if !ok || string(raw) == "null" || isSealed(raw) {
+		if !ok || string(raw) == "null" {
 			continue
 		}
 		var err error

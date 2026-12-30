@@ -80,7 +80,7 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 	}
 	defer leave()
 	var p *ReactorDef
-	for _, def := range c.reactors() {
+	for _, def := range c.reg.Processes {
 		if def.Name == process {
 			p = def
 		}

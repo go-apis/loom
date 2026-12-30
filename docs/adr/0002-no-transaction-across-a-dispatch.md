@@ -79,7 +79,7 @@ A panic is a failure too, in a handler, in a reaction, or in what decodes a comm
 it ended the process, and the next one came to the same row and the same panic.) A command is parked with it, a schedule or a
 `Client.Every` function has its next tick, and a reaction that panics has used one attempt of its `@retry`. The log has the stack, and in a service
 with `@pii` fields only the log has the text of the panic. This holds for the work of
-timers. A reaction whose last attempt panicked is parked, and `Config.RedriveLadder` leaves it to an operator: in a redrive nothing catches the panic. A panic in the first attempts at a reaction, or in a projection, still ends the process.
+timers and for the commands of a batch, where it is a failed item. A reaction whose last attempt panicked is parked, and `Config.RedriveLadder` leaves it to an operator: in a redrive nothing catches the panic. A panic in the first attempts at a reaction, or in a projection, still ends the process.
 
 We chose the lease over the goal statement's `DELETE … RETURNING` claim,
 which would delete the rows and commit before firing. With that claim, a

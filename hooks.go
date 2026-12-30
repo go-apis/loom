@@ -187,7 +187,7 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 		return 0, err
 	}
 	for _, d := range letters {
-		cause := c.RedriveDeadLetter(ctx, d.id)
+		cause := asked(c.redriveLetter(ctx, d.id, nil))
 		if errors.Is(cause, errProcessGone) {
 			return stepped, nil
 		}

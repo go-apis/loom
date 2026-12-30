@@ -212,7 +212,7 @@ In this order, for the service that goes back: here `orders`, so put its name in
 - A plan notes every outside call that a reaction makes side by side, as with `loom.Once` in goroutines. Before, it could miss some of
   them, and the race detector reported it.
 - **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
-  panic as its reason (in a service with `@pii` fields the Go type of the panic, as its text can quote a value: the log has it), a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
+  panic as its reason (in a service with `@pii` fields the Go type of the panic, as its text can quote a value: the log has it), a schedule or a `Client.Every` function has its next tick, a batch's command is a failed item, and a reaction that panics in a `@retry` has used one
   attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
 - **An ordinary timer is never taken for a durable retry.** If `WithKey` gave it the key that the retry of an event would have (`loom:retry:process:...`), a process with
   `@retry` or effects passed that event without reacting. And a retry that found its key taken was not armed, and the event was lost. Now the process reacts, and an event
@@ -299,8 +299,13 @@ In this order, for the service that goes back: here `orders`, so put its name in
   Go type of such a value.
 - **A `KeyWrapper` or an `ArchiveStore` that panics no longer ends the process** when Loom seals or reads a value: the work that needed it fails, as if it had answered an error, with the
   Go type of the panic. The log has its text and the stack. [What is still not caught](docs/notes/shredded-streams.md).
-- **An error of your own type that panics when it is asked what it is no longer ends the process**: the failure of the command, the reaction, the stored event, the fold, the look or the migration is recorded, also if the error panics with itself. If such a type is in
-  the error that `Dispatch` returns, `errors.Is` and `errors.As` find it as before, and `errors.Unwrap` no longer leads to it.
+- **A `@pii` value that itself begins with `pii:v1:` is sealed.** It was taken for a sealed one, so it rested in plain text, and the stream could not be read any more.
+- **A dead letter or a retry no longer has a `@pii` value in plain text because its key could not be had**, or because an encoder of yours writes it under another name. Without the key
+  nothing is written, and the event comes again. What a type with a `MarshalJSON` of its own has written is sealed as a whole, which `v0.223.0` cannot redrive ([more](docs/notes/shredded-streams.md#in-a-dead-letter)).
+- **An error whose text has a zero byte or invalid UTF-8 no longer keeps a failure from being recorded** on PostgreSQL, which refused it: the command of a batch, a timer or a retry then ran again and again.
+- **A `@pii` field that an encoder writes twice, and last as `null`, rests nowhere on SQLite.** The first value was stored in plain text.
+- **An error of your own type that panics when it is asked what it is no longer keeps Loom from recording a failure**: that of a timer, a schedule, a batch's command, a retry, a reaction, a stored event, a fold, a look or a migration,
+  also if the error panics with itself. What a call returns still holds your error itself.
 - **`loom generate` refuses two reactors whose names are too alike**: `process shipOrder` beside `process ship_order`, a policy and a process of one name, or
   `process lookProcess` beside `process look` and a `@loop`. After one of the two was removed from the schema, its code could have run as the other. The Go that
   `v0.223.0` generated for such a pair did not compile. Rename one ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).

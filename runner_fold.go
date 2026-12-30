@@ -3,7 +3,6 @@ package loom
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,10 +19,14 @@ func (c *Client) foldEvents(ctx context.Context, tx Tx, p *ProjectionDef, events
 // this service's own rows, or an online rebuild's shadow rows
 // (rebuild_online.go). Data keys stay this service's either way.
 func (c *Client) foldEventsAs(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event, service string) (_ int, err error) {
-	defer func() { err = asked(err) }() // of the fold, or what decodes or encodes
 	// The rows are sealed with the key that the events were opened with, or not
 	// at all: buffered events can be older than a shred.
 	ctx, use := c.trackKeys(ctx)
+	defer func() {
+		if err != nil && use.lost() { // as it is, so that nobody has to ask an error that can be the service's
+			err = errKeyReplaced
+		}
+	}()
 	for i, evt := range events {
 		if evt.key != nil && contains(p.Events, evt.Type) && !use.use(evt.Namespace, evt.AggregateID, evt.key) {
 			return i, errKeyReplaced
@@ -66,7 +69,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 		// the batch is shared with every other runner on this instance
 		evt, err := c.decodeEvent(evt)
 		if err != nil {
-			return i, fmt.Errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
+			return i, errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
 		}
 		k := key{evt.Namespace, p.EntityID(evt)}
 		steps = append(steps, step{i, evt, k})
@@ -125,10 +128,10 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 			if r, found := stored[st.k]; found {
 				data, err := c.decryptFields(ctx, tx, st.k.ns, st.k.id, r.data, p.PII, sealedWhen{at: r.updated})
 				if err != nil {
-					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
+					return st.i, errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
-				if err := asked(json.Unmarshal(data, state)); err != nil {
-					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
+				if err := json.Unmarshal(data, state); err != nil {
+					return st.i, errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
 			}
 			states[st.k] = state
@@ -140,7 +143,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 			ferr = state.Fold(st.evt.Type, st.evt.Data)
 		}
 		if ferr != nil {
-			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, asked(ferr))
+			return st.i, errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, ferr)
 		}
 	}
 	docs := make([]string, len(keys))
@@ -202,7 +205,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 		// the batch is shared with every other runner on this instance
 		evt, err := c.decodeEvent(evt)
 		if err != nil {
-			return i, fmt.Errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
+			return i, errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
 		}
 		k := key{evt.Namespace, p.EntityID(evt)}
 		steps = append(steps, step{i, evt, k})
@@ -249,8 +252,8 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 		if !ok {
 			state = p.NewState()
 			if data, found := stored[st.k]; found {
-				if err := asked(json.Unmarshal(data, state)); err != nil {
-					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
+				if err := json.Unmarshal(data, state); err != nil {
+					return st.i, errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
 			}
 			states[st.k] = state
@@ -262,7 +265,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 			ferr = state.Fold(st.evt.Type, st.evt.Data)
 		}
 		if ferr != nil {
-			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, asked(ferr))
+			return st.i, errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, ferr)
 		}
 	}
 	if table.sqlite {
@@ -271,7 +274,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 		for _, k := range keys {
 			args, err := table.upsertArgs(service, k.ns, k.id, states[k])
 			if err != nil {
-				return firstOf[k], fmt.Errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, err)
+				return firstOf[k], errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, err)
 			}
 			if _, err := tx.Exec(ctx, table.upsert, args...); err != nil {
 				return steps[0].i, err
@@ -288,7 +291,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 			// marshaled through our own json.Marshal below it would
 			// otherwise silently encode as "{}" instead
 			if verr, ok := v.(error); ok {
-				return firstOf[k], fmt.Errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, verr)
+				return firstOf[k], errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, verr)
 			}
 			row[table.def.Columns[ci].Name] = v
 		}

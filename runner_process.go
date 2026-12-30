@@ -181,7 +181,11 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				}
 				at, a, err := c.beginDelivery(ctx, p, d, evt.Type, begins, d.notPassed)
 				if err == nil && at == nil {
-					return c.holdDeliveryNow(ctx, d, a.version, c.undecodedEnvelope(ctx, evt), 0)
+					raw, err := c.undecodedEnvelope(ctx, evt)
+					if err != nil {
+						return err
+					}
+					return c.holdDeliveryNow(ctx, d, a.version, raw, 0)
 				}
 				if err == nil {
 					// If it was tried, a dead letter may be left of that, also
@@ -272,13 +276,14 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		if err == nil {
 			err = c.react(ctx, p, evt)
 		}
-		if _, pending := submissionRetryAt(err); pending && !IsPersistent(err) {
+		said := asked(err)
+		if _, pending := submissionRetryAt(said); pending && !IsPersistent(said) {
 			return attempt, err
 		}
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
-		_, classified := workflowRetryAt(err)
-		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) || errors.Is(err, ErrDeliveryLost) || errors.Is(err, errProcessGone) {
+		_, classified := workflowRetryAt(said)
+		if classified || err == nil || attempt+1 == limit || IsNotYet(said) || IsPersistent(said) || errors.As(said, &lookup) || c.refusedCall(said) || errors.Is(said, ErrDeliveryLost) || errors.Is(said, errProcessGone) {
 			return attempt + 1, err
 		}
 		if err := c.pauseRetry(ctx, attempt); err != nil {
@@ -450,7 +455,11 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			// published events have no @pii fields to seal
 			held := bareEvent(env)
 			held.Data = env.Data
-			return c.holdDeliveryNow(ctx, d, a.version, c.sealedEnvelope(ctx, c.db, held), 0)
+			raw, err := c.sealedEnvelope(ctx, c.db, held)
+			if err != nil {
+				return err
+			}
+			return c.holdDeliveryNow(ctx, d, a.version, raw, 0)
 		}
 		if undecodable != nil {
 			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", undecodable)

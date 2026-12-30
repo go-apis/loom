@@ -288,14 +288,14 @@ func (b *onlineBuild) stage(ctx context.Context) (int, error) {
 // foldBatch reads and folds one batch into the shadow inside tx,
 // answering the events read and the last seq.
 func (b *onlineBuild) foldBatch(ctx context.Context, tx Tx) (int, int64, error) {
-	events, err := b.c.readLog(ctx, tx, b.seq, b.opts.BatchSize)
+	events, err := b.c.readLogFor(ctx, tx, b.seq, b.opts.BatchSize)
 	if err != nil {
 		return 0, b.seq, err
 	}
 	if len(events) == 0 {
 		return 0, b.seq, nil
 	}
-	if _, err := b.c.foldEventsAs(ctx, tx, b.def, events, b.shadow); errors.Is(err, errKeyReplaced) {
+	if _, err := b.c.foldEventsAs(ctx, tx, b.def, events, b.shadow); err == errKeyReplaced {
 		return 0, b.seq, errShredChanged
 	} else if err != nil {
 		return 0, b.seq, fmt.Errorf("loom: online rebuild of %s: %w", b.def.Name, err)

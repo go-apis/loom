@@ -118,7 +118,7 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	for i, cmd := range cmds {
 		raw, err := json.Marshal(cmd)
 		if err != nil {
-			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), asked(err))
+			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
 		}
 		if raw, err = c.sealCommand(ctx, tx, cmd, raw); err != nil {
 			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
@@ -324,15 +324,19 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 		var dispatchErr error
 		for range keyAttempts { // more than one only if the stream is shredded meanwhile
 			ctx, _ := c.trackKeys(ctx)
-			raw, err := c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID))
-			var cmd Command
-			if err == nil {
-				cmd, err = c.decodeStoredCommand(it.cmdType, it.version, raw)
-			}
-			if err == nil {
-				err = c.Dispatch(ctx, cmd)
-			}
-			dispatchErr = c.hideCommand(it.cmdType, raw, err)
+			var raw []byte
+			err := func() (err error) {
+				defer c.caught(ctx, "the command of a batch", &err)
+				if raw, err = c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID)); err != nil {
+					return err
+				}
+				cmd, err := c.decodeStoredCommand(it.cmdType, it.version, raw)
+				if err != nil {
+					return err
+				}
+				return c.Dispatch(ctx, cmd)
+			}()
+			dispatchErr = asked(c.hideCommand(it.cmdType, raw, err))
 			if !errors.Is(dispatchErr, errKeyReplaced) {
 				break
 			}
