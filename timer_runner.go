@@ -376,11 +376,12 @@ func (r *timerRunner) finished(f timerFired) {
 // generations); leases make concurrent runners safe.
 func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration, limit int) {
 	c.goClocked(ctx, "timers", func(ctx context.Context) {
-		c.clock.Idle(ctx)
+		goesOn := c.clock.Waits(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.beatReady():
+			goesOn()
 		}
 		t := c.clock.NewTicker(ctx, poll)
 		defer t.Stop()
