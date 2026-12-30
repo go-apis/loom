@@ -97,7 +97,7 @@ with another context is refused.
 Whatever only reads is not refused. On SQLite it returns `loom.ErrClosed` once the file
 is closed. On PostgreSQL it goes on working for as long as your pool is open. A read of
 archived events may still fill the cache in `Config.Cache.ArchiveDisk`. `Rewrap` takes
-a pool and not a client, so no `Close` concerns it.
+a pool and `RewrapKeys` a pool or a file, and neither a client, so no `Close` concerns them.
 
 ## Only canceling the context
 

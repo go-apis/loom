@@ -618,6 +618,10 @@ const rewrapLooks = 30
 // without an error after the last such instance had stopped. If keys are made or replaced
 // all the time, whatever master they are under, it gives up after 30 looks with an error that says so.
 //
+// It is for PostgreSQL, wraps every key again each time, and remembers each one until it ends. RewrapKeys passes over what is
+// done already, needs no more memory for more keys, can only count, and works on SQLite too, but does not look again.
+// Its error leaves out what a wrapper said. That of Rewrap has it, so it is as safe to print as the errors of the wrappers.
+//
 // Returns the number of streams whose key was re-wrapped.
 func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, error) {
 	return rewrapWithin(ctx, db, from, to, time.Minute)

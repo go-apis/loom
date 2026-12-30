@@ -195,6 +195,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   keys. A refusal goes on to the next one. A failure that passes, such as an outage or a quota, is returned as it is, with the new `loom.ErrKeysUnavailable`,
   which a `KeyWrapper` of your own can add too ([how](README.md#more-than-one-master)). `gkms.Keys` now adds it to such errors, and the status of
   Cloud KMS is still in them. In a replay the `LocalKeys` among several still answer.
+- **`loom rewrap` can run again, only count, and work on a SQLite file**, with `--dry-run` and `--sqlite FILE`. It passes over a data key that is
+  under the new master already, reads the keys in pages, and reports how many it has rewrapped, were done already, were gone meanwhile, or failed. It stops at the first
+  failure and names the stream. The new `loom.RewrapKeys` does this for a program. It goes over the keys once, so a key made
+  meanwhile may be left for the next run, and [a dry run tells when the old master can go](README.md#what-a-rewrap-does). The
+  command no longer uses `loom.Rewrap`, which works as below. It now refuses an argument that is not a flag, and its errors repeat no value that it was given.
+  Nor do they repeat the text of a `KeyWrapper`, which can have a key: they say the step that failed, and the status of Cloud KMS.
 - **Moving events or instances between workflow versions is not ready for production.** That is `@v`, `migrate`,
   `Client.MigrateWorkflow` and `Client.RedriveDeadLetterAs` below. Do not declare a version in a service yet: the
   [known limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) are to be closed first. A service without `@v` is

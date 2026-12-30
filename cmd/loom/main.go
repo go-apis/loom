@@ -6,7 +6,7 @@
 //	loom generate --check write nothing; list stale/missing generated files, exit 1 if any
 //	loom skill            write the Claude Code skill for this loom version into the repo
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
-//	loom rewrap           re-wrap sealed data keys under a new KeyWrapper
+//	loom rewrap           re-wrap sealed data keys under a new KeyWrapper; --dry-run counts them
 //	loom resources list   list a running service's held resources, redacted
 //	loom workflow         inspect workflow status, one instance or its waiting reactions within a namespace, and versions in use
 package main
@@ -67,7 +67,7 @@ func main() {
 	case "access":
 		err = runEmit(os.Args[2:], "access.md", gen.Access)
 	case "rewrap":
-		err = runRewrap(os.Args[2:])
+		err = runRewrap(context.Background(), os.Args[2:], os.Stdout)
 	case "archive":
 		err = runArchive(os.Args[2:], os.Stdout)
 	case "verify-archives":
@@ -114,7 +114,7 @@ func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "       loom openapi [--dir <service dir>] [--out openapi.json] [--check]")
 	fmt.Fprintln(out, "       loom graphql [--dir <service dir>] [--out <service>.graphqls] [--check]")
 	fmt.Fprintln(out, "       loom access [--dir <service dir>] [--out access.md] [--check]")
-	fmt.Fprintln(out, "       loom rewrap --db <dsn> (--from-local <hex>|--from-kms <key>) (--to-local <hex>|--to-kms <key>)")
+	fmt.Fprintln(out, "       loom rewrap (--db <dsn> | --sqlite <file>) (--from-local <hex>|--from-kms <key>) (--to-local <hex>|--to-kms <key>) [--dry-run]")
 	fmt.Fprintln(out, "       loom archive <status|preview|cost|verify|restore> --registry FILE --service NAME --namespace NS --aggregate NAME (--postgres|--sqlite FILE) [--stream UUID --execute]")
 	fmt.Fprintln(out, "       loom archive orphans --dry-run --bucket NAME --confirm-single-bucket (--postgres|--sqlite FILE) [--grace 24h]")
 	fmt.Fprintln(out, "       loom verify-archives --service <name> [--sqlite <file>] [--bucket <bucket>] [--after <seq>] [--limit <n>] [--aggregate <name> --namespace <ns> --id <uuid>]")

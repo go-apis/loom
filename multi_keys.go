@@ -43,6 +43,19 @@ func MultiKeys(primary KeyWrapper, older ...KeyWrapper) KeyWrapper {
 	return &multiKeys{all: all}
 }
 
+// passes reports that err is a failure that passes, and no refusal.
+func passes(err error) bool {
+	return errors.Is(err, ErrKeysUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+type ownKeyOnlyKey struct{}
+
+// ownKeyOnly has MultiKeys open only what its primary has wrapped. It is said by the context, as it may be
+// inside another wrapper, such as gkms.Multi.
+func ownKeyOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownKeyOnlyKey{}, true)
+}
+
 type multiKeys struct{ all []KeyWrapper } // the primary first
 
 func (m *multiKeys) Wrap(ctx context.Context, dek []byte) ([]byte, error) {
@@ -51,12 +64,16 @@ func (m *multiKeys) Wrap(ctx context.Context, dek []byte) ([]byte, error) {
 
 func (m *multiKeys) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
 	var said error
-	for i, k := range m.all {
+	all := m.all
+	if ctx.Value(ownKeyOnlyKey{}) != nil {
+		all = all[:1]
+	}
+	for i, k := range all {
 		dek, err := k.Unwrap(ctx, bytes.Clone(wrapped))
 		if err == nil {
 			return dek, nil
 		}
-		if errors.Is(err, ErrKeysUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if passes(err) {
 			return nil, err
 		}
 		if said == nil {
