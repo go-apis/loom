@@ -64,7 +64,8 @@ deadline among its waits. It reads how the instance stands and returns
 the next step. A wait (`loom.WaitFor`) has a name, an owner and a
 deadline, kept by loom with the instance; a passed deadline calls the
 look, told the wait expired. An approval is a wait with a record: who may
-answer, and what happens at the deadline.
+answer, and what happens at the deadline. `WithdrawApproval` takes back one
+whose question no longer stands.
 
 Makes unnecessary: a `policy <name>Timer` block listing every event that
 arms or cancels a timer; the handlers that arm and cancel it; the sweep

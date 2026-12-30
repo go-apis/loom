@@ -637,3 +637,47 @@ func TestAPollThatKeepsItsWaitAsItWasIsBackedOff(t *testing.T) {
 		}
 	})
 }
+
+// TestAWithdrawnApprovalEndsItsWait: an open approval is withdrawn from
+// outside, which the loop is told at once, and by a look that is then done.
+// Neither takes an answer or its deadline action any more.
+func TestAWithdrawnApprovalEndsItsWait(t *testing.T) {
+	bubble(t, 2*time.Second, func(t *testing.T) {
+		for _, by := range []string{"user:potter", loom.ApprovalByLook} {
+			start := time.Now()
+			id := uuid.New()
+			loop := loomtest.Loop(t, clock.NewRegistry(), func(ctx context.Context) ([]loom.Command, error) {
+				told := loom.LookingAt(ctx)
+				rec, ok := told.Approval("fire")
+				if !ok {
+					return nil, loom.AskApproval(ctx, loom.Approval{Name: "fire", What: "Fire the kiln's load", Role: "kiln-master", Deadline: told.At.Add(time.Hour), AtDeadline: loom.AtDeadlineApprove})
+				}
+				if by == loom.ApprovalByLook && !rec.Settled() && !told.At.Before(start.Add(time.Minute)) {
+					loom.LookDone(ctx)
+					return nil, loom.WithdrawApproval(ctx, "fire", "load is cracked")
+				}
+				return nil, nil
+			}).Instance("Kiln", "pottery", id)
+			loop.RunFor(90 * time.Second)
+			if by != loom.ApprovalByLook {
+				if _, err := loop.Withdraw("fire", by, "load is cracked"); err != nil {
+					t.Fatal(err)
+				}
+				if next := loop.NextLook(); next.After(time.Now()) {
+					t.Errorf("next look at %s, want at once", next)
+				}
+			}
+			loop.RunFor(2 * time.Hour)
+			rec, _ := loop.Approval("fire")
+			if rec.Status != loom.ApprovalWithdrawn || rec.AnsweredBy != by || rec.Reason != "load is cracked" || len(loop.State().Waits) != 0 {
+				t.Errorf("by %s: %+v, waits %+v", by, rec, loop.State().Waits)
+			}
+			if loop.Done() != (by == loom.ApprovalByLook) {
+				t.Errorf("by %s: done=%t", by, loop.Done())
+			}
+			if _, err := loop.Answer("fire", "user:master", loom.ApprovalAnswer{Approve: true, Roles: []string{"kiln-master"}}); err == nil {
+				t.Error("a late answer was taken")
+			}
+		}
+	})
+}

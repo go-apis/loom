@@ -301,7 +301,7 @@ type Looking struct {
 	// Waiting is the waits still running.
 	Waiting []Wait
 	// Approvals is the instance's approvals as they stand: open, or
-	// settled by an answer or by their deadline (approval.go).
+	// settled by an answer, their deadline or a withdrawal (approval.go).
 	Approvals []ApprovalRecord
 	// Children is the live children of a supervisor's instance, as
 	// they stand (supervise.go); ChildNotes is what happened to its
@@ -360,6 +360,8 @@ type lookSaid struct {
 	stopped []string
 	// approvals the look asked for (approval.go)
 	approvals []Approval
+	// withdrawn is the approvals the look withdrew, as that leaves them
+	withdrawn []ApprovalRecord
 	// children the look restarted (supervise.go)
 	restarts []ChildRef
 	// agents the look asked (agent.go), and what the runtime tells

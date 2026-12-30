@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -65,7 +66,7 @@ func StartLook(s LoopState, fired []string, defs []DeadlineDef, agg AggregateSta
 }
 
 // Context is ctx carrying what the look is told (LookingAt) and taking
-// what it says: LookDone, LookAgain, WaitFor, StopWaiting, AskApproval,
+// what it says: LookDone, LookAgain, WaitFor, StopWaiting, AskApproval, WithdrawApproval,
 // Hold, Restart, Release, RestartChild, FreezeOperationPlan, AdvanceOperation, RecordOperationRepair
 // and StageOperationReplacement.
 func (t *LookTurn) Context(ctx context.Context) context.Context {
@@ -92,7 +93,7 @@ func (t *LookTurn) settle(err error) {
 		for _, w := range t.Told.Waiting {
 			// Operation runs can join with LookDone in the same turn.
 			// The store checks their state after applying the staged decisions.
-			if ManagedWait(w.Name) && !strings.HasPrefix(w.Name, operationWaitPrefix) {
+			if ManagedWait(w.Name) && !strings.HasPrefix(w.Name, operationWaitPrefix) && !t.said.withdrew(w.Name) {
 				t.said.done = false
 				break
 			}
@@ -113,6 +114,9 @@ func (t *LookTurn) settle(err error) {
 // LoopState.NextLook, or sooner when the look asked for it (LookAgain).
 func (t *LookTurn) End(held LoopState, limit int, err error) (LoopState, time.Time) {
 	t.settle(err)
+	for _, r := range t.said.withdrawn {
+		t.said.stopped = append(t.said.stopped, approvalWait(r.Name))
+	}
 	activity := lookActivity{
 		outsideSinceLast: held.Outside.After(held.Looked),
 		newEvent:         held.Event.After(t.At),
@@ -156,6 +160,15 @@ func (t *LookTurn) Done() bool { return t.ended && t.said.done }
 // Approvals is what the look asked for (AskApproval), once it ended;
 // none when it failed.
 func (t *LookTurn) Approvals() []Approval { return t.said.approvals }
+
+// Withdrawn is the approvals the look withdrew (WithdrawApproval), as that
+// leaves them, once it ended; none when it failed.
+func (t *LookTurn) Withdrawn() []ApprovalRecord { return t.said.withdrawn }
+
+// withdrew reports whether the wait is of an approval the look withdrew.
+func (s *lookSaid) withdrew(wait string) bool {
+	return slices.ContainsFunc(s.withdrawn, func(r ApprovalRecord) bool { return approvalWait(r.Name) == wait })
+}
 
 // Mesh tells the look the agents its aggregate declares and the Mesh
 // they are asked of (AskAgent): whether one is configured, and the
@@ -381,11 +394,8 @@ func (r ApprovalRecord) PastDeadline(at time.Time) (out ApprovalRecord, changed 
 // action stands; so is an answerer who does not hold its role
 // (ErrNotYourApproval).
 func (r ApprovalRecord) Answer(actor string, answer ApprovalAnswer, at time.Time) (ApprovalRecord, error) {
-	if r.Settled() {
-		return r, fmt.Errorf("loom: approval %q is %s already, by %s", r.Name, r.Status, r.AnsweredBy)
-	}
-	if !at.Before(r.Deadline) {
-		return r, fmt.Errorf("loom: approval %q passed its deadline at %s: what it declared for the deadline stands", r.Name, r.Deadline.Format(time.RFC3339))
+	if err := r.unsettled(at); err != nil {
+		return r, err
 	}
 	if !contains(answer.Roles, r.Role) {
 		return r, fmt.Errorf("%w (%s)", ErrNotYourApproval, r.Role)
@@ -396,6 +406,33 @@ func (r ApprovalRecord) Answer(actor string, answer ApprovalAnswer, at time.Time
 	}
 	r.AnsweredBy, r.Reason, r.AnsweredAt = actor, strings.TrimSpace(answer.Reason), &at
 	return r, nil
+}
+
+// Withdraw is the approval once actor withdraws it at at, for the reason
+// given, which is required. As with Answer, an approval already settled, or
+// past its deadline, is refused.
+func (r ApprovalRecord) Withdraw(actor, reason string, at time.Time) (ApprovalRecord, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return r, fmt.Errorf("loom: approval %q: a withdrawal needs a reason", r.Name)
+	}
+	if err := r.unsettled(at); err != nil {
+		return r, err
+	}
+	r.Status = ApprovalWithdrawn
+	r.AnsweredBy, r.Reason, r.AnsweredAt = actor, reason, &at
+	return r, nil
+}
+
+// unsettled refuses an approval that is settled, or past its deadline, at at.
+func (r ApprovalRecord) unsettled(at time.Time) error {
+	if r.Settled() {
+		return fmt.Errorf("loom: approval %q is %s already, by %s", r.Name, r.Status, r.AnsweredBy)
+	}
+	if !at.Before(r.Deadline) {
+		return fmt.Errorf("loom: approval %q passed its deadline at %s: what it declared for the deadline stands", r.Name, r.Deadline.Format(time.RFC3339))
+	}
+	return nil
 }
 
 // Scheduled reports what a command At or After returned holds: the

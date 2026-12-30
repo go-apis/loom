@@ -663,6 +663,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 				settled = *turn
 				decision := *turn.said
 				decision.waits = slices.Clone(decision.waits)
+				decision.stopped = slices.Clone(decision.stopped)
 				settled.said = &decision
 				settled.settle(nil)
 				return c.prepareLookRequests(ctx, tx, l, start, settled.Told, settled.said)
@@ -785,6 +786,17 @@ func (c *Client) prepareLookRequests(ctx context.Context, tx Tx, l dueLook, star
 			}
 			if !opened {
 				said.waits = slices.DeleteFunc(said.waits, func(w Wait) bool { return w.Name == approvalWait(a.Name) })
+			}
+		}
+		for _, r := range said.withdrawn {
+			withdrawn, err := c.writeWithdrawn(ctx, tx, l.aggregate, l.namespace, l.id, r)
+			if err != nil {
+				return err
+			}
+			if withdrawn {
+				said.stopped = append(said.stopped, approvalWait(r.Name))
+			} else {
+				said.done = false // the look has not seen what stands instead
 			}
 		}
 		if err := c.settleLookResources(ctx, tx, loopInstance{l.aggregate, l.namespace, l.id}, said); err != nil {

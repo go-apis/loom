@@ -15,11 +15,13 @@ and the [backlog](workflow-backlog.md) for work beyond these guarantees.
   another turn. Agent and approval requests commit with their waits. An offer
   happens after that commit. Use `LookingAt(ctx).Agent` and `.Approval` before
   asking again: an intentional request after settlement starts a new attempt.
-  An answer arriving during a stale re-ask wins.
+  An answer arriving during a stale re-ask wins, as does one arriving while a
+  look withdraws the approval (`WithdrawApproval`): the loop then stays, even
+  if that look said `LookDone`, and its next look reads the answer.
 - `agent:`, `approval:` and `loom.operation:` are managed wait prefixes.
   `Wait`, `WaitFor` and `EndWait` return an error for these names.
   `StopWaiting` ignores them. Rename any application waits using these
-  prefixes. Use the agent or approval answer, its deadline, or the operation
+  prefixes. Use the agent or approval answer, `WithdrawApproval`, its deadline, or the operation
   APIs to settle the associated work. `LookDone` cannot retire an instance with
   an active managed wait or operation run. Opening an agent or approval and
   declaring completion together fails the turn.

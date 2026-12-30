@@ -193,7 +193,7 @@ Rules enforced at parse/validate time:
   bubble a test walks a backoff, a park, a day's wait or a week's
   approval in no real time and in the same order every run. An
   approval's deadline action and an answer's checks are
-  `ApprovalRecord.PastDeadline` / `Answer`, and an outside wait's start
+  `ApprovalRecord.PastDeadline` / `Answer` / `Withdraw`, and an outside wait's start
   and end `LoopState.Waited` / `WaitEnded`, shared the same way. Left
   out, being the store's: claims and leases, the newest-generation rule,
   a look's commands as one unit of work, the reactions they start, and
@@ -568,7 +568,10 @@ generated switches, folds from generated assignments.
   before the look that is told the wait has expired. The look reads how
   it came out with `LookingAt(ctx).Approval(name)`. The gateway serves
   `approvals` and `answerApproval`, and checks the caller's role in the
-  namespace (`approval.go`, `graphql/approvals.go`).
+  namespace (`approval.go`, `graphql/approvals.go`). `WithdrawApproval`, in
+  a look or on the client, settles an open approval as `withdrawn`, with a
+  reason, and ends its wait in the same transaction. An answer, a deadline
+  and a withdrawal each settle only an open approval, so one of them stands.
 - **An agent step is a wait on Mesh.** A `@loop` aggregate declares
   `agent triage { kind: "triage", deadline: 30m }`; the generator writes
   `AggregateDef.Agents` and, beside the `Look` interface,

@@ -20,6 +20,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `loom.WithdrawApproval` in a look, and `Client.WithdrawApproval` outside one, withdraw an
+  open approval before its deadline, with a reason. Its status becomes `withdrawn`
+  (`ApprovalWithdrawn`) and its wait ends in the same transaction. A later answer is
+  refused, and when an answer and a withdrawal race, one of them succeeds
+  ([guide](README.md#loops-waits-and-approvals)). `loomtest`'s `LoopScenario.Withdraw`
+  does the same in a test.
 - `AggregateDef.FormerRecord` declares that an aggregate was a `record`, and a mapping from
   the record's state to its own. `Client.MigrateRecords` then gives each stream a baseline:
   the mapped state, at the version of the record's row. Loads and rebuilds start there, so

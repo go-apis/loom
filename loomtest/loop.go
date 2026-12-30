@@ -20,7 +20,7 @@ import (
 // would be looked at next, what it is told when it is, and what it
 // decides. Each look is a loom.LookTurn, the same the runner makes, so
 // the declared deadlines, the waits a look starts and ends, LookAgain,
-// LookDone, AskApproval, the backoff, the parking and the holding back
+// LookDone, AskApproval, WithdrawApproval, the backoff, the parking and the holding back
 // of a look that keeps acting without progress all follow the runtime's
 // own rule. Event input is carried over from a failed look to its retry.
 // The commands a look answers with are run through
@@ -264,12 +264,28 @@ func (s *LoopScenario) Approval(name string) (loom.ApprovalRecord, bool) {
 // open and before its deadline. An answer is news for the loop: its
 // wait ends and the instance is looked at at once.
 func (s *LoopScenario) Answer(name, actor string, answer loom.ApprovalAnswer) (loom.ApprovalRecord, error) {
+	return s.settleApproval(name, func(rec loom.ApprovalRecord, at time.Time) (loom.ApprovalRecord, error) {
+		return rec.Answer(actor, answer, at)
+	})
+}
+
+// Withdraw withdraws an open approval at the clock's now, as
+// Client.WithdrawApproval does: it must be open and before its deadline,
+// and a reason is required. Its wait ends and the instance is looked at at
+// once.
+func (s *LoopScenario) Withdraw(name, actor, reason string) (loom.ApprovalRecord, error) {
+	return s.settleApproval(name, func(rec loom.ApprovalRecord, at time.Time) (loom.ApprovalRecord, error) {
+		return rec.Withdraw(actor, reason, at)
+	})
+}
+
+func (s *LoopScenario) settleApproval(name string, settle func(loom.ApprovalRecord, time.Time) (loom.ApprovalRecord, error)) (loom.ApprovalRecord, error) {
 	rec, ok := s.approvals[name]
 	if !ok {
 		return rec, fmt.Errorf("loomtest: no approval %q", name)
 	}
 	now := time.Now()
-	rec, err := rec.Answer(actor, answer, now)
+	rec, err := settle(rec, now)
 	if err != nil {
 		return rec, err
 	}
@@ -441,6 +457,11 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 	}
 	for _, a := range turn.Approvals() {
 		s.approvals[a.Name] = loom.ApprovalRecord{Approval: a, Aggregate: s.told.Aggregate, Namespace: s.told.Namespace, ID: s.told.ID, Status: loom.ApprovalOpen, AskedAt: now}
+	}
+	for _, r := range turn.Withdrawn() {
+		if s.approvals[r.Name].Status == loom.ApprovalOpen { // an answer while the look ran stands
+			s.approvals[r.Name] = r
+		}
 	}
 	// done, unless an event has arrived since the look began or a resource
 	// is still to be released

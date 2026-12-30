@@ -1280,6 +1280,13 @@ Through the gateway, `approvals` and `answerApproval` are served for
 any service with a `@loop` aggregate, and the caller must hold the
 approval's role in the namespace.
 
+When the question no longer stands, withdraw it:
+`loom.WithdrawApproval(ctx, "refund", "the order was cancelled")` in a
+look, or `Client.WithdrawApproval` outside one. The approval becomes
+`withdrawn`, its wait ends with it, and an answer that comes later is
+refused. If an answer comes first, the withdrawal does not take effect.
+`Client.WithdrawApproval` checks no role, so authorize its callers.
+
 **A resource** is something outside the process that the loop holds, such
 as a container or a process:
 

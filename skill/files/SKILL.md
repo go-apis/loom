@@ -265,7 +265,9 @@ A wait (`loom.WaitFor(ctx, loom.Wait{Name, Owner, Deadline})`) has a
 name, an owner and a deadline, kept by loom with the instance; a passed
 deadline calls the look, told which wait expired
 (`told.ExpiredWait(name)`). An approval is a wait with a record of who
-may answer it, and what happens at the deadline.
+may answer it, and what happens at the deadline. When its question no longer
+stands, end it with `loom.WithdrawApproval(ctx, name, reason)`, or
+`client.WithdrawApproval` outside a look.
 
 When you mark an aggregate `@loop` that already has instances, idle ones get
 no look until their next event. Once the new build is out, call

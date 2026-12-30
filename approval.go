@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,9 +22,12 @@ import (
 //     looked at at once;
 //   - not answered by the deadline: the record takes its declared
 //     deadline action — approved, rejected or expired, by "deadline" —
-//     and the instance is looked at, told the wait has expired.
+//     and the instance is looked at, told the wait has expired;
+//   - withdrawn before either (WithdrawApproval in a look,
+//     Client.WithdrawApproval outside one), because the question no longer
+//     stands: the record says who withdrew it and why.
 //
-// Either way the look reads how it came out with LookingAt(ctx).Approval
+// Each way the look reads how it came out with LookingAt(ctx).Approval
 // and decides the next step. A look asks with AskApproval; code outside
 // a look uses Client.AskApproval.
 
@@ -52,15 +56,20 @@ const (
 
 // How an approval stands (ApprovalRecord.Status).
 const (
-	ApprovalOpen     = "open"
-	ApprovalApproved = "approved"
-	ApprovalRejected = "rejected"
-	ApprovalExpired  = "expired"
+	ApprovalOpen      = "open"
+	ApprovalApproved  = "approved"
+	ApprovalRejected  = "rejected"
+	ApprovalExpired   = "expired"
+	ApprovalWithdrawn = "withdrawn"
 )
 
 // ApprovalByDeadline is who answered an approval that took its deadline
 // action (ApprovalRecord.AnsweredBy).
 const ApprovalByDeadline = "deadline"
+
+// ApprovalByLook is who withdrew an approval that its instance's look
+// withdrew (ApprovalRecord.AnsweredBy).
+const ApprovalByLook = "look"
 
 // ApprovalRecord is an approval and how it stands.
 type ApprovalRecord struct {
@@ -69,15 +78,16 @@ type ApprovalRecord struct {
 	Namespace string    `json:"namespace"`
 	ID        uuid.UUID `json:"id"`
 	Status    string    `json:"status"`
-	// AnsweredBy is the actor who answered, or "deadline".
+	// AnsweredBy is the actor who answered or withdrew it, "deadline" or
+	// "look". Reason and AnsweredAt are of that answer or withdrawal.
 	AnsweredBy string     `json:"answered_by,omitempty"`
 	Reason     string     `json:"reason,omitempty"`
 	AskedAt    time.Time  `json:"asked_at"`
 	AnsweredAt *time.Time `json:"answered_at,omitempty"`
 }
 
-// Settled reports whether the approval has been answered or has taken
-// its deadline action.
+// Settled reports whether the approval has been answered, has taken its
+// deadline action or was withdrawn.
 func (r ApprovalRecord) Settled() bool { return r.Status != ApprovalOpen }
 
 // ErrNotYourApproval is an answer from someone who does not hold the
@@ -123,8 +133,41 @@ func AskApproval(ctx context.Context, a Approval) error {
 		return err
 	}
 	a.Deadline = a.Deadline.UTC()
+	s.withdrawn = slices.DeleteFunc(s.withdrawn, func(r ApprovalRecord) bool { return r.Name == a.Name })
 	s.approvals = append(s.approvals, a)
 	s.waits = append(s.waits, a.wait())
+	return nil
+}
+
+// WithdrawApproval withdraws an approval that the instance being looked at
+// has open: its question no longer stands, for the reason given, which is
+// required. When the look is settled the record becomes ApprovalWithdrawn,
+// by ApprovalByLook, and its wait ends with it. LookDone may be said in the
+// same look. An answer or a new request that arrives while the look runs
+// stands instead, and the next look reads it. A look that fails withdraws
+// nothing.
+//
+// It is an error outside a look the runtime is making, and for an approval
+// the look was not told is open (Looking.Approval). Of an AskApproval and a
+// WithdrawApproval of one name in a look, the last stands.
+func WithdrawApproval(ctx context.Context, name, reason string) error {
+	s, ok := ctx.Value(lookSaidKey{}).(*lookSaid)
+	if !ok {
+		return errors.New("loom: WithdrawApproval outside a look: use Client.WithdrawApproval")
+	}
+	told := LookingAt(ctx)
+	rec, ok := told.Approval(name)
+	if !ok {
+		return fmt.Errorf("loom: %s %s has no approval %q", told.Aggregate, told.ID, name)
+	}
+	rec, err := rec.Withdraw(ApprovalByLook, reason, told.At)
+	if err != nil {
+		return err
+	}
+	s.approvals = slices.DeleteFunc(s.approvals, func(a Approval) bool { return a.Name == name })
+	s.waits = slices.DeleteFunc(s.waits, func(w Wait) bool { return w.Name == approvalWait(name) })
+	s.withdrawn = slices.DeleteFunc(s.withdrawn, func(r ApprovalRecord) bool { return r.Name == name })
+	s.withdrawn = append(s.withdrawn, rec)
 	return nil
 }
 
@@ -184,6 +227,20 @@ func (c *Client) writeApproval(ctx context.Context, q dbConn, aggregate, namespa
 	return tag.RowsAffected() != 0, nil
 }
 
+// writeWithdrawn records a look's withdrawal of the approval it was told
+// of. withdrawn is false when that one was answered or asked afresh since.
+func (c *Client) writeWithdrawn(ctx context.Context, q dbConn, aggregate, namespace string, id uuid.UUID, r ApprovalRecord) (withdrawn bool, err error) {
+	tag, err := q.Exec(ctx, `
+		UPDATE loom_approvals SET status=$6, answered_by=$7, reason=$8, answered_at=$9
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5
+		  AND status = 'open' AND deadline=$10 AND asked_at=$11`,
+		c.reg.Service, aggregate, namespace, id, r.Name, r.Status, r.AnsweredBy, r.Reason, *r.AnsweredAt, r.Deadline, r.AskedAt)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() != 0, nil
+}
+
 // ApprovalAnswer is a yes or a no.
 type ApprovalAnswer struct {
 	Approve bool
@@ -200,6 +257,27 @@ type ApprovalAnswer struct {
 // refused: the deadline's action stands. On an answer the approval's
 // wait ends and its instance is looked at at once.
 func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer) (*ApprovalRecord, error) {
+	return c.settleApproval(ctx, aggregate, namespace, id, name, func(rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
+		return rec.Answer(MetaFrom(ctx).Actor, answer, at)
+	})
+}
+
+// WithdrawApproval withdraws an open approval from outside a look: its
+// question no longer stands, for the reason given, which is required. The
+// record becomes ApprovalWithdrawn, by the context's Metadata.Actor. In
+// the same transaction the approval's wait ends and its instance is made
+// due at once. An approval that is not there, already settled, or past its
+// deadline is refused, so of an answer and a withdrawal one succeeds. No
+// role is checked: callers authorize who may withdraw.
+func (c *Client) WithdrawApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name, reason string) (*ApprovalRecord, error) {
+	return c.settleApproval(ctx, aggregate, namespace, id, name, func(rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
+		return rec.Withdraw(MetaFrom(ctx).Actor, reason, at)
+	})
+}
+
+// settleApproval settles an open approval from outside a look, as settle
+// says, under its row's lock, and tells its loop.
+func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, settle func(ApprovalRecord, time.Time) (ApprovalRecord, error)) (*ApprovalRecord, error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -221,17 +299,17 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 	} else if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return nil, err
 	}
-	answered, err := rec.Answer(MetaFrom(ctx).Actor, answer, now)
+	settled, err := settle(*rec, now)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE loom_approvals SET status=$6, answered_by=$7, reason=$8, answered_at=$9
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5`,
-		c.reg.Service, aggregate, namespace, id, name, answered.Status, answered.AnsweredBy, answered.Reason, now); err != nil {
+		c.reg.Service, aggregate, namespace, id, name, settled.Status, settled.AnsweredBy, settled.Reason, now); err != nil {
 		return nil, err
 	}
-	// an answer is news for the loop: look now
+	// an answer or a withdrawal is news for the loop: look now
 	if err := c.noteLoopAnswer(ctx, tx, aggregate, namespace, id); err != nil {
 		return nil, err
 	}
@@ -241,7 +319,7 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return &answered, nil
+	return &settled, nil
 }
 
 // settleAtDeadline gives each approval whose wait has expired its
