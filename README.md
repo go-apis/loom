@@ -1115,6 +1115,7 @@ POST /dead_letters/{id}/redrive                re-run one parked delivery
 POST /uploads                                  open a resumable file-upload session
 GET  /files?key=...                            stream a stored file back
 POST /shred                                    delete a stream's PII key and files (irreversible)
+GET  /readiness                                whether this instance can serve: 200, or 503 with the errors of the failed checks
 GET  /health                                   operational warnings and sampled logical event storage
 GET  /stats                                    outbox / dead letters / timers / effects health
 GET  /console                                  the ops console (see below)
@@ -1125,7 +1126,7 @@ GET  /timers                                   pending schedules, reaction retri
 GET  /batches                                  recent batches
 ```
 
-See [Storage health](docs/notes/storage-health.md) for sampling, warning limits and CLI examples.
+See [Storage health](docs/notes/storage-health.md) for readiness, sampling, warning limits and CLI examples.
 
 `QueryEntities`/`QueryRecords` take an opt-in `Query.Fields []string`: name
 the state fields a list read actually needs and the SQL selects only those

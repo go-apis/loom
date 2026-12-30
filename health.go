@@ -59,17 +59,58 @@ type StorageEstimate struct {
 }
 
 // HealthRunner reports the persisted checkpoint. Bus consumers have no SQL lag.
+// A runner that is only behind has BehindSince and catches up by itself. One
+// that is Stalled halted on the event at FailingSeq because of LastError.
 type HealthRunner struct {
-	Runner     string `json:"runner"`
-	Kind       string `json:"kind"`
-	Lag        *int64 `json:"lag"`
-	Stalled    bool   `json:"stalled"`
-	FailingSeq int64  `json:"failing_seq,omitempty"`
-	Attempts   int    `json:"attempts,omitempty"`
+	Runner       string     `json:"runner"`
+	Kind         string     `json:"kind"`
+	Lag          *int64     `json:"lag"`
+	BehindSince  *time.Time `json:"behind_since,omitempty"`
+	Stalled      bool       `json:"stalled"`
+	StalledSince *time.Time `json:"stalled_since,omitempty"`
+	FailingSeq   int64      `json:"failing_seq,omitempty"`
+	Attempts     int        `json:"attempts,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
 }
 
-// HealthReport summarizes the operational checks made by this instance.
+// HealthCheck is the outcome of one check.
+type HealthCheck struct {
+	Name  string `json:"name"`  // runners, effects or storage
+	State string `json:"state"` // ok, failed, pending or off
+	// Required is whether the instance is unready when the check fails.
+	Required bool `json:"required"`
+	// Err is why the check failed, and Error its text. A report read back
+	// from JSON has the text alone.
+	Err   error  `json:"-"`
+	Error string `json:"error,omitempty"`
+}
+
+// Readiness is whether this instance can serve: Ready is false when a required
+// check failed, that is when the instance could not read Loom's own tables.
+// What the checks found does not count. A runner that is behind or stalled is
+// so for every instance of the service, which still answers.
+type Readiness struct {
+	Ready bool `json:"ready"`
+	// Stalled names the runners halted on an event they cannot handle. Nil
+	// when the runners could not be read.
+	Stalled []string      `json:"stalled"`
+	Checks  []HealthCheck `json:"checks"`
+}
+
+func (r *Readiness) check(name string, required bool, err error) {
+	k := HealthCheck{Name: name, State: "ok", Required: required, Err: err}
+	if err != nil {
+		k.State, k.Error = "failed", err.Error()
+		r.Ready = r.Ready && !required
+	}
+	r.Checks = append(r.Checks, k)
+}
+
+// HealthReport summarizes the operational checks made by this instance. Its
+// Readiness tells whether the instance can serve. State (ready, warning or
+// unknown) and Actions are advice for an operator.
 type HealthReport struct {
+	Readiness
 	Service                string            `json:"service"`
 	State                  string            `json:"state"`
 	Actions                []string          `json:"actions"`
@@ -85,7 +126,7 @@ type storageHealthSampler struct {
 	mu        sync.Mutex
 	pending   bool
 	attempted time.Time
-	failed    bool
+	err       error // of the last attempt
 	history   []StorageSample
 }
 
@@ -123,10 +164,12 @@ func (c *Client) readStorageSample(ctx context.Context, now time.Time) (StorageS
 
 const healthHistoryLimit = 24
 
-func (c *Client) storageHistory(ctx context.Context, now time.Time) ([]StorageSample, string) {
+// storageHistory answers the retained samples and how the scan went: off,
+// pending, failed with its error, or ok.
+func (c *Client) storageHistory(ctx context.Context, now time.Time) ([]StorageSample, string, error) {
 	h := &c.storageHealth
 	if h.config.Interval == 0 {
-		return nil, "Enable Config.StorageHealth.Interval to measure logical event storage."
+		return nil, "off", nil
 	}
 	h.mu.Lock()
 	if !h.pending && (h.attempted.IsZero() || now.Sub(h.attempted) >= h.config.Interval) {
@@ -138,7 +181,7 @@ func (c *Client) storageHistory(ctx context.Context, now time.Time) ([]StorageSa
 		cancel()
 		h.mu.Lock()
 		h.pending = false
-		h.failed = err != nil
+		h.err = err
 		if err == nil {
 			if len(h.history) == healthHistoryLimit {
 				h.history = h.history[1:]
@@ -153,12 +196,18 @@ func (c *Client) storageHistory(ctx context.Context, now time.Time) ([]StorageSa
 		history[i].Aggregates = maps.Clone(s.Aggregates)
 	}
 	if h.pending {
-		return history, "Storage scan in progress. Refresh after it completes."
+		return history, "pending", nil
 	}
-	if h.failed {
-		return history, "Storage scan failed. Check database connectivity, schema and query timeout before the next interval."
+	if h.err != nil {
+		return history, "failed", h.err
 	}
-	return history, ""
+	return history, "ok", nil
+}
+
+// Readiness makes the required checks alone, for a readiness probe. It scans
+// no storage. Give ctx a deadline: a store that does not answer holds it up.
+func (c *Client) Readiness(ctx context.Context) Readiness {
+	return c.requiredHealth(ctx).Readiness
 }
 
 // Health reads runner and effect health and, when configured and due, samples storage.
@@ -166,41 +215,19 @@ func (c *Client) storageHistory(ctx context.Context, now time.Time) ([]StorageSa
 func (c *Client) Health(ctx context.Context) HealthReport { return c.healthAt(ctx, time.Now().UTC()) }
 
 func (c *Client) healthAt(ctx context.Context, now time.Time) HealthReport {
-	d := HealthReport{Service: c.reg.Service, State: "ready", Actions: []string{}, ArchiveStoreConfigured: c.archiveStore != nil}
-	_, runners, err := c.runners(ctx)
-	if err != nil {
-		d.issue("unknown", "Check database connectivity and checkpoint schema to read runner lag.")
-	} else {
-		d.Runners = make([]HealthRunner, 0, len(runners))
-		for _, r := range runners {
-			row := HealthRunner{Runner: r.Runner, Kind: r.Kind, Stalled: r.Stalled, FailingSeq: r.FailingSeq, Attempts: r.Attempts}
-			if r.Kind != "process(bus)" {
-				row.Lag = &r.Lag
-			}
-			d.Runners = append(d.Runners, row)
-			if r.Stalled || r.Attempts > 0 {
-				d.issue("warning", fmt.Sprintf("Inspect %s failures in Issues at sequence %d.", r.Runner, r.FailingSeq))
-			} else if r.Lag > 0 {
-				d.issue("warning", fmt.Sprintf("Check %s catch-up in Performance (%d sequence positions behind).", r.Runner, r.Lag))
-			}
-		}
-	}
-	var failed bool
-	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM loom_effects WHERE service=$1 AND status<>'done' AND status='failed')`, c.reg.Service).Scan(&failed); err != nil {
-		d.issue("unknown", "Check database access to the effects journal.")
-	} else {
-		d.FailedEffects = &failed
-		if failed {
-			d.issue("warning", "Inspect failed effects in Issues.")
-		}
-	}
-	history, reason := c.storageHistory(ctx, now)
+	d := c.requiredHealth(ctx)
+	history, state, err := c.storageHistory(ctx, now)
 	d.History = history
-	if reason != "" {
-		d.issue("unknown", reason)
+	d.check("storage", false, err)
+	d.Checks[len(d.Checks)-1].State = state
+	switch state {
+	case "pending":
+		d.issue("unknown", "Storage scan in progress. Refresh after it completes.")
+	case "failed":
+		d.issue("unknown", "Storage scan failed. Check database connectivity, schema and query timeout before the next interval.")
 	}
 	cfg := c.storageHealth.config
-	if reason == "" {
+	if state == "ok" {
 		d.checkColdArchives(history[len(history)-1].Service)
 	} else {
 		// Keep past observations visible, but do not use stale data as current.
@@ -209,6 +236,47 @@ func (c *Client) healthAt(ctx context.Context, now time.Time) HealthReport {
 	d.addEstimate("", cfg.ServiceWarningBytes, history)
 	for _, a := range c.reg.Aggregates {
 		d.addEstimate(a.Name, cfg.AggregateWarningBytes[a.Name], history)
+	}
+	return d
+}
+
+// requiredHealth is a report of the checks that an instance must pass to serve.
+func (c *Client) requiredHealth(ctx context.Context) HealthReport {
+	d := HealthReport{Readiness: Readiness{Ready: true}, Service: c.reg.Service, State: "ready", Actions: []string{}, ArchiveStoreConfigured: c.archiveStore != nil}
+	_, runners, err := c.runners(ctx)
+	d.check("runners", true, err)
+	if err != nil {
+		d.issue("unknown", "Check database connectivity and checkpoint schema to read runner lag.")
+	} else {
+		d.Stalled = []string{}
+		d.Runners = make([]HealthRunner, 0, len(runners))
+		for _, r := range runners {
+			row := HealthRunner{Runner: r.Runner, Kind: r.Kind, BehindSince: r.BehindSince, Stalled: r.Stalled, StalledSince: r.StalledSince,
+				FailingSeq: r.FailingSeq, Attempts: r.Attempts, LastError: r.LastError}
+			if r.Kind != "process(bus)" {
+				row.Lag = &r.Lag
+			}
+			d.Runners = append(d.Runners, row)
+			if r.Stalled {
+				d.Stalled = append(d.Stalled, r.Runner)
+				d.issue("warning", fmt.Sprintf("%s is stalled at sequence %d. Inspect its failure in Issues, then fix the cause or skip the event.", r.Runner, r.FailingSeq))
+			} else if r.Attempts > 0 {
+				d.issue("warning", fmt.Sprintf("Inspect %s failures in Issues at sequence %d.", r.Runner, r.FailingSeq))
+			} else if r.Lag > 0 {
+				d.issue("warning", fmt.Sprintf("Check %s catch-up in Performance (%d sequence positions behind).", r.Runner, r.Lag))
+			}
+		}
+	}
+	var failed bool
+	err = c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM loom_effects WHERE service=$1 AND status<>'done' AND status='failed')`, c.reg.Service).Scan(&failed)
+	d.check("effects", true, err)
+	if err != nil {
+		d.issue("unknown", "Check database access to the effects journal.")
+	} else {
+		d.FailedEffects = &failed
+		if failed {
+			d.issue("warning", "Inspect failed effects in Issues.")
+		}
 	}
 	return d
 }

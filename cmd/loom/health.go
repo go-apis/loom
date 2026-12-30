@@ -52,6 +52,18 @@ func runHealth(ctx context.Context, args []string, out io.Writer, client *http.C
 	if _, err := fmt.Fprintf(out, "%s: %s\n", d.Service, d.State); err != nil {
 		return err
 	}
+	for _, k := range d.Checks {
+		if k.State != "failed" {
+			continue
+		}
+		verdict := "still ready"
+		if k.Required {
+			verdict = "not ready"
+		}
+		if _, err := fmt.Fprintf(out, "%s check failed (%s): %s\n", k.Name, verdict, k.Error); err != nil {
+			return err
+		}
+	}
 	for _, e := range d.Estimates {
 		name := e.Aggregate
 		if name == "" {

@@ -3,10 +3,41 @@
 Open the console’s **Health** tab, call `client.Health(ctx)`, or read
 `GET /health` on the running service. Each reports actions for runner lag,
 checkpoint failures, failed effects, storage warnings and cold replay.
-The report is advisory. HTTP 200 means the report was returned. Inspect its
-`state` for `warning`, `unknown` or `ready`. A known warning takes priority
-over unknown checks. The actions include both. Readiness covers the checks
-listed here only.
+HTTP 200 means the report was returned. Its `state` (`warning`, `unknown` or
+`ready`) and `actions` are advice. A known warning takes priority over unknown
+checks. The actions include both. A check that is off adds no action and leaves
+`state` alone.
+
+## Readiness
+
+`ready` tells whether this instance can serve, apart from the advice. For a
+probe, call `client.Readiness(ctx)` or read `GET /readiness`, which answers 200
+or, when the instance is not ready, 503. Neither scans storage. Give the call
+a deadline, since a store that does not answer holds it up.
+
+| Case | `ready` | `state` | `stalled` |
+| --- | --- | --- | --- |
+| Healthy, storage scan off | true | `ready` | empty |
+| A runner is behind | true | `warning` | empty |
+| A runner is stalled | true | `warning` | its name |
+| The storage scan failed | true | `unknown` | as read |
+| The store is unreachable or not migrated | false | `unknown` | null |
+
+- `checks` lists `runners`, `effects` and `storage`, each `ok`, `failed`,
+  `pending` or `off`. A failed check has its `error`. In Go, `Err` is the error
+  itself, for `errors.Is` and `errors.As`. Only a failed `required` check makes
+  the instance unready: `runners` and `effects`, which read Loom's own tables.
+- A stalled runner halted on an event that it cannot handle, and stays there
+  until its cause is fixed or the event is skipped. Its row in the full report
+  has `stalled_since`, `failing_seq` and `last_error`. A runner that is only
+  behind has `behind_since`. A stall is recorded in the store, so it is the same
+  for every instance: were it to make them unready, one bad event would take
+  the whole service out. An application that cannot serve with a stalled
+  read model can add `len(r.Stalled) == 0` to its own probe.
+- The checks only read. They do not show that the store accepts writes.
+- Error texts can name database hosts, users and files. Keep these endpoints
+  behind the application's operator access controls. An open probe can call
+  `client.Readiness` and answer with `Ready` alone.
 
 ## Enable historical measurements
 
@@ -38,7 +69,7 @@ loom health --url http://localhost:8080/health --json
 ```
 
 The CLI reads the instance’s report without opening a database. Text output
-includes actions, measured bytes, growth and days to warning. JSON includes
+includes failed checks with their errors, actions, measured bytes, growth and days to warning. JSON includes
 timestamped history, per-scope limit states (off, unknown, below, approaching or reached), cold event counts and runner details.
 An advisory warning or unknown state is a successful CLI read.
 

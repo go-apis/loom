@@ -20,6 +20,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.Readiness` and `GET /readiness` (200 or 503) tell whether this instance can
+  serve, apart from health advice. It is unready when it cannot read Loom's own tables. Lag, a
+  stalled runner or a failed storage scan leave it ready. `HealthReport` has the same
+  `Ready`, `Stalled` and `Checks`, and each failed check keeps its error. `HealthRunner`
+  adds `BehindSince`, `StalledSince` and `LastError`. **`State` is now `ready`, no longer
+  `unknown`, for a healthy service whose storage scan is off**, and the action that asked
+  to enable it is gone ([guide](docs/notes/storage-health.md#readiness)).
 - `Client.Close` stops a client's background work, waits until none is running, hands
   back the timers, batch items, loops, resources, cleanups and effect submissions that
   it still had claimed, and closes the SQLite database that `New` opened. `Config.DB`

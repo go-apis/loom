@@ -32,6 +32,7 @@ import (
 //	GET /dedup                           receipt and replay-guard counts
 //	GET /retention                       preview event archival (read only)
 //	POST /retention/{action}             archive by policy or restore a stream
+//	GET /readiness                       whether this instance can serve (200 or 503), with failed checks' errors
 //	GET /diagnostics                     versioned redacted readiness report
 //	GET /perf                            recent throughput, fold time and lag
 //	GET /resources                       held resources, redacted (driver, status, namespace, limit) (read only)
@@ -91,6 +92,14 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, c.Health(r.Context()))
+	})
+	mux.HandleFunc("GET /readiness", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		d, status := c.Readiness(r.Context()), http.StatusOK
+		if !d.Ready {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, d)
 	})
 	mux.HandleFunc("GET /diagnostics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

@@ -39,3 +39,24 @@ func TestRoadmapHealthCLI(t *testing.T) {
 		}
 	}
 }
+
+// The text report has the cause of each failed check, and says which of them
+// keep the instance from serving.
+func TestProductGapG17CLI(t *testing.T) {
+	c, err := loom.New(loom.Config{Registry: &loom.Registry{Service: "cli"}, SQLitePath: filepath.Join(t.TempDir(), "health.db"), Generation: -1, StorageHealth: loom.StorageHealthConfig{Interval: time.Minute}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := runHealth(t.Context(), []string{"--url", "http://instance.test/health"}, &b, &http.Client{Transport: perfTransport{c.HTTPHandler()}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"cli: unknown", "runners check failed (not ready): sql: database is closed", "storage check failed (still ready): sql: database is closed"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("no %q in:\n%s", want, b.String())
+		}
+	}
+}

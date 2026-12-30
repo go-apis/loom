@@ -1012,8 +1012,9 @@ $("rsGo").onclick = loadResources;
 async function loadHealth() {
   try {
     const d = await get("health");
-    $("healthState").textContent = d.service + " · " + d.state;
-    $("healthActions").innerHTML = d.actions.map(a => `<li>${esc(a)}</li>`).join("");
+    $("healthState").textContent = d.service + " · " + (d.ready ? "able to serve" : "not ready") + " · advice: " + d.state;
+    const failed = d.checks.filter(k => k.state === "failed").map(k => `${k.name} check failed: ${k.error}`);
+    $("healthActions").innerHTML = [...failed, ...d.actions].map(a => `<li>${esc(a)}</li>`).join("");
     const last = d.history?.at(-1);
     $("healthSamples").textContent = last ? `${d.history.length} samples · last measured ${ago(last.at)}` : "No storage samples";
     const number = n => n == null ? "unknown" : n.toLocaleString(undefined, {maximumFractionDigits: 2});

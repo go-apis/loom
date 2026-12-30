@@ -39,10 +39,11 @@ func TestRoadmapHealthDefault(t *testing.T) {
 		}
 		var d struct {
 			State   string
+			Ready   bool
 			History []any
 			Actions []string
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil || d.State != "unknown" || len(d.History) != 0 || len(d.Actions) == 0 {
+		if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil || d.State != "ready" || !d.Ready || len(d.History) != 0 || len(d.Actions) != 0 {
 			t.Fatal(err, w.Body.String())
 		}
 	})
