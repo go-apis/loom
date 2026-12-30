@@ -410,6 +410,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- On SQLite a schedule or `Client.Every` keeps the fraction of a second in its
+  interval. 1.5 s came round every second, and an interval below a second was due
+  again at once, so the runner fired it without a pause. On both stores an interval
+  shorter than the poll now fires at most twice a poll, no longer without end.
 - `MaintainSeries` does all its work on the connection that holds its lock. On
   a PostgreSQL pool of one connection it waited for a second one forever. A run
   that fails now undoes its partition changes; the next one starts over.

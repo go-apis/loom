@@ -22,7 +22,9 @@ import (
 //
 // A schedule that was not running — the service was down, the timer
 // runner was behind — fires once when it can and then every interval
-// from there. Missed ticks are not made up.
+// from there. Missed ticks are not made up. So one whose interval is
+// shorter than the runner's poll ticks about as often as the runner polls
+// (drainTimers), not as fast as it can.
 
 // scheduleKeyPrefix marks a loom_timers row as a schedule's.
 const scheduleKeyPrefix = "loom:schedule:"
@@ -190,12 +192,15 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 		c.log.ErrorContext(ctx, "scheduled work failed; the next tick tries again",
 			"schedule", def.Name, "command", d.cmdType, "every", def.Every.String(), "error", err)
 	}
+	// a store's time is in whole microseconds: a shorter interval would
+	// round to none, and the row would never stop being due
+	every := max(def.Every, time.Microsecond)
 	// only if it is still the row the claim leased: ensureSchedules may
 	// have pulled it in meanwhile, and that time stands
 	_, err = c.db.Exec(ctx, `
 		UPDATE loom_timers SET fire_at = now() + make_interval(secs => $4)
 		WHERE service=$1 AND key=$2 AND fire_at=$3`,
-		c.reg.Service, d.key, d.leasedAt, def.Every.Seconds())
+		c.reg.Service, d.key, d.leasedAt, every.Seconds())
 	return err
 }
 

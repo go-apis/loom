@@ -132,18 +132,11 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
 			// an instance a newer generation has superseded leaves the
 			// timers to it: they hold commands, and the newest build is
 			// the one to run them (instances.go)
-			for c.newest() {
-				n, err := c.fireDueTimers(ctx, 50)
-				if err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					c.log.ErrorContext(ctx, "timer runner failed", "error", err)
-					break
+			if err := c.drainTimers(ctx, 50); err != nil {
+				if ctx.Err() != nil {
+					return
 				}
-				if n == 0 {
-					break
-				}
+				c.log.ErrorContext(ctx, "timer runner failed", "error", err)
 			}
 			select {
 			case <-ctx.Done():
@@ -152,6 +145,33 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
 			}
 		}
 	}()
+}
+
+// drainTimers fires batches of up to limit until nothing more is due. A
+// schedule whose interval is shorter than a batch takes is due again after
+// each one, so a batch of nothing but schedules that this drain has already
+// ticked ends it: the next poll takes them on.
+func (c *Client) drainTimers(ctx context.Context, limit int) error {
+	ticked := map[string]bool{}
+	for c.newest() {
+		batch, err := c.fireDueBatch(ctx, limit)
+		if err != nil {
+			return err
+		}
+		more := false
+		for _, d := range batch {
+			if !ticked[d.key] {
+				more = true
+			}
+			if strings.HasPrefix(d.key, scheduleKeyPrefix) {
+				ticked[d.key] = true
+			}
+		}
+		if !more {
+			return nil
+		}
+	}
+	return nil
 }
 
 // timerLease is how long a claimed timer is hidden from other pollers
@@ -211,17 +231,23 @@ type dueTimer struct {
 // is still the version it claimed. A timer whose dispatch keeps failing is
 // parked to dead letters — fired loudly-broken, never lost.
 func (c *Client) fireDueTimers(ctx context.Context, limit int) (int, error) {
+	batch, err := c.fireDueBatch(ctx, limit)
+	return len(batch), err
+}
+
+// fireDueBatch is fireDueTimers, and returns the timers it fired.
+func (c *Client) fireDueBatch(ctx context.Context, limit int) ([]dueTimer, error) {
 	batch, err := c.claimDueTimers(ctx, limit)
-	if err != nil || len(batch) == 0 {
-		return 0, err
+	if err != nil {
+		return nil, err
 	}
 	for i, d := range batch {
 		if err := c.fireClaimed(ctx, d); err != nil {
 			c.releaseTimers(batch[i:])
-			return 0, err
+			return nil, err
 		}
 	}
-	return len(batch), nil
+	return batch, nil
 }
 
 // claimDueTimers leases up to limit due timers in one autocommitted
@@ -300,7 +326,7 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 	}
 	rows.Close()
 
-	leaseTo := nowUTC().Add(timerLease)
+	leaseTo := c.workflowNow().Add(timerLease)
 	var batch []dueTimer
 	for _, s := range dues {
 		tag, err := c.db.Exec(ctx, `
