@@ -195,7 +195,7 @@ func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 	settleCtx := context.WithoutCancel(ctx)
 	if err != nil {
 		defer outcome("failed", err)
-		if serr := es.c.settleEffect(settleCtx, es.scope, key, nil, err.Error()); serr != nil {
+		if serr := es.c.settleEffect(settleCtx, es.scope, key, nil, effectText(err)); serr != nil {
 			return zero, fmt.Errorf("loom: effect %s %s failed (%w) and the journal write also failed: %v", es.scope, key, err, serr)
 		}
 		return zero, err

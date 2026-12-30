@@ -482,17 +482,24 @@ func (r *fixtureCapture) target(command string) string {
 func (r *fixtureCapture) letters(ctx context.Context) error {
 	ours := func(row FixtureRow) bool {
 		var parked struct {
-			Aggregate   string      `json:"aggregate_type"`
-			Namespace   string      `json:"namespace"`
-			ID          string      `json:"aggregate_id"`
-			CommandType string      `json:"command_type"`
-			Command     CommandBase `json:"command"`
+			Aggregate   string          `json:"aggregate_type"`
+			Namespace   string          `json:"namespace"`
+			ID          string          `json:"aggregate_id"`
+			CommandType string          `json:"command_type"`
+			Command     json.RawMessage `json:"command"`
+			// Beside a command that is sealed as a whole (parkTimer).
+			TargetNamespace string    `json:"command_namespace"`
+			TargetID        uuid.UUID `json:"command_aggregate_id"`
 		}
 		if fixtureJSON(row["envelope"], &parked) != nil {
 			return false
 		}
 		if parked.CommandType != "" {
-			return r.has(r.target(parked.CommandType), parked.Command.Namespace, parked.Command.AggregateID.String())
+			target := CommandBase{Namespace: parked.TargetNamespace, AggregateID: parked.TargetID}
+			if !isSealed(parked.Command) && json.Unmarshal(parked.Command, &target) != nil {
+				return false
+			}
+			return r.has(r.target(parked.CommandType), target.Namespace, target.AggregateID.String())
 		}
 		return r.has(parked.Aggregate, parked.Namespace, parked.ID)
 	}

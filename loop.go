@@ -169,7 +169,7 @@ func (s LoopState) AfterLook(at time.Time, err error) LoopState {
 	s.Looked = at
 	if err != nil {
 		s.Failures++
-		s.LastError = err.Error()
+		s.LastError = keptText(err)
 		s.Failure = classifiedWorkflowFailure(err)
 		s.RetryAt = nil
 	} else {

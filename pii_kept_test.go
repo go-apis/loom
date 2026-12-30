@@ -741,7 +741,8 @@ func (*touchyTold) UnmarshalJSON([]byte) error { return closedError{touchyError{
 
 // TestHidingAFailureDecodesNothing: a stored command was decoded and has failed. To hide its values Loom needs its Go type, and asks no decoder of the
 // service for it. For an event it does decode once more, since an upcast can have changed the values. If any code of the service
-// panics there the text is withheld, and the failure is recorded. So it is if the service's error panics when it is asked what it is.
+// panics there the text is withheld, and the failure is recorded. So it is if the service's error panics when it is asked what it is. If it panics
+// already on its way up through Loom, the panic of the whole work is what is recorded.
 func TestHidingAFailureDecodesNothing(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		const tin = "123-45-6789"
@@ -783,7 +784,7 @@ func TestHidingAFailureDecodesNothing(t *testing.T) {
 			"the type is known":  {func() {}, "not allowed for " + protectedValue},
 			"New panics by then": {func() { def.New = func() Command { panic("no more commands") } }, withheldError},
 			"its error panics":   {func() { cause = touchyError{refused} }, "not allowed for " + protectedValue},
-			"it panics later":    {func() { cause = errors.Join(refused, &moodyError{panics: unguarded}) }, "not allowed for " + protectedValue},
+			"it panics later":    {func() { cause = errors.Join(refused, &moodyError{panics: unguarded}) }, "panicked: a *loom.moodyError"}, // on its way up
 		} {
 			t.Run(name, func(t *testing.T) {
 				defer func() { def.New, cause = decodable, refused }()

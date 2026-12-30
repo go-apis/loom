@@ -217,10 +217,19 @@ func TestAnErrorThatPanicsWithItselfIsRecorded(t *testing.T) {
 				t.Errorf("a migration whose error panics in %q has no reason", mood.panics)
 			}
 			execResource(t, r.Client, `DELETE FROM loom_loop_due`)
-			tick := r.runTick(t.Context(), &ScheduleDef{Run: func(context.Context) error { return err }})
-			if tick == nil || fmt.Errorf("wrapped: %w", tick).Error() == "" {
-				t.Errorf("a schedule whose error panics in %q: no error", mood.panics)
+			r.reg.Schedules = []*ScheduleDef{{Name: "tick", Every: time.Hour, Run: func(context.Context) error { return err }}}
+			if err := r.ensureSchedules(t.Context()); err != nil {
+				t.Fatal(err)
 			}
+			r.logs.Reset()
+			if n, err := (&replayRun{c: r.Client}).fireTimer(t.Context()); err != nil || n != 1 || !strings.Contains(r.logs.String(), "scheduled work failed") {
+				t.Errorf("a schedule whose error panics in %q: %d, %v, %s", mood.panics, n, err, r.logs.String())
+			}
+			var next time.Time // Every is on, and the lease of the claim is less
+			if err := r.db.QueryRow(t.Context(), `SELECT fire_at FROM loom_timers`).Scan(&next); err != nil || next.Before(r.clock.Now().Add(30*time.Minute)) {
+				t.Errorf("a schedule whose error panics in %q has its next tick at %v (now %v), %v", mood.panics, next, r.clock.Now(), err)
+			}
+			execResource(t, r.Client, `DELETE FROM loom_timers`)
 		}
 	})
 }

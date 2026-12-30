@@ -230,7 +230,7 @@ func (c *Client) waitingRetry(raw []byte, sealed bool) Retry {
 		r.Reason = strings.TrimPrefix(r.Reason, notYet)
 	}
 	if rec.NotYet == nil {
-		// An event is stored unsealed if its key could not be had, so that nothing is sealed says nothing.
+		// v0.223.0 stores an event unsealed if its key could not be had, so that nothing is sealed says nothing.
 		if def := c.reg.eventDef(evt.Type); sealed || def == nil || len(def.PII) > 0 {
 			r.Reason = "withheld until the next attempt: an older release recorded it, and the event can have @pii fields"
 		}
@@ -268,18 +268,41 @@ type hiddenError struct {
 
 func (e *hiddenError) Unwrap() error { return e.error }
 
+// LogValue has the log get the error itself.
+func (e *hiddenError) LogValue() slog.Value { return slog.AnyValue(e.error) }
+
+// bare is err as the service gave it, for a caller.
+func bare(err error) error {
+	if hidden, ok := err.(*hiddenError); ok {
+		return bare(hidden.error)
+	}
+	return err
+}
+
 func keptText(err error) string {
 	err = asked(err)
 	return hiddenIn(err, err.Error())
 }
 
-// hiddenIn is text, of an err that is asked already, as Loom stores it.
+// effectText is keptText of the error of an effect, which goes to the reaction once it is recorded. So it is asked for its text alone, as in v0.223.0,
+// unless that can have the text of an undecodedError. It has no hiddenError: none is given to the service.
+func effectText(err error) string {
+	err = asked(err)
+	text := err.Error()
+	if strings.Contains(text, "decode ") { // as undecoded begins
+		text = undecodedIn(err, text)
+	}
+	return storableText(text)
+}
+
+// hiddenIn is text, of an err that is asked already, as Loom stores it. PostgreSQL takes no zero byte and no invalid UTF-8.
 func hiddenIn(err error, text string) string {
+	text = undecodedIn(err, text)
 	var hidden *hiddenError
 	if errors.As(err, &hidden) {
-		return hidden.hide(text)
+		text = hidden.hide(text)
 	}
-	return text
+	return storableText(text)
 }
 
 // keptFailure is reactionWorkflowFailure as Loom stores it.
@@ -400,7 +423,7 @@ func (c *Client) loggedValues(ctx context.Context, q querier, seq int64, eventTy
 		return nil, fields, true, nil
 	}
 	known, err = c.openValues(ctx, q, namespace, id, raw, fields, shape, sealedWhen{seq: seq, at: at})
-	if unopened := (*unopenedError)(nil); errors.As(err, &unopened) {
+	if unopened := (*unopenedError)(nil); errors.As(asked(err), &unopened) {
 		known, err = nil, nil // too close to tell, or damaged: it cannot be read either way
 	}
 	return known, fields, true, err
@@ -454,6 +477,9 @@ func (c *Client) hideEvent(evt *Event, err error) error {
 			raw = unreadableDoc
 		}
 		docs = append(docs, raw)
+		if writesItself(reflect.TypeOf(data), nil) {
+			docs = append(docs, heldValues(data, def.PII))
+		}
 	}
 	shape, unknown := payloadType(def)
 	if unknown != nil {
@@ -473,7 +499,48 @@ func (c *Client) hideCommand(cmdType string, raw []byte, err error) error {
 	if unknown != nil {
 		raw = unreadableDoc
 	}
-	return hideFields(err, fields, shape, raw)
+	docs := [][]byte{raw}
+	if len(raw) > 0 && writesItself(shape, unknown) {
+		held, failed := guarded(func() ([]byte, error) {
+			cmd, err := c.decodeCommand(cmdType, raw)
+			return heldValues(cmd, fields), err
+		})
+		if failed != nil {
+			held = unreadableDoc
+		}
+		docs = append(docs, held)
+	}
+	return hideFields(err, fields, shape, docs...)
+}
+
+// heldValues is a document of what the fields of a struct hold, for a type whose encoder can write them under other names (writesItself).
+func heldValues(data any, fields []string) []byte {
+	doc := map[string]json.RawMessage{}
+	v := reflect.ValueOf(data)
+	for v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	for _, f := range reflect.VisibleFields(v.Type()) {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if !f.IsExported() || !slices.Contains(fields, name) {
+			continue
+		}
+		held, err := v.FieldByIndexErr(f.Index)
+		if err != nil {
+			continue // in a struct that is not there
+		}
+		if doc[name], err = encoded(held.Interface()); err != nil {
+			return unreadableDoc
+		}
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return unreadableDoc
+	}
+	return raw
 }
 
 // unreadableDoc has hideFields withhold the whole text.

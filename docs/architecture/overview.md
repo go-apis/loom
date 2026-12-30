@@ -103,7 +103,7 @@ projection that can lag the log.
 | Replay work in a fixed order | [replay](../../replay_run.go) | `replayRun` |
 | Compare the records of replays | [record](../../internal/replay/replay.go) | `Record` |
 | Dismiss a dead letter | [dismissal](../../dismiss.go) | `DismissDeadLetter` |
-| Where an error of the service comes in | [service errors](../../service_error.go) | `asked` |
+| Ask an error of the service for the record of a failure | [service errors](../../service_error.go) | `asked` |
 | What code of the service panicked with | [panics](../../internal/panics/text.go) | `Text` |
 | Redrive a dead letter, and its claim | [dead letters](../../runner_deadletter.go) | `RedriveDeadLetter` |
 | Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |

@@ -125,7 +125,7 @@ func (r *deliveryRig) deploy(processes ...*ReactorDef) {
 	}
 	r.Client = c
 	r.take = nil
-	for _, p := range c.reactors() { // as Start takes them
+	for _, p := range processes {
 		if local, foreign := c.splitSubscriptions(p); len(local) > 0 {
 			step := c.processStep(p, local, newRunnerPos("process:"+p.Name, nil))
 			c.leader.Store(true)

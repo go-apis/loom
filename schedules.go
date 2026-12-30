@@ -224,7 +224,7 @@ func (c *Client) runTick(ctx context.Context, def *ScheduleDef) (err error) {
 	if err := ctx.Err(); err != nil { // it may have ended since the timer was claimed
 		return err
 	}
-	return asked(def.Run(ctx))
+	return def.Run(ctx)
 }
 
 // ScheduleStatus is one schedule and when it next fires.

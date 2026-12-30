@@ -87,28 +87,29 @@ func (r *RetryPolicy) allowed() int {
 // An attempt that lost its delivery meanwhile does neither, and answers
 // ErrDeliveryLost.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
-	if errors.Is(cause, ErrDeliveryLost) || errors.Is(cause, errProcessGone) {
+	said := asked(cause)
+	if errors.Is(said, ErrDeliveryLost) || errors.Is(said, errProcessGone) {
 		return cause
 	}
-	if c.refusedCall(cause) {
+	if c.refusedCall(said) {
 		return nil // where a replay ends for this event
 	}
-	at, pending := submissionRetryAt(cause)
-	requested, classified := workflowRetryAt(cause)
+	at, pending := submissionRetryAt(said)
+	requested, classified := workflowRetryAt(said)
 	switch {
-	case IsPersistent(cause):
+	case IsPersistent(said):
 		return c.parkNow(ctx, runner, evt, cause, attempts, p.Version)
 	case pending:
 		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
 	case p.Retry == nil || (classified && (requested.IsZero() || p.Retry.Max <= 0)):
-		if IsNotYet(cause) {
+		if IsNotYet(said) {
 			// loud, and once: there is nothing to look again with
-			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
+			cause = errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
 		}
 		return c.parkNow(ctx, runner, evt, cause, attempts, p.Version)
-	case IsNotYet(cause):
+	case IsNotYet(said):
 		at = c.workflowNow().Add(c.retryBackoff(p, 1))
-		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
+		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", said.Error())
 	default:
 		at = c.workflowNow().Add(c.retryBackoff(p, 1))
 		c.log.WarnContext(ctx, "reaction failed; retrying durably", "runner", runner, "type", evt.Type, "error", cause)
@@ -117,8 +118,12 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 		at = requested
 	}
 	kept := c.hideEvent(evt, cause)
+	envelope, err := c.sealedEnvelope(ctx, c.db, evt)
+	if err != nil {
+		return err
+	}
 	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending, MaxAttempts: p.Retry.allowed(), Version: p.Version,
-		LastError: keptText(kept), NotYet: ptr(IsNotYet(cause)), Failure: keptFailure(kept), Event: c.sealedEnvelope(ctx, c.db, evt)})
+		LastError: keptText(kept), NotYet: ptr(IsNotYet(said)), Failure: keptFailure(kept), Event: envelope})
 	if err != nil {
 		return err
 	}
@@ -258,7 +263,7 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 		defer c.caught(ctx, "a reaction", &err)
 		return c.reactWithRetry(withAttempt(ctx, a), p, evt, limit)
 	}()
-	if cutOff(ctx, cause) && !IsNotYet(cause) { // which is an answer, and no error
+	if cutOff(ctx, cause) && !IsNotYet(asked(cause)) { // which is an answer, and no error
 		return ctx.Err()
 	}
 	ctx = recording(ctx)
@@ -315,15 +320,16 @@ func (c *Client) dropRetry(ctx context.Context, d dueTimer, lost *lostDelivery) 
 // settleRetry is what follows the reaction of a retry: see fireRetry. It answers
 // ErrDeliveryLost, and has changed nothing, if the attempt lost its delivery.
 func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec retryRecord, evt *Event, runner string, p *ReactorDef, attempts int, cause error) error {
-	if errors.Is(cause, ErrDeliveryLost) {
-		return cause
+	said := asked(cause)
+	if errors.Is(said, ErrDeliveryLost) {
+		return said
 	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if cause == nil || c.refusedCall(cause) {
+	if cause == nil || c.refusedCall(said) {
 		if err := c.deleteClaimed(ctx, tx, d); err != nil {
 			return err
 		}
@@ -345,20 +351,20 @@ func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec re
 	total := rec.total() + attempts
 	rec.TotalAttempts = &total
 	kept := c.hideEvent(evt, cause)
-	rec.LastError, rec.NotYet, rec.MaxAttempts = keptText(kept), ptr(IsNotYet(cause)), p.Retry.allowed()
+	rec.LastError, rec.NotYet, rec.MaxAttempts = keptText(kept), ptr(IsNotYet(said)), p.Retry.allowed()
 	rec.Failure = keptFailure(kept)
-	requested, classified := workflowRetryAt(cause)
-	at, pending := submissionRetryAt(cause)
-	rec.LeaseWait = pending && !IsPersistent(cause)
+	requested, classified := workflowRetryAt(said)
+	at, pending := submissionRetryAt(said)
+	rec.LeaseWait = pending && !IsPersistent(said)
 	ctx = withAttempt(ctx, a)
 	if rec.LeaseWait {
 		return c.rearmRetry(ctx, tx, d, rec, at)
 	}
 	rec.Attempts++
 	// a policy removed or tightened since the row was armed still ends
-	if p.Retry == nil || rec.Attempts >= p.Retry.Max || IsPersistent(cause) || (classified && requested.IsZero()) {
-		if IsNotYet(cause) {
-			cause = fmt.Errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
+	if p.Retry == nil || rec.Attempts >= p.Retry.Max || IsPersistent(said) || (classified && requested.IsZero()) {
+		if IsNotYet(said) {
+			cause = errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
 		}
 		if err := c.deleteClaimed(ctx, tx, d); err != nil {
 			return err
@@ -368,9 +374,9 @@ func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec re
 		}
 		return tx.Commit(ctx)
 	}
-	if IsNotYet(cause) {
+	if IsNotYet(said) {
 		c.log.InfoContext(ctx, "reaction still not ready; looking again later", "runner", runner, "type", evt.Type,
-			"attempt", rec.Attempts, "max", p.Retry.Max, "reason", cause.Error())
+			"attempt", rec.Attempts, "max", p.Retry.Max, "reason", said.Error())
 	} else {
 		c.log.WarnContext(ctx, "durable retry failed; re-arming", "runner", runner, "type", evt.Type,
 			"attempt", rec.Attempts, "max", p.Retry.Max, "error", cause)
@@ -442,10 +448,7 @@ func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, 
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, retry_key)
-		VALUES ($1,'retry',$2,$3,0,$4)`,
-		c.reg.Service, envelope, cause, d.key); err != nil {
+	if _, err := c.writeLetter(ctx, tx, nil, newLetter{runner: "retry", envelope: envelope, text: storableText(cause), retryKey: &d.key}); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {

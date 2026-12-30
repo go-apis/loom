@@ -58,7 +58,7 @@ func (c *Client) RedriveDeadLetterAs(ctx context.Context, id int64, req Workflow
 		record, err = c.moveDelivery(ctx, claim, runner, raw, req)
 		return err
 	})
-	return record, err
+	return record, bare(err)
 }
 
 // moveDelivery changes the version of the delivery of a letter that the caller

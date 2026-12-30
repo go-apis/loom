@@ -164,8 +164,8 @@ func (c *Client) MigrateWorkflow(ctx context.Context, ref ChildRef, req Workflow
 
 // refuseWorkflow makes a record that of a refusal for cause, and writes it.
 func (c *Client) refuseWorkflow(ctx context.Context, r *WorkflowRecord, cause error, write bool) error {
-	r.Outcome, r.Error = workflowRefused, storableText(cause.Error())
-	err := fmt.Errorf("%w: %w", ErrWorkflowMigrationRefused, cause)
+	r.Outcome, r.Error = workflowRefused, keptText(cause)
+	err := errorf("%w: %w", ErrWorkflowMigrationRefused, cause)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if r.At.IsZero() {
@@ -327,8 +327,7 @@ func (m *workflowMigration) ask(ctx context.Context, migrate LookFunc) (said *lo
 					"panic", text, "stack", string(debug.Stack()))
 			}
 		}()
-		cmds, err = migrate(context.WithValue(WithLooking(withReader(ctx, c), told), lookSaidKey{}, said))
-		return cmds, asked(err)
+		return migrate(context.WithValue(WithLooking(withReader(ctx, c), told), lookSaidKey{}, said))
 	}()
 	if err == nil {
 		err = ctx.Err()
@@ -465,7 +464,7 @@ func (m *workflowMigration) settle(ctx context.Context, said *lookSaid, cmds []C
 	// Not dispatch: it writes the version floor by itself, which would stay.
 	for _, cmd := range cmds {
 		if v, ok := cmd.(Validator); ok {
-			if err := asked(v.Validate()); err != nil {
+			if err := v.Validate(); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}
 		}

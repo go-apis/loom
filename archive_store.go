@@ -62,12 +62,12 @@ func (c *Client) readBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 	block, err := shielded(ctx, c.log, "the ArchiveStore", func() ([]byte, error) {
 		r, err := c.archiveStore.Open(ctx, blockKey(id))
 		if err != nil {
-			return nil, fmt.Errorf("loom: read archive block: %w", asked(err))
+			return nil, errorf("loom: read archive block: %w", err)
 		}
 		defer r.Close()
 		block, err := io.ReadAll(io.LimitReader(r, maxBlock+1))
 		if err != nil {
-			return nil, fmt.Errorf("loom: download archive block: %w", asked(err))
+			return nil, errorf("loom: download archive block: %w", err)
 		}
 		return block, nil
 	})

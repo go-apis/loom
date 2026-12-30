@@ -196,7 +196,7 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 	var declined *effectNotExecutedError
 	if errors.As(submitErr, &declined) {
 		outcome = "failed"
-		if err := e.writeOutcome(ctx, true, "failed", nil, submitErr.Error()); err != nil {
+		if err := e.writeOutcome(ctx, true, "failed", nil, effectText(submitErr)); err != nil {
 			return out, errors.Join(submitErr, err)
 		}
 		return out, submitErr
@@ -334,7 +334,7 @@ func (e *effectSubmission) markUnsettledSubmission(ctx context.Context) error {
 func (e *effectSubmission) recordUncertainty(ctx context.Context, submitting bool, cause error) error {
 	message := "provider could not establish acceptance"
 	if cause != nil {
-		message = cause.Error()
+		message = effectText(cause)
 	}
 	return e.writeOutcome(ctx, submitting, "running", nil, message)
 }

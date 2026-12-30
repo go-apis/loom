@@ -139,7 +139,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.subscribeProjectionInbox(ctx, initialized); err != nil {
 		return err
 	}
-	for _, p := range c.reactors() {
+	for _, p := range c.reg.Processes {
 		local, foreign := c.splitSubscriptions(p)
 		if len(local) > 0 {
 			if err := c.seedProcessCheckpoint(ctx, p, head); err != nil {
@@ -205,7 +205,7 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		pos := c.track(newRunnerPos(runner, rw))
 		c.goWork(ctx, runner, func(ctx context.Context) { c.runLogLoop(ctx, runner, poll, rw, c.projectionStep(p, pos)) })
 	}
-	for _, p := range c.reactors() {
+	for _, p := range c.reg.Processes {
 		local, _ := c.splitSubscriptions(p)
 		if len(local) > 0 {
 			runner := "process:" + p.Name

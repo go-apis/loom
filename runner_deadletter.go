@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -47,8 +48,12 @@ func (c *Client) attemptAt(ctx context.Context, runner string, evt *Event, versi
 // the runner actually made, and the version of the delivery, 0 for none. An attempt
 // that lost its delivery meanwhile parks nothing, and gets ErrDeliveryLost.
 func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Event, cause error, attempts, version int) error {
-	cause = asked(cause) // it can be what a reaction answered
-	raw := markDelivery(c.sealedEnvelope(ctx, q, evt), version)
+	cause = asked(cause) // it can be an error of the service
+	raw, err := c.sealedEnvelope(ctx, q, evt)
+	if err != nil {
+		return err
+	}
+	raw = markDelivery(raw, version)
 	kept := c.hideEvent(evt, cause)
 	failureData, err := workflowFailureJSON(keptFailure(kept))
 	if err != nil {
@@ -58,10 +63,8 @@ func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Even
 	if err := a.holds(ctx, q); err != nil {
 		return err
 	}
-	cond, args := a.fence(c.reg.Service, runner, raw, keptText(kept), attempts, c.firstRedrive(runner, cause), failureData)
-	tag, err := q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
-		SELECT $1::text,$2::text,$3::jsonb,$4::text,$5::int,$6::timestamptz,$7::jsonb WHERE `+cond, args...)
+	tag, err := c.writeLetter(ctx, q, a, newLetter{runner: runner, envelope: raw, text: keptText(kept), attempts: attempts,
+		redriveAt: c.firstRedrive(runner, cause), failure: failureData})
 	if err != nil {
 		return err
 	}
@@ -78,10 +81,47 @@ func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Even
 	return nil
 }
 
+type newLetter struct {
+	runner    string
+	envelope  []byte
+	text      string
+	attempts  int
+	redriveAt *time.Time
+	failure   []byte
+	retryKey  *string
+}
+
+// writeLetter is all that writes a dead letter, if a, which may be nil, has not lost its delivery (fence). An event in it
+// can come from a retry that v0.223.0 has stored unsealed, so its @pii fields are sealed here if they are not. It is an error if there is no key for that now.
+func (c *Client) writeLetter(ctx context.Context, q dbConn, a *attempt, l newLetter) (CommandTag, error) {
+	var top map[string]json.RawMessage
+	var evt Event
+	if _, _ = json.Unmarshal(l.envelope, &top), json.Unmarshal(l.envelope, &evt); len(top["data"]) > 0 {
+		if def := c.reg.eventDef(evt.Type); def != nil && len(def.PII) > 0 {
+			sealed, err := c.sealStored(ctx, q, evt.Namespace, evt.AggregateID, top["data"], def.PII, writesItself(payloadType(def)))
+			if err != nil {
+				return nil, errorf("loom: the @pii fields of %s cannot be sealed for its dead letter: %w", evt.Type, asked(err))
+			}
+			if string(sealed) != string(top["data"]) {
+				top["data"] = sealed
+				if l.envelope, err = json.Marshal(top); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	cond, args := a.fence(c.reg.Service, l.runner, l.envelope, l.text, l.attempts, l.redriveAt, l.failure, l.retryKey)
+	return q.Exec(ctx, `
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure, retry_key)
+		SELECT $1::text,$2::text,$3::jsonb,$4::text,$5::int,$6::timestamptz,$7::jsonb,$8::text WHERE `+cond, args...)
+}
+
 // sealedEnvelope is an event as it rests outside the log — a dead letter
-// or a durable retry — with its @pii payload fields re-sealed. openEnvelope
-// reads it back.
-func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []byte {
+// or a durable retry — with its @pii payload fields re-sealed, or all of its data if its
+// type has an encoder of its own (writesItself). openEnvelope reads it back.
+//
+// It is an error if the key cannot be had. Then nothing is written, and the event stays where it is.
+func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) ([]byte, error) {
 	def := c.reg.eventDef(evt.Type)
 	if _, raw := evt.Data.(json.RawMessage); !raw && evt.Data != nil && def != nil {
 		// Decoded data has the shape of this build, so it is not upcast again when it is read back.
@@ -89,24 +129,46 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 		current.SchemaVersion = def.SchemaVersion
 		evt = &current
 	}
+	unwritten := fmt.Sprintf("its data, a %T that cannot be written as JSON", evt.Data)
 	parked := evt
 	if def != nil && len(def.PII) > 0 && evt.Data != nil {
-		if dataRaw, err := encoded(evt.Data); err == nil {
-			if evt.key != nil {
-				// With the key it was opened with, also if that is shredded by now:
-				// under a new one an erased value would come back.
-				if dataRaw, err = evt.key.sealFields(dataRaw, def.PII); err == nil {
-					copied := *evt
-					copied.Data = json.RawMessage(dataRaw)
-					if raw, err := json.Marshal(copied); err == nil {
-						return markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At})
-					}
-				}
-			} else if dataRaw, err = c.encryptFields(ctx, q, evt.Namespace, evt.AggregateID, dataRaw, def.PII); err == nil {
-				copied := *evt
-				copied.Data = json.RawMessage(dataRaw)
-				parked = &copied
+		shape, unknown := reflect.TypeOf(evt.Data), error(nil)
+		if _, raw := evt.Data.(json.RawMessage); raw {
+			shape, unknown = payloadType(def)
+		}
+		whole := writesItself(shape, unknown)
+		// The encoder is asked once, and what it said is sealed or left out: the next time it could say a value that nothing seals.
+		copied := *evt
+		parked = &copied
+		dataRaw, err := encoded(evt.Data)
+		if err == nil {
+			var fields map[string]json.RawMessage
+			if err = json.Unmarshal(dataRaw, &fields); err != nil {
+				unwritten = fmt.Sprintf("its data, a %T that is no JSON object, so that its @pii fields cannot be sealed", evt.Data)
+			} else {
+				dataRaw, err = json.Marshal(fields) // each field once
 			}
+		}
+		if err == nil {
+			// With the key it was opened with, also if that is shredded by now:
+			// under a new one an erased value would come back.
+			var failed error
+			switch {
+			case evt.key != nil && whole:
+				dataRaw, failed = evt.key.sealField(dataRaw)
+			case evt.key != nil:
+				dataRaw, failed = evt.key.sealFields(dataRaw, def.PII)
+			case whole:
+				dataRaw, failed = c.sealWhole(ctx, q, evt.Namespace, evt.AggregateID, dataRaw)
+			default:
+				dataRaw, failed = c.encryptFields(ctx, q, evt.Namespace, evt.AggregateID, dataRaw, def.PII)
+			}
+			if failed != nil {
+				return nil, errorf("loom: the @pii fields of %s cannot be sealed for its dead letter or retry: %w", evt.Type, asked(failed))
+			}
+		}
+		if copied.Data = json.RawMessage(dataRaw); err != nil {
+			copied.Data, copied.unkept = nil, also(evt.unkept, unwritten)
 		}
 	}
 	// Data that is missing is a null with no_data beside it. A null alone would be read back as an empty event. But v0.223.0, which
@@ -123,17 +185,20 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 			Unkept string `json:"unkept,omitempty"`
 		}{evt, data, data == nil, unkept})
 	}
-	raw, err := written(parked, data, evt.unkept)
+	raw, err := written(parked, data, parked.unkept)
 	if err != nil {
 		// It cannot be redriven, but a dismissal has to know which delivery it was (letterDelivery).
 		// The text of the error stays out: the encoder can quote a value there.
-		rest, lost := *parked, fmt.Sprintf("its data, a %T that cannot be written as JSON", evt.Data)
+		rest, lost := *parked, unwritten
 		if _, err := rest.At.MarshalJSON(); err != nil {
 			rest.At, lost = time.Time{}, "its time, which cannot be written as JSON, and its data"
 		}
 		raw, _ = written(&rest, nil, also(evt.unkept, lost))
 	}
-	return raw
+	if parked != evt && evt.key != nil {
+		return markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At}), nil
+	}
+	return raw, nil
 }
 
 func also(unkept, more string) string {
@@ -257,7 +322,10 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when s
 	}
 	evt := parked.Event
 	ctx, _ = c.trackKeys(ctx)
-	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data, when)
+	data, whole, err := c.openWhole(ctx, q, evt.Namespace, evt.AggregateID, parked.Data, when)
+	if !whole {
+		data, err = c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data, when)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -346,10 +414,10 @@ var errRedriveLost = errors.New("loom: the redrive could not keep its claim on t
 // ErrDeliveryLost. If the delivery is settled, by another attempt at it, nothing
 // is left to run: the letter goes, and the answer is nil.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
-	return c.redriveLetter(ctx, id, nil)
+	return bare(c.redriveLetter(ctx, id, nil))
 }
 
-// redriveLetter is RedriveDeadLetter. before runs first, under the claim on the
+// redriveLetter is RedriveDeadLetter, whose error still says what to hide where it is stored. before runs first, under the claim on the
 // letter, and its error ends the redrive.
 func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, claim redriveClaim, runner string, raw []byte) error) (err error) {
 	ctx, leave, err := c.enter(ctx, "redrive")
@@ -372,16 +440,18 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 		return err
 	}
 	running, end := claim.hold(ctx)
+	said := false // err says so already. One that can be the service's is not asked: it goes to the caller, and can answer only once.
 	defer func() {
 		// It can fail without a look at the letter. Whoever asked is told that it was no
 		// longer the redrive's, or is not known to be: the ladder takes no step of it then (redriveDue).
-		if held := end(); !held && err != nil && !errors.Is(err, errRedriveLost) {
-			err = fmt.Errorf("%w: %w", errRedriveLost, err)
+		if held := end(); !held && err != nil && !said {
+			err = lostRedrive(err)
 		}
 	}()
 	running = context.WithValue(running, redriveKey{}, &claim)
 	if before != nil {
 		if err := before(running, claim, runner, raw); err != nil {
+			said = errors.Is(err, errRedriveLost)
 			return err
 		}
 	}
@@ -396,28 +466,42 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 			CommandType string          `json:"command_type"`
 			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
 			Command     json.RawMessage `json:"command"`
+			Namespace   string          `json:"command_namespace"`
+			AggregateID uuid.UUID       `json:"command_aggregate_id"`
 		}
 		if err = json.Unmarshal(raw, &parked); err == nil {
-			err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil, c.letterSealed(id, raw))
+			when := c.letterSealed(id, raw)
+			if parked.Command, _, err = c.openWhole(running, c.db, parked.Namespace, parked.AggregateID, parked.Command, when); err == nil {
+				err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil, when)
+			}
 		}
 	default:
 		err = fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)
 	}
-	if lost := settledDelivery(err); lost != nil && !lost.dismissed {
-		handled, err = &attempt{delivery: lost.delivery, c: c, settled: true}, nil
-	}
 	if err != nil {
-		if context.Cause(running) == errRedriveLost && !errors.Is(err, errRedriveLost) {
-			return fmt.Errorf("%w: %w", errRedriveLost, err)
+		if context.Cause(running) == errRedriveLost && !said {
+			said = true
+			return lostRedrive(err)
 		}
 		return err
 	}
 	err = claim.settle(ctx, handled)
+	said = errors.Is(err, errRedriveLost)
 	if handled != nil {
 		handled.done = true
 		handled.leave(ctx)
 	}
 	return err
+}
+
+func lostRedrive(err error) error {
+	if err == errRedriveLost { // from ownsLetter
+		return err
+	}
+	if hidden, ok := err.(*hiddenError); ok {
+		return &hiddenError{lostRedrive(hidden.error), hidden.hide}
+	}
+	return errorf("%w: %w", errRedriveLost, err)
 }
 
 // redriveClaim is a running redrive's hold on its letter.
@@ -546,7 +630,8 @@ func (r redriveClaim) settle(ctx context.Context, handled *attempt) error {
 }
 
 // redriveProcess reacts to a parked event again, at the version of its delivery,
-// and answers the attempt, or nil for a letter that names no delivery.
+// and answers the attempt, or nil for a letter that names no delivery. If another
+// attempt has settled that, it is no error, and only the letter is left to go.
 func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process string, raw []byte) (a *attempt, err error) {
 	p := c.process(process)
 	of, err := c.openLetterDelivery(ctx, c.db, "process:"+process, "", raw)
@@ -560,6 +645,9 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 		at, a, err = c.resumeDelivery(ctx, p, *of, envelopeType(raw), of.parkedAt, claim.claimed)
 		if lost := settledDelivery(err); lost != nil && lost.dismissed {
 			return nil, fmt.Errorf("%w: it was another one of the same delivery", ErrDeadLetterDismissed)
+		}
+		if lost := settledDelivery(err); lost != nil {
+			return &attempt{delivery: lost.delivery, c: c, settled: true}, nil
 		}
 		if err != nil {
 			return nil, err
@@ -583,19 +671,22 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 		if a != nil {
 			defer a.rest()
 		}
-		return c.hideEvent(evt, asked(c.react(ctx, p, evt)))
+		return c.hideEvent(evt, c.react(ctx, p, evt))
 	}()
-	if err != nil {
+	if err != nil && a != nil {
 		a.leave(ctx)
+		if lost := a.settledByAnother(); lost != nil && !lost.dismissed {
+			return &attempt{delivery: lost.delivery, c: c, settled: true}, nil
+		}
 	}
 	return a, err
 }
 
-// process finds a registered process by name, to run its reactions (asking); nil when none.
+// process finds a registered process by name, nil when none.
 func (c *Client) process(name string) *ReactorDef {
 	for _, p := range c.reg.Processes {
 		if p.Name == name {
-			return p.asking()
+			return p
 		}
 	}
 	return nil

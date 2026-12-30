@@ -179,7 +179,7 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		return err
 	}
 	for _, d := range letters {
-		cause := c.RedriveDeadLetter(ctx, d.id)
+		cause := asked(c.redriveLetter(ctx, d.id, nil))
 		if errors.Is(cause, errProcessGone) {
 			return nil
 		}

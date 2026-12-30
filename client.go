@@ -577,7 +577,7 @@ func New(cfg Config) (*Client, error) {
 		sqlite:            sdb,
 		bus:               cfg.Bus,
 		reg:               cfg.Registry,
-		log:               cfg.Logger.With("service", cfg.Registry.Service),
+		log:               slog.New(serviceLog{cfg.Logger.Handler()}).With("service", cfg.Registry.Service),
 		readerNudge:       make(chan struct{}, 1),
 		fan:               &logFanout{},
 		relayNudge:        make(chan struct{}, 1),

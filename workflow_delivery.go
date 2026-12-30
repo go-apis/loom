@@ -287,9 +287,8 @@ func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version in
 	if err := (&attempt{delivery: d, c: c, version: recorded}).holds(ctx, tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, workflow_failure) VALUES ($1,$2,$3,$4,$5,$6)`,
-		c.reg.Service, "process:"+d.process, markDelivery(raw, version), failure.Error(), attempts, failureRaw); err != nil {
+	if _, err := c.writeLetter(ctx, tx, nil, newLetter{runner: "process:" + d.process, envelope: markDelivery(raw, version), text: failure.Error(),
+		attempts: attempts, failure: failureRaw}); err != nil {
 		return err
 	}
 	if err := c.auditDeliveryHold(ctx, tx, d, version, raw, failure); err != nil {
@@ -728,7 +727,11 @@ func (c *Client) holdLogged(ctx context.Context, d delivery, version int, evt *E
 	if evt == nil {
 		return false, c.dropDeliveryNow(ctx, d)
 	}
-	return true, c.holdDeliveryNow(ctx, d, version, c.undecodedEnvelope(ctx, evt), 0)
+	raw, err := c.undecodedEnvelope(ctx, evt)
+	if err != nil {
+		return false, err
+	}
+	return true, c.holdDeliveryNow(ctx, d, version, raw, 0)
 }
 
 // holdForked holds the deliveries of a fork's copies that this build has no
@@ -763,14 +766,14 @@ func (c *Client) holdForked(ctx context.Context, open []delivery) error {
 
 // undecodedEnvelope is sealedEnvelope for an event as the log has it. The build
 // may not know its type, and then its @pii fields were never opened.
-func (c *Client) undecodedEnvelope(ctx context.Context, evt *Event) []byte {
+func (c *Client) undecodedEnvelope(ctx context.Context, evt *Event) ([]byte, error) {
 	stored := *evt
 	stored.Data = json.RawMessage(evt.raw)
-	raw := c.sealedEnvelope(ctx, c.db, &stored)
-	if c.reg.eventDef(evt.Type) == nil {
-		return markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At})
+	raw, err := c.sealedEnvelope(ctx, c.db, &stored)
+	if err == nil && c.reg.eventDef(evt.Type) == nil {
+		raw = markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At})
 	}
-	return raw
+	return raw, err
 }
 
 // adoptDeliveries records the version of what is under way without one: a delivery
