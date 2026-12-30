@@ -94,11 +94,20 @@ func redrivable(runner string) bool {
 // firstRedrive is when a letter parked now by runner with cause takes
 // its first turn on the ladder; nil means none: it is reported at once.
 func (c *Client) firstRedrive(runner string, cause error) *time.Time {
-	_, classified := workflowRetryAt(cause)
-	if len(c.ladder) == 0 || !redrivable(runner) || IsPersistent(cause) || classified {
+	if !redrivable(runner) {
 		return nil
 	}
-	at := time.Now().Add(c.ladder[0])
+	return c.nextRedrive(0, cause)
+}
+
+// nextRedrive is when a letter that the ladder has redriven this many times,
+// and that failed now with cause, takes its next turn on it; nil means none.
+func (c *Client) nextRedrive(redrives int, cause error) *time.Time {
+	_, classified := workflowRetryAt(cause)
+	if redrives >= len(c.ladder) || IsPersistent(cause) || classified {
+		return nil
+	}
+	at := time.Now().Add(c.ladder[redrives])
 	return &at
 }
 
@@ -192,11 +201,7 @@ func (c *Client) redriveDue(ctx context.Context) error {
 			c.log.InfoContext(ctx, "dead letter waiting for effect submission lease", "id", d.id, "until", at)
 		} else {
 			redrives++
-			_, classified := workflowRetryAt(cause)
-			if redrives < len(c.ladder) && !IsPersistent(cause) && !classified {
-				at := time.Now().Add(c.ladder[redrives])
-				next = &at
-			}
+			next = c.nextRedrive(redrives, cause)
 			c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", redrives, "error", cause)
 		}
 		failure, err := workflowFailureJSON(reactionWorkflowFailure(cause))

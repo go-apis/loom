@@ -629,6 +629,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A failed `Client.RedriveDeadLetter` (and `POST /dead_letters/{id}/redrive`) updates the letter's error and
+  `Failure` to the latest failure, as a redrive by `Config.RedriveLadder` does. They stayed those it was parked
+  with. A held or `Persistent` failure takes the letter off the ladder and is reported to `OnDeadLetter`, if the
+  letter was not reported before; another failure puts a held letter back on the ladder's current step. A manual
+  redrive spends no step ([guide](README.md#effects-calling-the-outside-world)).
 - A projection's `@table` row on PostgreSQL holds a timestamp truncated to the microsecond, as an
   aggregate's `@table` row and rows from before the batched fold do. The batch rounded it, so an
   instant 900 ns past a microsecond was stored one microsecond late. Rows it already wrote keep the

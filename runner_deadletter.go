@@ -148,13 +148,72 @@ func (c *Client) QueryDeadLetters(ctx context.Context, q DeadLetterQuery) ([]Dea
 // RedriveDeadLetter re-runs one parked delivery: the process reacts to the
 // parked event again (journaled effects replay, resolved-as-failed ones
 // re-run), or a parked timer command re-dispatches. The row is deleted on
-// success and kept on failure. Effects that failed and that a successful
-// redrive does not call are marked superseded.
+// success and kept on failure, with the new failure in DeadLetter.Error and
+// Failure. A failure that Config.RedriveLadder does not retry takes the letter
+// off the ladder; any other leaves it on, or puts it back on, the step it had
+// come to. Effects that failed and that a successful redrive does not call are
+// marked superseded.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
-	return c.redriveDeadLetter(ctx, id, true)
+	cause := c.redriveDeadLetter(ctx, id, true)
+	if cause == nil || errors.Is(cause, errProcessBusy) ||
+		errors.Is(ctx.Err(), context.Canceled) && errors.Is(cause, context.Canceled) {
+		return cause // done, never begun, or given up by the caller
+	}
+	if err := c.recordRedriveFailure(ctx, id, cause); err != nil {
+		return fmt.Errorf("%w (and dead letter %d still has its earlier failure: %w)", cause, id, err)
+	}
+	return cause
 }
 
-// errProcessBusy is a redrive that found no slot and was not to wait for one.
+// recordRedriveFailure keeps in a letter why its manual redrive failed, as
+// redriveDue does for the ladder's, but spends no step of the ladder. A letter
+// that nothing here can redrive keeps the failure it was parked with. The
+// caller's deadline may be what ended the redrive, so it does not end this.
+func (c *Client) recordRedriveFailure(ctx context.Context, id int64, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	failure, err := workflowFailureJSON(reactionWorkflowFailure(cause))
+	if err != nil {
+		return err
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var runner string
+	var redrives int
+	var due *time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT runner, redrives, redrive_at FROM loom_dead_letters
+		WHERE service=$1 AND id=$2
+		FOR UPDATE`, c.reg.Service, id).Scan(&runner, &redrives, &due)
+	if errors.Is(err, ErrNoRows) {
+		return nil // there was none, or another redrive healed it
+	}
+	if err != nil {
+		return err
+	}
+	if process, ok := strings.CutPrefix(runner, "process:"); !redrivable(runner) || ok && c.process(process) == nil {
+		return nil
+	}
+	next := c.nextRedrive(redrives, cause)
+	if at, pending := submissionRetryAt(cause); pending && !IsPersistent(cause) && len(c.ladder) > 0 {
+		next = &at
+	} else if next != nil && due != nil {
+		next = due // it keeps the turn it waits for
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE loom_dead_letters SET error=$3, redrive_at=$4, workflow_failure=$5
+		WHERE service=$1 AND id=$2`,
+		c.reg.Service, id, cause.Error(), next, failure); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// errProcessBusy is a redrive that got no slot: it was not to wait for one, or
+// its caller stopped waiting.
 var errProcessBusy = errors.New("loom: the process has all its Config.ProcessConcurrency under way")
 
 func (c *Client) redriveDeadLetter(ctx context.Context, id int64, wait bool) error {
@@ -211,7 +270,7 @@ func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte,
 			return errProcessBusy
 		}
 		if err := slots.take(ctx); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errProcessBusy, err)
 		}
 	}
 	defer slots.give()

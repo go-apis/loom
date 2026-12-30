@@ -880,7 +880,13 @@ generated switches, folds from generated assignments.
     ladder is spent (or the error is Persistent). A live submission lease
     moves `redrive_at` to lease expiry without spending the step. A letter
     whose redrive succeeds is deleted. An empty ladder (the default)
-    disables automatic redrive.
+    disables automatic redrive. A manual `RedriveDeadLetter` that fails
+    stores its error and classification by the same rules but leaves
+    `redrives` alone: a held or Persistent failure clears `redrive_at`,
+    a live lease moves it, and any other keeps it, or sets it to the
+    current step when it was clear and the ladder is not spent. A redrive
+    that ran no reaction (no slot, no such process) or that its caller
+    cancelled changes nothing.
   - **OnDeadLetter(ctx, DeadLetter)**: called once for each letter with
     `redrive_at IS NULL` (ladder spent, Persistent, no ladder, or a runner
     with no redrive such as a skipped projection event), marking

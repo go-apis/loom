@@ -964,7 +964,8 @@ the process crashes between call and record, the effect is *in doubt* —
 the runtime refuses to guess, parks the reaction to dead letters, and an
 operator settles it (`POST /effects/resolve` with what actually happened)
 and redrives (`POST /dead_letters/{id}/redrive`) — or both at once, with
-`"redrive": true` on the resolve. At-most-once, with loud ambiguity instead
+`"redrive": true` on the resolve. A redrive that fails keeps the letter,
+which then shows the latest error and classification. At-most-once, with loud ambiguity instead
 of silent duplicates. Undeclared effect keys are runtime errors — a typo
 must not mint a fresh journal identity.
 
