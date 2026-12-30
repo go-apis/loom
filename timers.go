@@ -23,6 +23,8 @@ import (
 // Keys make scheduling idempotent (default: command type + target), so
 // redelivered reactions overwrite rather than duplicate, and CancelTimer
 // with the same key deletes the pending timer.
+//
+// Never wait for a timer inside an open transaction (At).
 
 type scheduledCommand struct {
 	Command
@@ -37,11 +39,23 @@ type cancelTimer struct {
 }
 
 // At schedules cmd to be dispatched at t.
+//
+// Do not wait, inside an open transaction, for something that a timer or a
+// process has to do first: not in a handler, not in a reaction, nor anywhere
+// else, and whatever Config.TimerConcurrency says, also with one timer at a time.
+// The store cannot see such a wait, and it can last for ever. Two examples: the
+// transaction holds the row of a timer that another timer cancels too, which then
+// takes the only slot; or it cancels more than 500 earlier timers of one instance
+// and waits for a later one. v0.223.0 got through both, so look for such code
+// before you upgrade. Commit first, then wait (docs/cloud-run.md, "Waits inside a
+// transaction").
 func At(cmd Command, t time.Time) Command {
 	return &scheduledCommand{Command: cmd, at: t.UTC()}
 }
 
-// After schedules cmd to be dispatched d from now.
+// After schedules cmd to be dispatched d from now. Do not wait for it, or for
+// anything else that a timer or a process has to do first, inside an open
+// transaction: that can last for ever (At).
 func After(cmd Command, d time.Duration) Command {
 	return &scheduledCommand{Command: cmd, at: time.Now().Add(d).UTC(), in: &d}
 }
@@ -73,6 +87,10 @@ func WithKey(cmd Command, key string) Command {
 
 // CancelTimer deletes the pending timer that would dispatch a command like
 // cmd (same type, same target, or the same explicit key).
+//
+// The transaction holds the row of that timer until it ends. Do not wait in it
+// for something that a timer or a process has to do first, also with one timer at
+// a time: that can last for ever (At). Commit first, then wait.
 func CancelTimer(cmd Command) Command {
 	return &cancelTimer{Command: cmd}
 }

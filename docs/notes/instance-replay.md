@@ -1,8 +1,58 @@
-# Replay a captured instance
+# Replay a captured instance (a trial)
+
+**This is a trial. The API, the file format and what a replay does may change, and [some things do not hold yet](#what-does-not-hold-yet).** Use a fixture
+for debugging, in a store of its own, never in one that holds real data.
 
 Capture one workflow instance from a store, load it into an empty one, and run a
 build on it to see what that build does next. No live call that goes through Loom
 is made. Use it to try a change on what a real run left behind.
+
+It is an API only: `Client.CaptureFixture`, `Client.LoadFixture`, and `OpenReplay`, `Run` and `ReplayFixture` in `loomtest`. No command does it. The command
+`verify-replay` is [something else](replay-verification.md), and not part of the trial.
+
+## What does not hold yet
+
+These are gaps of the trial. **What a replay leaves undone is missing from the record of every build**, so two equal records do not show it. Look for these before you trust one.
+
+**A process can pass over new events in silence.**
+
+- When: the newest events of the store were deleted, as with `DeleteStream`, after a process had passed them. The fixture's `head` is then below the checkpoint of that process,
+  and new events get numbers that it has passed.
+- You see: its reactions to the first new events are missing from the record. There is no failure.
+- Instead: before you load the fixture, raise `f.Head` to the highest `global_seq` in `f.Tables["loom_checkpoints"]`.
+
+**Instances that share a data key do not load together.**
+
+- When: a stream with `@pii` data and its fork are both in the fixture, or two forks of one stream, or two instances of different aggregates with the same ID in one namespace.
+- You see: `LoadFixture` and `OpenReplay` fail with `load fixture: loom_keys` and a broken unique constraint. Nothing is loaded.
+- Instead: capture them one at a time. If you need them together, keep only one of each repeated row in `f.Tables["loom_keys"]` and `f.Tables["loom_key_aliases"]`.
+
+**A new dead letter can get the ID of a dismissed one.**
+
+- When: the fixture holds a dismissed letter with a higher ID than each open one, or no open one.
+- You see: `DismissDeadLetter` on the new letter fails with a broken unique constraint. `Run` dismisses nothing, so it is not affected.
+- Instead: do not dismiss letters in a replay. `DeadLetters` and `RedriveDeadLetter` work.
+
+**On PostgreSQL an erased field can fail to open.**
+
+- When: `v0.223.0` or older gave the stream a new key after a `Shred`, and an event from before it is less than 5 seconds older than that key. PostgreSQL tells the two apart by the
+  transactions that wrote them, and a load writes everything in one.
+- You see: what loads that instance fails with `message authentication failed`, although the service that it was captured from reads the field as erased.
+- Instead: set `minted_after` of the key's row in `f.Tables["loom_keys"]` to the `global_seq` of the last event from before the `Shred`. The erased values stay erased.
+
+**The release of a resource that never started can stay undone.**
+
+- When: the start of an attempt was tried and certainly made nothing, as after a `ResourceNotStarted`, and the attempt is then to be released. It is `requested`, or `start_failed` without a handle.
+  The live service releases it without a call.
+- You see: `Client.Resources` of the replay goes on saying `stopping` for it. What is to replace it does not start, so its refused `resource.start` is missing from the
+  record. For a failed start there is a refused `resource.find` that the live service does not make.
+- Instead: capture the instance once `Client.Resources` of the service says `released`. Otherwise draw no conclusion about that resource and what replaces it.
+
+**Items of a batch can stay pending.**
+
+- When: a batch has more than 100 items due, and the store fails twice in a row to note how an item ended. Each time the replay leaves that chunk of 50, and after the second it stops asking.
+- You see: `Run` returns with items beyond the first 100 `pending`, and `Record.Failures` has one failure of `batches` for that time.
+- Instead: call `Run` again. It does the pending ones at once, and those that were under way 2 minutes later, as after a crash. `Client.GetBatch` says how many are done.
 
 ## A fixture can hold customer data
 
@@ -49,7 +99,7 @@ rows, so on a large store prefer a copy.
 ### What is not kept
 
 Everything else about the instance is in the fixture, and it loads into either
-kind of store. `loom.FixtureOmissions()` gives this list to a program.
+kind of store, but for [what does not hold yet](#what-does-not-hold-yet). `loom.FixtureOmissions()` gives this list to a program.
 
 | Left out | Why |
 | --- | --- |
@@ -95,7 +145,7 @@ instance looks once a minute, so four hours of two instances took 6 seconds on
 SQLite and 21 on PostgreSQL. To see a deadline that is days away, set `f.At`
 shortly before it.
 
-- **It ends at that time**, once everything due by then is done, also what the last step led to. `Run(ctx, 0)` does
+- **It ends at that time**, once everything due by then is done, also what the last step led to, but for [what does not hold yet](#what-does-not-hold-yet). `Run(ctx, 0)` does
   what is due now.
 - **The span is cut to whole microseconds**, as the stores keep times: 1 second and 1 nanosecond is 1 second, and
   999 nanoseconds are 0, however often you ask for them. `r.Now()` is the time it came to.
@@ -178,7 +228,7 @@ for _, child := range got.Children {
 }
 ```
 
-`r` is a replay as above. The service's own client works too: the comparison only reads.
+`r` is a replay as above, with the gaps of the trial. The service's own client works too, without them: the comparison only reads.
 
 - **The history gives the actions**: every start, stop and hand-off, with its attempt. A policy cannot
   change those, since order, deadlines and limits are frozen in the plan and the finishes are those that

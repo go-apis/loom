@@ -43,6 +43,10 @@ const tickType = "loom:tick"
 // came of the last call: an error is logged, and the next call is the
 // retry.
 //
+// If fn opens a transaction, it must not wait in it for something that another
+// timer or a process has to do first, also with one timer at a time: the store
+// cannot see such a wait, and it can last for ever (At). Commit first, then wait.
+//
 // It is for work the service does once, wherever it runs. A cache each
 // instance keeps in its own memory is not that: every instance must
 // refresh its own, and a plain ticker in the instance is the right tool.

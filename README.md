@@ -718,13 +718,19 @@ A runner fires due timers; a firing that keeps failing, or panics, parks to dead
 letters. Three-year W-8 expiries and 200ms test timers use the same
 mechanism.
 
+**Do not wait, inside an open transaction, for something that a timer or a process has to do first.** This holds for a handler, a
+reaction and any other code, and for every setting, also for one timer at a time. The store cannot see such a wait, and it can last
+for ever. Two examples: the transaction holds the row of a timer that another timer cancels too, and that one then takes the only
+slot; or it cancels more than 500 earlier timers of one instance and waits for a later one. `v0.223.0` got through both, so
+look for such code before you upgrade. Commit first, then wait
+([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)).
+
 **One client fires one timer at a time**: due commands, schedules, `Client.Every` functions and `@retry` reactions
 together, on every pool and on both stores, unless `Config.TimerConcurrency` is set. So a slow one delays all the
 rest, and one that hangs holds them up: give every outside call a deadline. The reactions of processes run beside it.
 
 Set `TimerConcurrency` above 1 to fire that many side by side. One that hangs then takes one of those and delays none of the
-others, until as many hang as there are. Functions and reactions that run at once must guard what they share, and must not wait
-in a transaction for something that another timer or a process has to do first: the store cannot see such a wait. On PostgreSQL
+others, until as many hang as there are. Functions and reactions that run at once must guard what they share. On PostgreSQL
 a pool that has no room for that many fires fewer, and `Start` warns
 ([the rule](docs/cloud-run.md#postgres-connections)).
 What waits for a free slot is not claimed, so it spends none of its 5-minute
@@ -1610,6 +1616,23 @@ when the test ends, with no server to reach or database to drop.
 cli, _ := loom.New(loom.Config{SQLitePath: loomtest.SQLitePath(t), Registry: NewRegistry()})
 _ = cli.Migrate(ctx)
 ```
+
+## Testing: replay a captured instance (a trial)
+
+**This is a trial. It may change, and it does not do everything yet.** `Client.CaptureFixture` takes one workflow instance out of a
+store, and `loomtest.OpenReplay` runs a build on it with no live call that goes through Loom. Use it for debugging, in a store
+of its own, never in one that holds real data. A fixture can hold customer data.
+
+What does not hold yet:
+
+- After the newest events of the store were deleted, a process can pass over new events in silence.
+- Instances that share a data key, such as a stream and its fork, do not load together.
+- A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+- On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+- The release of a resource that never started can stay undone, and then its replacement does not start.
+- Items of a batch can stay pending if the store fails twice in a row.
+
+The [guide](docs/notes/instance-replay.md#what-does-not-hold-yet) says for each what you see and what to do instead.
 
 ## Testing: the access contract
 

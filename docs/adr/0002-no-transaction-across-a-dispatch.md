@@ -171,6 +171,9 @@ Known limits of when a timer fires, and of the order. v0.223.0 has each of them 
   first, the order is kept. If it ends later without a commit, the row that was passed over fires after those behind it. v0.223.0 passes over such a row at once, and fires those behind it.
   The runner keeps the count in memory. It ends when the row is found unlocked, claimed, gone or armed anew, and another client, or this one after a restart, counts from the start.
   It counts 500 locked rows at most. What is behind one that it does not count waits until the lock ends (`timer_locked.go`).
+- So a transaction whose own code waits for something that a timer or a process has to do first can still wait for ever, with every setting: if it cancels more
+  than 500 due timers of one instance and waits for a later one, or if another timer cancels the same timer meanwhile, which then waits for the row in the only slot.
+  v0.223.0 got through both. Code must commit first and then wait ([what to do](../cloud-run.md#waits-inside-a-transaction)).
 - A row that is claimed is not passed over, since its command may be under way. If a transaction cancels that timer, or arms it again, and does not end, the
   client that fired it cannot delete the row, and that fire keeps its slot until the transaction ends. With one timer at a time nothing else fires in that client
   meanwhile, as in v0.223.0. Other clients fire later commands to the same instance once the lease of 5 minutes and then the 30 seconds are over. In v0.223.0 they do not wait.

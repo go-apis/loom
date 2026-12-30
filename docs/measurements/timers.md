@@ -191,7 +191,10 @@ counts as two connections too, since it can hold two. Counted as one, two timers
 Since 2026-12-30 one timer fires at a time for every client that does not set `TimerConcurrency`, as in v0.223.0. The statement that removes the one that has fired also claims the
 next, of whichever instance has its turn. Before that such a pool was about 20% slower than v0.223.0, which claimed 50 at once.
 
-**With a `MaxConns` of 20, one timer at a time is about 6 percent slower than v0.223.0 without processes, and 7 percent beside 8 of them.** 2,500 timers were due to
+**A service on PostgreSQL with nothing set fires timers about 6 to 7 percent slower than v0.223.0, 0.03 to 0.05 ms for each, and about 9 percent slower on a pool of 4
+beside 8 processes.** The reason is that the order is checked: each claim makes sure that nothing of the same instance goes before the row. On the pool of 4 that is only a part of it (below).
+
+The 6 percent are without processes and the 7 beside 8 of them, with a `MaxConns` of 20. 2,500 timers were due to
 as many instances, each run on a database of its own, and the builds took turns in 10 pairs, each first in half of them. Median (lowest to highest):
 
 | `MaxConns` | Processes | v0.223.0, timers/s | Now, timers/s | Now, against v0.223.0 in the same pair |
@@ -199,8 +202,7 @@ as many instances, each run on a database of its own, and the builds took turns 
 | 20 | none | 1,621 (1,581 to 1,662) | 1,534 (1,513 to 1,561) | 0.94 (0.93 to 0.97) |
 | 20 | 8 | 1,376 (1,347 to 1,411) | 1,280 (1,243 to 1,316) | 0.93 (0.90 to 0.96) |
 
-The runs of one build vary by 1 to 2 percent (standard deviation), and the ranges of the two builds do not meet. That is about 0.03 and 0.05 ms for each timer. Every service on PostgreSQL that
-leaves the setting alone has this. The share is smaller if a timer does more than these, which only write one event. Measured on 2026-12-30 with the server on the same machine as above, `fsync` off. `BenchmarkOneTimer` is this workload. For both builds it was one file that needs none
+The runs of one build vary by 1 to 2 percent (standard deviation), and the ranges of the two builds do not meet. The share is smaller if a timer does more than these, which only write one event. Measured on 2026-12-30 with the server on the same machine as above, `fsync` off. `BenchmarkOneTimer` is this workload. For both builds it was one file that needs none
 of the other tests, as v0.223.0 lacks most of what they use:
 
 ```sh

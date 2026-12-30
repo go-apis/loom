@@ -94,17 +94,25 @@ type Config struct {
 	// Only as many count as there are processes of the service's own events.
 	StepConcurrency int
 
-	// TimerConcurrency is how many due timers one client fires at a time:
-	// commands from At and After, schedules, Every functions and @retry
+	// TimerConcurrency is how many due timers one client fires at a time.
+	//
+	// Whatever it is, also for one timer at a time: a handler, a reaction or any
+	// other code must not wait, inside an open transaction, for something that a
+	// timer or a process has to do first. The store cannot see such a wait, and it
+	// can last for ever. Two examples: the transaction holds the row of a timer
+	// that another timer cancels too, which then takes the only slot; or it cancels
+	// more than 500 earlier timers of one instance and waits for a later one.
+	// v0.223.0 got through both, so look for such code before you upgrade. Commit
+	// first, then wait (docs/cloud-run.md, "Waits inside a transaction").
+	//
+	// Timers are commands from At and After, schedules, Every functions and @retry
 	// reactions together. Zero (the default) is one, on every pool and on both
 	// stores: each waits until the one before it has ended, so one that hangs
 	// delays all the rest.
 	//
 	// Set it above 1 to fire them side by side. One that hangs then takes one of
 	// these and delays none of the others while another is free. Functions and
-	// reactions that run at once must guard what they share, and must not wait in
-	// a transaction for something that another timer or a process has to do
-	// first: the store cannot see such a wait. Commands to the same aggregate
+	// reactions that run at once must guard what they share. Commands to the same aggregate
 	// instance keep their due order, and so do an instance's events that one
 	// process retries. On SQLite, which has one writer, commands take turns
 	// whatever this says.

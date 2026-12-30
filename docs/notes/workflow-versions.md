@@ -193,7 +193,8 @@ service without `@v`. Go back to the frozen revision on the newer build, then
 
 ## Before you deploy
 
-Run the new build on what a real run left behind, with no live call, and compare:
+Run the new build on what a real run left behind, with no live call, and compare. **This replay is a trial**: it may change, and
+[some things do not hold yet](instance-replay.md#what-does-not-hold-yet). Use a store of its own for it, never one that holds real data.
 
 ```go
 was, err := loomtest.ReplayFixture(ctx, oldConfig, fixture, 10*time.Minute)
@@ -201,7 +202,7 @@ is, err := loomtest.ReplayFixture(ctx, newConfig, fixture, 10*time.Minute) // on
 found, err := was.Compare(is) // commands, deadlines, effects with their keys, repairs
 ```
 
-An empty `found` says that open work goes on as before. Set `fixture.At` shortly before a deadline to see what
+An empty `found` says that open work went on in the replay as before. What a replay leaves undone is missing from both records, so it does not show. Set `fixture.At` shortly before a deadline to see what
 happens there. [Replay a captured instance](instance-replay.md) says how to take a fixture, and that it can
 hold customer data.
 

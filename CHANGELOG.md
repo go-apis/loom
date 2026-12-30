@@ -12,6 +12,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ## [Unreleased]
 
+### Before you upgrade
+
+- **Look for code that waits, inside an open transaction, for something that a timer or a process has to do first**, in a handler, a reaction or anywhere
+  else. This holds for every setting, also for one timer at a time: the store cannot see such a wait, and it can last for ever. `v0.223.0` got
+  through these two on PostgreSQL, and this release does not:
+  - The transaction holds the row of a timer that another timer cancels too. That one then takes the only slot and waits for the row, and what
+    the transaction waits for never fires.
+  - The transaction cancels more than 500 earlier timers of one instance, and waits for a later one.
+
+  Commit first, then wait ([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)).
+- Read also under [Changed](#changed) what `Start` refuses, and which `MaxConns` it needs now.
+
 ### Withdrawn
 
 - `v0.222.0` is retracted in `go.mod`. It was tagged by mistake on an old design
@@ -23,7 +35,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - Both suites pass on PostgreSQL and SQLite, with and without `-race`, a store of `v0.223.0` migrates
   on both, and both builds work on one PostgreSQL database at the same time. Dispatch and
   snapshots cost what they did ([report](docs/measurements/release-candidate/README.md)). By default
-  PostgreSQL fires 6 to 9 percent fewer timers a second than in `v0.223.0`. With `TimerConcurrency: 4`, a pool of 10 and no processes, timers
+  timers on PostgreSQL are a little slower than in `v0.223.0` (under Changed). With `TimerConcurrency: 4`, a pool of 10 and no processes, timers
   fire 1.9 times as fast as there, and 4.2 times with a 5 ms wait in each ([measurements](docs/measurements/timers.md)).
 
 - **A workflow that v0.223.0 left open goes on after the upgrade as it would have**, on a build with new
@@ -37,8 +49,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   alone needs them. That makes a long stream load faster.
 - **Due timers, schedules, `Client.Every` functions and `@retry` reactions still fire one at a time, for every client, on every pool and on both stores.
   The new `Config.TimerConcurrency` fires them side by side**, if a service sets it above 1. Then one call that hangs no longer holds up all the
-  others. Functions and reactions that run at once must guard what they share, and must not wait in a transaction for something that another timer or a process has
-  to do first: the store cannot see such a wait. As many processes react at once as before, whatever it says. If it asks for more than the pool has room for
+  others. Functions and reactions that run at once must guard what they share. As many processes react at once as before, whatever it says. If it asks for more than the pool has room for
   beside them, `Start` lowers it, and one warning says to what and which `MaxConns` would do ([the rule](docs/cloud-run.md#postgres-connections)). Reactions to another service's
   events, redrives of `Config.RedriveLadder` and looks of loops are not in that count, so add 2 to `MaxConns` for each that can run at once
   ([why](docs/cloud-run.md#what-reacts-outside-the-count)). If it is not set, `Start` logs that a slow timer delays the rest.
@@ -50,9 +61,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   holds locked holds up later commands to the same instance for 30 seconds at most. Then they fire before it, as they do at once in `v0.223.0`, and one warning names its key.
   That, and a timer whose key is armed again or cancelled after it was claimed, are among the [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md). Due rows are read a page at a time beside the fires. `Migrate` adds three indexes to
   `loom_timers` for it, and keeps the old one ([timers](README.md#timers)).
-- **Timers on PostgreSQL are a little slower one at a time**, which is every service that does not set `TimerConcurrency`, since each claim checks the order.
-  With 2,500 due, each to an instance of its own, and a `MaxConns` of 20 it was 6 percent without processes and 7 percent beside 8 of them. On a pool of 4 beside 8
-  processes it was 9 percent. For a timer that calls another service the share is smaller. With `TimerConcurrency: 4` and
+- **A service on PostgreSQL with nothing set fires timers about 6 to 7 percent slower than `v0.223.0`**, 0.03 to 0.05 ms for each, and about 9 percent slower
+  on a pool of 4 beside 8 processes. Each claim now checks that no earlier timer of the same instance is still to fire. For a timer that calls another service the share is smaller. With `TimerConcurrency: 4` and
   20,000 or 100,000 due to as many instances they fire about twice as fast as in `v0.223.0`, and those to a single instance about 6% slower
   ([measurements](docs/measurements/timers.md#one-at-a-time-by-default)).
 - **`Start` refuses a PostgreSQL pool in which timers and process steps could block each
@@ -300,7 +310,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   with no release (`Config.Release` or `LOOM_RELEASE`) is not protected
   ([README](README.md#execution-semantics-there-are-exactly-three),
   [ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
-- Replay a captured workflow instance with no live call. `Client.CaptureFixture` reads one
+- **A trial, which may change:** replay a captured workflow instance with no live call. Use it for debugging, in a store of its own, never in one that holds
+  real data. These do not hold yet ([what you see, and what to do instead](docs/notes/instance-replay.md#what-does-not-hold-yet)):
+  - After the newest events of the store were deleted, a process can pass over new events in silence.
+  - Instances that share a data key, such as a stream and its fork, do not load together.
+  - A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+  - On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+  - The release of a resource that never started can stay undone, and then its replacement does not start.
+  - Items of a batch can stay pending if the store fails twice in a row.
+
+  `Client.CaptureFixture` reads one
   instance, `Client.LoadFixture` writes it into an empty store of either kind, and
   `loomtest.OpenReplay` runs a build on it. Effects, Mesh, resource drivers, the bus and hooks
   are refused and counted, a settled effect returns its recorded result, and two records can be
@@ -310,7 +329,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - Try a policy revision on a finished operation. `Client.CompareOperationPolicy` replays its recorded
   history under a revision that `Config.OperationMigrations` leads to, and lists each child whose
   commands would differ, with both commands. It dispatches and writes nothing, on the service's client or on a
-  replayed fixture ([guide](docs/notes/instance-replay.md#compare-two-policy-revisions)).
+  replayed fixture, which is a trial ([guide](docs/notes/instance-replay.md#compare-two-policy-revisions)).
 - `Client.BackfillSnapshots` and the command `backfill-snapshots`
   (`cli/snapshots`, mounted in the application's operator binary) find the streams
   whose snapshot is missing, too old or of another shape: after `@snapshot` was
