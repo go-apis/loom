@@ -45,7 +45,7 @@ type retryRecord struct {
 	LeaseWait     bool             `json:"lease_wait,omitempty"`
 	MaxAttempts   int              `json:"max_attempts,omitempty"` // @retry's, for a reader without the registry
 	Version       int              `json:"version,omitempty"`      // the delivery's, if it is recorded (workflow_delivery.go)
-	LastError     string           `json:"last_error"`             // see retryReason
+	LastError     string           `json:"last_error"`             // see hiddenError
 	NotYet        *bool            `json:"not_yet,omitempty"`      // absent in older rows, whose LastError is as it was
 	Failure       *WorkflowFailure `json:"failure,omitempty"`
 	Event         json.RawMessage  `json:"event"`
@@ -116,8 +116,9 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	if classified && requested.After(at) {
 		at = requested
 	}
+	kept := c.hideEvent(evt, cause)
 	rec, err := json.Marshal(retryRecord{Process: p.Name, TotalAttempts: &attempts, LeaseWait: pending, MaxAttempts: p.Retry.allowed(), Version: p.Version,
-		LastError: c.retryReason(evt, cause), NotYet: ptr(IsNotYet(cause)), Failure: reactionWorkflowFailure(cause), Event: c.sealedEnvelope(ctx, c.db, evt)})
+		LastError: keptText(kept), NotYet: ptr(IsNotYet(cause)), Failure: keptFailure(kept), Event: c.sealedEnvelope(ctx, c.db, evt)})
 	if err != nil {
 		return err
 	}
@@ -239,7 +240,7 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	p, rec.Version = at, at.Version
 	if undecodable != nil {
-		return c.parkRetryRaw(ctx, d, rec.Event, undecodable.Error())
+		return c.parkRetryRaw(ctx, d, rec.Event, keptText(undecodable))
 	}
 	ctx, end := c.tel.span(ctx, "loom.retry.fire",
 		attribute.String("loom.runner", runner), attribute.String("loom.event", evt.Type),
@@ -277,6 +278,13 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 			at = at.Add(c.retryBackoff(p, rec.Attempts+1))
 		}
 		rec.Version = lost.now
+		// The texts of the attempt before are written again.
+		kept, err := c.protectLetter(ctx, DeadLetter{Runner: "retry", Envelope: rec.Event, Error: rec.LastError, Failure: rec.Failure},
+			envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
+		if err != nil { // the retry goes on all the same
+			kept.Error, kept.Failure = storedTexts(rec.LastError, rec.Failure, false)
+		}
+		rec.LastError, rec.Failure = kept.Error, kept.Failure
 		tx, err := c.db.Begin(ctx)
 		if err != nil {
 			return err
@@ -336,8 +344,9 @@ func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec re
 	}
 	total := rec.total() + attempts
 	rec.TotalAttempts = &total
-	rec.LastError, rec.NotYet, rec.MaxAttempts = c.retryReason(evt, cause), ptr(IsNotYet(cause)), p.Retry.allowed()
-	rec.Failure = reactionWorkflowFailure(cause)
+	kept := c.hideEvent(evt, cause)
+	rec.LastError, rec.NotYet, rec.MaxAttempts = keptText(kept), ptr(IsNotYet(cause)), p.Retry.allowed()
+	rec.Failure = keptFailure(kept)
 	requested, classified := workflowRetryAt(cause)
 	at, pending := submissionRetryAt(cause)
 	rec.LeaseWait = pending && !IsPersistent(cause)

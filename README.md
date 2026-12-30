@@ -866,13 +866,22 @@ reaction that is being run shows as `Running` and has no next time. One that
 succeeds, is parked or is canceled is gone from the list. The console's Issues
 tab shows the list, and so do `GET /retries` and `loom workflow retries`.
 
-**A reason is shown to operators, as an error is.** The list never holds the
-event's payload, and the values of the event's `@pii` fields are replaced by
-`[protected]` before a reason is stored. That finds a value as it stands or
-quoted, in upper or lower case, and one of fewer than four characters only as a word of its own. It
-cannot find one that your code has reformatted, or that comes from elsewhere,
-and it leaves what is not `@pii` as it is. So say what the reaction waits for, and
-name nobody. The error of a dead letter, and the log, are not filtered.
+**A reason is shown to operators, as an error is, so do not write personal data into either.**
+Loom replaces the values of the event's `@pii` fields that it recognises in a text by `[protected]` before it
+stores the text. It looks for the usual forms. A search cannot recognise every form, so a text can still hold a
+value, also after a `Shred`, as every text in `v0.223.0` can. Say what the reaction waits for, and name nobody.
+This is about texts only: the reason of a retry, the error of a dead letter, of a failed batch item and of a halted projection,
+and the texts of a `WorkflowFailure`. What is stored as data is not affected: the `@pii` fields of the event are
+sealed, and `Shred` makes them unreadable. The list never holds the event's payload.
+
+[The forms that Loom looks for](docs/notes/shredded-streams.md#which-forms-loom-looks-for), also in a list and as the key of a map, are:
+as the event's JSON has it, as `fmt` prints the Go value by default (a `[]byte` as text too), and each of these as it is
+within the quotes of `%q` or of `json.Marshal`, in upper or lower case as `strings.ToUpper` and `ToLower` make it. One of fewer than four characters is looked for only as a word of its own. If
+one of the values is a boolean, the words `true` and `false` are both looked for. A reason that `v0.223.0`
+stored is withheld until the next attempt, unless this build knows the event to have no `@pii` fields. Loom
+does not look for any other form that your code makes, nor for a value that comes from elsewhere,
+and it leaves what is not `@pii` as it is. The log, traces and the error that a call returns are not filtered
+([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
 
 Whoever reaches `/dead_letters` reaches `/retries`: Loom authorizes neither, so
 put both behind your operators' access control.
@@ -924,10 +933,11 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
 - **The records are kept until `Reset` empties the store.** They do not expire, and
   neither archiving nor `DeleteStreams` removes them.
 - `Shred` makes the `@pii` data of dismissed letters unreadable, as of every other
-  copy. For that the values of those fields are also replaced in the error that the
+  copy: the record keeps those fields sealed. It cannot reach a text. The values that Loom recognises are replaced in the error that the
   record keeps, [as in the reason of a retry](#seeing-why-a-reaction-waits) and with
-  the same limits. If they can no longer be read, or the event never could be, the
-  error is withheld. The reason you give is kept as it is: name nobody in it.
+  the same limits, so the error can still hold one. The same goes for the `Class`, `Code`, `Owner` and `Remedy` of its failure. If they can no longer be read, as after a `Shred`, or the event never could be,
+  all of these texts are withheld, but for a class that is one of Loom's. If a `Shred` comes while the letter is being dismissed, the same
+  holds for its record. The reason you give is kept as it is: name nobody in it.
 
 A release from before this claims nothing when it redrives, and knows nothing of a
 dismissal: it runs a retry that still waits, and an event that its process has not passed.
@@ -1227,7 +1237,10 @@ every copy of that stream's PII is permanently unreadable, reads and
 rebuilds continue with the fields redacted to zero values. That's erasure
 for an append-only store. The stream can go on: new `@pii` data gets a new
 key and opens, and the older data stays erased
-([shredded streams](docs/notes/shredded-streams.md)). Published events can't carry `@pii` (the schema
+([shredded streams](docs/notes/shredded-streams.md)). That is so for data, which is sealed. In
+a text, such as a reason or an error, Loom replaces the values that it recognises, and one that it does not
+recognise stays there after a `Shred`: do not write personal data into a text
+([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)). Published events can't carry `@pii` (the schema
 rejects it) — keep PII on private events and publish a scrubbed pair.
 Filters can't match sealed fields; keep a plain derived field
 (`tin_last4`) for lookups.
@@ -1259,13 +1272,42 @@ key from your secret manager) for dev and self-hosting, or
 [`gkms`](providers/gkms/gkms.go) for Cloud KMS envelope wrapping — the master key
 never leaves KMS, key use is IAM-gated and audit-logged, and loom's DEK
 cache keeps it to ~one Decrypt per stream per process. Switch wrappers (or
-rotate a master key) with `loom rewrap`: DEKs are re-wrapped in place,
+rotate a master key) on PostgreSQL with `loom rewrap`: DEKs are re-wrapped in place,
 sealed data untouched.
 
 ```sh
 loom rewrap --db "$DSN" --from-local $OLD_HEX \
   --to-kms projects/P/locations/L/keyRings/R/cryptoKeys/K
 ```
+
+An instance that has only one of the two masters cannot read the keys of the other. So
+either stop the service for it, or go in this order. The last two steps tell
+**when it is safe to retire the old master**:
+
+1. Deploy a `KeyWrapper` that wraps with the new master and opens keys of both:
+
+   ```go
+   type rotating struct{ loom.KeyWrapper; old loom.KeyWrapper } // the new one embedded
+
+   func (k rotating) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
+       if dek, err := k.KeyWrapper.Unwrap(ctx, wrapped); err == nil {
+           return dek, nil
+       }
+       return k.old.Unwrap(ctx, wrapped)
+   }
+   ```
+
+   During that deploy the instances from before cannot read a stream that a new one has made a key for.
+2. Wait until the last instance that wraps with the old master has stopped. Until then
+   it can make another key with it at any time.
+3. Run `loom rewrap`. It goes over the keys until it has wrapped every one of them with the new master itself, also if streams are
+   shredded and written again meanwhile. If it ends with an error, run it again. It does so too if keys are made or
+   replaced so fast, with either master, that each of 30 looks finds another: it cannot tell then, and says
+   that some may need the old one. Run it at a quieter time. And it does so if another `Rewrap` runs and it
+   has waited a minute for its turn, or for a connection to begin with: keys may still need the old master, so run it again. A `KeyWrapper` that starts a
+   `Rewrap` inside a `Rewrap` gets that error too.
+4. Once it has ended without an error after step 2, no key in this database needs the old master. Keep that
+   for as long as you keep backups from before: their keys do. Then deploy the new wrapper alone.
 
 ## Batches
 

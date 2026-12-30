@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,6 +205,101 @@ func TestAnInterruptedBatchCompletes(t *testing.T) {
 				t.Errorf("v0.223.0 completed %d batches again", n)
 			}
 		})
+	})
+}
+
+// countingKeys is a KMS that counts what it is asked for.
+type countingKeys struct {
+	KeyWrapper
+	asked atomic.Int64
+}
+
+func (k *countingKeys) Wrap(ctx context.Context, dek []byte) ([]byte, error) {
+	k.asked.Add(1)
+	return k.KeyWrapper.Wrap(ctx, dek)
+}
+
+func (k *countingKeys) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
+	k.asked.Add(1)
+	return k.KeyWrapper.Unwrap(ctx, wrapped)
+}
+
+// TestADuplicateBatchTouchesNoKey: a reaction that is delivered again enqueues its batch again. That
+// adds nothing, so it needs no key, and makes none if the stream was shredded.
+func TestADuplicateBatchTouchesNoKey(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := replacedClient(t, store, 3)
+		ctx, id := t.Context(), uuid.New()
+		kms := &countingKeys{KeyWrapper: s.keys.KeyWrapper}
+		s.keys.KeyWrapper = kms
+		batch := func(key uuid.UUID) Command {
+			return AsBatchKeyed(key, &tinCmd{CommandBase{Namespace: "default", AggregateID: id}, "abc", "name"})
+		}
+		key := uuid.New()
+		s.ok(s.Dispatch(ctx, batch(key)))
+		again := func(what string, keys int) {
+			t.Helper()
+			s.clearKeyCache()
+			kms.asked.Store(0)
+			if err := s.Dispatch(ctx, batch(key)); err != nil {
+				t.Errorf("%s: %v", what, err)
+			}
+			if n := kms.asked.Load(); n != 0 {
+				t.Errorf("%s: the KMS was asked %d times", what, n)
+			}
+			if n := s.count(`SELECT count(*) FROM loom_keys WHERE stream_id=$1`, id); n != keys {
+				t.Errorf("%s: the stream has %d keys, want %d", what, n, keys)
+			}
+			if n := s.count(`SELECT count(*) FROM loom_batch_items`); n != 1 {
+				t.Errorf("%s: %d items", what, n)
+			}
+		}
+		again("again", 1)
+		s.keys.down = errors.New("the KMS is down")
+		again("without the KMS", 1)
+		s.keys.down = nil
+		s.ok(s.Shred(ctx, "default", id))
+		again("after a shred", 0)
+
+		// At the same time as the first: it waits for that one, as in v0.223.0.
+		if store.Postgres() {
+			key = uuid.New()
+			first, err := s.db.Begin(ctx)
+			s.ok(err)
+			defer first.Rollback(ctx)
+			s.ok(s.enqueueBatchTx(ctx, first, key, "default", batch(key).(*asBatch).cmds))
+			s.clearKeyCache()
+			kms.asked.Store(0)
+			done := make(chan error, 1)
+			go func() { done <- s.Dispatch(ctx, batch(key)) }()
+			waitUntil(t, "the second waits", 10*time.Second, func() bool {
+				return s.count(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`) > 0
+			})
+			s.ok(first.Commit(ctx))
+			s.ok(<-done)
+			if n := kms.asked.Load(); n != 0 {
+				t.Errorf("at the same time: the KMS was asked %d times", n)
+			}
+		}
+	})
+}
+
+// TestADamagedBatchIsNotErased: a batch gets its row before its commands are sealed, and one of them can be what
+// the stream's key is made for. It is not older than that key: if it does not open that is an error.
+func TestADamagedBatchIsNotErased(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := replacedClient(t, store, 3)
+		ctx := t.Context()
+		batch, err := s.EnqueueBatch(ctx, "default", []Command{&tinCmd{CommandBase{Namespace: "default", AggregateID: uuid.New()}, "abc", "name"}})
+		s.ok(err)
+		s.damage("loom_batch_items", "command", "batch_id=$1", batch)
+		if n, err := s.batchStep(ctx); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		failed, err := s.BatchFailures(ctx, batch)
+		if err != nil || len(failed) != 1 || !strings.Contains(failed[0].Error, "message authentication failed") {
+			t.Errorf("failed: %+v, %v", failed, err)
+		}
 	})
 }
 

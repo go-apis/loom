@@ -198,7 +198,7 @@ func (c *Client) haltProjection(ctx context.Context, p *ProjectionDef, from, per
 			stalled_since = coalesce(c.stalled_since, now()),
 			updated_at    = now()
 		RETURNING attempts`,
-		c.reg.Service, runner, seq, failing.GlobalSeq, cause.Error()).Scan(&attempts)
+		c.reg.Service, runner, seq, failing.GlobalSeq, keptText(c.hideEvent(failing, cause))).Scan(&attempts)
 	if err != nil {
 		return errors.Join(cause, err)
 	}
@@ -325,6 +325,11 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		raw.Data = json.RawMessage(raw.raw)
 		evt = &raw
 	}
+	known, _, _, err := c.loggedValues(ctx, tx, failingSeq, evt.Type, evt.AggregateID)
+	if err != nil {
+		return 0, err
+	}
+	lastError, _ = storedTexts(lastError, nil, known != nil, known)
 	if err := c.parkOn(ctx, tx, runner, evt, errors.New(lastError), attempts, 0); err != nil {
 		return 0, err
 	}

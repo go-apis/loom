@@ -25,6 +25,43 @@ An instance can have the erased key cached until it is told of the shred, and a 
 
 Until it is told, such an instance can still return an erased value that it opens with the cached key, as before. What a handler or a process puts into a new command or event is new data, also if it has it from an old value.
 
+## What is stored after a shred
+
+It depends on whether a value is stored as data or in a text.
+
+**In a text, Loom replaces the values that it recognises. A text can still hold a value, also after a `Shred`.** The texts are the reason of a retry, the error of a dead letter, a dismissal, a failed batch item or a halted projection, and the `Class`, `Code`, `Owner` and `Remedy` of a `WorkflowFailure`. No shred can reach a text, so Loom looks for the values before it stores one, in [the usual forms](#which-forms-loom-looks-for). A search cannot recognise every form. In `v0.223.0`, which does not search, every text can hold a value. **So a service must not write personal data into a reason or an error.**
+
+**As data, what Loom stores itself after `Shred` has answered holds no erased value that can be read.** Data are the `@pii` fields of events, commands, snapshots, read models and records, and of the envelopes of dead letters, retries and dismissals. They are sealed, and no search is needed for them. The exceptions are [listed below](#what-a-shred-does-not-reach).
+
+In detail:
+
+- The envelope of a dead letter, a retry or a dismissal is sealed with the key that the event was opened with. If that is erased, nothing opens it. A letter whose values rest unsealed is dismissed without them, or sealed with the key from before the shred. No key is made for it.
+- In a text, each `@pii` value of the event or the command that is recognised is replaced by `[protected]`. This is done when the text is stored, whether there is a shred or not. A class of Loom's own stays. Values in lists and the keys of maps are looked for too. Names of fields that the type of the event declares stay. In a field of free JSON every name counts as a value.
+- A text of your code that is in the store already is looked through again when it goes into another record: when a letter is dismissed, when `SkipStalled` parks the event of a halted projection, and when a retry is written again because its delivery was moved to another version while it ran. If one of the values of the event or the command cannot be read any more, as after a shred, all of these texts are withheld: the error, `Class`, `Code`, `Owner` and `Remedy`, whatever they say. A class of Loom's own stays. Nothing in a record says for sure that its texts were looked through before, since `v0.223.0` beside this release can replace them.
+
+### Which forms Loom looks for
+
+These are the usual ones, and Loom looks for no others. **It is a help and no guarantee: a search cannot recognise every form that a value can take in a text.** Case does not matter, as `strings.ToUpper`, `ToLower` or `ToTitle` change it, letter by letter:
+
+- As it stands in the event's JSON: a text, a number, a time as in RFC 3339, a `[]byte` in base64.
+- As `fmt` prints the Go value by default: a number as a `float64` or a `float32` too (`1.234567e+06`), a `time.Time` as its `String` method does, a `[]byte` as its text and as a list of numbers (`[111 112]`).
+- Each of these as it is between the quotes of `%q`, and of `json.Marshal`.
+- If a value is a boolean, the words `true` and `false`, both: the one that was left would tell the other.
+
+A form of fewer than four characters, and `true` and `false`, are looked for only as a word of their own, with no letter or digit beside them. White space alone is looked for only as it is between quotes (`\n`).
+
+## What a shred does not reach
+
+- **A value in a text that Loom did not recognise**, in a reason, an error or the texts of a `WorkflowFailure`. Loom replaces the values that it recognises, and looks for [the usual forms](#which-forms-loom-looks-for). A search cannot recognise every form, so a text can still hold a value, also after a `Shred`, as every text in `v0.223.0` can. A service must not write personal data into a reason or an error. What is sealed as data is not affected.
+- **A value that your code has changed or has from elsewhere**, in such a text: put into another form, changed by an upcast of a stored command, cut, said in other words (`not eligible` for a boolean), or read from a state, another stream or another service. So is a value of fewer than four characters inside a word. The text of a panic while Loom decodes an event or a stored command is kept as it is.
+- **What your code stores**: the result and the error of an effect, which a fork copies, the last error of a loop's look, commands and events that it makes, and the reason of a dismissal.
+- **The log, traces, and the errors that a call returns.** They are not filtered.
+- **Texts from before**: errors that `v0.223.0` stored, with the value, stay until their row goes. A dismissal looks through them again, and so does `SkipStalled`. `Client.Retries` withholds such a reason, unless this build knows that the event has no `@pii` fields, and the next attempt replaces it.
+- **A letter or a retry that rests unsealed.** Loom stores one like that if its key could not be had at that moment, since it does not drop work: `v0.223.0` for any event, this release only for an event whose values are not sealed in the log either. It can be read after a shred until it is redriven with success or dismissed, and a redrive or a retry that fails again stores the values once more, sealed with the key that the stream has by then, or with a new one. `v0.223.0` does the same. After a shred, dismiss such letters of the stream.
+- **An event from before its field was `@pii`.** It rests in the log as it was written.
+- **What `v0.223.0` stores beside this release** during a deploy. It seals an erased value with the stream's next key, and leaves values in errors.
+- **Copies outside the database**: backups with their keys, and [fixtures](instance-replay.md).
+
 ## When it is too close to tell
 
 These values **fail to open**, although they were sealed with the erased key:

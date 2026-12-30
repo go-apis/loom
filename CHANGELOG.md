@@ -126,6 +126,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
   could not be read any more. It now wraps the new key instead. `v0.223.0` and older releases do this: do not run
   `Rewrap` there while streams are being shredded.
+- **When `Rewrap` answers without an error, no key needs the old master, as of its last look.** A stream that was shredded and written again
+  while it ran could keep a key under the old one, and retiring that made the new data unreadable. It now looks again
+  until it has wrapped every key itself, 30 times at most. Then it answers an error. Several at once take turns, and one that has waited a minute for its turn answers an error too: run it again. An instance that still wraps with the old master can make
+  a key right after, so the README says [when it is safe to retire it](README.md#pii-encrypted-at-rest-shreddable-forever).
+- **Loom replaces the `@pii` values that it recognises in the error of a dead letter**, of a failed batch item and of a halted projection, in the reason of a retry
+  and in the texts of a `WorkflowFailure`, by `[protected]`, before it stores the text. A `Shred` cannot reach a text. Loom looks for
+  [the usual forms](docs/notes/shredded-streams.md#which-forms-loom-looks-for) of the event's or the command's values, also in a list and as the key of a map. A search cannot recognise every form, so
+  a text can still hold a value, also after a `Shred`, as every text in `v0.223.0` can: do not write personal data into a reason or an error. What is sealed as data is not affected.
+  When a letter is dismissed or a halted event is skipped, its texts are looked through again, and all withheld if the values cannot be read any more. `RedriveDeadLetter`, the log and traces still give the whole
+  error ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
 - After the store's clock steps back, a held resource that a look was busy with at that moment is probed or stopped a
   second later. It waited another minute each time, in `v0.223.0` too.
 - `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
@@ -161,7 +171,6 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   there: each poll dispatched the first command of a chunk again and then failed, and the others never ran. Such a
   batch goes on within about 2 minutes of the upgrade, and its first command runs once more. As on PostgreSQL, each command runs at
   least once: again if the service stops after it and before its outcome is recorded.
-- **`Rewrap` ends with a `KeyWrapper` that opens a key in place.** It tried the same key without end.
 - **`loom generate` writes Go that compiles for a process, a policy, a `@fold` projection without an `on`, and for an
   aggregate or a record without a command.** The schema was accepted, and the build failed.
 - **A process, a policy or a `@fold` projection may have a name that is taken**: `look`, `upcasts` or `commandUpcasts`

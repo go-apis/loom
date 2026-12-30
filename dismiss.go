@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -46,8 +47,9 @@ var (
 // empties the store: nothing else deletes it, and it does not expire.
 //
 // The letter is as it was, but for the values of @pii fields: they are sealed
-// in the envelope, and replaced in the error, so that Shred still makes them
-// unreadable. If they could no longer be read the error is withheld.
+// in the envelope, so that Shred still makes them unreadable, and those that Loom
+// recognises in the error are replaced there. The error can still hold one in a form that
+// it does not look for. If they could no longer be read the error is withheld.
 type DismissedDeadLetter struct {
 	DeadLetter
 	DismissedBy string    `json:"dismissed_by"`
@@ -207,7 +209,7 @@ func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string)
 		var kept DeadLetter
 		if err == nil {
 			// Before the transaction, since it may ask a KMS for the key.
-			if kept, err = c.protectLetter(ctx, letter.DeadLetter); err != nil {
+			if kept, err = c.protectLetter(ctx, letter.DeadLetter, c.letterSealed(id, letter.Envelope)); err != nil {
 				return nil, fmt.Errorf("loom: dead letter %d is not dismissed, since its @pii fields cannot be protected: %w", id, err)
 			}
 		}
@@ -355,67 +357,68 @@ func (c *Client) whyNoLetter(ctx context.Context, id int64) error {
 	return fmt.Errorf("%w %d", ErrNoDeadLetter, id)
 }
 
-const withheldError = "withheld: the letter's @pii fields could not be read to keep them out of it"
-
 // protectLetter is the letter as its record keeps it, for good and so also
 // after a Shred: every value of a @pii field is sealed in the envelope, and
-// replaced in the texts. The fields are the ones this build declares and those
-// that are sealed already.
-func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, error) {
+// its texts go through storedTexts, which replaces what it recognises. The fields are the ones this build declares and those
+// that are sealed already, here or in the log. sealed is when those of the envelope were.
+func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedWhen) (DeadLetter, error) {
 	var top map[string]json.RawMessage
 	var head struct {
 		Type        string    `json:"type"`
 		CommandType string    `json:"command_type"`
 		Namespace   string    `json:"namespace"`
 		AggregateID uuid.UUID `json:"aggregate_id"`
+		Service     string    `json:"service"`
+		GlobalSeq   int64     `json:"global_seq"`
+		At          time.Time `json:"at"`
+	}
+	withheld := func() DeadLetter {
+		d.Error, d.Failure = storedTexts(d.Error, d.Failure, false)
+		return d
 	}
 	if json.Unmarshal(d.Envelope, &top) != nil || json.Unmarshal(d.Envelope, &head) != nil {
+		if c.reg.hasPII() {
+			return withheld(), nil // what it is about cannot be told
+		}
 		return d, nil // no event and no command
 	}
 	body := "data"
 	var fields []string
+	var shape reflect.Type
+	var known []*knownValues
+	readable := true
 	if d.Runner == "timer" {
-		body, fields = "command", c.reg.piiForCommand(head.CommandType)
+		body, fields, shape = "command", c.reg.piiForCommand(head.CommandType), c.commandType(head.CommandType)
 		_ = json.Unmarshal(top[body], &head) // the target is in the command
-	} else if def := c.reg.eventDef(head.Type); def != nil {
-		fields = def.PII
-	}
-	var doc map[string]json.RawMessage
-	_ = json.Unmarshal(top[body], &doc)
-	fields = append([]string(nil), fields...)
-	plain := false
-	for name, raw := range doc {
-		sealed, declared := isSealed(raw), contains(fields, name)
-		if sealed && !declared {
-			fields = append(fields, name)
+	} else {
+		if def := c.reg.eventDef(head.Type); def != nil {
+			fields, shape = def.PII, payloadType(def)
 		}
-		plain = plain || declared && !sealed && string(raw) != "null"
-	}
-	if len(fields) == 0 {
-		return d, nil
-	}
-	if d.Failure != nil {
-		failure := *d.Failure
-		d.Failure = &failure
-	}
-	redact := func(protect func(string) (string, bool)) {
-		texts := []*string{&d.Error}
-		if d.Failure != nil {
-			texts = append(texts, &d.Failure.Remedy)
-		}
-		for _, text := range texts {
-			var ok bool
-			if *text, ok = protect(*text); !ok {
-				*text = withheldError
+		if head.Service == c.reg.Service && head.GlobalSeq > 0 {
+			logged, declared, found, err := c.loggedValues(ctx, c.db, head.GlobalSeq, head.Type, head.AggregateID)
+			switch {
+			case err != nil:
+				return d, err
+			case found:
+				fields, readable, known = declared, logged != nil, append(known, logged)
 			}
 		}
 	}
-	withhold := func(string) (string, bool) { return "", false }
-	if doc == nil { // it could not be decoded, and the error may quote it
-		redact(withhold)
+	fields = withSealed(fields, top[body])
+	if len(fields) == 0 {
 		return d, nil
 	}
-	opened, err := c.decryptFields(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields, c.letterSealed(d.ID, d.Envelope))
+	var doc map[string]json.RawMessage
+	_ = json.Unmarshal(top[body], &doc)
+	if doc == nil { // it could not be decoded, and the error may quote it
+		return withheld(), nil
+	}
+	plain := false
+	for _, name := range fields {
+		raw, ok := doc[name]
+		plain = plain || ok && !isSealed(raw) && string(raw) != "null"
+	}
+	letter, err := c.openValues(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields, shape, sealed)
 	if unopened := (*unopenedError)(nil); errors.As(err, &unopened) && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil {
 		// An older release parked it, without saying since when the command had
 		// rested. If the stream's key was replaced this takes nothing from it:
@@ -425,27 +428,13 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, e
 			return d, asked
 		}
 		if replaced {
-			redact(withhold)
-			return d, nil
+			return withheld(), nil
 		}
 	}
 	if err != nil {
 		return d, err
 	}
-	var values map[string]json.RawMessage
-	if err := json.Unmarshal(opened, &values); err != nil {
-		return d, err
-	}
-	shredded := false
-	for name := range doc {
-		_, readable := values[name]
-		shredded = shredded || !readable
-	}
-	if shredded {
-		redact(withhold)
-	} else {
-		redact(func(text string) (string, bool) { return protectText(text, values, fields) })
-	}
+	d.Error, d.Failure = storedTexts(d.Error, d.Failure, readable && letter != nil, append(known, letter)...)
 	if !plain {
 		return d, nil
 	}
@@ -457,8 +446,12 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, e
 	}
 	if key != nil {
 		// Nor is it sealed under a key that was made after a shred: it is one of
-		// the values that were erased.
-		older, err := c.sealedBefore(ctx, c.db, head.AggregateID, key, c.letterSealed(d.ID, d.Envelope))
+		// the values that were erased. So it is if its event is older than the key, however
+		// late it was parked.
+		older, err := c.sealedBefore(ctx, c.db, head.AggregateID, key, sealed)
+		if err == nil && !older && d.Runner != "timer" && head.Service == c.reg.Service && head.GlobalSeq > 0 {
+			older, err = c.sealedBefore(ctx, c.db, head.AggregateID, key, sealedWhen{seq: head.GlobalSeq, at: head.At})
+		}
 		if err != nil {
 			return d, err
 		}
@@ -472,7 +465,8 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter) (DeadLetter, e
 		}
 		top[body], err = json.Marshal(doc)
 	} else {
-		top[body], err = c.encryptFields(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields)
+		// With that key, also if it is shredded by now: then nothing opens it.
+		top[body], err = key.sealFields(top[body], fields)
 	}
 	if err != nil {
 		return d, err

@@ -210,14 +210,14 @@ func (c *Client) redriveDue(ctx context.Context) error {
 			}
 			c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", redrives, "error", cause)
 		}
-		failure, err := workflowFailureJSON(reactionWorkflowFailure(cause))
+		failure, err := workflowFailureJSON(keptFailure(cause))
 		if err != nil {
 			return err
 		}
 		if _, err := c.db.Exec(ctx, `
 			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5, workflow_failure=$8
 			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7 AND redrive_claim IS NULL`,
-			c.reg.Service, d.id, redrives, cause.Error(), next, d.redrives, d.at, failure); err != nil {
+			c.reg.Service, d.id, redrives, keptText(cause), next, d.redrives, d.at, failure); err != nil {
 			return err
 		}
 	}

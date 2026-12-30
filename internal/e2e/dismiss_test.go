@@ -282,11 +282,11 @@ func TestDismissDeadLetterAPI(t *testing.T) {
 				out.DismissedBy != "ada" || out.Reason != "registered by hand" || out.AlreadyDismissed {
 				t.Fatalf("HTTP %d %s, %v", code, body, err)
 			}
-			want := "the registry refused [protected]"
-			if i == 2 {
-				want = "withheld"
+			want, refused := "the registry refused [protected]", "refused"
+			if i == 2 { // the values cannot be read any more, so all texts of the reaction are withheld
+				want, refused = "withheld", "withheld: the @pii fields could not be read to keep them out of it"
 			}
-			if !strings.Contains(out.Error, want) || out.Failure == nil || out.Failure.Code != "refused" {
+			if !strings.Contains(out.Error, want) || out.Failure == nil || out.Failure.Code != refused {
 				t.Errorf("letter %d is kept with %q, %+v", i, out.Error, out.Failure)
 			}
 		}

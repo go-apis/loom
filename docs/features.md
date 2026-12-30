@@ -447,8 +447,9 @@ paged, and filtered by namespace, process and aggregate instance.
 `loom workflow inspect` shows those of its instance.
 
 A reason is shown to operators, as errors are. The event's payload is never
-listed, and the values of its `@pii` fields are replaced in the reason
-([what that finds](../README.md#seeing-why-a-reaction-waits)).
+listed. The values of its `@pii` fields that Loom recognises in the reason are
+replaced, but a search cannot recognise every form, so do not write personal data
+into one ([what it looks for](../README.md#seeing-why-a-reaction-waits)).
 
 Makes unnecessary: a status field or a log line that says what a reaction
 waits for; a query on `loom_timers`.
@@ -512,8 +513,9 @@ Makes unnecessary: hand-written `for cursor != ""` loops over a list read.
 **Since** v0.8.0 · **adopt rule** none yet
 
 A field marked `@pii` is encrypted at rest under a key per stream;
-shredding the stream's key makes the data unreadable everywhere, the log
-included, and every instance drops its cached key.
+shredding the stream's key makes the sealed data unreadable everywhere, the log
+included, and every instance drops its cached key. A text, such as an error, is not
+sealed ([what a shred does not reach](notes/shredded-streams.md#what-a-shred-does-not-reach)).
 
 Makes unnecessary: a key-encryption package of the service's own; erasing
 personal data by rewriting events.

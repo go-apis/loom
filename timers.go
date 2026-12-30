@@ -309,12 +309,15 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 	defer func() { end(retErr) }()
 	c.tel.count(ctx, c.tel.timersFired, 1)
 	var cmd Command
+	var plain []byte
+	defer func() { retErr = c.hideCommand(cmdType, plain, retErr) }()
 	opened := ctx // with the key of the command
 	open := func() (err error) {
 		defer c.caught(ctx, "reading the command of a timer", &err)
 		opened, _ = c.trackKeys(ctx)
 		raw, err := c.openCommand(opened, c.db, cmdType, cmdRaw, sealed)
 		if err == nil {
+			plain = raw
 			cmd, err = c.decodeStoredCommand(cmdType, cmdVersion, raw)
 		}
 		return err
@@ -364,7 +367,7 @@ func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string,
 	_, err := q.Exec(ctx, `
 		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
 		VALUES ($1,'timer',$2,$3,$4,$5)`,
-		c.reg.Service, envelope, cause.Error(), processRetries, c.firstRedrive("timer", cause))
+		c.reg.Service, envelope, keptText(cause), processRetries, c.firstRedrive("timer", cause))
 	return err
 }
 

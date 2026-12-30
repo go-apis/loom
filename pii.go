@@ -417,6 +417,10 @@ func (c *Client) decryptEventData(ctx context.Context, q querier, namespace stri
 // stream prefix scopes them). This is the erasure lever for an append-only
 // store; there is no unshred.
 //
+// It does not reach a text, such as the error of a dead letter or the reason of a retry.
+// Loom replaces the values that it recognises there before it stores one, but a search cannot
+// recognise every form: do not write personal data into a reason or an error.
+//
 // The stream goes on: new @pii data makes a new key and is readable, and what
 // was sealed before stays erased. A dispatch that is under way during the shred
 // may still commit an event under the erased key. While the stream has no key
@@ -579,77 +583,162 @@ func RedactSecrets(state any, fields []string) any {
 	return doc
 }
 
+// rewrapLooks bounds how often Rewrap goes over the keys. Each look after the second
+// finds only what others have written since the one before.
+const rewrapLooks = 30
+
 // Rewrap re-wraps every stored data key under a new KeyWrapper — master-key
 // rotation, or moving LocalKeys → KMS. Only the wrapping changes: streams
-// keep their DEKs and sealed fields are untouched, so it's safe while
-// services are running (readers unwrap with whichever wrapper they hold;
-// switch Config.Keys at the next deploy). It can run again after one that
-// stopped halfway, or beside another: each key it returns for is then wrapped by
-// to. Returns the number of keys re-wrapped.
+// keep their DEKs and sealed fields are untouched. Services can go on
+// meanwhile if their wrapper opens keys of both masters: one that has only the
+// old one fails at each key that is done and that it has not cached. It can run
+// again after one that stopped halfway, or beside another: they take turns. One that has waited for a
+// minute and does not have its turn ends with an error: another Rewrap runs, keys may still need the old
+// master, and it has to run again. So does one that a wrapper starts inside a Rewrap, whose turn cannot end before it, and one
+// that has waited as long for a connection of db to begin with. That one it takes out of the pool until it ends, so there is
+// one connection more meanwhile, and a wrapper can use db.
+//
+// It goes over the keys until it finds only such as it has wrapped itself, so also after
+// a stream got another key while it ran. That is what an answer without an error says, as of its
+// last look: each key was wrapped by to. It takes nothing else for proof, also not that from does not
+// open a key. It cannot know of a key that an instance
+// makes with the old master after that: retire that master only if Rewrap has answered
+// without an error after the last such instance had stopped. If keys are made or replaced
+// all the time, whatever master they are under, it gives up after 30 looks with an error that says so.
+//
+// Returns the number of streams whose key was re-wrapped.
 func Rewrap(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper) (int, error) {
-	rows, err := db.Query(ctx, `SELECT service, namespace, stream_id, wrapped_dek FROM loom_keys`)
+	return rewrapWithin(ctx, db, from, to, time.Minute)
+}
+
+// rewrapWithin is Rewrap that waits for wait at most for a connection, and then for its turn.
+//
+// While it calls a wrapper it holds no connection of db, which the wrapper may need. So the one that has the turn is taken out
+// of the pool, which can open another in its place.
+func rewrapWithin(ctx context.Context, db *pgxpool.Pool, from, to KeyWrapper, wait time.Duration) (int, error) {
+	r := &rewrap{from: from, to: to, done: map[rewrapStream][]byte{}}
+	waiting, cancel := context.WithTimeout(ctx, wait)
+	pooled, err := db.Acquire(waiting)
+	cancel()
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("loom: rewrap: no connection was free for %v: keys may still need the old master, so run it again", wait)
+		}
 		return 0, err
 	}
-	type keyRow struct {
-		service, namespace string
-		id                 uuid.UUID
-		wrapped            []byte
+	turn := pooled.Hijack()
+	defer func() { // which ends the turn too
+		closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = turn.Close(closing)
+	}()
+	// First what from opens, beside whoever else does the same: only one of them gets to
+	// change a key. What it does not open is left for the turn, or two would wrap each other's keys again and again.
+	if err := r.look(ctx, db, false); err != nil {
+		return len(r.done), err
 	}
-	var all []keyRow
-	for rows.Next() {
-		var kr keyRow
-		if err := rows.Scan(&kr.service, &kr.namespace, &kr.id, &kr.wrapped); err != nil {
-			rows.Close()
-			return 0, err
+	if err := rewrapTurn(ctx, turn, wait); err != nil {
+		return len(r.done), err
+	}
+	for range rewrapLooks - 1 {
+		r.others = 0
+		if err := r.look(ctx, db, true); err != nil {
+			return len(r.done), err
 		}
-		all = append(all, kr)
-	}
-	rows.Close()
-	if rows.Err() != nil {
-		return 0, rows.Err()
-	}
-	n := 0
-	for _, kr := range all {
-		for {
-			dek, err := from.Unwrap(ctx, bytes.Clone(kr.wrapped)) // the row is known by these bytes
-			if err != nil {
-				// Another Rewrap was here. The key is wrapped once more and not passed
-				// over: to may open keys of the old master too.
-				if known, again := to.Unwrap(ctx, bytes.Clone(kr.wrapped)); again == nil {
-					dek, err = known, nil
-				}
-			}
-			if err != nil {
-				return n, fmt.Errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", kr.service, kr.namespace, kr.id, err)
-			}
-			w, err := to.Wrap(ctx, dek)
-			if err != nil {
-				return n, fmt.Errorf("loom: rewrap %s/%s/%s: wrap with new keys: %w", kr.service, kr.namespace, kr.id, err)
-			}
-			// Only over the key that was read: a Shred may have erased it since, and
-			// newer data may have made another one, which this would destroy.
-			tag, err := db.Exec(ctx, `
-				UPDATE loom_keys SET wrapped_dek=$4
-				WHERE service=$1 AND namespace=$2 AND stream_id=$3 AND wrapped_dek=$5`,
-				kr.service, kr.namespace, kr.id, w, kr.wrapped)
-			if err != nil {
-				return n, err
-			}
-			if tag.RowsAffected() > 0 {
-				n++
-				break
-			}
-			err = db.QueryRow(ctx, `
-				SELECT wrapped_dek FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
-				kr.service, kr.namespace, kr.id).Scan(&kr.wrapped)
-			if errors.Is(err, pgx.ErrNoRows) {
-				break // erased
-			}
-			if err != nil {
-				return n, err
-			}
+		if r.others == 0 {
+			return len(r.done), nil
 		}
 	}
-	return n, nil
+	return len(r.done), fmt.Errorf("loom: rewrap: keys were still made or replaced after %d looks, so some may need the old keys: stop the instances that wrap with those, and run it again", rewrapLooks)
+}
+
+type rewrapStream struct {
+	service, namespace string
+	id                 uuid.UUID
+}
+
+// rewrap is a run of Rewrap. Each call of a wrapper gets a copy, and what it answers is copied, since it may
+// change what it is given and use its answer again.
+type rewrap struct {
+	from, to KeyWrapper
+	done     map[rewrapStream][]byte // the keys as this run has wrapped them
+	others   int                     // how many other keys the look has found
+}
+
+// look wraps each key that this run has not wrapped. Without the turn it leaves those that from does not open.
+func (r *rewrap) look(ctx context.Context, db *pgxpool.Pool, turn bool) error {
+	type key struct {
+		rewrapStream
+		wrapped []byte
+	}
+	rows, err := db.Query(ctx, `SELECT service, namespace, stream_id, wrapped_dek FROM loom_keys`)
+	if err != nil {
+		return err
+	}
+	keys, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (k key, err error) {
+		return k, r.Scan(&k.service, &k.namespace, &k.id, &k.wrapped)
+	})
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if was, ok := r.done[k.rewrapStream]; ok && bytes.Equal(was, k.wrapped) {
+			continue
+		}
+		r.others++
+		dek, err := r.from.Unwrap(ctx, bytes.Clone(k.wrapped))
+		if err != nil {
+			if !turn {
+				continue
+			}
+			// Another Rewrap was here, or an instance that has the new master. Or from cannot be
+			// asked, and to opens keys of both. Wrapped once more it is right in each case.
+			known, again := r.to.Unwrap(ctx, bytes.Clone(k.wrapped))
+			if again != nil {
+				return fmt.Errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", k.service, k.namespace, k.id, err)
+			}
+			dek = known
+		}
+		w, err := r.to.Wrap(ctx, dek)
+		if err != nil {
+			return fmt.Errorf("loom: rewrap %s/%s/%s: wrap with new keys: %w", k.service, k.namespace, k.id, err)
+		}
+		w = bytes.Clone(w)
+		// Only over the key that was read: a Shred may have erased it since, and
+		// newer data may have made another one, which this would destroy. The
+		// next look finds that one.
+		tag, err := db.Exec(ctx, `
+			UPDATE loom_keys SET wrapped_dek=$4
+			WHERE service=$1 AND namespace=$2 AND stream_id=$3 AND wrapped_dek=$5`,
+			k.service, k.namespace, k.id, w, k.wrapped)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			r.done[k.rewrapStream] = w
+		}
+	}
+	return nil
+}
+
+// rewrapTurn waits until no other Rewrap has the turn, and gives up after wait. conn has the turn until it is closed. It asks
+// again and again, as migrateLock does and for the same reason.
+func rewrapTurn(ctx context.Context, conn *pgx.Conn, wait time.Duration) error {
+	over := time.After(wait)
+	for {
+		var got bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('loom_rewrap'))`).Scan(&got); err != nil {
+			return fmt.Errorf("loom: rewrap: %w", err)
+		}
+		if got {
+			return nil
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-over:
+			return fmt.Errorf("loom: rewrap: another Rewrap runs, and this one had no turn for %v: keys may still need the old master, so run it again", wait)
+		case <-ctx.Done():
+			return fmt.Errorf("loom: rewrap: another Rewrap runs: %w", ctx.Err())
+		}
+	}
 }

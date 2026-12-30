@@ -48,7 +48,8 @@ func (c *Client) attemptAt(ctx context.Context, runner string, evt *Event, versi
 // that lost its delivery meanwhile parks nothing, and gets ErrDeliveryLost.
 func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Event, cause error, attempts, version int) error {
 	raw := markDelivery(c.sealedEnvelope(ctx, q, evt), version)
-	failureData, err := workflowFailureJSON(reactionWorkflowFailure(cause))
+	kept := c.hideEvent(evt, cause)
+	failureData, err := workflowFailureJSON(keptFailure(kept))
 	if err != nil {
 		return err
 	}
@@ -56,7 +57,7 @@ func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Even
 	if err := a.holds(ctx, q); err != nil {
 		return err
 	}
-	cond, args := a.fence(c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause), failureData)
+	cond, args := a.fence(c.reg.Service, runner, raw, keptText(kept), attempts, c.firstRedrive(runner, cause), failureData)
 	tag, err := q.Exec(ctx, `
 		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
 		SELECT $1::text,$2::text,$3::jsonb,$4::text,$5::int,$6::timestamptz,$7::jsonb WHERE `+cond, args...)
@@ -247,8 +248,10 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when s
 		return nil, err
 	}
 	evt.key = keyUseOf(ctx).key(evt.Namespace, evt.AggregateID)
+	evt.raw = data // for hideEvent
 	if evt.Data, err = c.decode(evt.Type, evt.SchemaVersion, data); err != nil {
-		return nil, err
+		evt.Data = nil
+		return nil, c.hideEvent(&evt, err)
 	}
 	return &evt, nil
 }
@@ -566,7 +569,7 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 		if a != nil {
 			defer a.rest()
 		}
-		return c.react(ctx, p, evt)
+		return c.hideEvent(evt, c.react(ctx, p, evt))
 	}()
 	if err != nil {
 		a.leave(ctx)

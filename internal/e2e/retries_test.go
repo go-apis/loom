@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,8 @@ func TestRetriesHideProtectedData(t *testing.T) {
 					return nil, loom.NotYet(fmt.Sprintf("no mailbox %s or %q or %s yet", address, address, strings.ToUpper(address)))
 				}})
 		cli, srv := startRetries(t, ctx, store, reg)
-		payee, contact := uuid.New(), uuid.New()
+		// An ID that has the last digits of the tin, as a random one can.
+		payee, contact := uuid.MustParse("0f6c2a7e-5b1d-4c3e-9a84-2d3c67890171"), uuid.New()
 		if err := errors.Join(
 			cli.Dispatch(ctx, &billinggen.RegisterPayee{CommandBase: loom.CommandBase{AggregateID: payee, Namespace: "default"}, Name: name, Tin: tin, TinLast4: "6789"}),
 			cli.Dispatch(ctx, &billinggen.RecordContact{CommandBase: loom.CommandBase{AggregateID: contact, Namespace: "default"}, Email: email}),
@@ -89,8 +91,11 @@ func TestRetriesHideProtectedData(t *testing.T) {
 		if !strings.Contains(stored, name) || !strings.Contains(stored, "pii:v1:") {
 			t.Fatalf("the store holds no payload: %s", stored)
 		}
+		// IDs, times and addresses are not the event's, and can have the same digits by chance.
+		notOfTheEvent := regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?|0x[0-9a-f]+`)
 		safe := func(t *testing.T, what, text string) {
 			t.Helper()
+			text = notOfTheEvent.ReplaceAllString(text, "…")
 			for _, private := range []string{tin, name, "example.com", "6789", "pii:v1:", "Rivers"} {
 				if i := strings.Index(strings.ToLower(text), strings.ToLower(private)); i >= 0 {
 					t.Errorf("%s shows %q: %s", what, private, text[max(0, i-60):min(len(text), i+60)])

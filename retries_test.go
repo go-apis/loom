@@ -2,13 +2,16 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/go-apis/loom/internal/e2e"
 	"github.com/go-apis/loom/internal/faultschedule"
@@ -305,6 +308,135 @@ func TestClientRetries(t *testing.T) {
 	})
 }
 
+// TestRetryReasonHidesMapKeys: a value of an encrypted field can be the key of a map, or be in a list.
+// The names that the type of the field declares are no values.
+func TestRetryReasonHidesMapKeys(t *testing.T) {
+	type contact struct {
+		Address string         `json:"address"`
+		Aliases map[string]int `json:"aliases"`
+		Notes   any            `json:"notes"`
+	}
+	type event struct {
+		Contacts map[string]bool `json:"contacts"`
+		People   []contact       `json:"people"`
+		Owner    *contact        `json:"owner"`
+		Free     json.RawMessage `json:"free"`
+		Public   map[string]bool `json:"public"`
+		Eligible bool            `json:"eligible"`
+		Insured  *bool           `json:"insured"`
+		Income   float64         `json:"income"`
+		Born     time.Time       `json:"born"`
+		Code     []byte          `json:"code"`
+
+		Visits map[time.Time]bool `json:"visits"`
+		Blank  []byte             `json:"blank"`
+	}
+	data := &event{
+		Insured: new(bool), Income: 1234567, Born: time.Date(1990, 5, 17, 0, 0, 0, 0, time.UTC), Code: []byte("open \"sesame\""),
+		Contacts: map[string]bool{"ada@example.org": true, "o\"hara@example.org": true},
+		People:   []contact{{Address: "1 Main Street", Aliases: map[string]int{"countess": 1}, Notes: map[string]any{"allergic": []any{"peanuts"}}}},
+		Owner:    &contact{Address: "2 Side Street", Aliases: map[string]int{"duchess": 2}},
+		Free:     json.RawMessage(`[{"passport":"X1234567"}]`),
+		Public:   map[string]bool{"tuesday": true},
+		Visits:   map[time.Time]bool{time.Date(1991, 6, 18, 0, 0, 0, 0, time.UTC): true},
+		Blank:    []byte("\n\t"),
+	}
+	private := []string{"ada@", "hara@", "Main", "Side", "countess", "duchess", "allergic", "peanuts", "passport", "X1234567", "true", "false", "1.234567e+06", "1990", "sesame", "111 112", "1991", `\n\t`}
+	data.Eligible = true
+	reason := fmt.Sprintf(`eligible=%t insured=%v %v born %v with "%s", %q or %v, visits %v, blank %q, `, data.Eligible, *data.Insured, data.Income, data.Born, data.Code, data.Code, data.Code, data.Visits, data.Blank) +
+		fmt.Sprintf(`%v, %q, %+v, %+v and %s: the address and the aliases of tuesday`, data.Contacts, `o"hara@example.org`, data.People, *data.Owner, data.Free)
+	for _, value := range private {
+		if !strings.Contains(reason, value) {
+			t.Fatalf("the reason does not have %s", value)
+		}
+	}
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		cfg := closeConfig(store)
+		cfg.Registry.Events[0].PII = []string{"contacts", "people", "owner", "free", "eligible", "insured", "income", "born", "code", "visits", "blank"}
+		cfg.Registry.Events[0].New = func() any { return new(event) }
+		var err error
+		if cfg.Keys, err = LocalKeys(make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+		p := &ReactorDef{Name: "notify", Events: []string{"LeaseNoted"}, Retry: &RetryPolicy{Max: 1, Min: time.Minute, MaxBackoff: time.Hour},
+			React: func(context.Context, *Event) ([]Command, error) { return nil, NotYet(reason) }}
+		cfg.Registry.Processes = []*ReactorDef{p}
+		c := openCloseTest(t, cfg)
+		evt := retryEvent(1, "ns", uuid.New())
+		evt.Data = data
+		safe := func(what, text string) {
+			t.Helper()
+			for _, value := range private {
+				if strings.Contains(strings.ToLower(text), strings.ToLower(value)) {
+					t.Errorf("%s shows %s: %s", what, value, text)
+				}
+			}
+			if !strings.HasSuffix(text, ": the address and the aliases of tuesday") {
+				t.Errorf("%s has lost what is no value: %s", what, text)
+			}
+		}
+		if err := c.exhausted(t.Context(), "process:notify", p, evt, NotYet(reason), 1); err != nil {
+			t.Fatal(err)
+		}
+		safe("the reason", oneRetry(t, c, RetryFilter{}).Reason)
+
+		// Its last attempt fails too, and it is parked and dismissed.
+		execResource(t, c, `UPDATE loom_timers SET fire_at=$1`, nowUTC().Add(-time.Second))
+		if n, err := (&replayRun{c: c}).fireTimer(t.Context()); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		letters, err := c.DeadLetters(t.Context(), 0)
+		if err != nil || len(letters) != 1 {
+			t.Fatal(letters, err)
+		}
+		safe("the letter", letters[0].Error)
+		execResource(t, c, `UPDATE loom_dead_letters SET error=$1`, reason) // as v0.223.0 kept it
+		out, err := c.DismissDeadLetter(operator(t.Context(), "ada"), letters[0].ID, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		safe("the dismissal", out.Error)
+
+		evt.GlobalSeq = 2
+		if err := c.exhausted(t.Context(), "process:notify", p, evt, NotYet(reason), 1); err != nil {
+			t.Fatal(err)
+		}
+		if n := countResource(t, c, `SELECT count(*) FROM loom_keys`); n != 1 {
+			t.Fatalf("%d keys: the event is not encrypted", n)
+		}
+		if err := c.Shred(t.Context(), evt.Namespace, evt.AggregateID); err != nil {
+			t.Fatal(err)
+		}
+		safe("after the shred, the reason", oneRetry(t, c, RetryFilter{}).Reason)
+	})
+}
+
+// TestAnOldReasonIsWithheld: v0.223.0 kept a reason as it was. It is shown only if the event is known to have no
+// @pii fields, and not because nothing is sealed in it: its key may not have been there.
+func TestAnOldReasonIsWithheld(t *testing.T) {
+	const private = "ada@example.org"
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		cfg := closeConfig(store)
+		cfg.Registry.Processes = []*ReactorDef{{Name: "notify", Retry: &RetryPolicy{Max: 1, Min: time.Minute, MaxBackoff: time.Hour}}}
+		c := openCloseTest(t, cfg)
+		record := `{"process":"notify","attempts":0,"last_error":"not yet: waiting for ` + private + `","event":{"service":"Lease","global_seq":1,"type":"LeaseNoted","data":{"contact":"` + private + `"}}}`
+		execResource(t, c, `INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at) VALUES ('Lease','ns','loom:retry:process:notify/Lease:1',$1,$2,$3,$4)`,
+			retryTimerType, []byte(record), []byte(`{}`), nowUTC().Add(time.Hour))
+		if r := oneRetry(t, c, RetryFilter{}); r.Reason != "waiting for "+private {
+			t.Errorf("an event without @pii fields: %q", r.Reason)
+		}
+		def := cfg.Registry.Events[0]
+		def.PII = []string{"contact"}
+		if r := oneRetry(t, c, RetryFilter{}); strings.Contains(r.Reason, private) || !strings.Contains(r.Reason, "withheld") {
+			t.Errorf("an event with @pii fields: %q", r.Reason)
+		}
+		cfg.Registry.Events = nil // as in the CLI
+		if r := oneRetry(t, c, RetryFilter{}); strings.Contains(r.Reason, private) {
+			t.Errorf("an event that the build does not know: %q", r.Reason)
+		}
+	})
+}
+
 func TestReplaceProtected(t *testing.T) {
 	for _, tc := range []struct{ text, value, want string }{
 		{"tin 123-45", "123-45", "tin [protected]"},
@@ -312,15 +444,102 @@ func TestReplaceProtected(t *testing.T) {
 		{"Ann annoyed ANN.", "ann", "[protected] annoyed [protected]."},
 		{"ab", "abc", "ab"},
 		{"é1 1", "1", "é1 [protected]"},
+		{"construed true=True", "true", "construed [protected]=[protected]"},
 		{"a.b axb", "a.b", "[protected] axb"},
 		{"\xff\xfe\xff\xfe", "\xff\xfe", "[protected][protected]"},
+		{"A\xffBC a\xffbc", "a\xffbc", "[protected] [protected]"},
+		{"ipek, İPEK and ıpek", "İpek", "[protected], [protected] and [protected]"},
+		{"for İpek", "ipek", "for [protected]"},
+		{"aaaab", "aaab", "a[protected]"},
 	} {
 		if got := replaceProtected(tc.text, tc.value); got != tc.want {
 			t.Errorf("%q in %q: %q, want %q", tc.value, tc.text, got, tc.want)
 		}
 	}
-	got := protectedTexts(nil, map[string]any{"a": []any{"x\"y", true, " ", nil}})
-	if fmt.Sprintf("%q", got) != `["x\"y" "x\\\"y" "x\\\"y"]` {
+	got := protectedTexts(nil, map[string]any{"a": []any{"x\"y", true, " ", nil}}, reflect.TypeFor[struct {
+		A []any `json:"a"`
+	}]())
+	if fmt.Sprintf("%q", got) != `["x\"y" "x\\\"y" "x\\\"y" "true" "false"]` {
 		t.Errorf("texts %q", got)
+	}
+}
+
+// TestCaseOfAValue: a value is found however strings.ToLower, ToUpper and ToTitle have changed it, whatever its letters. Simple
+// case folding alone does not know that İ is i in lower case.
+func TestCaseOfAValue(t *testing.T) {
+	var all []rune // the letters that have another case
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if unicode.ToLower(r) != r || unicode.ToUpper(r) != r || unicode.ToTitle(r) != r || unicode.SimpleFold(r) != r {
+			all = append(all, r)
+		}
+	}
+	missed := []string{}
+	for _, r := range all {
+		value := "name" + string(r)
+		for _, text := range []string{strings.ToLower(value), strings.ToUpper(value), strings.ToTitle(value), "name" + string(unicode.SimpleFold(r)),
+			strings.ToLower(strings.ToUpper(value)), strings.ToUpper(strings.ToLower(value))} {
+			if got := replaceProtected("to "+text+"!", value); got != "to "+protectedValue+"!" {
+				missed = append(missed, fmt.Sprintf("%s in %s", value, text))
+			}
+		}
+	}
+	if len(all) < 1000 || len(missed) > 0 {
+		t.Errorf("of %d letters missed %q", len(all), missed)
+	}
+}
+
+// TestFormsOfAValue: these are the forms that docs/notes/shredded-streams.md says are looked for, for every text
+// that stands for the value. White space alone is looked for only as it is in quotes.
+func TestFormsOfAValue(t *testing.T) {
+	at := time.Date(1990, 5, 17, 8, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		value any
+		of    []any  // as fmt prints it, quoted by %q and in JSON
+		more  string // what else is a form of it
+	}{
+		{"a\"<\tb", []any{"a\"<\tb"}, ""},
+		{[]byte("a\"<\tb"), []any{"a\"<\tb", []byte("a\"<\tb")}, "YSI8CWI="},
+		{at, []any{at}, "1990-05-17T08:00:00Z"},
+		{1234567.0, []any{1234567.0, float32(1234567)}, "1234567"},
+		{true, []any{true, false}, ""},
+		{map[time.Time]bool{at: true}, []any{at, true, false}, "1990-05-17T08:00:00Z"},
+		{[]byte("\n\t"), []any{[]byte("\n\t")}, "Cgk="},
+	} {
+		raw, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value any
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]bool{}
+		if tc.more != "" {
+			want[tc.more] = true
+		}
+		for _, v := range tc.of {
+			text := fmt.Sprint(v)
+			want[text] = true
+			if b, ok := v.([]byte); ok {
+				text = string(b)
+				want[text] = true
+			}
+			inJSON, err := json.Marshal(text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			quoted := fmt.Sprintf("%q", text)
+			want[quoted[1:len(quoted)-1]], want[string(inJSON[1:len(inJSON)-1])] = true, true
+		}
+		delete(want, "\n\t")
+		got := map[string]bool{}
+		for _, form := range protectedTexts(nil, value, reflect.TypeOf(tc.value)) {
+			got[form] = true
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%v: the forms are %v, want %v", tc.value, got, want)
+		}
 	}
 }

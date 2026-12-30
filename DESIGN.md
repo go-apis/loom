@@ -887,8 +887,13 @@ generated switches, folds from generated assignments.
     claim in their own statement or transaction (`attempt.fence`, `ownsLetter`),
     so one that went on after its lease changes nothing. All lock the letter
     first, then the delivery's row, then write its receipt. Effects are left alone and named in the answer.
-    @pii values are sealed in the record's envelope and replaced in its error
-    before it is written, since a Shred cannot reach a text. The records are
+    @pii values are sealed in the record's envelope, with the key that was read and
+    never a new one. Those that are recognised in its error are replaced
+    before it is written, since a Shred cannot reach a text; a search cannot recognise every
+    form, so a text can still hold one. Whatever stores an
+    error of work on @pii values does the same (`hiddenError`), and whatever copies a
+    stored text into another record looks through it again, or withholds it if the
+    values cannot be read (`storedTexts`). The records are
     kept until `Reset`.
   - **OnDeadLetter(ctx, DeadLetter)**: called once for each letter with
     `redrive_at IS NULL` (ladder spent, Persistent, no ladder, or a runner
