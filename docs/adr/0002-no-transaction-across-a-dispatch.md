@@ -164,7 +164,7 @@ index `loom_timers_lane` answers this with one short look, however many rows are
 Known limits of when a timer fires, and of the order. v0.223.0 has each of them too, or keeps no such order at all
 ([what it does](../measurements/release-candidate/results/timer-limits-v0.223.0.txt)):
 
-- On PostgreSQL a due row that another transaction holds locked, such as one that arms or cancels the same key and does not
+- On PostgreSQL a due row that another transaction holds locked, with any row lock (also `FOR SHARE` or `FOR KEY SHARE`), such as one that arms or cancels the same key and does not
   end, cannot fire until that transaction ends. Later commands to the same instance wait for it for 30 seconds, to keep the order, counted from when the runner
   first found the row locked. At the next poll after that it passes over that row, logs one warning with its key, and fires what is behind it. So a transaction that itself waits for one of
   those, such as one that cancels a due timer and whose next command waits until a later one has fired, goes on after that time. If the lock ends
@@ -325,6 +325,14 @@ leased `fire_at` and `command`:
   backoff).
 - On the `max`-th failure, or a row that cannot be fired at all: park the
   event and delete the row.
+
+A row is a retry by its `command_type`, never by its key alone: `WithKey` can give an ordinary timer the key
+of a retry, `loom:retry:process:<name>/<service>:<global_seq>`. Such a timer settles no delivery. If a retry then
+has to be armed under that key, the timer stays and the event is parked, as a dead letter that names the timer's command and the key.
+v0.223.0 armed nothing there and passed the event, and a process with `@retry` or effects did not even react to it.
+
+Known limit: a command that is armed with the key of a retry that waits already replaces it, as any timer replaces the one
+that had its key, and `CancelTimer` with that key cancels it. The reaction does not run again then. v0.223.0 does the same.
 
 ### Audit of the other runners
 

@@ -619,7 +619,7 @@ func (c *Client) readDeliveries(ctx context.Context, o *openDeliveries) error {
 	rows, err := c.db.Query(ctx, `
 		SELECT v.process, v.event_key, v.version,
 		       coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner='process:' || v.process), 0),
-		       EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1 AND t.key='`+retryTimerType+`:process:' || v.process || '/' || v.event_key)
+		       EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1 AND t.key='`+retryTimerType+`:process:' || v.process || '/' || v.event_key AND t.`+isRetry+`)
 		FROM loom_delivery_versions v WHERE v.service=$1 ORDER BY v.began_at, v.process, v.event_key`, c.reg.Service)
 	if err != nil {
 		return err
@@ -887,7 +887,7 @@ func (c *Client) unrecordedDeliveriesSQL() string {
 			WHERE service=$1 AND runner='retry' AND retry_key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
 			SELECT substr(key, 12), coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=substr(t.key, 12)), (CASE WHEN ` + c.timerSQL().readable + ` THEN command->>'version' END)::int, 1) FROM loom_timers t
-			WHERE service=$1 AND command_type='` + retryTimerType + `' AND key LIKE '` + retryTimerType + `:process:%/%'
+			WHERE service=$1 AND ` + isRetry + ` AND key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
 			SELECT scope, version FROM (
 				SELECT scope, version, process, event_key, rtrim(source, ':') AS source,
@@ -951,14 +951,14 @@ func (c *Client) readForeign(ctx context.Context, p *ReactorDef, d delivery, lef
 	if p.Version > 1 {
 		args = append(args, scope, "process:"+d.process, d.service, d.seq)
 		traced = `(EXISTS (SELECT 1 FROM loom_effects WHERE service=$1 AND scope=$8)
-			OR EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$7)
+			OR EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$7 AND ` + isRetry + `)
 			OR EXISTS (SELECT 1 FROM loom_dead_letters WHERE service=$1 AND runner=$9 AND envelope->>'service'=$10 AND (envelope->>'global_seq')::bigint=$11))`
 	}
 	err = c.db.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$2 AND event_key=$3)
 			OR EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1 AND process=$2 AND source=$4 AND block=$5 AND (mask & $6::bigint)<>0),
 		coalesce((SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3), 0),
-		EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$7), `+traced+`, `+left, args...).
+		EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$7 AND `+isRetry+`), `+traced+`, `+left, args...).
 		Scan(&f.done, &f.version, &f.armed, &f.traced, &f.left)
 	if d.itself {
 		f.version, f.traced = 0, false // of the log's event of that number
@@ -1123,7 +1123,7 @@ func (c *Client) closeLogged(ctx context.Context, tx Tx, a *attempt) error {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at)
 				SELECT $1::text, $2::text, $3::text, -1, $6::timestamptz WHERE `+letterNamesSQL+`
-					OR EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='`+retryTimerType+`:process:' || $2::text || '/' || $3::text)
+					OR EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='`+retryTimerType+`:process:' || $2::text || '/' || $3::text AND `+isRetry+`)
 				ON CONFLICT (service, process, event_key) DO UPDATE SET version=EXCLUDED.version WHERE loom_delivery_versions.version=1`,
 				c.reg.Service, a.process, a.key(), a.service, a.seq, c.workflowNow()); err != nil {
 				return err

@@ -108,7 +108,7 @@ for the row marked *:
   stops there after one.
 - 60 timers and 12 polls read about 15,500 rows of 10,000 due to one instance on PostgreSQL, and 45,000 of
   40,000: each due row once, and as much again for either
-  (`TestTimerPollsReadNoBacklogAgain`).
+  (`TestTimerPollsReadNoBacklogAgain`, which has had pages of 50 instead of 500 since 2026-12-30, and a tenth of the timers: as many pages, in a sixth of the time).
 
 Measured on 2026-12-27 on the same machine, both stores side by side. The test server runs with `fsync` off. For
 v0.223.0 the test files were copied into its tree, as above.
@@ -253,3 +253,24 @@ functions that each keep a transaction open on the pool and then call `Dispatch`
 | 4 | 2 | 10 | lowered to 3 by `Start`, with a warning |
 | 4 | 2 | 11 | all finish, and the lease and the listener have their connections |
 | 3 | 0 | 3 | without the one more: each waits for the others until its own deadline |
+
+## The look for locked rows asks for the claim's lock
+
+Since 2026-12-30 the look for locked rows asks for `FOR UPDATE`, as the claim does, and takes turns with the claims of its lane. It is
+sent only after a claim was lost. `BenchmarkTimers` against the commit before (`2880ca3`): median timers/s (lowest to highest) of 10 rounds in which the
+builds took turns, on a machine with other work:
+
+| Store | Each timer waits | Processes | Before | After | After against before |
+| --- | --- | --- | --- | --- | --- |
+| PostgreSQL | 0 | none | 2,426 (492 to 3,215) | 2,529 (2,156 to 3,297) | 104% |
+| PostgreSQL | 5 ms | none | 592 (358 to 606) | 590 (511 to 606) | 100% |
+| PostgreSQL | 0 | 8 | 997 (438 to 1,314) | 995 (540 to 1,311) | 100% |
+| PostgreSQL | 5 ms | 8 | 140 (130 to 150) | 146 (135 to 150) | 104% |
+| SQLite | 0 | none | 2,092 (1,052 to 2,715) | 2,103 (1,168 to 2,753) | 101% |
+| SQLite | 5 ms | none | 160 (121 to 164) | 157 (131 to 165) | 98% |
+
+The differences are far smaller than the spread, so none is shown.
+
+```sh
+go test -run '^$' -bench '^BenchmarkTimers$' -benchtime 3x .
+```

@@ -72,6 +72,9 @@ func (c *Client) fireAt(sc *scheduledCommand) time.Time {
 // WithKey overrides a timer's idempotency key. Apply to the result of
 // At/After (or to CancelTimer's argument) when the default key — command
 // type + target aggregate — is not unique enough.
+//
+// Keys that begin with "loom:retry:process:" are those of durable retries. A timer
+// armed with the key of one that waits replaces it.
 func WithKey(cmd Command, key string) Command {
 	switch c := cmd.(type) {
 	case *scheduledCommand:
@@ -128,8 +131,12 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 
 func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error {
 	key := timerKey(ct.Command, ct.key)
-	tag, err := tx.Exec(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2`, c.reg.Service, key)
-	if err != nil || tag.RowsAffected() == 0 {
+	var was string
+	err := tx.QueryRow(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2 RETURNING command_type`, c.reg.Service, key).Scan(&was)
+	if errors.Is(err, ErrNoRows) {
+		return nil
+	}
+	if err != nil || was != retryTimerType {
 		return err
 	}
 	if of := c.letterDelivery("retry", key, nil); of != nil {

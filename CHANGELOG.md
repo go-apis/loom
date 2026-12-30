@@ -117,6 +117,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
   panic as its reason, a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
   attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
+- **An ordinary timer is never taken for a durable retry.** If `WithKey` gave it the key that the retry of an event would have (`loom:retry:process:...`), a process with
+  `@retry` or effects passed that event without reacting. And a retry that found its key taken was not armed, and the event was lost. Now the process reacts, and an event
+  whose retry cannot be armed becomes a dead letter that names the key ([more](docs/adr/0002-no-transaction-across-a-dispatch.md#durable-retry-rows)).
 - **An instance that lost the process lease while it waited starts no reaction.** It could wait for its turn beside other processes, or
   between two attempts, and then react to an event that the next leader reacts to as well. The same goes for what `Config.RedriveLadder` redrives.
 - **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The

@@ -120,7 +120,7 @@ var undeclaredStatements = map[string]map[string]int{
 // retry (lookLogged), and the claim of an effect (attempt.fence). They ask whether another
 // attempt has the delivery, and write nothing there.
 var undeclaredReads = map[string][]string{"reaction with an effect": {
-	`SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$4), ` +
+	`SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$4 AND ` + isRetry + `), ` +
 		`(SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3), ` +
 		`coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$5), 0), ` +
 		`coalesce((SELECT failing_seq FROM loom_checkpoints WHERE service=$1 AND runner=$5), 0)`,

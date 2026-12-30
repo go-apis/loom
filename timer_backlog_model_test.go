@@ -17,15 +17,20 @@ import (
 // TestTimerPollsReadNoBacklogAgain counts the rows that are read while timers
 // fire and polls come: each due row once, and beyond that no more for a large
 // backlog than for a small one.
+//
+// A page, and what is remembered of a lane, are a tenth of a service's. So 20 and 80 pages are due with as many timers as are quickly written.
 func TestTimerPollsReadNoBacklogAgain(t *testing.T) {
-	const polls, each = 12, 5
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+	const polls, each, page = 12, 5, timerPage / 10
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		c := openTimerTest(t, timerConfig(store.Own(t)), faultschedule.NewClock(timerTestStart))
+		c.timerSizes = timerSizes{page, timerLaneRows / 10, timerLanesFew}
+		onClock := c.db.(*workflowTestStorage)
 		for _, instances := range []int{1, 1 << 30} {
-			t.Run(map[bool]string{true: "one instance", false: "many instances"}[instances == 1], func(t *testing.T) {
-				for _, timers := range []int{10_000, 40_000} {
-					c := openTimerTest(t, timerConfig(store.Another(t)), faultschedule.NewClock(timerTestStart))
+			for _, timers := range []int{20 * page, 80 * page} {
+				t.Run(fmt.Sprintf("%s/%d", map[bool]string{true: "one instance", false: "many instances"}[instances == 1], timers), func(t *testing.T) {
+					onClock.db = onClock.store
+					execResource(t, c, `DELETE FROM loom_timers`)
 					timerBacklogOf(t, c, timers, instances, timerTestStart.Add(-time.Hour))
-					onClock := c.db.(*workflowTestStorage)
 					reads := &timerReads{Storage: onClock.store}
 					onClock.db = reads
 					r := timersOf(t, c, 4)
@@ -36,15 +41,16 @@ func TestTimerPollsReadNoBacklogAgain(t *testing.T) {
 						}
 					}
 					_, rows := reads.counted()
-					t.Logf("%d due: read %d rows for %d timers and %d polls", timers, rows, polls*each, polls)
 					// In each backlog a look back, the end of the sweep, and what is
 					// saved up for the next one.
-					again := polls * (2 + timerPollPages) * (timerPage + 1)
-					if most := len(r.backlogs) * (timers + timers/timerPage + again); rows > most {
+					again := polls * (2 + timerPollPages) * (page + 1)
+					most := len(r.backlogs) * (timers + timers/page + again)
+					t.Logf("%d due: read %d rows for %d timers and %d polls, and %d are allowed", timers, rows, polls*each, polls, most)
+					if rows > most {
 						t.Errorf("read %d rows, want %d at most", rows, most)
 					}
-				}
-			})
+				})
+			}
 		}
 	})
 }
@@ -228,6 +234,7 @@ func timerModelLane(n int) string {
 func TestTimerBacklogKeepsTheOrder(t *testing.T) {
 	for seed := range uint64(40) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
 			m := newTimerModel(t, seed, seed%2 == 0, 1+int(seed%7))
 			timers := 0
 			for lane, n := range []int{1600, 1200, 700, 30, 1, 1, 0} {

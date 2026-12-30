@@ -834,7 +834,8 @@ generated switches, folds from generated assignments.
   failure parks the event to `loom_dead_letters` in park's shape
   (actual immediate and durable attempts, runner `process:<name>`) and
   deletes the row in the same transaction. Keying by (process, event) makes it converge: arming
-  inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
+  inserts `ON CONFLICT DO NOTHING` (if an ordinary timer has that key by `WithKey`, it
+  stays and the event parks), and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
   like timers, not only the process leader — the lease is the election. **Visible while it waits**: between the immediate attempts

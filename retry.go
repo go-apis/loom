@@ -35,6 +35,10 @@ import (
 // scheduled command. No command type can carry a ':'.
 const retryTimerType = "loom:retry"
 
+// isRetry is the condition that a row of loom_timers is one. Its key alone does not say so: WithKey gives an
+// ordinary timer any key.
+const isRetry = `command_type='` + retryTimerType + `'`
+
 // retryRecord is a durable retry's command column: which process, the
 // event as it would rest in a dead letter, the durable and total attempts
 // made so far, whether the timer is waiting for a lease, and the last failure.
@@ -85,7 +89,7 @@ func (r *RetryPolicy) allowed() int {
 // process as the delivery's version has it (reactionAt).
 //
 // An attempt that lost its delivery meanwhile does neither, and answers
-// ErrDeliveryLost.
+// ErrDeliveryLost. If an ordinary timer has the key of the retry, that stays, and the event is parked.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
 	if errors.Is(cause, ErrDeliveryLost) || errors.Is(cause, errProcessGone) {
 		return cause
@@ -123,7 +127,8 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 		return err
 	}
 	a := c.attemptAt(ctx, runner, evt, p.Version)
-	cond, args := a.fence(c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec, at)
+	key := retryKey(p.Name, evt)
+	cond, args := a.fence(c.reg.Service, evt.Namespace, key, retryTimerType, rec, at)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -132,22 +137,40 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	if err := a.holds(ctx, tx); err != nil {
 		return err
 	}
-	// DO NOTHING: an existing row is the same retry, further along
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at)
-		SELECT $1::text,$2::text,$3::text,$4::text,$5::jsonb,'{}'::jsonb,$6::timestamptz WHERE `+cond+`
-		ON CONFLICT (service, key) DO NOTHING`, args...)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 { // what it did is noted with the retry
-		if err := a.ended(ctx, tx); err != nil {
+	for range 3 {
+		// DO NOTHING: an existing retry is the same one, further along
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at)
+			SELECT $1::text,$2::text,$3::text,$4::text,$5::jsonb,'{}'::jsonb,$6::timestamptz WHERE `+cond+`
+			ON CONFLICT (service, key) DO NOTHING`, args...)
+		if err != nil {
 			return err
 		}
-	} else if err := a.stands(ctx, tx); err != nil {
-		return err // and what holds wrote goes too
+		if tag.RowsAffected() > 0 { // what it did is noted with the retry
+			if err := a.ended(ctx, tx); err != nil {
+				return err
+			}
+			return tx.Commit(ctx)
+		}
+		if err := a.stands(ctx, tx); err != nil {
+			return err // and what holds wrote goes too
+		}
+		var has string
+		err = tx.QueryRow(ctx, `SELECT command_type FROM loom_timers WHERE service=$1 AND key=$2`, c.reg.Service, key).Scan(&has)
+		switch {
+		case errors.Is(err, ErrNoRows): // it has just gone
+		case err != nil:
+			return err
+		case has == retryTimerType:
+			return tx.Commit(ctx)
+		default:
+			if err := tx.Rollback(ctx); err != nil {
+				return err
+			}
+			return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since a timer of %s has its key %q (WithKey): %w", has, key, cause), attempts, p.Version)
+		}
 	}
-	return tx.Commit(ctx)
+	return fmt.Errorf("loom: timers with the key %q come and go, so no retry could be armed", key)
 }
 
 // retryPending reports whether a durable retry already owns evt for p.
@@ -166,7 +189,7 @@ func (p *ReactorDef) armsRetries() bool {
 // retryArmed is retryPending for a delivery that another build may have begun.
 func (c *Client) retryArmed(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
 	var one int
-	err := c.db.QueryRow(ctx, `SELECT 1 FROM loom_timers WHERE service=$1 AND key=$2`,
+	err := c.db.QueryRow(ctx, `SELECT 1 FROM loom_timers WHERE service=$1 AND key=$2 AND `+isRetry,
 		c.reg.Service, retryKey(p.Name, evt)).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -254,9 +277,13 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 	defer a.leave(ctx)
 	attempts, cause := func() (n int, err error) {
 		defer a.rest()
-		n = 1 // if it panics
 		defer c.caught(ctx, "a reaction", &err)
-		return c.reactWithRetry(withAttempt(ctx, a), p, evt, limit)
+		counted := *p
+		counted.React = func(ctx context.Context, evt *Event) ([]Command, error) {
+			n++ // for a panic, after which reactWithRetry does not say
+			return p.React(ctx, evt)
+		}
+		return c.reactWithRetry(withAttempt(ctx, a), &counted, evt, limit)
 	}()
 	if cutOff(ctx, cause) && !IsNotYet(cause) { // which is an answer, and no error
 		return ctx.Err()

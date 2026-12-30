@@ -387,7 +387,7 @@ func (c *Client) sweepDeliveries(ctx context.Context, q dbStore, most int) (more
 					OR EXISTS (SELECT 1 FROM loom_dedup_blocks b WHERE b.service=$1::text AND b.process=`+process+`
 						AND b.source=substr(`+key+`, 1, length(`+named+`) - 1) AND `+seq+` > 0 AND b.block=(`+seq+` - 1) / 63
 						AND (b.mask & (1::bigint << ((`+seq+` - 1) % 63)::int)) <> 0) END
-			AND NOT EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1::text AND t.key='`+retryTimerType+`:process:' || `+process+` || '/' || `+key+`)
+			AND NOT EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1::text AND t.key='`+retryTimerType+`:process:' || `+process+` || '/' || `+key+` AND t.`+isRetry+`)
 			AND NOT EXISTS (SELECT 1 FROM loom_delivery_attempts a WHERE a.service=$1::text AND a.process=`+process+` AND a.event_key=`+key+` AND a.alive_until > now())
 			AND 'process:' || process || '/' || event_key NOT IN (
 				SELECT runner || '/' || coalesce(envelope->>'service', '') || ':' || coalesce(envelope->>'global_seq', '') FROM loom_dead_letters
@@ -492,7 +492,7 @@ type loggedLook struct {
 // whether a leader that was only thought dead has come to the event since the takeover.
 func (c *Client) lookLogged(ctx context.Context, d delivery) (l loggedLook, err error) {
 	var passed, touched int64
-	err = c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$4),
+	err = c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$4 AND `+isRetry+`),
 		(SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3),
 		coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$5), 0),
 		coalesce((SELECT failing_seq FROM loom_checkpoints WHERE service=$1 AND runner=$5), 0)`,
@@ -819,7 +819,7 @@ func (c *Client) dropPassed(ctx context.Context, q executor, process string, pas
 				ELSE false END
 			AND NOT EXISTS (SELECT 1 FROM loom_dead_letters l WHERE l.service=$1::text AND l.runner='retry'
 				AND l.retry_key='`+retryTimerType+`:process:' || $2::text || '/' || `+key+`)
-			AND NOT EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1::text AND t.key='`+retryTimerType+`:process:' || $2::text || '/' || `+key+`)`,
+			AND NOT EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1::text AND t.key='`+retryTimerType+`:process:' || $2::text || '/' || `+key+` AND t.`+isRetry+`)`,
 		c.reg.Service, process, passed)
 	return err
 }
@@ -936,7 +936,7 @@ func (c *Client) dropUnneeded(ctx context.Context, tx Tx, d delivery, canceled, 
 		return false, err
 	}
 	args := []any{c.reg.Service, d.process, d.key(), d.service, d.seq}
-	unnamed := `NOT ` + letterNamesSQL + ` AND NOT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='` + retryTimerType + `:process:' || $2::text || '/' || $3::text)`
+	unnamed := `NOT ` + letterNamesSQL + ` AND NOT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='` + retryTimerType + `:process:' || $2::text || '/' || $3::text AND ` + isRetry + `)`
 	over := `(coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1::text AND runner='process:' || $2::text), 0) >= $5::bigint
 			OR NOT EXISTS (SELECT 1 FROM loom_events WHERE service=$1::text AND global_seq=$5::bigint)) AND ` + unnamed
 	if d.service != c.reg.Service {
