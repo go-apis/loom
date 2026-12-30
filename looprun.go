@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/google/uuid"
 )
 
@@ -656,14 +657,16 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 		// a look that panics has failed; it does not take the process
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("loom: look at %s %s panicked: %v", l.aggregate, l.id, r)
-				c.log.ErrorContext(ctx, "look panicked", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+				text := panics.Text(r)
+				err = fmt.Errorf("loom: look at %s %s panicked: %s", l.aggregate, l.id, text)
+				c.log.ErrorContext(ctx, "look panicked", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id, "panic", text, "stack", string(debug.Stack()))
 			}
 		}()
 		if err := work.Err(); err != nil {
 			return err
 		}
 		cmds, err := def.Look(lctx)
+		err = asked(err)
 		// If the client was stopped meanwhile no command starts, so a look that answers with
 		// any is made again. One without has ended, and is recorded. The client's own context
 		// may have a deadline too: the earlier of the two is the one that work has.

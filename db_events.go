@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 )
 
 type storedEvent struct {
@@ -39,16 +40,49 @@ func (c *Client) decode(eventType string, storedVersion int, data []byte) (any, 
 			}
 			out, err := fn(data)
 			if err != nil {
-				return nil, &UpcastError{Type: def.Name, Stored: storedVersion, At: v, To: def.SchemaVersion, Err: err}
+				return nil, asked(&UpcastError{Type: def.Name, Stored: storedVersion, At: v, To: def.SchemaVersion, Err: err})
 			}
 			data = out
 		}
 	}
 	payload := def.New()
 	if err := json.Unmarshal(data, payload); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", eventType, err)
+		return nil, asked(undecoded(def, data, err))
 	}
 	return payload, nil
+}
+
+// undecodedError is that Loom could not decode the data of an event with @pii fields. The decoder's error can quote a value, and what
+// reads the event can be work on another one, or on none, that does not know the value to hide. So its text says where it failed, and
+// only who unwraps it sees the cause.
+type undecodedError struct {
+	text  string
+	cause error
+}
+
+func (e *undecodedError) Error() string { return e.text }
+func (e *undecodedError) Unwrap() error { return e.cause }
+
+func undecoded(def *EventDef, data []byte, cause error) error {
+	if len(def.PII) == 0 {
+		return fmt.Errorf("decode %s: %w", def.Name, asked(cause))
+	}
+	what := "its data"
+	_, _ = guarded(func() (any, error) { // the decoder can be the service's
+		var doc map[string]json.RawMessage
+		_ = json.Unmarshal(data, &doc)
+		for name, value := range doc {
+			if _, declared := member(reflect.TypeOf(def.New()), name); !declared {
+				continue
+			}
+			alone, _ := json.Marshal(map[string]json.RawMessage{name: value})
+			if err := json.Unmarshal(alone, def.New()); err != nil && err.Error() == cause.Error() {
+				what = fmt.Sprintf("its field %q", name)
+			}
+		}
+		return nil, nil
+	})
+	return &undecodedError{fmt.Sprintf("decode %s: %s is refused (%T)", def.Name, what, cause), cause}
 }
 
 // decodeEvent decodes a log-read event's payload, returning a COPY with

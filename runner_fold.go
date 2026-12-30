@@ -19,7 +19,8 @@ func (c *Client) foldEvents(ctx context.Context, tx Tx, p *ProjectionDef, events
 // foldEventsAs is foldEvents writing the read-model rows under service:
 // this service's own rows, or an online rebuild's shadow rows
 // (rebuild_online.go). Data keys stay this service's either way.
-func (c *Client) foldEventsAs(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event, service string) (int, error) {
+func (c *Client) foldEventsAs(ctx context.Context, tx Tx, p *ProjectionDef, events []*Event, service string) (_ int, err error) {
+	defer func() { err = asked(err) }() // of the fold, or what decodes or encodes
 	// The rows are sealed with the key that the events were opened with, or not
 	// at all: buffered events can be older than a shred.
 	ctx, use := c.trackKeys(ctx)
@@ -126,7 +127,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 				if err != nil {
 					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
-				if err := json.Unmarshal(data, state); err != nil {
+				if err := asked(json.Unmarshal(data, state)); err != nil {
 					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
 			}
@@ -139,7 +140,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 			ferr = state.Fold(st.evt.Type, st.evt.Data)
 		}
 		if ferr != nil {
-			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, ferr)
+			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, asked(ferr))
 		}
 	}
 	docs := make([]string, len(keys))
@@ -248,7 +249,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 		if !ok {
 			state = p.NewState()
 			if data, found := stored[st.k]; found {
-				if err := json.Unmarshal(data, state); err != nil {
+				if err := asked(json.Unmarshal(data, state)); err != nil {
 					return st.i, fmt.Errorf("projection %s at seq %d (%s): entity %s/%s: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, p.Entity, st.k.id, err)
 				}
 			}
@@ -261,7 +262,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 			ferr = state.Fold(st.evt.Type, st.evt.Data)
 		}
 		if ferr != nil {
-			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, ferr)
+			return st.i, fmt.Errorf("projection %s at seq %d (%s): fold: %w", p.Name, st.evt.GlobalSeq, st.evt.Type, asked(ferr))
 		}
 	}
 	if table.sqlite {

@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -130,7 +130,7 @@ func (c *Client) watch(ctx context.Context) {
 func (c *Client) callHook(ctx context.Context, name string, fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
-			c.log.ErrorContext(ctx, "loom hook panicked", "hook", name, "panic", fmt.Sprint(r))
+			c.log.ErrorContext(ctx, "loom hook panicked", "hook", name, "panic", panics.Text(r))
 		}
 	}()
 	fn()

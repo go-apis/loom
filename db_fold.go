@@ -58,7 +58,7 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 	restore := func(snap []byte) error {
 		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII, c.snapshotSealed(agg.Name, namespace, id, snapVersion))
 		if err == nil {
-			err = json.Unmarshal(data, state)
+			err = asked(json.Unmarshal(data, state))
 		}
 		if err != nil {
 			return fmt.Errorf("snapshot %s/%s: %w", agg.Name, id, err)
@@ -178,9 +178,9 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 		}
 		payload, err := c.decode(e.typ, e.sv, data)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, fmt.Errorf("event at version %d: %w", e.v, err)
 		}
-		if err := state.Fold(e.typ, payload); err != nil {
+		if err := asked(state.Fold(e.typ, payload)); err != nil {
 			return nil, 0, fmt.Errorf("fold %s at version %d: %w", e.typ, e.v, err)
 		}
 		version = e.v

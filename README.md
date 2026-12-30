@@ -360,12 +360,15 @@ writes it for a new service ([ADR 0007](docs/adr/0007-loom-writes-its-agent-skil
 
 Name a process or policy for what it does — `shipOnPayment`,
 `productManifests` — not for the aggregate it serves. If a reactor does
-export to a name that is taken — by an aggregate, a record, another
-reactor or a field of `Impl` (`Look`, `Upcasts`) — the method that
+export to a name that is taken — by an aggregate, a record, a
+projection beside a process, or a field of `Impl` (`Look`, `Upcasts`) — the method that
 binds it takes its kind (`FleetStallProcess`, `…Policy`,
 `…Projection`) so the package compiles; its runner keeps the declared
 name
 ([ADR 0006](docs/adr/0006-a-reactor-named-after-an-aggregate.md)).
+`loom generate` refuses two processes or policies, or two `@fold` projections, whose names are too
+alike (`shipOrder` and `ship_order`): once one of them is removed, its code
+could run as the other ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).
 
 The check of the schema does not prove that Go accepts every name and type in it.
 Two processes of one name, or a type that holds itself, pass the check, and `go build`
@@ -2352,6 +2355,10 @@ The dead letter of an event that cannot be decoded has all that its envelope sai
 is not kept, as in `v0.223.0`: the redrive starts a trace of its own, or is part of that of the request that asks for it, and does not join that of the event's sender. What else the letter
 cannot hold is named in its field `unkept`, and **a redrive of it is refused with that reason**: an `AggregateID` that is no UUID, an `At` that is no
 time, data that is not JSON, or on PostgreSQL a text with a zero byte (`\u0000`). Send such an event again with a number of its own, and dismiss the letter.
+`unkept` names what is missing, the Go type of the data and PostgreSQL's error code, and never the text of an error, which can quote a value.
+
+A letter without data has `data: null` and `no_data: true`. This release goes by the second. After a rollback `v0.223.0` knows only the first, and reads
+an empty event, or gives an upcast the `null`, as with the letters that it writes itself.
 
 **Projections need more of an event than processes do**, and their inbox parks nothing. A known limit, as in `v0.223.0`:
 

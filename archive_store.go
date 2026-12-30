@@ -58,14 +58,21 @@ var errArchiveBlockChecksum = errors.New("loom: archive block size or checksum m
 func (c *Client) readBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
 	defer cancel()
-	r, err := c.archiveStore.Open(ctx, blockKey(id))
+	// cachedBlock calls this in a goroutine of its own, where no caller could catch a panic.
+	block, err := shielded(ctx, c.log, "the ArchiveStore", func() ([]byte, error) {
+		r, err := c.archiveStore.Open(ctx, blockKey(id))
+		if err != nil {
+			return nil, fmt.Errorf("loom: read archive block: %w", asked(err))
+		}
+		defer r.Close()
+		block, err := io.ReadAll(io.LimitReader(r, maxBlock+1))
+		if err != nil {
+			return nil, fmt.Errorf("loom: download archive block: %w", asked(err))
+		}
+		return block, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("loom: read archive block: %w", err)
-	}
-	defer r.Close()
-	block, err := io.ReadAll(io.LimitReader(r, maxBlock+1))
-	if err != nil {
-		return nil, fmt.Errorf("loom: download archive block: %w", err)
+		return nil, err
 	}
 	if len(block) > maxBlock || sha256.Sum256(block) != id {
 		return nil, errArchiveBlockChecksum

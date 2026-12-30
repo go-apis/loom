@@ -783,6 +783,16 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 						t.Errorf("letter %d dismissed without the KMS: %v", letter, err)
 					}
 				}
+				// The same if the error of the KMS panics when it is asked for its text.
+				for _, down := range append(moods(), moodyError{panics: unguarded}) {
+					s.keys.down = &down
+					s.fresh()
+					for _, letter := range letters {
+						if _, err := s.DismissDeadLetter(ctx, letter, "x"); err == nil || !strings.Contains(err.Error(), "unwrap data key") {
+							t.Errorf("letter %d with a KMS that panics in %q: %v", letter, down.panics, err)
+						}
+					}
+				}
 				s.keys.down = nil
 				if s.everything() != before {
 					t.Error("a refusal changed the store")

@@ -344,7 +344,8 @@ func saveEffectReceipt[T any](ctx context.Context, e *effectSubmission, submitti
 	if err != nil {
 		cause := fmt.Errorf("receipt does not serialize: %w", err)
 		doubt := &EffectInDoubtError{Scope: e.scope, Key: e.key, Reconcile: cause}
-		if err := e.recordUncertainty(ctx, submitting, cause); err != nil {
+		// The encoder's error can quote what is in the receipt, so the record has the types alone.
+		if err := e.recordUncertainty(ctx, submitting, fmt.Errorf("receipt does not serialize: %T of a %T", err, receipt)); err != nil {
 			return errors.Join(doubt, err)
 		}
 		return Persistent(doubt)

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-apis/loom/internal/e2e"
 	"github.com/go-apis/loom/internal/postgres"
 )
 
@@ -103,4 +104,60 @@ func TestRoadmapMigrationUnsupportedRegistration(t *testing.T) {
 	if _, _, err := s.expected(false, false, false); err == nil {
 		t.Fatal("accepted registered index on another table")
 	}
+}
+
+// TestAColumnIsNoExpression: a table of a service has columns that are named as Loom names the expressions in its own
+// indexes, or did. An index on one of them is on the column, and not on the expression. On both stores a schema like that
+// is current after it was migrated.
+func TestAColumnIsNoExpression(t *testing.T) {
+	names := []string{"due_expression", "hash_expression", "key_start", "key_hash", "target_expression", "namespace_expression", "sqlite_claim_expression", "claim_expression"}
+	for _, e := range indexExpressions {
+		if identPattern.MatchString(e.name) {
+			t.Errorf("a column can be named %s", e.name)
+		}
+	}
+	const table = "loom_t_shop_item"
+	registry := func(quote string) *Registry {
+		def := &TableDef{Entity: "Item", Name: table, Columns: []TableColumn{{Name: "key", Type: "text"}}}
+		for _, name := range names {
+			def.Columns = append(def.Columns, TableColumn{Name: name, Type: "bigint"})
+			def.Indexes = append(def.Indexes, TableIndex{Name: "idx_item_" + name, DDL: "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_item_" + name +
+				" ON " + table + " (service, " + quote + name + quote + ")"})
+		}
+		def.DDL = "CREATE TABLE IF NOT EXISTS " + table + " (service text NOT NULL, namespace text NOT NULL, id uuid NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), "
+		for _, col := range def.Columns {
+			def.DDL += col.Name + " " + col.Type + ", "
+		}
+		def.DDL += "PRIMARY KEY (service, namespace, id))"
+		return &Registry{Service: "shop", Tables: []*TableDef{def}}
+	}
+	for _, quote := range []string{"", `"`} {
+		m, _, err := registry(quote).MigrationSchema().expected(false, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			matches := func(key string) bool {
+				return indexMatches(m.indexes["idx_item_"+name], catalogObject{definition: "CREATE INDEX idx_item_" + name + " ON public." + table + " USING btree (service, " + key + ")"}, false)
+			}
+			if !matches(name) {
+				t.Errorf("the index on the column %s%s%s needs review", quote, name, quote)
+			}
+			for _, e := range indexExpressions {
+				if e.live != "" && matches(e.live) {
+					t.Errorf("an index on %s is taken for one on the column %s", e.live, name)
+				}
+			}
+		}
+	}
+	t.Run("migrated", func(t *testing.T) {
+		e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+			cfg := closeConfig(store)
+			cfg.Registry.Service, cfg.Registry.Tables = "shop", registry("").Tables
+			plan, err := openCloseTest(t, cfg).MigrationPlan(t.Context())
+			if err != nil || plan.Status != "current" {
+				t.Errorf("%s, %+v, %v", plan.Status, plan.Changes, err)
+			}
+		})
+	})
 }

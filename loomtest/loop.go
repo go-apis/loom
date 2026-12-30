@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/go-apis/loom/mesh"
 )
 
@@ -458,7 +459,7 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 func (s *LoopScenario) call(ctx context.Context) (cmds []loom.Command, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			cmds, err = nil, fmt.Errorf("loomtest: the look panicked: %v", r)
+			cmds, err = nil, fmt.Errorf("loomtest: the look panicked: %s", panics.Text(r))
 		}
 	}()
 	return s.look(ctx)

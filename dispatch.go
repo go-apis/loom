@@ -59,7 +59,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	for i, cmd := range cmds {
 		names[i] = cmd.LoomCommand()
 		if v, ok := cmd.(Validator); ok {
-			if err := v.Validate(); err != nil {
+			if err := asked(v.Validate()); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}
 		}
@@ -110,6 +110,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 		if err != nil && use.lost() { // however the handler put it
 			err = errKeyReplaced
 		}
+		err = asked(err) // of a handler, a fold, or what decodes or encodes
 	}()
 	meta := MetaFrom(ctx)
 	if meta.CorrelationID == "" {
@@ -281,7 +282,7 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 					}
 					followups, err := p.React(ctx, evt)
 					if err != nil {
-						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
+						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, asked(err))
 					}
 					planned.decided("policy", p.Name, followups)
 					for _, f := range followups {
@@ -321,7 +322,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", cmdName, err)
+		return nil, fmt.Errorf("%s: %w", cmdName, asked(err))
 	}
 
 	events := make([]*Event, 0, len(payloads))
@@ -426,7 +427,7 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 		if data, err = c.decryptFields(ctx, tx, namespace, id, data, rec.StatePII, sealedWhen{at: updated}); err != nil {
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
-		if err := json.Unmarshal(data, state); err != nil {
+		if err := asked(json.Unmarshal(data, state)); err != nil {
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
 	}
@@ -439,7 +440,7 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", def.Name, err)
+		return nil, fmt.Errorf("%s: %w", def.Name, asked(err))
 	}
 
 	events := make([]*Event, 0, len(payloads))

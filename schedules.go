@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/panics"
 )
 
 // A schedule is a command the service dispatches every so often for as
@@ -216,13 +218,13 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 func (c *Client) runTick(ctx context.Context, def *ScheduleDef) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic: %v", r)
+			err = fmt.Errorf("panic: %s", panics.Text(r))
 		}
 	}()
 	if err := ctx.Err(); err != nil { // it may have ended since the timer was claimed
 		return err
 	}
-	return def.Run(ctx)
+	return asked(def.Run(ctx))
 }
 
 // ScheduleStatus is one schedule and when it next fires.

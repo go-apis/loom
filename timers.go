@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -202,8 +203,13 @@ var errPanicked = errors.New("panicked")
 // process that has gone would leave the row, and the next one would come to the same panic. Defer it as it is.
 func (c *Client) caught(ctx context.Context, what string, err *error) {
 	if r := recover(); r != nil {
-		*err = fmt.Errorf("loom: %s %w: %v", what, errPanicked, r)
-		c.log.ErrorContext(ctx, "a timer's work panicked", "work", what, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+		text := panics.Text(r)
+		*err = fmt.Errorf("loom: %s %w: %s", what, errPanicked, text)
+		if c.reg.hasPII() {
+			// It can quote any value that the work has read, and not only those of its own command or event. v0.223.0 stored no panic.
+			*err = fmt.Errorf("loom: %s %w: a %T, which the log has", what, errPanicked, r)
+		}
+		c.log.ErrorContext(ctx, "a timer's work panicked", "work", what, "panic", text, "stack", string(debug.Stack()))
 	}
 }
 
@@ -372,23 +378,30 @@ func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string,
 }
 
 func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
+	if empty := c.newCommand(cmdType); empty != nil {
+		cmd := empty()
+		return cmd, asked(json.Unmarshal(raw, cmd))
+	}
+	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
+}
+
+// newCommand is what makes an empty command of a type, or nil if the registry has none.
+func (c *Client) newCommand(cmdType string) func() Command {
 	for _, agg := range c.reg.Aggregates {
 		for _, def := range agg.Commands {
 			if def.Name == cmdType {
-				cmd := def.New()
-				return cmd, json.Unmarshal(raw, cmd)
+				return def.New
 			}
 		}
 	}
 	for _, rec := range c.reg.Records {
 		for _, def := range rec.Commands {
 			if def.Name == cmdType {
-				cmd := def.New()
-				return cmd, json.Unmarshal(raw, cmd)
+				return def.New
 			}
 		}
 	}
-	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
+	return nil
 }
 
 // Schedule writes a timer outside any unit of work — for API-layer code.

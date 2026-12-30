@@ -103,6 +103,8 @@ projection that can lag the log.
 | Replay work in a fixed order | [replay](../../replay_run.go) | `replayRun` |
 | Compare the records of replays | [record](../../internal/replay/replay.go) | `Record` |
 | Dismiss a dead letter | [dismissal](../../dismiss.go) | `DismissDeadLetter` |
+| Where an error of the service comes in | [service errors](../../service_error.go) | `asked` |
+| What code of the service panicked with | [panics](../../internal/panics/text.go) | `Text` |
 | Redrive a dead letter, and its claim | [dead letters](../../runner_deadletter.go) | `RedriveDeadLetter` |
 | Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |
 | Stalled projection delay | [delays](../../internal/retry/backoff.go) | `StallBackoff` |
@@ -276,7 +278,7 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
 ## Validation
 
 `internal/architecture` checks the runtime dependency tree for the active
-Go build configuration, excluding test imports. The retry, telemetry and
+Go build configuration, excluding test imports. The retry, telemetry, panics and
 storage dialect packages use only the standard library. Keep source rows in
 this map in the three-column format above, with one relative Go file link
 and a declaration name. Tests check local links and parse the named files.

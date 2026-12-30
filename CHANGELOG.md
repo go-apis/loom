@@ -103,13 +103,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 ### Fixed
 
 - **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
-  panic as its reason, a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
+  panic as its reason (in a service with `@pii` fields the Go type of the panic, as its text can quote a value: the log has it), a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
   attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
 - **An instance that lost the process lease while it waited starts no reaction.** It could wait for its turn beside other processes, or
   between two attempts, and then react to an event that the next leader reacts to as well. The same goes for what `Config.RedriveLadder` redrives.
 - **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The
   letter had only the type, the service and the number, and a redrive had the reaction see an empty event. One that came without data stays parked. If the letter cannot
-  hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that.
+  hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that. It has the Go type of the data and not the text of the
+  encoder's error, which can quote a value. After a rollback `v0.223.0` reads a letter without data as it reads its own, with `data: null`.
 - **On SQLite, `DeleteStream` and `ResolveEffectRedrive` no longer fail with `malformed JSON`** because some event of the service, or some dead letter, has more than 1,000 levels of lists and
   objects. On PostgreSQL, `DeadLetters` and `Config.OnDeadLetter` no longer fail because of a letter with more than 10,000 ([what is left](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 - **An event without data never comes to an upcast.** One that fills in defaults made up an event of it, and one that expects data could panic. The event is
@@ -138,6 +139,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   a text can still hold a value, also after a `Shred`, as every text in `v0.223.0` can: do not write personal data into a reason or an error. What is sealed as data is not affected.
   When a letter is dismissed or a halted event is skipped, its texts are looked through again, and all withheld if the values cannot be read any more. `RedriveDeadLetter`, the log and traces still give the whole
   error ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
+- **The error of an event with `@pii` fields that cannot be decoded no longer has the text of the decoder**, which can quote a value. It names the type of the event, the field and the Go type of
+  the decoder's error, and `errors.As` still finds that one. A command that has no such value itself could fail with it, and the value was stored with the failure.
 - After the store's clock steps back, a held resource that a look was busy with at that moment is probed or stopped a
   second later. It waited another minute each time, in `v0.223.0` too.
 - `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
@@ -176,9 +179,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **`loom generate` writes Go that compiles for a process, a policy, a `@fold` projection without an `on`, and for an
   aggregate or a record without a command.** The schema was accepted, and the build failed.
 - **A process, a policy or a `@fold` projection may have a name that is taken**: `look`, `upcasts` or `commandUpcasts`
-  in a schema with a `@loop` or an `upcast`, that of one of another kind, and in the flat layout that of an aggregate or a
+  in a schema with a `@loop` or an `upcast`, for a projection that of a process or a policy, and in the flat layout that of an aggregate or a
   record. The generated Go did not compile. The method that binds it now ends in its kind, as `impl.LookProcess(…)`,
   and in a number if that is taken too. No name changes in code that compiled.
+- **A panic with a value that panics too when it is asked for its text no longer ends the process.** A look, a migration, a schedule, a hook and the work of a timer fail with the
+  Go type of such a value.
+- **A `KeyWrapper` or an `ArchiveStore` that panics no longer ends the process** when Loom seals or reads a value: the work that needed it fails, as if it had answered an error, with the
+  Go type of the panic. The log has its text and the stack. [What is still not caught](docs/notes/shredded-streams.md).
+- **An error of your own type that panics when it is asked what it is no longer ends the process**: the failure of the command, the reaction, the stored event, the fold, the look or the migration is recorded, also if the error panics with itself. If such a type is in
+  the error that `Dispatch` returns, `errors.Is` and `errors.As` find it as before, and `errors.Unwrap` no longer leads to it.
+- **`loom generate` refuses two reactors whose names are too alike**: `process shipOrder` beside `process ship_order`, a policy and a process of one name, or
+  `process lookProcess` beside `process look` and a `@loop`. After one of the two was removed from the schema, its code could have run as the other. The Go that
+  `v0.223.0` generated for such a pair did not compile. Rename one ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).
 - **Two implementations no longer get one file.** `process shipOrder` beside `process shiporder`, and in the flat layout
   a `process registry` or an aggregate and a reactor whose names differ only in case, wrote one file over the other, and
   the generated Go did not compile. The second one now has a file of its own, as `shiporder_2.go`. No other file
