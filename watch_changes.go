@@ -50,7 +50,12 @@ type Change struct {
 // deleted before it is read is not sent. The channel closes when ctx ends or
 // the client closes. To resume after that, read on from the last GlobalSeq
 // with QueryLog.
-func (c *Client) WatchChanges(ctx context.Context, filter ChangeFilter) (<-chan Change, error) {
+func (c *Client) WatchChanges(ctx context.Context, filter ChangeFilter) (changes <-chan Change, err error) {
+	c.owned(ctx, func(ctx context.Context) { changes, err = c.watchChanges(ctx, filter) })
+	return changes, err
+}
+
+func (c *Client) watchChanges(ctx context.Context, filter ChangeFilter) (<-chan Change, error) {
 	if !c.work.enter() {
 		return nil, ErrClosed
 	}

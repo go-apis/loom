@@ -43,6 +43,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		return ErrClosed
 	}
 	defer c.work.leave()
+	if c.stepped {
+		return errors.New("loom: a loomtest stepper's client is polled by its caller: do not start it")
+	}
 	if !c.started.CompareAndSwap(false, true) {
 		return ErrStarted
 	}

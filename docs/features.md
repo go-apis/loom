@@ -283,6 +283,13 @@ use the seed to choose their order. Checkpoints follow them in registration
 order. To replay a failure, use the seed and start from the trace, the same
 script and Go toolchain, and a fresh fixture.
 
+### Processes and timers a poll at a time
+
+`loomtest.OpenStepper(t, cfg)` is for `process` reactions, their effects and
+`@retry`, and timers, on a real store. `PollProcesses` and `PollTimers` run
+one step each, `Advance` moves the clock, and `Reopen` restarts the client.
+See [the README](../README.md#testing-givenwhenthen) for an example.
+
 Open two claimants on the same store and service to exercise a takeover.
 From one checkpoint, run the first `Poll` in a goroutine and wait for its
 look handler to signal entry. Leave that handler blocked on a channel

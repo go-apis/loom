@@ -20,6 +20,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `loomtest.OpenStepper` runs a service's processes and timers when the test polls them (`PollProcesses`, `PollTimers`),
+  by a clock that the test moves (`Advance`), on a real PostgreSQL or SQLite store. Retries, checkpoints, the effect
+  journal and `loom.After` are the real ones. `Reopen` stands for a restart. `Close` cancels a poll under way and
+  returns once no goroutine of the stepper is left.
 - `Client.Begin` opens a transaction of the caller's own. Its `Dispatch` runs commands in it, beside the caller's
   SQL, and loads and writes aggregates and records up to 256 commands at a time. Command order, conflict checks,
   policies and idempotency keys are those of `Client.Dispatch`, but a conflict is returned and not retried. A

@@ -140,13 +140,25 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
 			return es, attempt + 1, err
 		}
-		select {
-		case <-ctx.Done():
-			return es, attempt + 1, ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		if err := c.pauseRetry(ctx, attempt); err != nil {
+			return es, attempt + 1, err
 		}
 	}
 	return es, limit, err
+}
+
+// pauseRetry waits after a failed immediate attempt, the first being 0. A
+// stepped client goes straight to the next one: its caller moves the time.
+func (c *Client) pauseRetry(ctx context.Context, attempt int) error {
+	if c.stepped {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		return nil
+	}
 }
 
 func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) (*effectScope, error) {

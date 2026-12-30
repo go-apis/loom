@@ -170,17 +170,31 @@ func (c *Client) historyReader() *Client {
 }
 
 func (c *Client) beginHistory(ctx context.Context) (Tx, error) {
+	store := c.db
+	if fixture, ok := store.(*workflowTestStorage); ok {
+		store = fixture.store
+	}
+	if stepped, ok := store.(*steppedStorage); ok {
+		return stepped.begin(ctx, func(ctx context.Context) (Tx, error) {
+			if pool, ok := stepped.store.(*steppedPool); ok {
+				return pool.beginTx(ctx, historyTx)
+			}
+			return beginSQLiteHistory(ctx, stepped.store)
+		})
+	}
 	if c.pool != nil {
-		tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		tx, err := c.pool.BeginTx(ctx, historyTx)
 		if err != nil {
 			return nil, err
 		}
 		return &pgTx{tx: tx}, nil
 	}
-	store := c.db
-	if fixture, ok := store.(*workflowTestStorage); ok {
-		store = fixture.store
-	}
+	return beginSQLiteHistory(ctx, store)
+}
+
+var historyTx = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+
+func beginSQLiteHistory(ctx context.Context, store Storage) (Tx, error) {
 	tx, err := store.(*sqliteStorage).db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err

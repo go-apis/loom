@@ -250,8 +250,8 @@ func effectName(key string) string {
 // included (OnEffectInDoubt).
 func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key string) (replay json.RawMessage, run bool, err error) {
 	tag, err := c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status, trace)
-		VALUES ($1,$2,$3,'running',$4)
+		INSERT INTO loom_effects (service, scope, key, status, trace, started_at)
+		VALUES ($1,$2,$3,'running',$4,now())
 		ON CONFLICT DO NOTHING`,
 		c.reg.Service, scope, key, storedTrace(ctx))
 	if err != nil {

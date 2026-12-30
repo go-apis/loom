@@ -48,8 +48,9 @@ func nativePGTx(q querier) *pgTx {
 	case *pgTx:
 		return q
 	case *workflowTestTx:
-		pg, _ := q.tx.(*pgTx)
-		return pg
+		return nativePGTx(q.tx)
+	case *steppedTx:
+		return nativePGTx(q.tx)
 	default:
 		return nil
 	}

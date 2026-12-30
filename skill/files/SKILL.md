@@ -432,8 +432,10 @@ loomtest.Aggregate(t, reg, "Invoice").
     Then(&loomgen.InvoicePaid{…})
 ```
 
-`ThenNothing` asserts a converging no-op, `ThenError` a guard. Effects,
-projections, timers and batches are end-to-end territory.
+`ThenNothing` asserts a converging no-op, `ThenError` a guard. Test a
+process's effects, `@retry` and timers with `loomtest.OpenStepper`: a real
+store, polled by the test on a clock it moves. Projections and batches are
+end-to-end territory.
 
 - **A test that shells out to `go mod tidy` must not set `GOPROXY=off`.**
   `tidy` reads the `go.mod` of every version in the module graph, not

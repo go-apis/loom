@@ -65,6 +65,10 @@ func (c *Client) nudgeRelay() {
 // StartRelay runs the outbox drain loop until ctx ends or the client closes. Safe to run on
 // every instance: the advisory lock elects one active relay per service.
 func (c *Client) StartRelay(ctx context.Context, poll time.Duration) {
+	if c.stepped {
+		c.log.ErrorContext(ctx, "a loomtest stepper has no relay: not started")
+		return
+	}
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}

@@ -243,6 +243,13 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
 - `loomtest` opens clock-controlled workflow claimants through
   `internal/faultschedule`. The root runtime registers the fixture opener.
   Only `loomtest` uses that opener.
+- `loomtest.OpenStepper` works the same way. `stepped_client.go` calls the
+  process and timer steps that `Start`'s runners call, so a change to
+  what `Start` sets up for them may be needed there too.
+  Its `Close` waits for each goroutine of its store, so its PostgreSQL
+  connections must come from `c.db`, not from `c.pool` (`stepped_pool.go`),
+  and it opens no second SQLite handle. A `Client` method that works
+  without `Start` starts its goroutines in `c.owned`.
 
 ## Validation
 

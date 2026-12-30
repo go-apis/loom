@@ -164,7 +164,7 @@ func (c *Client) migrateLock(ctx context.Context) (func(), error) {
 	if c.pool.Config().MaxConns < 2 {
 		return func() { <-turn }, nil
 	}
-	conn, err := c.pool.Acquire(ctx)
+	conn, err := c.db.Acquire(ctx)
 	if err != nil {
 		<-turn
 		return nil, fmt.Errorf("loom: migrate lock: %w", err)

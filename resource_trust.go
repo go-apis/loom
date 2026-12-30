@@ -650,12 +650,14 @@ func (c *Client) resourceInventories(ctx context.Context, drivers []string) map[
 	done := make(chan struct{})
 	resume := c.clock.Park(ctx)
 	for i, name := range drivers {
-		c.clock.Go(ctx, func(ctx context.Context) {
-			answers[i] = c.resourceInventory(ctx, name)
-			if left.Add(-1) == 0 {
-				resume() // before this goroutine ends, so that time stands still between
-				close(done)
-			}
+		c.owned(ctx, func(owned context.Context) {
+			c.clock.Go(owned, func(owned context.Context) {
+				c.unowned(owned, ctx, func(ctx context.Context) { answers[i] = c.resourceInventory(ctx, name) })
+				if left.Add(-1) == 0 {
+					resume() // before this goroutine ends, so that time stands still between
+					close(done)
+				}
+			})
 		})
 	}
 	if len(drivers) > 0 {

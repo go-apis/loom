@@ -370,6 +370,8 @@ type Client struct {
 	notifying       bool
 	notifyPending   bool
 	started         atomic.Bool           // Start is called at most once successfully
+	stepped         bool                  // loomtest's stepper polls this client, on its own clock (stepped_client.go)
+	owner           storeOwner            // of a stepped client: the label of the goroutines that its Close waits for
 	loopFails       int                   // Config.LoopFailureLimit
 	loopWorker      string                // identifies this client in every claim it makes (claims.go)
 	work            workers               // what Close waits for (shutdown.go)

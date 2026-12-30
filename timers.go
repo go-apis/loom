@@ -28,6 +28,9 @@ type scheduledCommand struct {
 	Command
 	at  time.Time
 	key string
+
+	fromNow bool          // After, or WithKey alone: due wait from now, which at holds by the real clock
+	wait    time.Duration // of fromNow
 }
 
 type cancelTimer struct {
@@ -42,7 +45,15 @@ func At(cmd Command, t time.Time) Command {
 
 // After schedules cmd to be dispatched d from now.
 func After(cmd Command, d time.Duration) Command {
-	return At(cmd, time.Now().Add(d))
+	return &scheduledCommand{Command: cmd, at: time.Now().Add(d).UTC(), fromNow: true, wait: d}
+}
+
+// dueAt is when a timer falls due. A stepped client counts from its own clock.
+func (c *Client) dueAt(sc *scheduledCommand) time.Time {
+	if c.stepped && sc.fromNow {
+		return c.workflowNow().Add(sc.wait)
+	}
+	return sc.at
 }
 
 // WithKey overrides a timer's idempotency key. Apply to the result of
@@ -57,7 +68,7 @@ func WithKey(cmd Command, key string) Command {
 		c.key = key
 		return c
 	default:
-		return &scheduledCommand{Command: cmd, at: time.Now().UTC(), key: key}
+		return &scheduledCommand{Command: cmd, at: time.Now().UTC(), key: key, fromNow: true}
 	}
 }
 
@@ -93,7 +104,7 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (service, key)
 		DO UPDATE SET command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version`,
-		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, sc.at, c.commandVersion(sc.LoomCommand()))
+		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, c.dueAt(sc), c.commandVersion(sc.LoomCommand()))
 	return err
 }
 
@@ -453,10 +464,8 @@ func (c *Client) dispatchTimer(ctx context.Context, key, cmdType string, cmdVers
 		if attempt+1 == processRetries {
 			break
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		if err := c.pauseRetry(ctx, attempt); err != nil {
+			return err
 		}
 	}
 	return lastErr

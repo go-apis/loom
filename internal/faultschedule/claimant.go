@@ -30,3 +30,26 @@ func RegisterControllerOpener[Config, Client any](open ControllerOpener[Config, 
 func OpenController[Config, Client any](cfg Config, clock *Clock) (*Client, error) {
 	return controllerOpener.(ControllerOpener[Config, Client])(cfg, clock)
 }
+
+// Stepper is what drives a client that a caller polls.
+type Stepper struct {
+	Head      int64 // the log's head at the first open: where new processes start
+	Processes func(context.Context) (int, error)
+	Timers    func(context.Context, int) (int, error)
+	Close     func() error
+}
+
+// StepperOpener is registered by loom at initialization, like
+// ClaimantOpener. The last argument is nil for a store that is to be
+// migrated, or the closed stepper whose place the new one takes.
+type StepperOpener[Config, Client any] func(context.Context, Config, *Clock, *Stepper) (*Client, *Stepper, error)
+
+var stepperOpener any
+
+func RegisterStepperOpener[Config, Client any](open StepperOpener[Config, Client]) {
+	stepperOpener = open
+}
+
+func OpenStepper[Config, Client any](ctx context.Context, cfg Config, clock *Clock, last *Stepper) (*Client, *Stepper, error) {
+	return stepperOpener.(StepperOpener[Config, Client])(ctx, cfg, clock, last)
+}

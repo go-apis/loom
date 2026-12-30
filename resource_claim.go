@@ -621,26 +621,28 @@ func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelF
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
-	c.clock.Go(work, func(work context.Context) {
-		defer wg.Done()
-		t := c.clock.NewTicker(work, (resourceLease+resourceClaimMargin)/3)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-work.Done():
-				return
-			case <-t.C():
+	c.owned(work, func(work context.Context) {
+		c.clock.Go(work, func(work context.Context) {
+			defer wg.Done()
+			t := c.clock.NewTicker(work, (resourceLease+resourceClaimMargin)/3)
+			defer t.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-work.Done():
+					return
+				case <-t.C():
+				}
+				lease := min(c.clock.Until(end), resourceLease) + resourceClaimMargin
+				tag, err := c.extendResourceLease(work, claim, lease)
+				if err == nil && tag.RowsAffected() == 0 {
+					cancel()
+					return
+				}
+				// After an error the lease still has two more tries in it.
 			}
-			lease := min(c.clock.Until(end), resourceLease) + resourceClaimMargin
-			tag, err := c.extendResourceLease(work, claim, lease)
-			if err == nil && tag.RowsAffected() == 0 {
-				cancel()
-				return
-			}
-			// After an error the lease still has two more tries in it.
-		}
+		})
 	})
 	return func() { close(stop); wg.Wait() }
 }

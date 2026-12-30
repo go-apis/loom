@@ -18,6 +18,7 @@ import (
 func init() {
 	faultschedule.RegisterClaimantOpener(newWorkflowTestClient)
 	faultschedule.RegisterControllerOpener(newSimulatedClient)
+	faultschedule.RegisterStepperOpener(newSteppedClient)
 }
 
 // newSimulatedClient is New for a client that is started as usual, with its
@@ -44,27 +45,10 @@ func newSimulatedClient(cfg Config, clock *faultschedule.Clock) (*Client, error)
 // newWorkflowTestClient opens the configured store for a manually polled
 // claimant. The client must never start background runners.
 func newWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, func(context.Context, int) (int, error), func() error, error) {
-	if clock == nil {
-		return nil, nil, nil, fmt.Errorf("loom: workflow test client requires a fault schedule clock")
-	}
-	var pool *pgxpool.Pool
-	if cfg.DB != nil && cfg.SQLitePath == "" {
-		var err error
-		pool, err = pgxpool.NewWithConfig(context.Background(), cfg.DB.Config())
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("loomtest: open workflow claimant pool: %w", err)
-		}
-		cfg.DB = pool
-	}
-	c, err := New(cfg)
+	c, pool, store, err := openWorkflowTestStore(cfg, clock, nil)
 	if err != nil {
-		if pool != nil {
-			pool.Close()
-		}
 		return nil, nil, nil, err
 	}
-	store := c.db
-	c.db = &workflowTestStorage{workflowTestSQL{store, clock, c.pool == nil}, store}
 	closed := &atomic.Bool{}
 	poll := func(ctx context.Context, limit int) (int, error) {
 		if closed.Load() {
@@ -84,6 +68,38 @@ func newWorkflowTestClient(cfg Config, clock *faultschedule.Clock) (*Client, fun
 		return nil
 	})
 	return c, poll, closeStore, nil
+}
+
+// openWorkflowTestStore is New for a client whose store takes its time from the
+// clock. On PostgreSQL the client has a pool of its own, which is also answered,
+// and which configure may adjust.
+func openWorkflowTestStore(cfg Config, clock *faultschedule.Clock, configure func(*pgxpool.Config)) (*Client, *pgxpool.Pool, Storage, error) {
+	if clock == nil {
+		return nil, nil, nil, fmt.Errorf("loom: workflow test client requires a fault schedule clock")
+	}
+	var pool *pgxpool.Pool
+	if cfg.DB != nil && cfg.SQLitePath == "" {
+		config := cfg.DB.Config()
+		if configure != nil {
+			configure(config)
+		}
+		var err error
+		pool, err = pgxpool.NewWithConfig(context.Background(), config)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("loomtest: open workflow test pool: %w", err)
+		}
+		cfg.DB = pool
+	}
+	c, err := New(cfg)
+	if err != nil {
+		if pool != nil {
+			pool.Close()
+		}
+		return nil, nil, nil, err
+	}
+	store := c.db
+	c.db = &workflowTestStorage{workflowTestSQL{store, clock, c.pool == nil}, store}
+	return c, pool, store, nil
 }
 
 // workflowNow is used for values computed in Go that share the workflow

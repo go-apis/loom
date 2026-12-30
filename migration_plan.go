@@ -70,7 +70,7 @@ func (c *Client) MigrationPlan(ctx context.Context) (MigrationPlan, error) {
 	if c.pool == nil && !strings.HasPrefix(c.sqlitePath, "file:") && (c.sqlitePath == ":memory:" || strings.ContainsAny(c.sqlitePath, "?#%")) {
 		return MigrationPlan{}, fmt.Errorf("loom: inspecting this SQLite client requires an unambiguous file-backed path")
 	}
-	plan, err := c.reg.MigrationSchema().Plan(ctx, c.pool, c.sqlitePath, c.sqliteListIndexes)
+	plan, err := c.inspectSchema(ctx)
 	if err != nil {
 		return plan, err
 	}
@@ -80,6 +80,21 @@ func (c *Client) MigrationPlan(ctx context.Context) (MigrationPlan, error) {
 		}
 	}
 	return plan, nil
+}
+
+func (c *Client) inspectSchema(ctx context.Context) (MigrationPlan, error) {
+	if c.stepped { // it has no connections but its own storage's, which its Close waits for
+		tx, err := c.beginHistory(ctx)
+		if err != nil {
+			return MigrationPlan{}, err
+		}
+		defer tx.Rollback(ctx)
+		if c.pool == nil {
+			return c.reg.MigrationSchema().inspectSnapshot(ctx, tx, false, true, c.sqliteListIndexes)
+		}
+		return c.reg.MigrationSchema().inspectPostgres(ctx, tx, c.sqliteListIndexes)
+	}
+	return c.reg.MigrationSchema().Plan(ctx, c.pool, c.sqlitePath, c.sqliteListIndexes)
 }
 
 // Plan inspects one existing database. Supply exactly one PostgreSQL pool or SQLite

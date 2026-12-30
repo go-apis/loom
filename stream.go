@@ -75,6 +75,9 @@ func (c *Client) notifyLog() {
 	if c.pool == nil {
 		return // SQLite has no other instance to notify.
 	}
+	if c.stepped {
+		return // nor has a stepper
+	}
 	c.notifyMu.Lock()
 	if c.notifying {
 		c.notifyPending = true

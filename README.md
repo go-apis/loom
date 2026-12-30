@@ -1546,6 +1546,23 @@ cli, _ := loom.New(loom.Config{SQLitePath: loomtest.SQLitePath(t), Registry: New
 _ = cli.Migrate(ctx)
 ```
 
+To test a process's effects, `@retry` and timers without waiting for
+them, open a stepper on either store. Nothing runs until the test polls,
+and time stands still until the test moves it:
+
+```go
+s := loomtest.OpenStepper(t, loom.Config{SQLitePath: loomtest.SQLitePath(t), Registry: NewRegistry()})
+_ = s.Client.Dispatch(ctx, &loomgen.PlaceOrder{...})
+_, _ = s.PollProcesses(ctx)  // the reaction's three attempts fail, and @retry(3, 1m..1m) takes over
+s.Advance(time.Minute)
+s.Reopen()                   // as after a restart
+_, _ = s.PollTimers(ctx, 10) // the retry: effects that completed are read from the journal
+```
+
+The store, checkpoints and effect journal are the real ones. Projections,
+loops, batches and events of other services do not run. The test's cleanup
+closes the stepper, and waits for every goroutine it started.
+
 ## Testing: the access contract
 
 A rule that holds for the principals someone thought to test and is
