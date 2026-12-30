@@ -375,7 +375,8 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 	}
 	undo := func() { _ = sp.Rollback(context.WithoutCancel(ctx)) }
 
-	es := &effectScope{c: c, p: p, plan: &plannedEffects{}}
+	outer, _ := ctx.Value(effectScopeKey{}).(*effectScope)
+	es := &effectScope{c: c, p: p, plan: &plannedEffects{}, outer: outer}
 	rctx := withTxReader(ctx, c, sp)
 	rctx = context.WithValue(rctx, effectScopeKey{}, es)
 	cmds, err := p.React(rctx, e.evt)

@@ -123,7 +123,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				}
 				// same as the projection: decode this process's own types
 				// only, and into a copy of the shared event
-				decoded, err := c.decodeEvent(evt)
+				decoded, err := c.decodeEvent(ctx, evt)
 				if err != nil {
 					return err
 				}
@@ -421,7 +421,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		// attempt can settle the delivery meanwhile. One that never could be decoded is handled
 		// once its dead letter is dismissed, and must not park again, so that counts only after.
 		// Where the row was asked for above, beginDelivery asks again if the process has versions.
-		evt, undecodable := c.eventFromEnvelope(env)
+		evt, undecodable := c.eventFromEnvelope(ctx, env)
 		if current || p.Version == 0 {
 			if stored, err = c.foreignDelivery(ctx, p, d); err != nil {
 				return err
@@ -494,8 +494,8 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 	})
 }
 
-func (c *Client) eventFromEnvelope(env *Envelope) (*Event, error) {
-	payload, err := c.decode(env.Type, env.SchemaVersion, env.Data)
+func (c *Client) eventFromEnvelope(ctx context.Context, env *Envelope) (*Event, error) {
+	payload, err := c.decode(ctx, env.Type, env.SchemaVersion, env.Data)
 	if err != nil {
 		return nil, err
 	}

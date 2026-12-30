@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -305,7 +304,7 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 
 // encryptFields seals the named top-level fields of a JSON document under
 // the stream's data key, but for null. What looks sealed is sealed too: it is a value of the service that begins like that. Who has a document
-// with fields that Loom has sealed names the others (unsealed).
+// with fields that Loom has sealed names the others (unsealed). A field that fields has twice is sealed once.
 //
 // Sealing a field may mint or unwrap the stream's key (dek), a KeyWrapper
 // call that can reach a KMS over the network. Callers that also hold a
@@ -333,7 +332,10 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 			return nil, err
 		}
 	}
-	for _, f := range fields {
+	for i, f := range fields {
+		if slices.Contains(fields[:i], f) {
+			continue
+		}
 		raw, ok := doc[f]
 		if redacted && key == nil {
 			delete(doc, f)
@@ -398,69 +400,15 @@ func (c *Client) decryptFields(ctx context.Context, q querier, namespace string,
 	return json.Marshal(opened)
 }
 
-// writesItself is whether a type has an encoder of its own. That can write the value of a @pii field anywhere, and not only under the name
-// of the field, so a dead letter has what it wrote sealed as a whole. It is so too if the type is not known, since the service's code panicked.
-func writesItself(t reflect.Type, unknown error) bool {
-	encoder := reflect.TypeFor[json.Marshaler]()
-	return unknown != nil || t != nil && (t.Implements(encoder) || reflect.PointerTo(t).Implements(encoder))
-}
-
-// sealWhole seals a document under the stream's key, and not only fields of it.
-func (c *Client) sealWhole(ctx context.Context, q querier, namespace string, id uuid.UUID, doc []byte) (json.RawMessage, error) {
-	var sealed struct {
-		Doc json.RawMessage `json:"doc"`
-	}
-	raw, err := c.encryptFields(ctx, q, namespace, id, slices.Concat([]byte(`{"doc":`), doc, []byte(`}`)), []string{"doc"})
-	if err == nil {
-		err = json.Unmarshal(raw, &sealed)
-	}
-	return sealed.Doc, err
-}
-
-// sealStored is a document from the store as a dead letter has it: with those of fields sealed that are not yet, and then as a whole if that is asked.
-func (c *Client) sealStored(ctx context.Context, q querier, namespace string, id uuid.UUID, raw json.RawMessage, fields []string, whole bool) (json.RawMessage, error) {
-	if isSealed(raw) {
-		return raw, nil // as a whole
-	}
+// sealStored is a document from the store as a dead letter has it: with those of fields sealed that are not yet.
+func (c *Client) sealStored(ctx context.Context, q querier, namespace string, id uuid.UUID, raw json.RawMessage, fields []string) (json.RawMessage, error) {
 	var doc map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &doc)
 	plain := slices.DeleteFunc(unsealed(raw, fields), func(name string) bool { return len(doc[name]) == 0 || string(doc[name]) == "null" })
-	if len(plain) > 0 {
-		var err error
-		if raw, err = c.encryptFields(ctx, q, namespace, id, raw, plain); err != nil {
-			return nil, err
-		}
-	}
-	if !whole || len(raw) == 0 || string(raw) == "null" {
+	if len(plain) == 0 {
 		return raw, nil
 	}
-	return c.sealWhole(ctx, q, namespace, id, raw)
-}
-
-// errWholeErased is that the key of what sealWhole has sealed was shredded.
-var errWholeErased = errors.New("loom: this dead letter or retry cannot run again, since what it holds was erased with its stream's key")
-
-// openWhole opens what sealWhole has sealed. For any other document, whole is false.
-func (c *Client) openWhole(ctx context.Context, q querier, namespace string, id uuid.UUID, raw json.RawMessage, when sealedWhen) (doc json.RawMessage, whole bool, err error) {
-	if !isSealed(raw) {
-		return raw, false, nil
-	}
-	fields := map[string]json.RawMessage{"doc": raw}
-	opened, err := json.Marshal(fields)
-	if err == nil {
-		opened, err = c.decryptFields(ctx, q, namespace, id, opened, []string{"doc"}, when)
-	}
-	if err != nil {
-		return nil, true, err
-	}
-	clear(fields)
-	if err := json.Unmarshal(opened, &fields); err != nil {
-		return nil, true, err
-	}
-	if fields["doc"] == nil {
-		return nil, true, errWholeErased
-	}
-	return fields["doc"], true, nil
+	return c.encryptFields(ctx, q, namespace, id, raw, plain)
 }
 
 func isSealed(raw json.RawMessage) bool {

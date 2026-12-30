@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,7 +91,7 @@ func (c *Client) openPIIFields(ctx context.Context, q querier, namespace string,
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
 		raw, ok := doc[f]
-		if !ok || !isSealed(raw) {
+		if !ok || !isSealed(raw) || slices.Contains(fields[:i], f) { // the value of one that is opened can look sealed
 			continue
 		}
 		if key == nil { // shredded: redact

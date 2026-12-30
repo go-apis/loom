@@ -1572,7 +1572,7 @@ func fullLadder(t *testing.T, store e2e.ResourceStore) (r *deliveryRig, stuck in
 	parks := func(seq int64, n int) {
 		evt, err := r.loggedEvent(t.Context(), delivery{process: "notify", service: "shop", seq: seq})
 		r.ok(err)
-		evt, err = r.decodeEvent(evt)
+		evt, err = r.decodeEvent(t.Context(), evt)
 		r.ok(err)
 		r.ok(r.park(t.Context(), "process:notify", evt, errClosed))
 		for range n - 1 {
@@ -1707,7 +1707,7 @@ func TestAHeldLetterIsOffTheLadder(t *testing.T) {
 			r.deploy(r.process(r.reaction(0, "Paid")))
 			evt, err := r.loggedEvent(t.Context(), delivery{process: "notify", service: "shop", seq: r.pay()})
 			r.ok(err)
-			evt, err = r.decodeEvent(evt)
+			evt, err = r.decodeEvent(t.Context(), evt)
 			r.ok(err)
 			r.ok(r.park(t.Context(), "process:notify", evt, errClosed))
 			r.ok(saveCheckpoint(t.Context(), r.db, "shop", "process:notify", evt.GlobalSeq))

@@ -206,7 +206,7 @@ func TestAnUndecodableEventKeepsItsEnvelope(t *testing.T) {
 				r.letters(0)
 				redrove := took
 				took = nil
-				want, err := r.eventFromEnvelope(&env)
+				want, err := r.eventFromEnvelope(t.Context(), &env)
 				if err != nil {
 					t.Fatal(err)
 				}

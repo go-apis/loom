@@ -501,8 +501,6 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		Service     string    `json:"service"`
 		GlobalSeq   int64     `json:"global_seq"`
 		At          time.Time `json:"at"`
-		TargetSpace string    `json:"command_namespace"` // beside a command that is sealed as a whole (parkTimer)
-		TargetID    uuid.UUID `json:"command_aggregate_id"`
 	}
 	withheld := func() DeadLetter {
 		d.Error, d.Failure = storedTexts(d.Error, d.Failure, false)
@@ -515,7 +513,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		return d, nil // no event and no command
 	}
 	body := "data"
-	var fields []string
+	var declared, fields []string // by this build, and with those that are sealed already
 	var shape reflect.Type
 	var known []*knownValues
 	var unknown error               // the shape
@@ -533,20 +531,20 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		kept.Envelope, err = withoutValues(given.Envelope, body, fields, unread)
 	}()
 	if d.Runner == "timer" {
-		body, fields = "command", c.reg.piiForCommand(head.CommandType)
+		body, declared = "command", c.reg.piiForCommand(head.CommandType)
+		fields = declared
 		shape, unknown = c.commandType(head.CommandType)
-		head.Namespace, head.AggregateID = head.TargetSpace, head.TargetID
 		_ = json.Unmarshal(top[body], &head) // the target is in the command
 	} else {
 		if def := c.reg.eventDef(head.Type); def != nil {
-			fields = def.PII
+			declared, fields = def.PII, def.PII
 			shape, unknown = payloadType(def)
 		}
 		if head.Service == c.reg.Service && head.GlobalSeq > 0 {
 			unread = true
-			logged, declared, found, err := c.loggedValues(ctx, c.db, head.GlobalSeq, head.Type, head.AggregateID)
+			logged, all, found, err := c.loggedValues(ctx, c.db, head.GlobalSeq, head.Type, head.AggregateID)
 			if found {
-				fields = declared
+				fields = all
 			}
 			unread = err != nil && !found
 			switch {
@@ -557,34 +555,27 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 			}
 		}
 	}
-	rests, whole, err := c.openWhole(ctx, c.db, head.Namespace, head.AggregateID, top[body], sealed)
-	if errors.Is(asked(err), errWholeErased) {
-		return withheld(), nil
-	}
-	if err != nil {
-		return d, err
-	}
-	if !whole { // else what is sealed in it is known: the @pii fields of a command, and nothing of an event
-		fields = withSealed(fields, rests)
-	}
+	fields = withSealed(fields, top[body])
 	if len(fields) == 0 {
 		return d, nil
 	}
 	var doc map[string]json.RawMessage
-	_ = json.Unmarshal(rests, &doc)
+	_ = json.Unmarshal(top[body], &doc)
 	if doc == nil { // it could not be decoded, and the error may quote it
 		return withheld(), nil
 	}
 	plain := false
 	for _, name := range fields {
 		raw, ok := doc[name]
-		plain = plain || !whole && ok && !isSealed(raw) && string(raw) != "null"
+		plain = plain || ok && !isSealed(raw) && string(raw) != "null"
 	}
-	letter := &knownValues{fields: fields, shape: shape, doc: doc}
-	if !whole || d.Runner == "timer" || d.Runner == "retry" { // whose fields can be sealed in it too (sealStored)
-		letter, err = c.openValues(ctx, c.db, head.Namespace, head.AggregateID, rests, fields, shape, sealed)
-	}
-	if unopened := (*unopenedError)(nil); errors.As(asked(err), &unopened) && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil {
+	letter, err := c.openValues(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields, shape, sealed)
+	unopened := (*unopenedError)(nil)
+	switch shut := errors.As(asked(err), &unopened); {
+	case shut && !slices.Contains(declared, unopened.field):
+		// It can be a text of the service that begins like a sealed one. It stays as it is, and what else it says is not known.
+		letter, err = nil, nil
+	case shut && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil:
 		// An older release parked it, without saying since when the command had
 		// rested. If the stream's key was replaced this takes nothing from it:
 		// the record keeps the ciphertext.

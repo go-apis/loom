@@ -129,7 +129,7 @@ func (r *Client) replayShadow(ctx context.Context, tx Tx, p *ProjectionDef, o Sh
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			event, err := r.decodeEvent(raw)
+			event, err := r.decodeEvent(ctx, raw)
 			if err != nil {
 				return nil, errShadowRead
 			}

@@ -550,7 +550,7 @@ func TestReplayRunsCommandsThatNameTheirTarget(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := live.parkTimer(ctx, live.db, fmt.Sprint("timer", i), cmd.LoomCommand(), 1, raw, nil, live.workflowNow(), errors.New("x")); err != nil {
+					if err := live.parkTimer(ctx, live.db, fmt.Sprint("timer", i), cmd.LoomCommand(), 1, raw, live.workflowNow(), errors.New("x")); err != nil {
 						t.Fatal(err)
 					}
 				}

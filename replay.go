@@ -121,7 +121,7 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 			if opts.DryRun {
 				continue
 			}
-			decoded, err := c.decodeEvent(evt)
+			decoded, err := c.decodeEvent(ctx, evt)
 			if err != nil {
 				return res, err
 			}

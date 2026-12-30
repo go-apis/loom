@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 
 	"github.com/google/uuid"
@@ -134,9 +135,9 @@ func (k *dataKey) sealFields(data []byte, fields []string) ([]byte, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	for _, f := range fields {
+	for i, f := range fields {
 		raw, ok := doc[f]
-		if !ok || string(raw) == "null" {
+		if !ok || string(raw) == "null" || slices.Contains(fields[:i], f) {
 			continue
 		}
 		var err error

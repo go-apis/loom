@@ -302,19 +302,23 @@ func valueEnd(raw []byte) int {
 }
 
 // textEnd is valueEnd for a text in quotes. Most of what is long in a letter is one, so it leaves the search to the library.
-func textEnd(raw []byte) int {
-	for i := 1; ; {
-		end := bytes.IndexByte(raw[i:], '"')
-		if end < 0 {
-			return 0
+func textEnd(raw []byte) int { return textEndBy(raw, bytes.IndexByte) }
+
+// textEndBy looks at each byte once for a quote and once for an escape: the quote that it has found stands until an escape goes past it.
+func textEndBy(raw []byte, find func(raw []byte, b byte) int) int {
+	for i, quote := 1, 0; ; {
+		if quote < i {
+			next := find(raw[i:], '"')
+			if next < 0 {
+				return 0
+			}
+			quote = i + next
 		}
-		escape := bytes.IndexByte(raw[i:i+end], '\\')
+		escape := find(raw[i:quote], '\\')
 		if escape < 0 {
-			return i + end + 1
+			return quote + 1
 		}
-		if i += escape + 2; i > len(raw) {
-			return 0
-		}
+		i += escape + 2
 	}
 }
 

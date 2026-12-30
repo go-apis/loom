@@ -53,7 +53,7 @@ func loggedEvents(t *testing.T, c *Client, n int, aggregate uuid.UUID) (all []*E
 		t.Fatalf("%d events, %v", len(raw), err)
 	}
 	for _, evt := range raw {
-		if evt, err = c.decodeEvent(evt); err != nil {
+		if evt, err = c.decodeEvent(t.Context(), evt); err != nil {
 			t.Fatal(err)
 		}
 		all = append(all, evt)

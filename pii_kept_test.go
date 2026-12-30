@@ -91,7 +91,7 @@ func (s replacedStore) told(id uuid.UUID, tin string) *Event {
 	s.tell(id, tin)
 	events, err := s.readLog(s.t.Context(), s.db, at, 1)
 	s.ok(err)
-	event, err := s.decodeEvent(events[0])
+	event, err := s.decodeEvent(s.t.Context(), events[0])
 	s.ok(err)
 	return event
 }
@@ -579,7 +579,7 @@ func TestNothingErasedIsKeptAsUnkept(t *testing.T) {
 				def.New = is.new
 				events, err := s.readLog(ctx, s.db, s.headOrZero(ctx)-1, 1)
 				s.ok(err)
-				evt, err := s.decodeEvent(events[0])
+				evt, err := s.decodeEvent(ctx, events[0])
 				s.ok(err)
 				p.React = func(ctx context.Context, e *Event) ([]Command, error) {
 					s.ok(s.Shred(ctx, e.Namespace, id))

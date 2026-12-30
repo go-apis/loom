@@ -224,11 +224,8 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 			source.shut = err
 			return nil, 0, err
 		}
-		payload, err := c.decode(e.typ, e.sv, data)
+		payload, err := c.decodeAt(ctx, e.v, e.typ, e.sv, data)
 		if err != nil {
-			if undecoded, ok := err.(*undecodedError); ok {
-				undecoded.at = fmt.Sprintf("event at version %d: ", e.v)
-			}
 			return nil, 0, err
 		}
 		if err := state.Fold(e.typ, payload); err != nil {

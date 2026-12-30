@@ -319,7 +319,7 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 	if len(evts) == 0 || evts[0].GlobalSeq != failingSeq {
 		return 0, fmt.Errorf("loom: %s stalled at seq %d, which is not in the log", runner, failingSeq)
 	}
-	evt, err := c.decodeEvent(evts[0])
+	evt, err := c.decodeEvent(ctx, evts[0])
 	if err != nil { // undecodable is one way to stall: park the raw payload
 		raw := *evts[0]
 		raw.Data = json.RawMessage(raw.raw)

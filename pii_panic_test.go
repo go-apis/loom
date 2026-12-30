@@ -149,9 +149,6 @@ func TestWhateverPanicsAFailureIsRecorded(t *testing.T) {
 				person.NewState = func() AggregateState { return &unfoldedState{} } // which folds any event
 				person.Commands[0].New = func() Command { tr.at("a constructor"); return &trapCmd{tr: tr} }
 				keyWrapper := strings.HasPrefix(kind, "KeyWrapper")
-				if keyWrapper { // a letter needs a key for a command with an encoder of its own (TestWhatAnEncoderWritesIsSealed)
-					person.Commands[0].New = func() Command { return new(tinCmd) }
-				}
 				s.reg.Events[0].New = func() any { tr.at("a constructor"); return &trapTold{tr: tr} }
 				fails := func(context.Context, AggregateState, Command) ([]any, error) { arm(); return nil, refusal }
 				works := func(context.Context, AggregateState, Command) ([]any, error) {
@@ -473,13 +470,7 @@ func TestALetterHasNoValueThatNothingSealed(t *testing.T) {
 				s.fresh()
 				err := s.park(ctx, "process:react", &evt, errors.New("refused"))
 				s.keys.down = nil
-				if down != nil && evt.key == nil { // what an encoder of the service writes is sealed as a whole, or not stored
-					if !errors.Is(err, down) || s.envelopes() != "" {
-						t.Errorf("without the KMS: %v, and the letter is %s", err, s.envelopes())
-					}
-					continue
-				}
-				s.ok(err)
+				s.ok(err) // also without the KMS: the last one is null, so there is nothing to seal
 				text := s.envelopes()
 				opened, err := s.openEnvelope(ctx, s.db, []byte(text), envelopeSealed([]byte(text), sealedWhen{}))
 				if err != nil || strings.Contains(text, trapped) || opened.Data.(*tinTold).Name != "Ada" || opened.Data.(*tinTold).Tin != "" {
@@ -488,18 +479,15 @@ func TestALetterHasNoValueThatNothingSealed(t *testing.T) {
 				pagingExec(t, s.db, `DELETE FROM loom_dead_letters`)
 			}
 		}
-		// Nor does the envelope of a timer have it, also not under the seal: what is there is as the command was stored.
+		// Nor does the envelope of a timer have it: what is there is as the command was stored.
 		stored := &twiceTell{tinCmd{CommandBase{AggregateID: uuid.New(), Namespace: "default"}, trapped, "Ada"}}
 		s.reg.Aggregates[0].Commands[0].Handle = func(context.Context, AggregateState, Command) ([]any, error) { return nil, errors.New("refused") }
 		s.ok(s.Schedule(ctx, At(stored, nowUTC().Add(-time.Hour))))
 		if n, err := (&replayRun{c: s.Client}).fireTimer(ctx); err != nil || n != 1 {
 			t.Fatal(n, err)
 		}
-		var letter struct{ Command json.RawMessage }
-		s.ok(json.Unmarshal([]byte(s.envelopes()), &letter))
-		command, whole, err := s.openWhole(ctx, s.db, "default", stored.AggregateID, letter.Command, sealedWhen{at: nowUTC()})
-		if text := s.envelopes() + string(command); err != nil || !whole || strings.Contains(text, trapped) || !strings.Contains(string(command), "Ada") {
-			t.Errorf("the letter of a timer: %s, %v", text, err)
+		if text := s.envelopes(); strings.Contains(text, trapped) || !strings.Contains(text, "Ada") {
+			t.Errorf("the letter of a timer has %s", text)
 		}
 	})
 }
@@ -608,9 +596,9 @@ func (c *elseCmd) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]any{"aggregate_id": c.AggregateID, "namespace": c.Namespace, "tin": c.Tin, "name": c.Name + " " + c.Tin})
 }
 
-// TestWhatAnEncoderWritesIsSealed: in a dead letter or a retry nothing that an encoder of the service has written can be read, under whatever name. The
-// letter can be redriven all the same, and after a shred it keeps nothing.
-func TestWhatAnEncoderWritesIsSealed(t *testing.T) {
+// TestAnEncoderCanWriteOtherNames: an encoder of the service can write a value under another name than its field's, or in another field. Nothing seals that, as in
+// v0.223.0. A redrive gives the service the values as they were all the same, and the texts that Loom stores have none.
+func TestAnEncoderCanWriteOtherNames(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		s := replacedClient(t, store, 100)
 		ctx := operator(t.Context(), "ada")
@@ -632,15 +620,15 @@ func TestWhatAnEncoderWritesIsSealed(t *testing.T) {
 			pagingExec(t, s.db, `UPDATE loom_timers SET fire_at=$1`, nowUTC().Add(-time.Hour))
 			return (&replayRun{c: s.Client}).fireTimer(ctx)
 		}
-		// letter is the only one. Its texts have no value either.
+		// letter is the only one.
 		letter := func() int64 {
 			t.Helper()
 			all, err := s.DeadLetters(ctx, 0)
 			if err != nil || len(all) != 1 {
 				t.Fatalf("%+v, %v", all, err)
 			}
-			if text := string(all[0].Envelope); strings.Contains(text, trapped) || strings.Contains(text, "Ada") || !strings.Contains(text, piiPrefix) || strings.Contains(all[0].Error, trapped) {
-				t.Errorf("the letter has %q, %s", all[0].Error, text)
+			if strings.Contains(all[0].Error, trapped) || !strings.Contains(all[0].Error, "refused for") {
+				t.Errorf("the letter says %q", all[0].Error)
 			}
 			return all[0].ID
 		}
@@ -661,8 +649,12 @@ func TestWhatAnEncoderWritesIsSealed(t *testing.T) {
 				s.ok(s.exhausted(ctx, "process:react", react, evt, refusal, 3))
 				var raw []byte
 				s.ok(s.db.QueryRow(ctx, `SELECT command FROM loom_timers`).Scan(&raw))
-				if text := string(raw); strings.Contains(text, trapped) || strings.Contains(text, "Ada") || !strings.Contains(text, piiPrefix) {
-					t.Errorf("the retry has %s", text)
+				var kept struct {
+					LastError string `json:"last_error"`
+				}
+				s.ok(json.Unmarshal(raw, &kept))
+				if strings.Contains(kept.LastError, trapped) || !strings.Contains(kept.LastError, "refused for") {
+					s.t.Errorf("the retry says %q", kept.LastError)
 				}
 				if n, err := fires(); err != nil || n != 1 {
 					t.Fatal(n, err)
@@ -707,13 +699,14 @@ func TestWhatAnEncoderWritesIsSealed(t *testing.T) {
 					stream := uuid.New()
 					parks(stream)
 					id := letter()
+					sealed := way == "a timer" // whose encoder writes the tin under its name too
 					if shred {
 						s.ok(s.Shred(ctx, "default", stream))
 						*s.seen = ""
-						if err := s.RedriveDeadLetter(ctx, id); !errors.Is(err, errWholeErased) || *s.seen != "" {
+						if err := s.RedriveDeadLetter(ctx, id); err == nil || sealed && !strings.HasPrefix(*s.seen, ", Ada") {
 							t.Errorf("redriven after a shred: %v, and the service has seen %q", err, *s.seen)
 						}
-					} else {
+					} else if sealed {
 						s.keys.down = errors.New("the KMS is down")
 						if _, err := s.fresh().DismissDeadLetter(ctx, id, "x"); err == nil || !strings.Contains(err.Error(), "the KMS is down") {
 							t.Errorf("dismissed without the KMS: %v", err)
@@ -722,8 +715,8 @@ func TestWhatAnEncoderWritesIsSealed(t *testing.T) {
 					}
 					out, err := s.DismissDeadLetter(ctx, id, "x")
 					s.ok(err)
-					if text := string(out.Envelope); strings.Contains(text+out.Error, trapped) || strings.Contains(text, "Ada") || shred != (out.Error == withheldError) {
-						t.Errorf("dismissed (shredded %t), it has %q, %s", shred, out.Error, text)
+					if strings.Contains(out.Error, trapped) || sealed && shred != (out.Error == withheldError) {
+						t.Errorf("dismissed (shredded %t), it says %q", shred, out.Error)
 					}
 				}
 			})
@@ -750,10 +743,11 @@ func TestWhatAnEncoderWritesIsSealed(t *testing.T) {
 }
 
 // TestATimerKnowsWhoWroteItsCommand: the command that a service arms a timer with can be of another type than the one that the registry makes, and only
-// that type has an encoder of its own. Its letter is sealed as a whole all the same. The next command under that key is taken for what it is.
+// that type has an encoder of its own. Its @pii fields are sealed all the same, and a redrive has the values. What it writes under another name is not
+// sealed, as in v0.223.0. The next command under that key is taken for what it is.
 func TestATimerKnowsWhoWroteItsCommand(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		s := replacedClient(t, store, 100)
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := replacedClient(t, store.Own(t), 100)
 		ctx := operator(t.Context(), "ada")
 		tell := s.reg.Aggregates[0].Commands[0] // whose New makes a tinCmd
 		handle := tell.Handle
@@ -761,6 +755,11 @@ func TestATimerKnowsWhoWroteItsCommand(t *testing.T) {
 			return &tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, trapped, "Ada"}
 		}
 		later := func(cmd Command) Command { return WithKey(After(cmd, time.Hour), "k") }
+		sealedTin := func(letter string) bool {
+			var doc struct{ Command map[string]json.RawMessage }
+			s.ok(json.Unmarshal([]byte(letter), &doc))
+			return isSealed(doc.Command["tin"])
+		}
 		parks := func() (id int64, text string) {
 			t.Helper()
 			tell.Handle = func(context.Context, AggregateState, Command) ([]any, error) { return nil, errors.New("refused") }
@@ -771,34 +770,43 @@ func TestATimerKnowsWhoWroteItsCommand(t *testing.T) {
 			tell.Handle = handle
 			return openLetters(t, s.Client)[0], s.envelopes()
 		}
-		for way, arms := range map[string]func(id uuid.UUID){
-			"Schedule": func(id uuid.UUID) { s.ok(s.Schedule(ctx, later(&elseCmd{*plain(id)}))) },
+		var own func(id uuid.UUID) Command
+		ways := map[string]func(id uuid.UUID){
+			"Schedule": func(id uuid.UUID) { s.ok(s.Schedule(ctx, later(own(id)))) },
 			"a policy": func(id uuid.UUID) {
 				s.reg.Policies = []*ReactorDef{{Name: "later", Events: []string{"Told"}, React: func(context.Context, *Event) ([]Command, error) {
-					return []Command{later(&elseCmd{*plain(id)})}, nil
+					return []Command{later(own(id))}, nil
 				}}}
 				s.tell(id, "z")
 				s.reg.Policies = nil
 			},
+		}
+		for encoder, make := range map[string]func(id uuid.UUID) Command{
+			"that keeps the names":   func(id uuid.UUID) Command { return &ownCmd{*plain(id)} },
+			"that writes other ones": func(id uuid.UUID) Command { return &elseCmd{*plain(id)} },
 		} {
-			id := uuid.New()
-			arms(id)
-			letter, text := parks()
-			if strings.Contains(text, trapped) || strings.Contains(text, "Ada") || !strings.Contains(text, piiPrefix) {
-				t.Errorf("%s: the letter has %s", way, text)
-			}
-			s.ok(s.fresh().RedriveDeadLetter(ctx, letter))
-			if state, _, err := s.Load(ctx, "Person", "default", id); err != nil || !strings.HasSuffix(state.(*tinState).Tins, trapped) {
-				t.Errorf("%s: redriven, the stream has %+v, %v", way, state, err)
-			}
+			own = make
+			for way, arms := range ways {
+				way += ", an encoder " + encoder
+				id := uuid.New()
+				arms(id)
+				letter, text := parks()
+				if !sealedTin(text) || strings.Contains(text, trapped) != (encoder == "that writes other ones") {
+					t.Errorf("%s: the letter has %s", way, text)
+				}
+				s.ok(s.fresh().RedriveDeadLetter(ctx, letter))
+				if state, _, err := s.Load(ctx, "Person", "default", id); err != nil || !strings.HasSuffix(state.(*tinState).Tins, trapped) {
+					t.Errorf("%s: redriven, the stream has %+v, %v", way, state, err)
+				}
 
-			arms(id)
-			s.ok(s.Schedule(ctx, later(plain(id))))
-			letter, text = parks()
-			if strings.Contains(text, trapped) || !strings.Contains(text, "Ada") || !strings.Contains(text, piiPrefix) {
-				t.Errorf("%s, and then a command without an encoder: the letter has %s", way, text)
+				arms(id)
+				s.ok(s.Schedule(ctx, later(plain(id))))
+				letter, text = parks()
+				if strings.Contains(text, trapped) || !strings.Contains(text, "Ada") || !strings.Contains(text, piiPrefix) {
+					t.Errorf("%s, and then a command without an encoder: the letter has %s", way, text)
+				}
+				s.ok(s.RedriveDeadLetter(ctx, letter))
 			}
-			s.ok(s.RedriveDeadLetter(ctx, letter))
 		}
 	})
 }
@@ -817,12 +825,12 @@ func TestAHeldRetryIsSealed(t *testing.T) {
 			_, err := (&replayRun{c: s.Client}).fireTimer(ctx)
 			return err
 		}
-		for i, data := range []any{&tinTold{trapped, "Ada"}, &elseTold{tinTold{trapped, "Ada"}}} {
+		for i, data := range []any{&tinTold{trapped, "Ada"}, &ownTold{tinTold{trapped, "Ada"}}} {
 			own := i == 1 // it has an encoder of its own
 			if own {
-				told.New = func() any { return new(elseTold) }
+				told.New = func() any { return new(ownTold) }
 				react.React = func(_ context.Context, e *Event) ([]Command, error) {
-					*s.seen = "reacted to " + e.Data.(*elseTold).Tin
+					*s.seen = "reacted to " + e.Data.(*ownTold).Tin
 					return nil, nil
 				}
 			}
@@ -848,7 +856,7 @@ func TestAHeldRetryIsSealed(t *testing.T) {
 			}
 			s.keys.down = nil
 			s.ok(fires())
-			if text := s.envelopes(); strings.Contains(text, trapped) || !strings.Contains(text, piiPrefix) || own == strings.Contains(text, "Ada") || s.count(`SELECT count(*) FROM loom_timers`) != 0 {
+			if text := s.envelopes(); strings.Contains(text, trapped) || !strings.Contains(text, piiPrefix) || !strings.Contains(text, "Ada") || s.count(`SELECT count(*) FROM loom_timers`) != 0 {
 				t.Errorf("own encoder %t: the letter has %s", own, text)
 			}
 			react.Events = []string{"Told"}
@@ -881,10 +889,11 @@ func TestNothingRestsUnsealedForWantOfAKey(t *testing.T) {
 		p := *s.process("react")
 		p.Retry = &RetryPolicy{Max: 1, Min: time.Hour, MaxBackoff: time.Hour}
 		refusal := errors.New("refused for " + trapped)
-		person := s.reg.Aggregates[0]
-		person.Commands[0].New = func() Command { return new(elseCmd) }
-		person.Commands[0].Handle = func(context.Context, AggregateState, Command) ([]any, error) { return nil, refusal }
-		s.ok(s.Schedule(ctx, At(&elseCmd{tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, trapped, "Ada"}}, nowUTC().Add(-time.Hour))))
+		s.reg.Aggregates[0].Commands[0].Handle = func(context.Context, AggregateState, Command) ([]any, error) { return nil, refusal }
+		// A timer from before the field was @pii, so its command rests unsealed.
+		s.ok(s.Schedule(ctx, At(&tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, trapped, "Ada"}, nowUTC().Add(-time.Hour))))
+		unsealed := fmt.Appendf(nil, `{"aggregate_id":%q,"namespace":"default","tin":%q,"name":"Ada"}`, id, trapped)
+		pagingExec(t, s.db, `UPDATE loom_timers SET command=$1`, unsealed)
 		for name, work := range map[string]func() error{
 			"a letter": func() error { return s.park(ctx, "process:react", evt, refusal) },
 			"a retry":  func() error { return s.exhausted(ctx, "process:react", &p, evt, refusal, 3) },
@@ -899,13 +908,7 @@ func TestNothingRestsUnsealedForWantOfAKey(t *testing.T) {
 				return s.parkRetryRaw(ctx, dueTimer{key: "gone", storedAt: nowUTC()}, raw, "refused")
 			},
 			"a command from before its field was @pii": func() error {
-				person := *person
-				command := *person.Commands[0]
-				command.New = func() Command { return new(tinCmd) }
-				person.Commands = []*CommandDef{&command}
-				defer func(was *AggregateDef) { s.reg.Aggregates[0] = was }(s.reg.Aggregates[0])
-				s.reg.Aggregates[0] = &person
-				return s.parkTimer(ctx, s.db, "k", "Tell", 1, fmt.Appendf(nil, `{"aggregate_id":%q,"namespace":"default","tin":%q,"name":"Ada"}`, id, trapped), nil, nowUTC(), errors.New("refused"))
+				return s.parkTimer(ctx, s.db, "k", "Tell", 1, unsealed, nowUTC(), errors.New("refused"))
 			},
 		} {
 			timers := s.count(`SELECT count(*) FROM loom_timers`)

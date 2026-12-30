@@ -207,7 +207,7 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 				return reason
 			}
 			for _, state := range states {
-				payload, e := c.decode(row.kind, row.schema, bytes.Clone(data))
+				payload, e := c.decode(ctx, row.kind, row.schema, bytes.Clone(data))
 				if e != nil || state.Fold(row.kind, payload) != nil {
 					return "replay_failed"
 				}

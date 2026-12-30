@@ -98,7 +98,11 @@ type effectScope struct {
 	// refused is set once a replay has refused a call of the reaction
 	// (replay_isolation.go)
 	refused error
-	mu      sync.Mutex // guards refused and what plan has: a reaction can make calls side by side
+	// undecoded are the events that did not decode in the reaction, or in one that runs inside it, whose outer this is: an effect here can
+	// have the error of that one.
+	undecoded undecodedNotes
+	outer     *effectScope
+	mu        sync.Mutex // guards refused and what plan has: a reaction can make calls side by side
 }
 
 type effectScopeKey struct{}
@@ -111,8 +115,9 @@ func withEffectScope(ctx context.Context, c *Client, p *ReactorDef, evt *Event) 
 	if id, ok := ctx.Value(replayKey{}).(string); ok {
 		scope, a = "replay:"+id+"/"+scope, nil
 	}
+	outer, _ := ctx.Value(effectScopeKey{}).(*effectScope)
 	return context.WithValue(ctx, effectScopeKey{}, &effectScope{
-		c: c, p: p, scope: scope, a: a,
+		c: c, p: p, scope: scope, a: a, outer: outer,
 		target: EffectIntent{Namespace: evt.Namespace, AggregateType: evt.AggregateType, AggregateID: evt.AggregateID},
 	})
 }
@@ -135,6 +140,12 @@ func effectCallScope(ctx context.Context, api, key string) (*effectScope, error)
 		return nil, &errPlannedEffect{key: key}
 	}
 	return es, nil
+}
+
+// errorText is the text of an effect's error for its record. The error is asked for that alone, as in v0.223.0, since it goes to the reaction. It has no
+// hiddenError: none is given to the service.
+func (es *effectScope) errorText(err error) string {
+	return storableText(es.undecoded.in(asked(err).Error()))
 }
 
 func (es *effectScope) startEffect(ctx context.Context, key string) (context.Context, func(string, error)) {
@@ -198,8 +209,8 @@ func Once[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 	settleCtx := context.WithoutCancel(ctx)
 	if err != nil {
 		defer outcome("failed", err)
-		if serr := es.c.settleEffect(settleCtx, es.scope, key, nil, effectText(err)); serr != nil {
-			return zero, fmt.Errorf("loom: effect %s %s failed (%w) and the journal write also failed: %v", es.scope, key, err, serr)
+		if serr := es.c.settleEffect(settleCtx, es.scope, key, nil, es.errorText(err)); serr != nil {
+			return zero, errorf("loom: effect %s %s failed (%w) and the journal write also failed: %v", es.scope, key, err, serr)
 		}
 		return zero, err
 	}

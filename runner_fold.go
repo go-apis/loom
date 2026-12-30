@@ -67,7 +67,7 @@ func (c *Client) foldEventsBatched(ctx context.Context, tx Tx, p *ProjectionDef,
 		}
 		// decode only what this projection subscribes to, into a copy:
 		// the batch is shared with every other runner on this instance
-		evt, err := c.decodeEvent(evt)
+		evt, err := c.decodeEvent(ctx, evt)
 		if err != nil {
 			return i, errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
 		}
@@ -203,7 +203,7 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 		}
 		// decode only what this projection subscribes to, into a copy:
 		// the batch is shared with every other runner on this instance
-		evt, err := c.decodeEvent(evt)
+		evt, err := c.decodeEvent(ctx, evt)
 		if err != nil {
 			return i, errorf("projection %s at seq %d (%s): %w", p.Name, events[i].GlobalSeq, events[i].Type, err)
 		}

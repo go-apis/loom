@@ -101,7 +101,7 @@ func (i *isolation) first(key string) bool {
 func (i *isolation) failed(runner string, err error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.failures = append(i.failures, replay.Failure{At: i.now(), Runner: runner, Error: err.Error()})
+	i.failures = append(i.failures, replay.Failure{At: i.now(), Runner: runner, Error: asked(err).Error()})
 }
 
 func (i *isolation) calls() []replay.Call {
@@ -169,11 +169,12 @@ func (c *Client) tapCommands(ctx context.Context, cmds []Command) (context.Conte
 				t.note(cmd, MetaFrom(ctx))
 			}
 		}
+		said := asked(err)
 		t.i.mu.Lock()
 		defer t.i.mu.Unlock()
 		for _, n := range t.notes {
 			if err != nil {
-				n.Error = err.Error()
+				n.Error = said.Error()
 			}
 			t.i.commands = append(t.i.commands, n)
 		}
@@ -208,7 +209,7 @@ func describeCommand(cmd Command, now time.Time, cause string, fireAt func(*sche
 		data, err := json.Marshal(cmd)
 		if err != nil {
 			failed = errors.Join(failed, err)
-			data, _ = json.Marshal(err.Error())
+			data, _ = json.Marshal(asked(err).Error())
 		}
 		notes = append(notes, replay.Command{At: now, Cause: cause, How: how,
 			Command: cmd.LoomCommand(), Namespace: ns, Target: id.String(), Key: key, FireAt: at, Data: data})

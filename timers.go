@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -108,13 +107,6 @@ func timerKey(cmd Command, explicit string) string {
 	return cmd.LoomCommand() + "/" + ns + "/" + id.String()
 }
 
-// timerMeta is the meta of a timer. OwnEncoder is that the command was written by an encoder of its own type (writesItself). Whoever parks it
-// cannot ask that type: the registry may make another one.
-type timerMeta struct {
-	Metadata
-	OwnEncoder bool `json:"own_encoder,omitempty"`
-}
-
 func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, meta Metadata) error {
 	data, err := json.Marshal(sc.Command)
 	if err != nil {
@@ -123,8 +115,7 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 	if data, err = c.sealCommand(ctx, tx, sc.Command, data); err != nil {
 		return err
 	}
-	own := len(c.reg.piiForCommand(sc.LoomCommand())) > 0 && writesItself(reflect.TypeOf(sc.Command), nil)
-	metaRaw, err := json.Marshal(timerMeta{meta, own})
+	metaRaw, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
@@ -266,7 +257,7 @@ func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) err
 	}
 	defer tx.Rollback(ctx)
 	c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
-	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, d.storedAt, fireErr); err != nil {
+	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {
@@ -398,9 +389,9 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 	return lastErr
 }
 
-// parkTimer keeps the command of a timer as it was stored, with its @pii fields sealed. It is sealed as a whole if the type that it was armed
-// with, or the registry's, has an encoder of its own (writesItself). It is an error if there is no key for that now: the timer stays, and is due again.
-func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte, storedAt time.Time, cause error) error {
+// parkTimer keeps the command of a timer as it was stored, with its @pii fields sealed, also if it is from before they were @pii. It is
+// an error if there is no key for that now: the timer stays, and is due again.
+func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, cmdVersion int, cmdRaw []byte, storedAt time.Time, cause error) error {
 	command := json.RawMessage(cmdRaw)
 	if !json.Valid(cmdRaw) {
 		command, _ = json.Marshal(string(cmdRaw))
@@ -409,16 +400,11 @@ func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, c
 	if fields := c.reg.piiForCommand(cmdType); len(fields) > 0 {
 		var target CommandBase
 		_ = json.Unmarshal(cmdRaw, &target)
-		var meta timerMeta
-		_ = json.Unmarshal(metaRaw, &meta)
-		shape, unknown := c.commandType(cmdType)
-		sealed, err := c.sealStored(ctx, q, target.Namespace, target.AggregateID, command, fields, meta.OwnEncoder || writesItself(shape, unknown))
+		sealed, err := c.sealStored(ctx, q, target.Namespace, target.AggregateID, command, fields)
 		if err != nil {
 			return errorf("loom: the command %s cannot be sealed for its dead letter: %w", cmdType, asked(err))
 		}
-		if doc["command"] = sealed; isSealed(sealed) {
-			doc["command_namespace"], doc["command_aggregate_id"] = target.Namespace, target.AggregateID
-		}
+		doc["command"] = sealed
 	}
 	envelope, _ := json.Marshal(doc)
 	envelope = markSealed(envelope, sealedWhen{at: storedAt})

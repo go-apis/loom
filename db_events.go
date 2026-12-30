@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type storedEvent struct {
@@ -20,63 +23,117 @@ type storedEvent struct {
 // with no declared upcasts keep the permissive behavior: any version
 // unmarshals as-is (additive changes stay free). An upcast never gets an
 // event without data: it could make one up.
-func (c *Client) decode(eventType string, storedVersion int, data []byte) (any, error) {
+func (c *Client) decode(ctx context.Context, eventType string, storedVersion int, data []byte) (any, error) {
+	return c.decodeAt(ctx, 0, eventType, storedVersion, data)
+}
+
+// decodeAt is decode for an event whose version in its stream is known, which is 1 or more.
+func (c *Client) decodeAt(ctx context.Context, version int, eventType string, storedVersion int, data []byte) (any, error) {
+	payload, data, refused, err := c.unwrapped(eventType, storedVersion, data)
+	if refused != nil {
+		return nil, undecoded(ctx, version, eventType, c.reg.eventDef(eventType), data, refused)
+	}
+	return payload, err
+}
+
+// unwrapped is decode with the error of the decoder by itself, as refused, which is not asked for its text, and with what the decoder was given.
+func (c *Client) unwrapped(eventType string, storedVersion int, data []byte) (payload any, given []byte, refused, err error) {
 	def := c.reg.eventDef(eventType)
 	if def == nil {
-		return nil, &UnknownEventError{Type: eventType}
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("decode %s: the event has no data", eventType)
+		return nil, nil, nil, &UnknownEventError{Type: eventType}
 	}
 	if len(def.Upcasts) > 0 {
+		none := len(data) == 0
 		v := storedVersion
 		if v == 0 {
 			v = 1 // rows from before @v existed
 		}
 		if v > def.SchemaVersion {
-			return nil, &UpcastError{Type: def.Name, Stored: v, To: def.SchemaVersion}
+			return nil, nil, nil, &UpcastError{Type: def.Name, Stored: v, To: def.SchemaVersion}
 		}
 		for ; v < def.SchemaVersion; v++ {
 			fn := def.Upcasts[v]
 			if fn == nil {
-				return nil, &UpcastError{Type: def.Name, Stored: storedVersion, At: v, To: def.SchemaVersion}
+				return nil, nil, nil, &UpcastError{Type: def.Name, Stored: storedVersion, At: v, To: def.SchemaVersion}
+			}
+			if none {
+				return nil, nil, nil, fmt.Errorf("decode %s: the event has no data", eventType)
 			}
 			out, err := fn(data)
 			if err != nil {
-				return nil, &UpcastError{Type: def.Name, Stored: storedVersion, At: v, To: def.SchemaVersion, Err: err}
+				return nil, nil, nil, &UpcastError{Type: def.Name, Stored: storedVersion, At: v, To: def.SchemaVersion, Err: err}
 			}
 			data = out
 		}
 	}
-	payload := def.New()
+	payload = def.New()
 	if err := json.Unmarshal(data, payload); err != nil {
-		return nil, undecoded(def, data, err)
+		return nil, data, err, nil
 	}
-	return payload, nil
+	return payload, data, nil, nil
 }
 
 // undecodedError is that Loom could not decode the data of an event with @pii fields. The decoder's error can quote a value, and what
 // reads the event can be work on another one, or on none, that does not know the value to hide. So a caller gets that error, and what Loom
-// stores has kept in its place, which says where it failed (undecodedIn). That is found out only then: it decodes again and asks the decoder's
-// error, which a caller can be the first to ask.
+// stores has kept in its place, which says where it failed (undecodedIn). That is found out only then, as it decodes again.
+//
+// The decoder's error is asked for its text once, as it is wrapped, as in v0.223.0: what it says can hang on how often it was asked. All that is
+// stored of it is made from that one text.
 type undecodedError struct {
 	wrapped
-	at   string // of the event in its stream, if that is known
+	at   string // where the event is in its stream, if that is known
 	kept func() string
 }
 
-// undecodedIn is text, of err, with what is kept of each undecodedError in it. It looks for the text of that as it stands, and as it is between the
-// quotes of %q and of json.Marshal.
+// in is text with what is kept in the place of what e says. It looks for that as it stands, and as it is between the quotes of %q and of json.Marshal.
+func (e *undecodedError) in(text string) string {
+	quoted := strconv.Quote(e.text)
+	inJSON, _ := json.Marshal(e.text)
+	forms := []string{e.text, quoted[1 : len(quoted)-1], string(inJSON[1 : len(inJSON)-1])}
+	if !slices.ContainsFunc(forms, func(said string) bool { return strings.Contains(text, said) }) {
+		return text
+	}
+	kept := e.at + e.kept()
+	return strings.NewReplacer(forms[0], kept, forms[1], kept, forms[2], kept).Replace(text)
+}
+
+// undecodedNotes are the undecodedErrors of a reaction, noted beside them as they are made. So the text of an effect's error can be stored without what they
+// say, and the error is not asked for its cause: the reaction gets it, and can be the first to ask. A call that did not get the reaction's context
+// notes nothing. Its zero value is ready, so a scope that says nothing of it has it too.
+type undecodedNotes struct {
+	mu   sync.Mutex
+	said map[string]*undecodedError // by what they say, the last one of each: a reaction can try again and again
+}
+
+func (n *undecodedNotes) add(e *undecodedError) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.said == nil {
+		n.said = map[string]*undecodedError{}
+	}
+	n.said[e.Error()] = e
+}
+
+// in is text with what is kept in the place of what each of them says. The longest comes first, since one can have the text of another in it.
+func (n *undecodedNotes) in(text string) string {
+	n.mu.Lock()
+	all := slices.Collect(maps.Values(n.said))
+	n.mu.Unlock()
+	slices.SortFunc(all, func(a, b *undecodedError) int { return len(b.text) - len(a.text) })
+	for _, e := range all {
+		text = e.in(text)
+	}
+	return text
+}
+
+// undecodedIn is text, of err, with what is kept of each undecodedError in it.
 func undecodedIn(err error, text string) string {
 	var within []error
 	switch e := err.(type) {
 	case nil:
 		return text
 	case *undecodedError:
-		said, kept := e.Error(), e.at+e.kept()
-		quoted := strconv.Quote(said)
-		inJSON, _ := json.Marshal(said)
-		return strings.NewReplacer(said, kept, quoted[1:len(quoted)-1], kept, string(inJSON[1:len(inJSON)-1]), kept).Replace(text)
+		return e.in(text)
 	case *askedError:
 		within = []error{e.error}
 	case interface{ Unwrap() error }:
@@ -91,12 +148,24 @@ func undecodedIn(err error, text string) string {
 	return text
 }
 
-func undecoded(def *EventDef, data []byte, cause error) error {
+// undecoded names the event as it is stored, which can be an alias of what def calls it.
+func undecoded(ctx context.Context, version int, eventType string, def *EventDef, data []byte, cause error) error {
 	if len(def.PII) == 0 {
-		return errorf("decode %s: %w", def.Name, cause)
+		return errorf("decode %s: %w", eventType, cause)
 	}
-	return &undecodedError{wrapped: wrapf("decode %s: %w", def.Name, cause), kept: sync.OnceValue(func() string {
+	e := &undecodedError{wrapped: wrapf("decode %s: %w", eventType, cause)}
+	// same says whether a field alone fails as the event did. What is asked for its text is only an error that a decoder of the standard library has just
+	// made. Of any other the type has to do, since it can be the one of the service again.
+	same := func(err error) bool {
+		switch err.(type) {
+		case *json.UnmarshalTypeError, *time.ParseError:
+			return e.text == fmt.Sprintf("decode %s: %s", eventType, err.Error())
+		}
+		return reflect.TypeOf(err) == reflect.TypeOf(cause)
+	}
+	e.kept = sync.OnceValue(func() string {
 		what := "its data"
+		var refused []string
 		_, _ = guarded(func() (any, error) { // the decoder can be the service's
 			var doc map[string]json.RawMessage
 			_ = json.Unmarshal(data, &doc)
@@ -105,14 +174,25 @@ func undecoded(def *EventDef, data []byte, cause error) error {
 					continue
 				}
 				alone, _ := json.Marshal(map[string]json.RawMessage{name: value})
-				if err := json.Unmarshal(alone, def.New()); err != nil && err.Error() == cause.Error() {
-					what = fmt.Sprintf("its field %q", name)
+				if err := json.Unmarshal(alone, def.New()); err != nil && same(err) {
+					refused = append(refused, name)
 				}
 			}
 			return nil, nil
 		})
-		return fmt.Sprintf("decode %s: %s is refused (%T)", def.Name, what, cause)
-	})}
+		if len(refused) == 1 { // else nothing says which one it was
+			what = fmt.Sprintf("its field %q", refused[0])
+		}
+		return fmt.Sprintf("decode %s: %s is refused (%T)", eventType, what, cause)
+	})
+	if version > 0 {
+		e.at = fmt.Sprintf("event at version %d: ", version)
+	}
+	es, _ := ctx.Value(effectScopeKey{}).(*effectScope)
+	for ; es != nil; es = es.outer {
+		es.undecoded.add(e)
+	}
+	return e
 }
 
 // decodeEvent decodes a log-read event's payload, returning a COPY with
@@ -120,11 +200,11 @@ func undecoded(def *EventDef, data []byte, cause error) error {
 // decoding must stay local to the caller, never a write to the shared
 // pointer. Events that already carry a payload (bus deliveries, redrives)
 // pass through untouched.
-func (c *Client) decodeEvent(evt *Event) (*Event, error) {
+func (c *Client) decodeEvent(ctx context.Context, evt *Event) (*Event, error) {
 	if evt.Data != nil {
 		return evt, nil
 	}
-	payload, err := c.decode(evt.Type, evt.SchemaVersion, evt.raw)
+	payload, err := c.decode(ctx, evt.Type, evt.SchemaVersion, evt.raw)
 	if err != nil {
 		return nil, err
 	}

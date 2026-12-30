@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -104,7 +103,7 @@ func (c *Client) writeLetter(ctx context.Context, q dbConn, a *attempt, l newLet
 	var evt Event
 	if _, _ = json.Unmarshal(l.envelope, &top), json.Unmarshal(l.envelope, &evt); len(top["data"]) > 0 {
 		if def := c.reg.eventDef(evt.Type); def != nil && len(def.PII) > 0 {
-			sealed, err := c.sealStored(ctx, q, evt.Namespace, evt.AggregateID, top["data"], def.PII, writesItself(payloadType(def)))
+			sealed, err := c.sealStored(ctx, q, evt.Namespace, evt.AggregateID, top["data"], def.PII)
 			if err != nil {
 				return nil, errorf("loom: the @pii fields of %s cannot be sealed for its dead letter: %w", evt.Type, asked(err))
 			}
@@ -123,8 +122,8 @@ func (c *Client) writeLetter(ctx context.Context, q dbConn, a *attempt, l newLet
 }
 
 // sealedEnvelope is an event as it rests outside the log — a dead letter
-// or a durable retry — with its @pii payload fields re-sealed, or all of its data if its
-// type has an encoder of its own (writesItself). openEnvelope reads it back.
+// or a durable retry — with its @pii payload fields re-sealed. openEnvelope
+// reads it back.
 //
 // It is an error if the key cannot be had. Then nothing is written, and the event stays where it is.
 func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) ([]byte, error) {
@@ -138,11 +137,6 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) ([]b
 	unwritten := fmt.Sprintf("its data, a %T that cannot be written as JSON", evt.Data)
 	parked := evt
 	if def != nil && len(def.PII) > 0 && evt.Data != nil {
-		shape, unknown := reflect.TypeOf(evt.Data), error(nil)
-		if _, raw := evt.Data.(json.RawMessage); raw {
-			shape, unknown = payloadType(def)
-		}
-		whole := writesItself(shape, unknown)
 		// The encoder is asked once, and what it said is sealed or left out: the next time it could say a value that nothing seals.
 		copied := *evt
 		parked = &copied
@@ -159,14 +153,9 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) ([]b
 			// With the key it was opened with, also if that is shredded by now:
 			// under a new one an erased value would come back.
 			var failed error
-			switch {
-			case evt.key != nil && whole:
-				dataRaw, failed = evt.key.sealField(dataRaw)
-			case evt.key != nil:
+			if evt.key != nil {
 				dataRaw, failed = evt.key.sealFields(dataRaw, def.PII)
-			case whole:
-				dataRaw, failed = c.sealWhole(ctx, q, evt.Namespace, evt.AggregateID, dataRaw)
-			default:
+			} else {
 				dataRaw, failed = c.encryptFields(ctx, q, evt.Namespace, evt.AggregateID, dataRaw, def.PII)
 			}
 			if failed != nil {
@@ -374,16 +363,13 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when s
 	evt := parked.Event
 	evt.is = parked.Is
 	ctx, _ = c.trackKeys(ctx)
-	data, whole, err := c.openWhole(ctx, q, evt.Namespace, evt.AggregateID, parked.Data, when)
-	if !whole {
-		data, err = c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data, when)
-	}
+	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data, when)
 	if err != nil {
 		return nil, err
 	}
 	evt.key = keyUseOf(ctx).key(evt.Namespace, evt.AggregateID)
 	evt.raw = data // for hideEvent
-	if evt.Data, err = c.decode(evt.Type, evt.SchemaVersion, data); err != nil {
+	if evt.Data, err = c.decode(ctx, evt.Type, evt.SchemaVersion, data); err != nil {
 		evt.Data = nil
 		return nil, c.hideEvent(&evt, err)
 	}
@@ -522,14 +508,9 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, due *time.Time, be
 			CommandType string          `json:"command_type"`
 			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
 			Command     json.RawMessage `json:"command"`
-			Namespace   string          `json:"command_namespace"`
-			AggregateID uuid.UUID       `json:"command_aggregate_id"`
 		}
 		if err = json.Unmarshal(raw, &parked); err == nil {
-			when := c.letterSealed(id, raw)
-			if parked.Command, _, err = c.openWhole(running, c.db, parked.Namespace, parked.AggregateID, parked.Command, when); err == nil {
-				err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil, when)
-			}
+			err = c.fireTimer(running, parked.Key, parked.CommandType, parked.Version, parked.Command, nil, c.letterSealed(id, raw))
 		}
 	default:
 		err = fmt.Errorf("loom: dead letter %d belongs to %s, which has no redrive", id, runner)

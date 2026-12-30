@@ -432,7 +432,7 @@ func TestAnErrorOfAReadModelIsAsked(t *testing.T) {
 			}
 			for _, fields := range [][]string{nil, {"tin"}} {
 				reg := &Registry{Events: []*EventDef{{Name: "Told", SchemaVersion: 1, PII: fields, New: func() any { return &unreadTold{err: err} }}}}
-				_, got := (&Client{reg: reg}).decode("Told", 1, []byte(`{"tin":"x"}`))
+				_, got := (&Client{reg: reg}).decode(t.Context(), "Told", 1, []byte(`{"tin":"x"}`))
 				if got == nil || !strings.Contains(got.Error(), "decode Told") || fields != nil && !strings.Contains(keptText(got), "is refused (*loom.moodyError)") {
 					t.Errorf("an event with the fields %v, whose decoder's error panics in %q: %v", fields, mood.panics, got)
 				}

@@ -286,17 +286,6 @@ func keptText(err error) string {
 	return hiddenIn(err, err.Error())
 }
 
-// effectText is keptText of the error of an effect, which goes to the reaction once it is recorded. So it is asked for its text alone, as in v0.223.0,
-// unless that can have the text of an undecodedError. It has no hiddenError: none is given to the service.
-func effectText(err error) string {
-	err = asked(err)
-	text := err.Error()
-	if strings.Contains(text, "decode ") { // as undecoded begins
-		text = undecodedIn(err, text)
-	}
-	return storableText(text)
-}
-
 // hiddenIn is text, of an err that is asked already, as Loom stores it. PostgreSQL takes no zero byte and no invalid UTF-8.
 func hiddenIn(err error, text string) string {
 	text = undecodedIn(err, text)
@@ -459,11 +448,8 @@ func (c *Client) hideEvent(evt *Event, err error) error {
 	given := []any{evt.Data}
 	if len(evt.raw) > 0 {
 		data, panicked := guarded(func() (any, error) {
-			data, err := c.decode(evt.Type, evt.SchemaVersion, evt.raw)
-			if err != nil {
-				return nil, nil // there are no other values
-			}
-			return data, nil
+			data, _, _, _ := c.unwrapped(evt.Type, evt.SchemaVersion, evt.raw)
+			return data, nil // nil if it cannot be decoded: then there are no other values
 		})
 		if panicked != nil {
 			docs = append(docs, unreadableDoc)
@@ -479,7 +465,7 @@ func (c *Client) hideEvent(evt *Event, err error) error {
 			raw = unreadableDoc
 		}
 		docs = append(docs, raw)
-		if writesItself(reflect.TypeOf(data), nil) {
+		if writesItself(reflect.TypeOf(data)) {
 			docs = append(docs, heldValues(data, def.PII))
 		}
 	}
@@ -502,7 +488,7 @@ func (c *Client) hideCommand(cmdType string, raw []byte, err error) error {
 		raw = unreadableDoc
 	}
 	docs := [][]byte{raw}
-	if len(raw) > 0 && writesItself(shape, unknown) {
+	if len(raw) > 0 && writesItself(shape) {
 		held, failed := guarded(func() ([]byte, error) {
 			cmd, err := c.decodeCommand(cmdType, raw)
 			return heldValues(cmd, fields), err
@@ -513,6 +499,12 @@ func (c *Client) hideCommand(cmdType string, raw []byte, err error) error {
 		docs = append(docs, held)
 	}
 	return hideFields(err, fields, shape, docs...)
+}
+
+// writesItself is whether a type has an encoder of its own. That can write the value of a @pii field under another name, or beside it.
+func writesItself(t reflect.Type) bool {
+	encoder := reflect.TypeFor[json.Marshaler]()
+	return t != nil && (t.Implements(encoder) || reflect.PointerTo(t).Implements(encoder))
 }
 
 // heldValues is a document of what the fields of a struct hold, for a type whose encoder can write them under other names (writesItself).

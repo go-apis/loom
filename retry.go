@@ -175,15 +175,15 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 				return err
 			}
 			if has == retryTimerType {
-				return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since that of another event or another process has its key %q: %w", key, cause), attempts, p.Version)
+				return c.parkNow(ctx, runner, evt, errorf("no retry could be armed, since that of another event or another process has its key %q: %w", key, cause), attempts, p.Version)
 			}
-			return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since a timer of %s has its key %q (WithKey): %w", has, key, cause), attempts, p.Version)
+			return c.parkNow(ctx, runner, evt, errorf("no retry could be armed, since a timer of %s has its key %q (WithKey): %w", has, key, cause), attempts, p.Version)
 		}
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		return err
 	}
-	return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since timers with its key %q come and go: %w", key, cause), attempts, p.Version)
+	return c.parkNow(ctx, runner, evt, errorf("no retry could be armed, since timers with its key %q come and go: %w", key, cause), attempts, p.Version)
 }
 
 // retryPending reports whether a durable retry already owns evt for p.

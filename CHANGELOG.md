@@ -87,12 +87,13 @@ In this order, for the service that goes back: here `orders`, so put its name in
      ```sql
      UPDATE loom_event_floors SET release = 41 WHERE service = 'orders' AND event_type = 'OrderPlaced';
      ```
-3. **Take `migrate verify` and `migrate apply` of `v0.223.0` out of the deploy.** Both fail for every service on the database, because of 14 columns that this release has added to
+3. **Take `migrate verify` and `migrate apply` of `v0.223.0` out of the deploy.** Both fail for every service on the database, because of 16 columns that this release has added to
    the tables that all share (`extra column; Migrate does not remove it`). **Leave the columns in place**: services on this release use them, and so does the next upgrade:
 
    | Table | Added columns |
    | --- | --- |
    | `loom_snapshots` | `shape`, `shape_version` |
+   | `loom_dedup` | `event`, `dismissed` |
    | `loom_keys` | `minted_after` |
    | `loom_loop_due` | `definition_version`, `version_hold` |
    | `loom_operation_plans` | `definition_version`, `advanced_by` |
@@ -303,8 +304,8 @@ In this order, for the service that goes back: here `orders`, so put its name in
 - **A `KeyWrapper` or an `ArchiveStore` that panics no longer ends the process** when Loom seals or reads a value: the work that needed it fails, as if it had answered an error, with the
   Go type of the panic. The log has its text and the stack. [What is still not caught](docs/notes/shredded-streams.md).
 - **A `@pii` value that itself begins with `pii:v1:` is sealed.** It was taken for a sealed one, so it rested in plain text, and the stream could not be read any more.
-- **A dead letter or a retry no longer has a `@pii` value in plain text because its key could not be had**, or because an encoder of yours writes it under another name. Without the key
-  nothing is written, and the event comes again. What a type with a `MarshalJSON` of its own has written is sealed as a whole, which `v0.223.0` cannot redrive ([more](docs/notes/shredded-streams.md#in-a-dead-letter)).
+- **A dead letter or a retry no longer has a `@pii` field in plain text because its key could not be had.** Without the key nothing is written, and the event comes again. What an encoder of yours
+  writes under another name than the field's is still not sealed ([more](docs/notes/shredded-streams.md#in-a-dead-letter)).
 - **An error whose text has a zero byte or invalid UTF-8 no longer keeps a failure from being recorded** on PostgreSQL, which refused it: the command of a batch, a timer or a retry then ran again and again.
 - **A `@pii` field that an encoder writes twice, and last as `null`, rests nowhere on SQLite.** The first value was stored in plain text.
 - **An error of your own type that panics when it is asked what it is no longer keeps Loom from recording a failure**: that of a timer, a schedule, a batch's command, a retry, a reaction, a stored event, a fold, a look or a migration,
