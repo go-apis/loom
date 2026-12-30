@@ -1,0 +1,227 @@
+service depots
+
+// A service whose rows are not everyone's: the fixture for @allow rules
+// that depend on the row.
+
+// where the caller works, and what is still there to work on
+scope covered(this.region in caller.regions)
+scope live(this.closed_at blank, this.status in [open, moving])
+
+aggregate Shipment @table
+  @allow(kind: admin)
+  @allow(
+    kind in [agent, lead], use covered, use live,
+    exists Grant(depot_id: this.depot_id, status: active, members contains caller.user),
+    not exists Hold(shipment_id: this.id)
+  ) {
+  state {
+    ref: string
+    depot_id: uuid
+    region: string
+    status: string
+    tags: [string]
+    closed_at: timestamp?
+    value_cents: int @allow(kind in [admin, lead]) @allow(kind: agent, this.tags contains shared)
+  }
+
+  command SaveShipment @allow(kind: admin) {
+    ref: string!
+    depot_id: uuid!
+    region: string!
+    status: string!
+    tags: [string]
+    closed_at: timestamp?
+    value_cents: int!
+  } -> ShipmentSaved
+
+  command MoveShipment @allow(kind: admin) @allow(kind: agent, use covered, use live) {
+    region: string!
+  } -> ShipmentMoved
+
+  event ShipmentSaved {
+    ref: string!
+    depot_id: uuid!
+    region: string!
+    status: string!
+    tags: [string]
+    closed_at: timestamp?
+    value_cents: int!
+  }
+
+  event ShipmentMoved {
+    region: string!
+  }
+}
+
+// the same rows as an entity of the document store
+entity ShipmentCard
+  @allow(kind: admin)
+  @allow(
+    kind in [agent, lead], use covered, use live,
+    exists Grant(depot_id: this.depot_id, status: active, members contains caller.user),
+    not exists Hold(shipment_id: this.id)
+  ) {
+  ref: string
+  depot_id: uuid
+  region: string
+  status: string
+  tags: [string]
+  closed_at: timestamp?
+  value_cents: int @allow(kind in [admin, lead]) @allow(kind: agent, this.tags contains shared)
+}
+
+projection shipmentCard -> ShipmentCard {
+  on ShipmentSaved
+  on ShipmentMoved
+}
+
+// who works at a depot
+record Grant @allow(kind: admin) @allow(this.members contains caller.user) {
+  state {
+    depot_id: uuid
+    status: string
+    members: [string]
+  }
+
+  command SaveGrant @allow(kind: admin) {
+    depot_id: uuid!
+    status: string!
+    members: [string]!
+  }
+}
+
+// a shipment nobody may touch
+aggregate Hold @table @allow(kind: admin) {
+  state { shipment_id: uuid }
+  command PlaceHold @allow(kind: admin) { shipment_id: uuid! } -> HoldPlaced
+  event HoldPlaced { shipment_id: uuid! }
+}
+
+// rules on whole numbers, for the ones a float cannot hold: 2^53 is
+// 9007199254740992, and the next is not a float64
+aggregate Crate @table
+  @allow(kind: admin)
+  @allow(kind: one, this.serial: caller.serial)
+  @allow(kind: some, this.serial in caller.serials)
+  @allow(kind: rest, this.serial not in caller.serials)
+  @allow(kind: batch, this.batches contains caller.serial)
+  @allow(kind: unbatched, this.batches not contains caller.serial)
+  @allow(kind: permit, exists Permit(serial: this.serial))
+  @allow(kind: unpermitted, not exists Permit(serial: this.serial)) {
+  state {
+    ref: string
+    serial: int
+    batches: [int]
+    seal: string @allow(this.serial: 9007199254740992)
+  }
+
+  command SaveCrate @allow(kind: admin) {
+    ref: string!
+    serial: int!
+    batches: [int]
+    seal: string!
+  } -> CrateSaved
+
+  command SealCrate @allow(kind: one, this.serial: caller.serial) {
+    seal: string!
+  } -> CrateSealed
+
+  event CrateSaved {
+    ref: string!
+    serial: int!
+    batches: [int]
+    seal: string!
+  }
+
+  event CrateSealed { seal: string! }
+}
+
+// the same rows as an entity of the document store
+entity CrateCard
+  @allow(kind: admin)
+  @allow(kind: one, this.serial: caller.serial)
+  @allow(kind: some, this.serial in caller.serials)
+  @allow(kind: rest, this.serial not in caller.serials)
+  @allow(kind: batch, this.batches contains caller.serial)
+  @allow(kind: unbatched, this.batches not contains caller.serial)
+  @allow(kind: permit, exists Permit(serial: this.serial))
+  @allow(kind: unpermitted, not exists Permit(serial: this.serial)) {
+  ref: string
+  serial: int
+  batches: [int]
+  seal: string @allow(this.serial: 9007199254740992)
+}
+
+projection crateCard -> CrateCard {
+  on CrateSaved
+  on CrateSealed
+}
+
+record Permit @allow(kind: admin) {
+  state { serial: int }
+  command SavePermit @allow(kind: admin) { serial: int! }
+}
+
+// rules on what a field holds when nobody set it, and when it was not a
+// field yet as its row was stored
+aggregate Label @table
+  @allow(kind: admin)
+  @allow(kind: marked, this.marker not blank)
+  @allow(kind: unmarked, this.marker blank)
+  @allow(kind: due, this.due_at not blank)
+  @allow(kind: undue, this.due_at blank)
+  @allow(kind: none, this.count: 0)
+  @allow(kind: some, this.count not in [0])
+  @allow(kind: counted, this.count not blank)
+  @allow(kind: undone, this.done: false)
+  @allow(kind: permit, exists Permit(serial: this.count)) {
+  state {
+    ref: string
+    marker: string
+    due_at: timestamp
+    count: int
+    done: bool
+    note: string @allow(this.marker not blank)
+  }
+
+  command SaveLabel @allow(kind: admin) {
+    ref: string!
+    marker: string!
+    due_at: timestamp!
+    count: int!
+    done: bool!
+    note: string!
+  } -> LabelSaved
+
+  event LabelSaved {
+    ref: string!
+    marker: string!
+    due_at: timestamp!
+    count: int!
+    done: bool!
+    note: string!
+  }
+}
+
+entity LabelCard
+  @allow(kind: admin)
+  @allow(kind: marked, this.marker not blank)
+  @allow(kind: unmarked, this.marker blank)
+  @allow(kind: due, this.due_at not blank)
+  @allow(kind: undue, this.due_at blank)
+  @allow(kind: none, this.count: 0)
+  @allow(kind: some, this.count not in [0])
+  @allow(kind: counted, this.count not blank)
+  @allow(kind: undone, this.done: false)
+  @allow(kind: permit, exists Permit(serial: this.count)) {
+  ref: string
+  marker: string
+  due_at: timestamp
+  count: int
+  done: bool
+  note: string @allow(this.marker not blank)
+}
+
+projection labelCard -> LabelCard {
+  on LabelSaved
+}

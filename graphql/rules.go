@@ -3,7 +3,8 @@ package graphql
 import (
 	"context"
 	"fmt"
-	"sort"
+	"maps"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -19,6 +20,11 @@ type gate struct {
 	// snake-case field: a list may not filter or order by a field
 	// hidden from its caller (fields.go).
 	fields map[string][]loom.Rule
+	// cli and typ are whose rows the operation reads or writes: the rules
+	// that depend on the row, and a Policy's Narrow, are about these. Nil
+	// for an operation with none.
+	cli *loom.Client
+	typ string
 }
 
 // rootGate is a root field as a probe needs it: whether it is a query
@@ -35,150 +41,135 @@ type rootGate struct {
 type stateLoader func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error)
 
 // checkRules is DefaultPolicy's @allow step. An operation with rules is
-// allowed when one of them holds for the caller: every Caller pair
-// equals the caller's attribute, and every Own field of the target
-// equals the caller attribute it names. A list has no one target, so a
-// rule holds for it on its Caller pairs alone and its Own pairs narrow
-// the rows instead (ownFilters); a probe has no target either, and
-// asks only whether a rule could hold.
+// allowed when one of them holds: everything it asks of the caller, and
+// everything it asks of the target. A list has no one target, so a rule
+// holds for it when it could hold on some row of the namespace, and what it
+// asks of the row narrows the rows instead (listRules); a probe has no
+// target either, and is answered the same way.
 //
 // An open mount is not gated, as with roles. God access (All) with no
-// attribute model keeps its meaning — everything; any Attrs map switches
-// to strict rule checks. A scoped caller with no attributes meets no
+// attribute model keeps its meaning — everything; any Attrs or Lists map
+// switches to strict rule checks. A scoped caller with no attributes meets no
 // rule, so adding @allow to a schema fails closed until the Auth hook
 // grants attributes.
 func checkRules(d Decision) error {
-	if len(d.Rules) == 0 || !d.HasAccess {
+	if len(d.Rules) == 0 || !d.HasAccess || d.Access.unruled() {
 		return nil
 	}
-	a := d.Access
-	if a.All && a.Attrs == nil {
-		return nil
-	}
-	var target map[string]any
-	loaded := false
+	held := d.Access.grants()
+	var ways, asked loom.Where
 	for _, r := range d.Rules {
-		if !callerMatches(a, r) {
+		if !r.Holds(held) {
 			continue
 		}
-		if len(r.Own) == 0 || d.List || d.Probe {
+		conds := r.Conditions(held)
+		if !(loom.Where{conds}).Possible(listNamespace(d.Namespace)) {
+			continue
+		}
+		if len(conds) == 0 || d.List || d.Probe {
 			return nil
 		}
-		if !loaded {
-			loaded = true
-			if d.Target != nil {
-				t, err := d.Target()
-				if err != nil {
-					return err
-				}
-				target = t
+		ways = append(ways, conds)
+		if len(r.Own) > 0 {
+			ok, err := d.owns(r)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
 			}
 		}
-		if owns(a, r, target) {
-			return nil
+		asked = append(asked, held.Resolve(r.Where))
+	}
+	if len(asked) == 0 {
+		return refusedRow(d)
+	}
+	if !asked.Always() {
+		ok, err := d.holds(asked)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return refusedRow(d)
 		}
 	}
-	return fmt.Errorf("access denied: %s %q is not allowed for this caller", d.Kind, d.Field)
+	if d.rows != nil {
+		d.rows.where = append(d.rows.where, ways)
+	}
+	return nil
 }
 
-// callerMatches reports whether the caller has every attribute value
-// the rule asks for, and holds every attribute its Own pairs compare
-// against — a caller with no project owns no project's rows.
-func callerMatches(a Access, r loom.Rule) bool {
-	for attr, want := range r.Caller {
-		if a.Attrs[attr] != want {
-			return false
-		}
+// owns reports whether the caller owns the target by the rule's Own pairs.
+func (d Decision) owns(r loom.Rule) (bool, error) {
+	if d.Target == nil {
+		return false, nil
 	}
-	for _, attr := range r.Own {
-		if a.Attrs[attr] == "" {
-			return false
-		}
+	target, err := d.Target()
+	if err != nil {
+		return false, err
 	}
-	return true
+	return loom.Where{loom.Rule{Own: r.Own}.Conditions(d.Access.grants())}.Match(target)
 }
 
-func owns(a Access, r loom.Rule, target map[string]any) bool {
-	for field, attr := range r.Own {
-		have, ok := target[field]
-		if !ok || blank(have) || fmt.Sprint(have) != a.Attrs[attr] {
-			return false
-		}
-	}
-	return true
-}
-
-// ownFilters is what a list is narrowed to for this caller: the Own
-// pairs of the rule that lets it in, as equality filters. No filters
-// when the operation has no rules, when a rule with no Own pairs lets
-// the caller in (it may see every row), or when no rule matches — then
-// a Policy allowed the list on grounds of its own and answers for it.
-func ownFilters(ctx context.Context, rules []loom.Rule) []loom.Filter {
-	a, has := AccessFrom(ctx)
-	if len(rules) == 0 || !has || (a.All && a.Attrs == nil) {
-		return nil
-	}
-	var narrow *loom.Rule
-	for i := range rules {
-		if !callerMatches(a, rules[i]) {
-			continue
-		}
-		if len(rules[i].Own) == 0 {
-			return nil
-		}
-		if narrow == nil {
-			narrow = &rules[i]
-		}
-	}
-	if narrow == nil {
-		return nil
-	}
-	fields := make([]string, 0, len(narrow.Own))
-	for f := range narrow.Own {
-		fields = append(fields, f)
-	}
-	sort.Strings(fields)
-	out := make([]loom.Filter, len(fields))
-	for i, f := range fields {
-		out[i] = loom.Filter{Field: f, Op: "eq", Value: a.Attrs[narrow.Own[f]]}
-	}
-	return out
-}
-
-// commandTarget is the values a command's rules compare: each Own field
-// as the stored state has it, and where the state has none (the thing
-// does not exist yet, or never set the field) as the payload gives it.
-// The state is the authority — a payload cannot claim another owner's
-// thing — so a field the two disagree on is left out, and no rule owns
-// it.
+// commandTarget is what a command's rules compare (Decision.Target, and
+// stored). The stored state is the authority — a payload cannot claim
+// another's thing, or say of a thing what is not so — and the payload speaks
+// only for a thing that does not exist yet. Own alone goes further: an Own
+// field the state never set is as the payload gives it, and one the two
+// disagree on is left out, so no rule owns it.
 //
 // given is the payload by snake names, as the schema and the rules
 // write them.
-func commandTarget(ctx context.Context, rules []loom.Rule, ns string, id uuid.UUID, given map[string]any, load stateLoader) func() (map[string]any, error) {
-	return func() (map[string]any, error) {
+func commandTarget(ctx context.Context, rules []loom.Rule, ns string, id uuid.UUID, given map[string]any, load stateLoader) (target, stored func() (map[string]any, error)) {
+	stored = sync.OnceValues(func() (map[string]any, error) {
 		state, err := load(ctx, ns, id)
+		if err != nil || state != nil {
+			return state, err
+		}
+		if given == nil {
+			given = map[string]any{}
+		}
+		return toDoc(given, ns, id.String())
+	})
+	return func() (map[string]any, error) {
+		state, err := stored()
 		if err != nil {
 			return nil, err
 		}
-		out := map[string]any{}
+		out := maps.Clone(state)
 		for _, r := range rules {
 			for field := range r.Own {
 				stored, sent := state[field], given[field]
 				switch {
 				case blank(stored):
 					out[field] = sent
-				case blank(sent) || fmt.Sprint(sent) == fmt.Sprint(stored):
-					out[field] = stored
+				case !blank(sent) && fmt.Sprint(sent) != fmt.Sprint(stored):
+					delete(out, field)
 				}
 			}
 		}
 		return out, nil
-	}
+	}, stored
 }
 
 // docTarget is a read's target: the stored doc itself.
 func docTarget(ctx context.Context, ns string, id uuid.UUID, load stateLoader) func() (map[string]any, error) {
 	return func() (map[string]any, error) { return load(ctx, ns, id) }
+}
+
+// checked is a gate whose rules its rows can answer. A schema's rules were
+// checked when it was compiled, but a related entity may be another
+// service's, and a registry may be written by hand.
+func (g gate) checked() (gate, error) {
+	if err := g.cli.CheckRules(g.typ, g.rules); err != nil {
+		return g, err
+	}
+	for _, f := range sortedNames(g.fields) {
+		if err := g.cli.CheckRules(g.typ, g.fields[f]); err != nil {
+			return g, fmt.Errorf("%s: %w", f, err)
+		}
+	}
+	return g, nil
 }
 
 // blank reports a value no rule can own: absent, empty, or the zero id.

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // Who may answer an approval, and over what. Approval.Role is a role the
@@ -153,38 +155,37 @@ func (def *CommandDef) grants(r ApprovalRecord, state AggregateState, answer App
 	if len(def.Allow) == 0 {
 		return nil
 	}
-	target := map[string]any{}
+	var target map[string]any
 	if state != nil {
 		raw, err := json.Marshal(state)
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal(raw, &target); err != nil {
+		if target, err = jsondoc.Decode(raw); err != nil {
 			return err
 		}
 		target["namespace"], target["id"] = r.Namespace, r.ID.String()
 	}
+	held := Grants{Attrs: answer.Attrs, Lists: answer.Lists}
+	var ways Where
 	for _, rule := range def.Allow {
-		if rule.holds(answer.Attrs, target) {
-			return nil
+		if rule.asks() && rule.Holds(held) {
+			ways = append(ways, rule.Conditions(held))
 		}
+	}
+	if ways.Always() {
+		return nil
+	}
+	match := answer.match
+	if match == nil {
+		match = func(doc map[string]any, w Where) (bool, error) { return w.Match(doc) }
+	}
+	if ok, err := match(target, ways); ok || err != nil {
+		return err
 	}
 	return fmt.Errorf("%w: no @allow rule of command %s holds for you", ErrNotYourApproval, def.Name)
 }
 
-// holds reports whether attrs has every value the rule asks for, and target
-// every value it owns by. A rule that asks for nothing grants nothing.
-func (r Rule) holds(attrs map[string]string, target map[string]any) bool {
-	for attr, want := range r.Caller {
-		if have, ok := attrs[attr]; !ok || have != want {
-			return false
-		}
-	}
-	for field, attr := range r.Own {
-		have, ok := target[field]
-		if !ok || have == nil || attrs[attr] == "" || fmt.Sprint(have) != attrs[attr] {
-			return false
-		}
-	}
-	return len(r.Caller)+len(r.Own) > 0
-}
+// asks reports whether the rule says anything. One that asks for nothing
+// grants nothing.
+func (r Rule) asks() bool { return len(r.Caller)+len(r.CallerIn) > 0 || r.RowRules() }

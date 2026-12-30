@@ -18,10 +18,10 @@ type AddedRow struct {
 type AddedPage struct {
 	Rows []AddedRow
 	// Next is the position to read the following page after. It can be past
-	// the last row: it also covers what the filters left out.
+	// the last row: it also covers what was left out.
 	Next int64
-	// More reports that the log may hold more at the time of the read. A
-	// page can have no rows and still have more after it.
+	// More reports that the page is full, so the log may hold more at the
+	// time of the read.
 	More bool
 }
 
@@ -33,7 +33,8 @@ type AddedPage struct {
 // row's own columns can promise.
 //
 // Filters are tested when an aggregate is reached. One that comes to match
-// later is not returned. Limit bounds how many aggregates a page looks at.
+// later is not returned. Limit counts what q.Where and the filters let
+// through, so a page is short only when the log has nothing more for it.
 // OrderBy and After do not apply.
 func (c *Client) QueryAdded(ctx context.Context, aggregate string, q Query, after int64) (AddedPage, error) {
 	table := c.tables[aggregate]
@@ -60,14 +61,17 @@ func (c *Client) QueryAdded(ctx context.Context, aggregate string, q Query, afte
 	byNamespace := map[string][]string{}
 
 	var b strings.Builder
-	b.WriteString(`SELECT global_seq, namespace, aggregate_id FROM loom_events
-		WHERE service=$1 AND aggregate_type=$2 AND version=1 AND global_seq > $3 AND global_seq <= $4`)
+	b.WriteString(`SELECT e.global_seq, e.namespace, e.aggregate_id FROM loom_events e
+		WHERE e.service=$1 AND e.aggregate_type=$2 AND e.version=1 AND e.global_seq > $3 AND e.global_seq <= $4`)
 	args := []any{c.reg.Service, aggregate, after, head}
 	if !q.AllNamespaces {
 		args = append(args, q.Namespace)
-		b.WriteString(" AND namespace=$5")
+		b.WriteString(" AND e.namespace=$5")
 	}
-	fmt.Fprintf(&b, " ORDER BY global_seq LIMIT %d", q.Limit)
+	if err := c.addedRowSQL(&b, &args, table, q); err != nil {
+		return AddedPage{}, err
+	}
+	fmt.Fprintf(&b, " ORDER BY e.global_seq LIMIT %d", q.Limit)
 	rows, err := c.db.Query(ctx, b.String(), args...)
 	if err != nil {
 		return AddedPage{}, err
@@ -92,7 +96,8 @@ func (c *Client) QueryAdded(ctx context.Context, aggregate string, q Query, afte
 	}
 
 	// An aggregate's row is written in the transaction of its events. Two
-	// namespaces can hold the same id, so each is read apart.
+	// namespaces can hold the same id, so each is read apart. The row is
+	// tested again as it is read: it may have changed since.
 	found := map[key]Row{}
 	for ns, ids := range byNamespace {
 		q.Namespace, q.AllNamespaces, q.ids = ns, false, ids
@@ -110,4 +115,31 @@ func (c *Client) QueryAdded(ctx context.Context, aggregate string, q Query, afte
 		}
 	}
 	return page, nil
+}
+
+// addedRowSQL keeps the events e whose aggregate has a row that q lets
+// through, before the limit counts them.
+func (c *Client) addedRowSQL(b *strings.Builder, args *[]any, table *tableSQL, q Query) error {
+	fmt.Fprintf(b, " AND EXISTS (SELECT 1 FROM %s t WHERE t.service=$1 AND t.namespace=e.namespace AND t.id=e.aggregate_id", quoteIdent(table.def.Name))
+	q.rows = c.rows
+	where, err := q.narrowed(args, table.def.Entity, "t", c.reg.Service, table.sqlite)
+	if err != nil {
+		return err
+	}
+	if where != "" {
+		b.WriteString(" AND " + where)
+	}
+	colType := map[string]string{}
+	for _, col := range table.def.Columns {
+		colType[col.Name] = col.Type
+	}
+	filters := tableFiltersSQL
+	if table.sqlite {
+		filters = sqliteTableFiltersSQL
+	}
+	if err := filters(b, args, colType, q.Filters); err != nil {
+		return err
+	}
+	b.WriteString(")")
+	return nil
 }

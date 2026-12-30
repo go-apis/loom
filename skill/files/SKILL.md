@@ -204,6 +204,16 @@ callers, or write REST handlers that check access again. Mount
 approvals of the gateway under its own rules. Mount
 `cli.OperatorHandler()` apart, for operators only.
 
+## Which rows a caller sees is an `@allow`
+
+Do not write a list resolver to filter by what the caller may see, or
+filter a page after reading it. Say it in the schema: `this.region in
+caller.regions`, `this.closed_at blank`, `exists Grant(depot_id:
+this.depot_id, members contains caller.user)`, with a `scope` for what
+several rules share, and fill `Access.Attrs` and `Access.Lists` (by
+namespace) in `Auth`. A field takes the same rules. For what the schema
+cannot know, call `d.Narrow` in the gateway's `Policy`.
+
 ## A change to who may see what shows in the contract
 
 A service with a gateway keeps an access contract: a test calling

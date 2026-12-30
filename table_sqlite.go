@@ -343,35 +343,13 @@ func sqliteTableListSQL(def *TableDef, service string, q Query) (string, []any, 
 	}
 
 	idsSQL(&b, &args, q.ids)
-	for _, f := range q.Filters {
-		typ, ok := colType[f.Field]
-		if !ok {
-			return "", nil, fmt.Errorf("loom: bad filter field %q", f.Field)
-		}
-		if typ == "jsonb" {
-			return "", nil, fmt.Errorf("loom: field %q is not a scalar column and cannot be filtered", f.Field)
-		}
-		if f.Op == "like" {
-			if typ != "text" {
-				return "", nil, fmt.Errorf("loom: like filter needs a string field, %q is %s", f.Field, typ)
-			}
-			// SQLite LIKE folds only ASCII: fold Unicode as the doc store does
-			args = append(args, "%"+f.Value+"%")
-			fmt.Fprintf(&b, ` AND loom_lower(%s) LIKE loom_lower($%d) ESCAPE '\'`, quoteIdent(f.Field), len(args))
-			continue
-		}
-		op, ok := map[string]string{
-			"": "=", "eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=",
-		}[f.Op]
-		if !ok {
-			return "", nil, fmt.Errorf("loom: bad filter op %q", f.Op)
-		}
-		v, err := sqliteTableArg(f.Field, typ, f.Value)
-		if err != nil {
-			return "", nil, err
-		}
-		args = append(args, v)
-		fmt.Fprintf(&b, " AND %s %s $%d", quoteIdent(f.Field), op, len(args))
+	if where, err := q.narrowed(&args, def.Entity, quoteIdent(def.Name), service, true); err != nil {
+		return "", nil, err
+	} else if where != "" {
+		b.WriteString(" AND " + where)
+	}
+	if err := sqliteTableFiltersSQL(&b, &args, colType, q.Filters); err != nil {
+		return "", nil, err
 	}
 
 	orderCol, orderType, desc, notNull := "updated_at", "timestamptz", true, true
@@ -421,4 +399,39 @@ func sqliteTableListSQL(def *TableDef, service string, q Query) (string, []any, 
 	// its rows only, not for every row the top-N sort visits
 	return fmt.Sprintf("WITH loom_page AS MATERIALIZED (%s) SELECT id, namespace, updated_at, %s FROM loom_page %s",
 		b.String(), doc, order), args, nil
+}
+
+// sqliteTableFiltersSQL is tableFiltersSQL on SQLite.
+func sqliteTableFiltersSQL(b *strings.Builder, args *[]any, colType map[string]string, filters []Filter) error {
+	for _, f := range filters {
+		typ, ok := colType[f.Field]
+		if !ok {
+			return fmt.Errorf("loom: bad filter field %q", f.Field)
+		}
+		if typ == "jsonb" {
+			return fmt.Errorf("loom: field %q is not a scalar column and cannot be filtered", f.Field)
+		}
+		if f.Op == "like" {
+			if typ != "text" {
+				return fmt.Errorf("loom: like filter needs a string field, %q is %s", f.Field, typ)
+			}
+			// SQLite LIKE folds only ASCII: fold Unicode as the doc store does
+			*args = append(*args, "%"+f.Value+"%")
+			fmt.Fprintf(b, ` AND loom_lower(%s) LIKE loom_lower($%d) ESCAPE '\'`, quoteIdent(f.Field), len(*args))
+			continue
+		}
+		op, ok := map[string]string{
+			"": "=", "eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=",
+		}[f.Op]
+		if !ok {
+			return fmt.Errorf("loom: bad filter op %q", f.Op)
+		}
+		v, err := sqliteTableArg(f.Field, typ, f.Value)
+		if err != nil {
+			return err
+		}
+		*args = append(*args, v)
+		fmt.Fprintf(b, " AND %s %s $%d", quoteIdent(f.Field), op, len(*args))
+	}
+	return nil
 }

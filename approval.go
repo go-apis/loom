@@ -283,6 +283,9 @@ type ApprovalAnswer struct {
 	// Attrs is what the answerer is, as the @allow rules of the approval's
 	// command compare it.
 	Attrs map[string]string
+	// Lists is the lists of values the answerer holds, by namespace and
+	// then by name, for the same rules (Grants.Lists).
+	Lists map[string]map[string][]string
 	// Transport is what the answer came over; empty is TransportClient.
 	// Client.AnswerApproval takes its context's instead when that has one
 	// (WithTransport), as every request to a gateway does.
@@ -290,11 +293,15 @@ type ApprovalAnswer struct {
 	// AskedAt, when set, is the ApprovalRecord.AskedAt of the request
 	// answered: if it has been asked afresh since, the answer is refused.
 	AskedAt time.Time
+
+	// match tests the asking instance's state where there is a database to
+	// ask for related rows; nil tests the state alone (Where.Match).
+	match func(doc map[string]any, w Where) (bool, error)
 }
 
 // AnswerApproval answers an open approval. The answerer (the context's
 // Metadata.Actor) must hold the approval's role and satisfy its command's
-// rules (ErrNotYourApproval), by the Roles and Attrs given, and the answer
+// rules (ErrNotYourApproval), by the Roles, Attrs and Lists given, and the answer
 // must come over a transport it takes (ErrApprovalTransport). An
 // approval that is not there, already settled, or past its deadline is
 // refused: the deadline's action stands. On an answer the approval's
@@ -306,7 +313,7 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 	agg := c.reg.aggregateDef(aggregate)
 	return c.settleApproval(ctx, aggregate, namespace, id, name, func(tx Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
 		var state AggregateState
-		if def, err := rec.command(agg); err == nil && def != nil && slices.ContainsFunc(def.Allow, func(r Rule) bool { return len(r.Own) > 0 }) {
+		if def, err := rec.command(agg); err == nil && def != nil && slices.ContainsFunc(def.Allow, Rule.RowRules) {
 			stored, version, err := c.loadState(ctx, tx, agg, namespace, id)
 			if err != nil {
 				return rec, err
@@ -314,6 +321,10 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 			if version > 0 {
 				state = stored
 			}
+		}
+		answer.match = func(doc map[string]any, w Where) (bool, error) {
+			ok, err := c.matchRows(ctx, tx, aggregate, []map[string]any{doc}, []Where{w})
+			return err == nil && ok[0], err
 		}
 		return rec.AnswerOn(agg, state, MetaFrom(ctx).Actor, answer, at)
 	})

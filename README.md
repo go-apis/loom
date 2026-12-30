@@ -1612,7 +1612,8 @@ asking for another `charset` leaves them out. A subscription selects one root fi
 - `{x}sAdded(namespace, where, limit, after)`, for a `@table` aggregate, is
   the incremental one: each row once, oldest first, in pages. The first
   payload is always sent, and is empty when there is nothing yet. Select
-  `cursor` and pass the last one received as `after` to resume. The filter
+  `cursor` and pass the last one received as `after` to resume. A page holds
+  `limit` rows until the last. The filter
   is tested once, when a row is reached: a row that comes to match later is
   not delivered, and a later update to a row does not repeat it.
 - `{x}OperationChanged(namespace, id, operationId)`, with
@@ -1749,7 +1750,69 @@ comparing:
   caller cannot claim another owner's thing by what it sends.
 - **A get** is refused unless the stored doc is the caller's.
 - **A list**, and its subscription, is narrowed to the caller's rows
-  whatever else it filters by.
+  whatever else it filters by. The rows come out of the statement that
+  pages, so a page is short only when it is the last.
+
+When several rules are for a caller, it reads the rows any of them lets
+it, one by one and in a list alike.
+
+#### Rules that compare the row
+
+A rule can compare the stored record with values, with what the caller
+holds, and with related records:
+
+```
+scope covered(this.region in caller.regions)
+scope live(this.closed_at blank, this.status in [open, moving])
+
+aggregate Shipment @table
+  @allow(kind: admin)
+  @allow(
+    kind in [agent, lead], use covered, use live,
+    exists Grant(depot_id: this.depot_id, status: active, members contains caller.user),
+    not exists Hold(shipment_id: this.id)
+  ) { … }
+```
+
+| In a rule | Holds when |
+| --- | --- |
+| `kind in [agent, lead]` | the caller's attribute is one of these |
+| `this.status: open`, `this.owner: caller.user` | the field has that value |
+| `this.status in [open, moving]` | it has one of them |
+| `this.region in caller.regions` | it is in the caller's list, of the record's namespace |
+| `this.tags contains urgent` | a list of strings, uuids, whole numbers or booleans has it, or a string has it somewhere; also `caller.attr`, `any [a, b]`, `any caller.list` |
+| `this.closed_at blank` | null, `""`, the zero uuid or time (as Loom writes it: `0001-01-01T00:00:00Z`), or an empty list; `0` and `false` are values, and what a number or boolean stored before its field was declared reads as |
+| `exists Grant(depot_id: this.depot_id, …)` | a row of that entity, record or `@table` aggregate, in the same namespace, has all of it |
+| `use covered` | the scope's conditions hold |
+
+`not` goes before `in`, `contains`, `blank` and `exists`. A `scope` is a
+named set of conditions that any rule may use, declared anywhere in the
+schema. `loom access` writes it out where it is used.
+
+`Access.Lists` is the caller's lists, by namespace and then by name:
+
+```go
+Lists: map[string]map[string][]string{
+    "east": {"regions": {"north"}},
+    "west": {"regions": {"south", "coast"}},
+}
+```
+
+Each row is compared with the list of its own namespace, so one list over
+both (`namespace: "*"`, which needs `All`) returns northern rows of east
+and southern ones of west. There is no key for every namespace. A caller
+without the attribute or list a rule names, or with an empty one, fails
+the rule, also under `not`. A field stored encrypted (`@pii`, `@secret`)
+cannot be compared.
+
+A single subscription (`{x}Changed`) is decided again on every read. When
+the row, or a row related to it, no longer passes, the stream ends with
+the refusal a get would have. A list subscription drops the row.
+A join is not narrowed by the rules of the type it returns; the rules on
+that type's fields do apply. Raw watches of a type with rules about the
+row are refused: subscribe instead.
+
+#### Fields for some callers
 
 A field can be for fewer callers than the record it is on:
 
@@ -1777,12 +1840,25 @@ test —
 — so a page written once for every caller still loads for the ones a
 field is not for. A caller may not filter or order a list by a field
 hidden from it, which would read the value back a comparison at a
-time. A field's rule compares the caller alone (`attr: value`); whose
-record it is stays a rule on the record. That makes what is hidden the
-same on every record a caller reads, so the MCP tools can say it
-before the caller asks: `describe` marks the field, a default `get` or
-`list` leaves it out and says so beside the data, and asking for it by
-name is refused. This is the one case in which the gateway answers in
+time. For a field hidden on every record, the MCP tools say so before the
+caller asks: `describe` marks the field, a default `get` or `list`
+leaves it out and says so beside the data, and asking for it by name is
+refused.
+
+A field's rule can depend on the row too, with everything above but
+`field: caller.attr` (write `this.field: caller.attr`):
+
+```
+value_cents: int @allow(kind: lead) @allow(kind: agent, this.tags contains shared)
+```
+
+An agent then gets the value on shared rows, and null with the error above
+on the others. If it filters by the field, only rows where it is shown it
+can match, so the filter tells nothing of the rest. It cannot order by the
+field at all. A hand-written resolver that returns a type with such a
+field must return the whole state, with `namespace` and `id`.
+
+A hidden field is the one case in which the gateway answers in
 part: a `Policy` that forbids a field still denies the whole operation.
 
 An upload answers to the same gates. Opening one asks for its commands
@@ -1793,7 +1869,7 @@ the caller opening it.
 `@allow` sits beside `@role`: both must pass. Attribute names and
 values are yours. A scoped caller with no `Attrs` meets no rule, so
 adding `@allow` fails closed until `Auth` grants attributes; `All`
-access with no `Attrs` map keeps god-mode semantics. A custom `Policy`
+access with neither an `Attrs` nor a `Lists` map keeps god-mode semantics. A custom `Policy`
 sees the rules as `Decision.Rules` (with `List` and a lazy `Target`)
 and inherits the checks by delegating to `DefaultPolicy`. Like `@role`,
 `@allow` gates only the gateway — and so the MCP tools — never
@@ -1912,8 +1988,37 @@ The policy runs with the request context, so relationship rules can
 load aggregates or entities through a loom client before answering.
 `ProtectWith` carries the same policy to the file and stream mounts.
 
-What no generator can guess — derived views ("my orgs"), row-scoped
-lists a policy can't filter, composite operations — mounts as a
+A policy can also narrow an operation to some rows, on top of the rules
+of the schema and of what the caller filters by:
+
+```go
+Policy: func(ctx context.Context, d loomgraphql.Decision) error {
+    if d.Field == "orders" || d.Field == "order" {
+        // only orders whose customer has a tag naming this caller's org
+        if err := d.Narrow(
+            loom.Condition{Field: "region", Op: loom.OpIn, List: "regions"},
+            loom.Condition{Related: &loom.Related{
+                Entity: "Customer", On: map[string]string{"id": "customer_id"},
+                Where: []loom.Condition{{Field: "tags", Op: loom.OpContains, Attr: "org"}},
+            }},
+        ); err != nil {
+            return err
+        }
+    }
+    return loomgraphql.DefaultPolicy(d)
+},
+```
+
+Every `Narrow` must hold. `NarrowAny` takes several lists of conditions, of
+which one must. A list puts them in its statement, before it pages; a get
+or a command tests them on the stored row, and a subscription on every
+read. A narrowing can only take rows away. One that cannot be done, as by a
+field that is not there, refuses the operation even if the policy ignores
+the error. A policy that allows a list without `DefaultPolicy` still gets
+the rows the schema's rules leave, when one of the rules is for the caller.
+
+What no generator can guess — derived views ("my orgs"), composite
+operations — mounts as a
 hand-written root field:
 
 ```go
@@ -1970,7 +2075,8 @@ they do there. The caller is who `Auth` says; `X-Actor` is not read.
 - `fields` chooses the fields. Without it you get every plain one; nested
   objects and joins come only when asked for (`fields=items.sku`).
 - The answer is `{"data": …}`. `hidden` beside it names the fields `@allow`
-  kept from this caller; asking for one by name is a 403.
+  kept from this caller on every row; asking for one by name is a 403. One
+  hidden on some rows is null there, with a `FIELD_HIDDEN` in `errors`.
 - A refusal is `{"errors": [{"message", "extensions"}]}`: 400, 401, 403, 404,
   405, 409 for a lost race, 422 for a command that rejected, 429 when throttled.
 - `Idempotency-Key` works as over GraphQL.

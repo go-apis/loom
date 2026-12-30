@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -69,6 +70,14 @@ type Access struct {
 	// adding @allow to a schema fails closed until the Auth hook grants
 	// attributes.
 	Attrs map[string]string
+	// Lists is the caller's lists of values, by namespace and then by name —
+	// the regions it covers, the teams it is in — for the schema's row rules
+	// and a Policy's Narrow to compare. Each row is compared with the list of
+	// its own namespace: what a caller holds in one says nothing of another,
+	// and there is no key for every namespace. A caller with no such list
+	// there fails the rule. Like Attrs, a non-nil map holds All access to the
+	// rules.
+	Lists map[string]map[string][]string
 	// Claims is an opaque slot for whatever the Auth hook parsed — its
 	// JWT claims, API-key record, session — carried untouched to the
 	// Policy hook's Decision. The built-in checks never read it.
@@ -174,13 +183,15 @@ type Decision struct {
 	// with none. DefaultPolicy enforces it; a custom Policy that does
 	// not delegate decides what it means.
 	Rules []loom.Rule
-	// List marks a read of many rows: its rules hold on their Caller
-	// pairs, and their Own pairs narrow the rows returned.
+	// List marks a read of many rows: its rules hold on what they ask of
+	// the caller, and what they ask of the row narrows the rows returned.
 	List bool
-	// Target reads the values the rules' Own pairs compare — the stored
-	// state of what the operation touches, and for a command its payload
-	// where the state has none. It reads the database, so it is called
-	// only when a rule needs it. Nil when the operation has no rules.
+	// Target reads the one thing the operation touches, as its rules
+	// compare it: the stored state, and for a command its payload where the
+	// thing does not exist yet. A field a rule owns by (loom.Rule.Own) is
+	// the payload's too while the state has none, and is left out when the
+	// two disagree. It reads the database, once, so it is called only when a
+	// rule needs it. Nil for a list, and for an operation on no such thing.
 	Target func() (map[string]any, error)
 	// Stage is where a @plan command is: StagePlan when its mutation
 	// is asked for a plan, StageRun when runPlan is asked to run one.
@@ -193,7 +204,7 @@ type Decision struct {
 	// an approval (loom.Approval.Command): the caller is answering, and the
 	// command does not run. Args are answerApproval's, and Target the
 	// instance that asks. Allowing it does not excuse the caller from the
-	// command's Roles and Rules, by their Access.Roles and Access.Attrs.
+	// command's Roles and Rules, by their Access.Roles, Attrs and Lists.
 	Stage string
 	// Probe marks a question, not an operation: could this caller ever
 	// run Field in Namespace? It carries no Args and no Target, and
@@ -207,6 +218,12 @@ type Decision struct {
 	// open mount (no Auth hook and no WithAccess middleware).
 	Access    Access
 	HasAccess bool
+
+	// stored is Target with nothing taken from a command's payload once the
+	// thing exists; nil when that is Target itself.
+	stored func() (map[string]any, error)
+	// rows is what Narrow narrows (row_rules.go).
+	rows *rowDecision
 }
 
 // The stages of a command (Decision.Stage).
@@ -235,7 +252,9 @@ const (
 // The ctx is the request context, so a policy may load aggregates or
 // entities through a loom client to answer relationship rules ("is
 // this client tagged to the caller's org?") — the OPA shape, with Go
-// as the rule language.
+// as the rule language. For a list that would be a read per row, and too
+// late for its pages: Decision.Narrow puts such a rule in the list's own
+// statement, and holds a read of one thing to it as well.
 type Policy func(ctx context.Context, d Decision) error
 
 // DefaultPolicy is the gateway's built-in rule set over a Decision:
@@ -243,8 +262,8 @@ type Policy func(ctx context.Context, d Decision) error
 // scope reads and writes; Mutate (narrowed by Mutations) gates
 // mutations; @role contracts demand a matching Roles grant in the
 // target namespace (All with no Roles map keeps god-mode semantics);
-// @allow rules demand that one of them holds for the caller's Attrs
-// (checkRules). Custom policies call it to inherit these rules.
+// @allow rules demand that one of them holds for the caller's Attrs and
+// Lists, and for the row (checkRules). Custom policies call it to inherit these rules.
 func DefaultPolicy(d Decision) error {
 	if err := baseline(d); err != nil {
 		return err
@@ -336,14 +355,34 @@ func policyFrom(ctx context.Context) Policy {
 // context's Policy — or DefaultPolicy when none is mounted. What they
 // refuse with is a deniedError.
 func decide(ctx context.Context, d Decision) error {
+	_, err := decideRows(ctx, d, gate{})
+	return err
+}
+
+// decideRows is decide for an operation on the rows of g, and what its rows
+// are held to from here on.
+func decideRows(ctx context.Context, d Decision, g gate) (*rowDecision, error) {
 	if err := accessExpired(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	d.Access, d.HasAccess = AccessFrom(ctx)
-	if p := policyFrom(ctx); p != nil {
-		return denied(p(ctx, d))
+	if d.Target != nil { // the rules, a policy and the answer share one read
+		d.Target = sync.OnceValues(d.Target)
 	}
-	return denied(DefaultPolicy(d))
+	if d.stored != nil {
+		d.stored = sync.OnceValues(d.stored)
+	}
+	rows := &rowDecision{ctx: ctx, src: g}
+	d.rows, rows.d = rows, d
+	policy := policyFrom(ctx)
+	if policy == nil {
+		policy = func(_ context.Context, d Decision) error { return DefaultPolicy(d) }
+	}
+	err := policy(ctx, d)
+	if err == nil {
+		err = rows.err
+	}
+	return rows, denied(err)
 }
 
 // Protect wraps a handler (Files, Streams) with the same Auth the

@@ -551,6 +551,19 @@ the operator routes, to mount apart.
 Makes unnecessary: REST handlers that repeat the gateway's access checks, and
 a proxy that filters operator routes out of `HTTPHandler`.
 
+### Rules that depend on the row
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+An `@allow` compares the stored row with values, with the caller's lists
+for the row's namespace (`Access.Lists`) and with related rows, and a
+`scope` names conditions for several rules. A field can be shown on some
+rows only. A `Policy` narrows an operation with `Decision.Narrow`. Gets,
+lists and subscriptions agree, and lists filter before they page.
+
+Makes unnecessary: a hand-written list that filters by what the caller may
+see, and an entity per audience to leave out a field.
+
 ### Aggregate versions in the gateway
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

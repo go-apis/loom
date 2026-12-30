@@ -53,3 +53,33 @@ record Tally { state { n: int } }
 		t.Error("the access table is not the same twice")
 	}
 }
+
+// TestAccessReadsRowRules: a rule about the row is read aloud whole, with
+// the scope it uses written out.
+func TestAccessReadsRowRules(t *testing.T) {
+	s, err := sdl.Parse(`service shop
+scope live(this.closed_at blank, this.status in [open, moving])
+aggregate Parcel @table @allow(kind in [agent, lead], use live, this.region in caller.regions, not exists Hold(parcel_id: this.id, by contains caller.user)) {
+  state { region: string  status: string  closed_at: timestamp?  cents: int @allow(this.status: open) }
+}
+entity Hold { parcel_id: uuid by: string }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Access(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"`kind` is one of `agent`, `lead` and its `region` is one of the caller's `regions` in that namespace and there is no Hold whose `parcel_id` is its `id` and whose `by` contains the caller's `user` and its `closed_at` is blank and its `status` is one of `open`, `moving` |\n",
+		"| Parcel | `cents` | its `status` is `open` |\n",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the access table lacks %q:\n%s", want, out)
+		}
+	}
+}

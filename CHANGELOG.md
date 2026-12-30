@@ -20,6 +20,22 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `@allow` can compare the stored row: `this.region in caller.regions`, `this.status in [open, moving]`,
+  `this.tags contains urgent`, `this.closed_at blank`, `exists Grant(depot_id: this.depot_id, …)` and
+  their negations, with `kind in [a, b]` for the caller. `scope name(…)` names conditions for rules to
+  share. `Access.Lists` is the caller's lists by namespace. Gets, lists and subscriptions apply the same
+  rules, before paging, and a grant that is missing fails closed
+  ([guide](README.md#rules-that-compare-the-row)).
+- A field's `@allow` can depend on the row. The field is null with `FIELD_HIDDEN` on the rows it is
+  hidden on, a filter by it matches only rows where it is shown, and ordering by it is refused.
+- `{x}sAdded` and `Client.QueryAdded` count a page's `limit` after rules and filters. A row the caller
+  may not see, or the filter leaves out, no longer takes a place in the page.
+- A gateway `Policy` can narrow an operation to some rows with `Decision.Narrow` and `NarrowAny`,
+  related rows included.
+- A list returns the rows that any of the caller's `@allow` rules lets it read, as a get does. It
+  returned those of the first rule alone.
+- The gateway answers whole numbers of 2^53 and more as they are stored. It rounded them to the nearest
+  float64, and a rule now tells such a number from its neighbours in every read.
 - `graphql.REST(gateway)` serves a gateway as a REST API: `GET /parcels?label=box`, `GET /parcel/{id}`,
   `POST /registerParcel`. Each request runs as one operation of the gateway, so it answers to the same
   `Auth`, `Policy`, `@role` and `@allow` as GraphQL and shows the same rows and fields. Hand-written

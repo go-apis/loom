@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -251,8 +252,9 @@ func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool
 		return refused(err.Error())
 	}
 	res := s.ex.Exec(gateway.WithMCP(ctx), doc, in.Args)
-	if len(res.Errors) > 0 {
-		return refused(strings.Join(res.Errors, "\n"))
+	refusals := slices.DeleteFunc(slices.Clone(res.Errors), func(msg string) bool { return slices.Contains(res.Hidden, msg) })
+	if len(refusals) > 0 {
+		return refused(strings.Join(refusals, "\n"))
 	}
 	out := answer(res.Data[op.Name])
 	// the data is as asked; what was left out because it is not this
@@ -260,6 +262,9 @@ func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool
 	// read as an empty one
 	if len(v.Left) > 0 && !out.IsError {
 		out.Content = append(out.Content, &sdk.TextContent{Text: "Left out because hidden from you: " + strings.Join(v.Left, "; ")})
+	}
+	if len(res.Hidden) > 0 && !out.IsError {
+		out.Content = append(out.Content, &sdk.TextContent{Text: "Null on some of these because hidden from you: " + strings.Join(res.Hidden, "; ")})
 	}
 	return out
 }

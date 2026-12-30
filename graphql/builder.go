@@ -45,6 +45,8 @@ type builder struct {
 	// fieldRules is each type's per-field @allow rules, by type and then
 	// by snake-case field (fields.go).
 	fieldRules map[string]map[string][]loom.Rule
+	// fieldRows is the service whose rows those rules compare, by type.
+	fieldRows map[string]*loom.Client
 	// services is every composed service: a plan asks the others what
 	// they do with its events (plan.go).
 	services []*loom.Client
@@ -168,7 +170,7 @@ func (b *builder) service(cli *loom.Client) error {
 	}
 	b.registerTypes(reg)
 	b.registerDocs(reg)
-	b.registerFieldRules(reg)
+	b.registerFieldRules(cli)
 
 	for _, agg := range reg.Aggregates {
 		obj, err := b.objectFor(agg.Name, agg.NewState())
@@ -176,23 +178,25 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		version := b.versionField(agg.Name)
-		aggGate := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow}
-		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
-		if err := b.addQuery(lowerFirst(agg.Name), b.described(aggregateGet(cli, agg, aggGate, obj), "One "+agg.Name+" by id.", agg.Name)); err != nil {
+		aggGate, err := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow, cli: cli, typ: agg.Name}.checked()
+		if err != nil {
 			return err
 		}
-		name, secrets := agg.Name, agg.StateSecret
-		if err := b.addSub(lowerFirst(agg.Name)+"Changed", b.docChanged(cli, obj, aggGate, version, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
-			state, version, err := cli.Load(ctx, name, ns, id)
-			if err != nil || version == 0 {
-				return nil, err
-			}
-			return toDoc(versioned{loom.RedactSecrets(state, secrets), version}, ns, id.String())
-		})); err != nil {
+		from := aggregateReader(cli, agg)
+		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
+		if err := b.addQuery(lowerFirst(agg.Name), b.described(rootGet(obj, aggGate, len(agg.StatePII)+len(agg.StateSecret) == 0, from), "One "+agg.Name+" by id.", agg.Name)); err != nil {
+			return err
+		}
+		name := agg.Name
+		if err := b.addSub(lowerFirst(agg.Name)+"Changed", b.docChanged(cli, obj, aggGate, version, from)); err != nil {
 			return err
 		}
 		for _, def := range agg.Commands {
-			if err := b.mutation(cli, def.Name, def.New, gate{roles: def.Roles, rules: def.Allow}, def.Required, aggregateState(cli, agg.Name), def.Plan); err != nil {
+			g, err := gate{roles: def.Roles, rules: def.Allow, cli: cli, typ: agg.Name}.checked()
+			if err != nil {
+				return fmt.Errorf("%s: %w", def.Name, err)
+			}
+			if err := b.mutation(cli, def.Name, def.New, g, def.Required, aggregateState(cli, agg.Name), def.Plan); err != nil {
 				return err
 			}
 		}
@@ -222,18 +226,17 @@ func (b *builder) service(cli *loom.Client) error {
 		if err != nil {
 			return err
 		}
-		recSecrets := rec.StateSecret
-		recGate := gate{roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow}
+		recGate, err := gate{roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow, cli: cli, typ: rec.Name}.checked()
+		if err != nil {
+			return err
+		}
 		b.gated("query", recGate, true, lowerFirst(rec.Name), lowerFirst(rec.Name)+"s")
-		if err := b.addQuery(lowerFirst(rec.Name), b.described(docGet(obj, recGate, len(rec.StatePII)+len(recSecrets) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
-			state, err := cli.Record(ctx, rec.Name, ns, id)
-			if err != nil || state == nil {
-				return state, err
-			}
-			// the write-only contract holds on the gateway exactly as it
-			// does on the HTTP API: @secret reads back as a fingerprint
-			return loom.RedactSecrets(state, recSecrets), nil
-		}), "One "+rec.Name+" by id.", rec.Name)); err != nil {
+		// the write-only contract holds on the gateway exactly as it
+		// does on the HTTP API: @secret reads back as a fingerprint
+		recFrom := rowReader{secrets: rec.StateSecret, load: func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+			return cli.Record(ctx, rec.Name, ns, id)
+		}}
+		if err := b.addQuery(lowerFirst(rec.Name), b.described(rootGet(obj, recGate, len(rec.StatePII)+len(rec.StateSecret) == 0, recFrom), "One "+rec.Name+" by id.", rec.Name)); err != nil {
 			return err
 		}
 		recName := rec.Name
@@ -248,7 +251,11 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		for _, def := range rec.Commands {
-			if err := b.mutation(cli, def.Name, def.New, gate{roles: def.Roles, rules: def.Allow}, def.Required, recordState(cli, rec.Name), def.Plan); err != nil {
+			g, err := gate{roles: def.Roles, rules: def.Allow, cli: cli, typ: rec.Name}.checked()
+			if err != nil {
+				return fmt.Errorf("%s: %w", def.Name, err)
+			}
+			if err := b.mutation(cli, def.Name, def.New, g, def.Required, recordState(cli, rec.Name), def.Plan); err != nil {
 				return err
 			}
 		}
@@ -269,15 +276,15 @@ func (b *builder) service(cli *loom.Client) error {
 		if err != nil {
 			return err
 		}
-		entGate := gate{roles: p.EntityReadRoles, rules: p.EntityReadAllow, fields: p.EntityFieldAllow}
+		entGate, err := gate{roles: p.EntityReadRoles, rules: p.EntityReadAllow, fields: p.EntityFieldAllow, cli: cli, typ: entity}.checked()
+		if err != nil {
+			return err
+		}
 		b.gated("query", entGate, true, lowerFirst(entity), lowerFirst(entity)+"s")
-		if err := b.addQuery(lowerFirst(entity), b.described(docGet(obj, entGate, len(p.PII) == 0, func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
-			state, err := cli.Entity(ctx, entity, ns, id)
-			if state == nil {
-				return nil, err
-			}
-			return state, err
-		}), "One "+entity+" by id.", entity)); err != nil {
+		entFrom := rowReader{load: func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+			return cli.Entity(ctx, entity, ns, id)
+		}}
+		if err := b.addQuery(lowerFirst(entity), b.described(docGet(obj, entGate, len(p.PII) == 0, entFrom.load), "One "+entity+" by id.", entity)); err != nil {
 			return err
 		}
 		entityQuery := func(ctx context.Context, q loom.Query) ([]loom.Row, error) {
@@ -296,13 +303,7 @@ func (b *builder) service(cli *loom.Client) error {
 		if err := b.addSub(lowerFirst(entity)+"sChanged", b.listChanged(cli, obj, entGate, entityQuery, entityNarrow)); err != nil {
 			return err
 		}
-		if err := b.addSub(lowerFirst(entity)+"Changed", b.docChanged(cli, obj, entGate, "", func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
-			state, err := cli.Entity(ctx, entity, ns, id)
-			if err != nil || state == nil {
-				return nil, err
-			}
-			return toDoc(state, ns, id.String())
-		})); err != nil {
+		if err := b.addSub(lowerFirst(entity)+"Changed", b.docChanged(cli, obj, entGate, "", entFrom)); err != nil {
 			return err
 		}
 	}

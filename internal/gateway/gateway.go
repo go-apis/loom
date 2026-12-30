@@ -15,6 +15,9 @@ import (
 type Result struct {
 	Data   map[string]any
 	Errors []string
+	// Hidden is those of Errors that only say a field was hidden from the
+	// caller, each once: the rest of the answer stands.
+	Hidden []string
 }
 
 // Executor runs operations against the composed schema in-process,
@@ -41,8 +44,9 @@ type Executor interface {
 	Allowed(ctx context.Context, field string) bool
 	// Hidden names the fields of the type named that are hidden from
 	// the caller on ctx, each with what a caller must be to be shown it.
-	// It follows the schema's per-field @allow rules, which compare the
-	// caller alone, so it is the same for every record of the type.
+	// It follows the schema's per-field @allow rules. A field shown on some
+	// records of the type only is not among them: the answer says where it
+	// was hidden (Result.Hidden).
 	Hidden(ctx context.Context, typ string) map[string]string
 	// Introspect is the schema's shape — every type, field and argument
 	// with its description. It runs no resolver and reads no data.

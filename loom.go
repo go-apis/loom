@@ -175,16 +175,23 @@ type Registry struct {
 }
 
 // Rule is one @allow alternative from the schema: who may call an
-// operation at the gateway. Caller pairs a caller attribute with the
-// value it must have; Own pairs a field of the thing operated on (snake
-// case) with the caller attribute it must equal. Every pair must hold;
-// an operation with several rules is allowed when any one holds. In-process
-// Dispatch is not gated: the gateway enforces them (graphql.DefaultPolicy),
-// and the runtime reads a command's only for an answer to an approval that
-// names it (Approval.Command).
+// operation at the gateway, and on which rows. Caller pairs a caller
+// attribute with the value it must have, and CallerIn one with the values
+// it may have; Own pairs a field of the thing operated on (snake case)
+// with the caller attribute it must equal; Where is what else the thing
+// must satisfy (Condition). All of it must hold; an operation with several
+// rules is allowed when any one holds. In-process Dispatch is not gated:
+// the gateway enforces them (graphql.DefaultPolicy), and the runtime reads
+// a command's only for an answer to an approval that names it
+// (Approval.Command).
+//
+// Rules are values: conditions several operations share are a Go variable
+// each of their Where lists appends, or a schema `scope`.
 type Rule struct {
-	Caller map[string]string
-	Own    map[string]string
+	Caller   map[string]string
+	CallerIn map[string][]string
+	Own      map[string]string
+	Where    []Condition
 }
 
 // ScheduleDef mirrors a schema `schedule`: a command the service
@@ -406,8 +413,8 @@ type AggregateDef struct {
 	// ReadAllow (@allow on the block) gates the same reads by rule.
 	ReadAllow []Rule
 	// FieldAllow (@allow on a state field) says which callers are shown
-	// each field named, by snake-case name; a field not named is shown
-	// to whoever reads the record.
+	// each field named, by snake-case name, and on which rows; a field
+	// not named is shown to whoever reads the record.
 	FieldAllow map[string][]Rule
 	// Doc is the `///` doc comment written directly above the
 	// declaration in the schema, and FieldDocs the doc comments above

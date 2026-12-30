@@ -10,6 +10,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // A command the schema marks @plan is not run by its mutation. The
@@ -200,14 +201,12 @@ func (b *builder) runPlanMutation() {
 			// then the planned command's own gate, for THIS caller
 			given := map[string]any{}
 			if raw, err := json.Marshal(cmd); err == nil {
-				_ = json.Unmarshal(raw, &given)
+				given, _ = jsondoc.Decode(raw)
 			}
 			_, target := cmd.CommandTarget()
 			d := Decision{Kind: "mutation", Field: op.field, Namespace: ns, Args: given, Roles: op.gate.roles, Rules: op.gate.rules, Stage: StageRun}
-			if len(op.gate.rules) > 0 {
-				d.Target = commandTarget(p.Context, op.gate.rules, ns, target, given, op.stored)
-			}
-			if err := decide(p.Context, d); err != nil {
+			d.Target, d.stored = commandTarget(p.Context, op.gate.rules, ns, target, given, op.stored)
+			if _, err := decideRows(p.Context, d, op.gate); err != nil {
 				return nil, err
 			}
 			if err := op.cli.RunPlan(p.Context, ns, id); err != nil {

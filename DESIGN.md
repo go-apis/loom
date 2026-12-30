@@ -19,7 +19,7 @@ schema      := file+                    // joined in path order, parsed once
 file        := header? decl*            // header required on the first file by path; decls never span files
 header      := "service" IDENT          // later files: omit, or repeat the same name
 decl        := aggregate | record | entity | series | event | consume
-             | policy | process | projection | type | upcast | enum
+             | policy | process | projection | type | upcast | enum | scope
 aggregate   := "aggregate" IDENT directives? "{" (state | command | event | upload)* "}"
 record      := "record" IDENT "{" (state | command | event | upload)* "}"
 state       := "state" fields
@@ -35,6 +35,7 @@ projection  := "projection" IDENT "->" IDENT "@fold"? "{" projOn* "}"
 projOn      := "on" eventRef ("key" "(" IDENT ")")?
 on          := "on" eventRef ("->" identList)?
 eventRef    := IDENT | IDENT "." IDENT          // qualified = foreign
+scope       := "scope" IDENT "(" clause ("," clause)* ")"      // conditions @allow rules share with `use`
 type        := "type" IDENT fields
 enum        := "enum" IDENT "+="? "{" IDENT+ "}"     // += extends an enum declared once elsewhere
 entity      := "entity" IDENT "@table"? "{" (field | index)* "}"   // index needs @table
@@ -1246,6 +1247,19 @@ operations it routes by is the one the MCP server searches
 (`internal/gateway`). Fields that administer the service are marked where the
 builder adds them and are left out of it. A service's operator routes are a
 handler of their own, `Client.OperatorHandler`, which no public mount includes.
+
+A rule about the row is one predicate with two readings. An `@allow`, a
+field's `@allow` and a policy's `Decision.Narrow` all come down to a
+`loom.Where`, with the caller's attributes and lists already in it
+(`row_rule.go`). A list puts it in its `WHERE` clause beside the caller's
+filters, ahead of order and page (`row_rule_sql.go`). A get, a command, a
+followed object and a field of a page already read test it on the document
+(`row_rule_match.go`), and ask for related rows in batches. Filtering a page
+after it was read was rejected: pages come out short, and their size tells of
+rows the caller may not see. A filter by a field shown on some rows is joined
+with that field's own predicate, and an order by one is refused, since either
+would give the hidden value away. A caller's list is held by exact namespace:
+a list for all of them would grant in a namespace nobody named.
 
 The gateway serves agents too. `graphql.New` builds the MCP server
 (package `mcp`: search, describe, dispatch, get, list) over its own

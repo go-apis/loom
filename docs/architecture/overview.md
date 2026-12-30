@@ -15,6 +15,8 @@ the symbol alongside its path when moving code.
 | Snapshot rendered bytes | [plan](../../gen/plan.go) | `Plan` |
 | Read-only changes, including missing stubs | [preview](../../gen/preview.go) | `Preview` |
 | Table SQL | [tables](../../gen/tables.go) | `tablesSQL` |
+| `@allow` and `scope` syntax | [rules](../../sdl/rules.go) | `allowRule` |
+| What a rule may compare | [schema](../../schema/rules.go) | `checkConditions` |
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
 | Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
@@ -51,6 +53,11 @@ limits separate from normal project loading. For schema branches see
 | Series | [series](../../api_series.go) | `apiAppendSeries` |
 | Query decoding and JSON responses | [codec](../../api_codec.go) | `queryFromURL` |
 | GraphQL field selection | [resolvers](../../graphql/resolvers.go) | `listFields` |
+| Rules about the row: meaning and checks | [row rules](../../row_rule.go) | `Condition` |
+| Row rules in a list's statement | [row SQL](../../row_rule_sql.go) | `narrowed` |
+| Row rules on documents already read | [row match](../../row_rule_match.go) | `MatchRows` |
+| Documents read without rounding whole numbers | [documents](../../internal/jsondoc/jsondoc.go) | `Decode` |
+| Row rules at the gateway, policy narrowing | [gateway rows](../../graphql/row_rules.go) | `Narrow` |
 | List cursors | [lists](../../graphql/lists.go) | `pageQuery` |
 | Subscriptions | [subscriptions](../../graphql/subscriptions.go) | `streamed` |
 | Transport by operation | [transport](../../graphql/transport.go) | `streams` |

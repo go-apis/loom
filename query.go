@@ -26,6 +26,12 @@ type Query struct {
 	// the god-mode read; rows carry their namespace either way.
 	AllNamespaces bool
 	Filters       []Filter
+	// Where narrows the read further: each predicate must hold (Condition).
+	// The gateway puts what a caller may see here, apart from what it asks
+	// for in Filters, and a filter on a document read is never evaluated on
+	// a row Where leaves out. It takes conditions with the caller's values
+	// in them (Grants.Resolve).
+	Where []Where
 	// OrderBy is a state field, or "updated_at"; prefix "-" for descending.
 	OrderBy string
 	Limit   int
@@ -58,6 +64,8 @@ type Query struct {
 	// ids, when set, keeps only the rows with these ids: @table reads only
 	// (QueryAdded).
 	ids []string
+	// rows finds what Where's conditions are about; the client sets it.
+	rows func(name string) (relation, error)
 }
 
 // Row is one query hit: the entity/record id plus its state document.
@@ -190,6 +198,7 @@ func (c *Client) QueryRecords(ctx context.Context, record string, q Query) ([]Ro
 }
 
 func (c *Client) queryDocs(ctx context.Context, table, typeCol, typeName string, q Query) ([]Row, error) {
+	q.rows = c.rows
 	query, args, err := docsListSQLForStore(table, typeCol, typeName, c.reg.Service, q, c.pool == nil)
 	if err != nil {
 		return nil, err
@@ -237,19 +246,8 @@ func docsListSQLForStore(table, typeCol, typeName, service string, q Query, sqli
 		fmt.Fprintf(&b, `SELECT id, namespace, updated_at, %s FROM %s WHERE service=$1 AND namespace=$2 AND %s=$3`, selectDoc, table, typeCol)
 	}
 
-	for _, f := range q.Filters {
-		frag, arg, err := filterSQL(f)
-		if err != nil {
-			return "", nil, err
-		}
-		args = append(args, arg)
-		if sqlite && f.Op == "like" {
-			// SQLite LIKE only folds ASCII by itself. Fold Unicode text
-			// explicitly and retain PostgreSQL's backslash escape rule.
-			fmt.Fprintf(&b, ` AND (loom_lower(%s) LIKE loom_lower($%d) ESCAPE '\')`, sqliteDocText(f.Field), len(args))
-		} else {
-			fmt.Fprintf(&b, " AND %s$%d)", frag, len(args))
-		}
+	if err := docsFilterSQL(&b, &args, table, typeName, service, q, sqlite); err != nil {
+		return "", nil, err
 	}
 
 	orderCol, desc, notNull := "updated_at", true, true
@@ -310,6 +308,43 @@ func docsListSQLForStore(table, typeCol, typeName, service string, q Query, sqli
 		return fmt.Sprintf("WITH loom_page AS MATERIALIZED (%s) SELECT id, namespace, updated_at, %s FROM loom_page ORDER BY %s %s, id %s", b.String(), doc, orderCol, dir, idDir), args, nil
 	}
 	return b.String(), args, nil
+}
+
+// docsFilterSQL appends a document read's Filters and Where. A filter casts
+// the field it compares, and a cast that fails names the value: with a
+// Where, no filter is evaluated on a row it leaves out.
+func docsFilterSQL(b *strings.Builder, args *[]any, table, typeName, service string, q Query, sqlite bool) error {
+	where, err := q.narrowed(args, typeName, table, service, sqlite)
+	if err != nil {
+		return err
+	}
+	open := " AND "
+	switch {
+	case where == "":
+	case len(q.Filters) == 0:
+		b.WriteString(" AND " + where)
+	default:
+		open = " AND CASE WHEN " + where + " THEN "
+	}
+	for _, f := range q.Filters {
+		frag, arg, err := filterSQL(f)
+		if err != nil {
+			return err
+		}
+		*args = append(*args, arg)
+		if sqlite && f.Op == "like" {
+			// SQLite LIKE only folds ASCII by itself. Fold Unicode text
+			// explicitly and retain PostgreSQL's backslash escape rule.
+			fmt.Fprintf(b, `%s(loom_lower(%s) LIKE loom_lower($%d) ESCAPE '\')`, open, sqliteDocText(f.Field), len(*args))
+		} else {
+			fmt.Fprintf(b, "%s%s$%d)", open, frag, len(*args))
+		}
+		open = " AND "
+	}
+	if where != "" && len(q.Filters) > 0 {
+		b.WriteString(" ELSE false END")
+	}
+	return nil
 }
 
 func clampLimit(n int) int {

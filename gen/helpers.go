@@ -89,30 +89,75 @@ func writeRules(b *strings.Builder, indent, key string, rules []*schema.Rule) {
 	if len(rules) == 0 {
 		return
 	}
-	pairs := func(m map[string]string) string {
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, len(keys))
-		for i, k := range keys {
-			parts[i] = fmt.Sprintf("%q: %q", k, m[k])
-		}
-		return "map[string]string{" + strings.Join(parts, ", ") + "}"
-	}
 	fmt.Fprintf(b, "%s%s: []loom.Rule{\n", indent, key)
 	for _, r := range rules {
 		var fields []string
 		if len(r.Caller) > 0 {
-			fields = append(fields, "Caller: "+pairs(r.Caller))
+			fields = append(fields, "Caller: "+pairsLiteral(r.Caller))
 		}
 		if len(r.Own) > 0 {
-			fields = append(fields, "Own: "+pairs(r.Own))
+			fields = append(fields, "Own: "+pairsLiteral(r.Own))
+		}
+		if len(r.CallerIn) > 0 {
+			fields = append(fields, "CallerIn: "+listLiteral(r.CallerIn))
+		}
+		if len(r.Where) > 0 {
+			fields = append(fields, "Where: "+conditionsLiteral(r.Where))
 		}
 		fmt.Fprintf(b, "%s\t{%s},\n", indent, strings.Join(fields, ", "))
 	}
 	fmt.Fprintf(b, "%s},\n", indent)
+}
+
+func pairsLiteral(m map[string]string) string {
+	parts := make([]string, 0, len(m))
+	for _, k := range pairKeys(m) {
+		parts = append(parts, fmt.Sprintf("%q: %q", k, m[k]))
+	}
+	return "map[string]string{" + strings.Join(parts, ", ") + "}"
+}
+
+func listLiteral(m map[string][]string) string {
+	parts := make([]string, 0, len(m))
+	for _, k := range pairKeys(m) {
+		parts = append(parts, fmt.Sprintf("%q: %s", k, strings.TrimPrefix(stringSlice(m[k]), "[]string")))
+	}
+	return "map[string][]string{" + strings.Join(parts, ", ") + "}"
+}
+
+// conditionsLiteral writes what a rule asks of the row, in declared order.
+func conditionsLiteral(conds []*schema.Condition) string {
+	all := make([]string, len(conds))
+	for i, c := range conds {
+		var parts []string
+		if c.Field != "" {
+			parts = append(parts, fmt.Sprintf("Field: %q, Op: %q", c.Field, c.Op))
+		}
+		if c.Not {
+			parts = append(parts, "Not: true")
+		}
+		if len(c.Values) > 0 {
+			parts = append(parts, "Values: "+stringSlice(c.Values))
+		}
+		if c.Attr != "" {
+			parts = append(parts, fmt.Sprintf("Attr: %q", c.Attr))
+		}
+		if c.List != "" {
+			parts = append(parts, fmt.Sprintf("List: %q", c.List))
+		}
+		if rel := c.Related; rel != nil {
+			of := []string{fmt.Sprintf("Entity: %q", rel.Entity)}
+			if len(rel.On) > 0 {
+				of = append(of, "On: "+pairsLiteral(rel.On))
+			}
+			if len(rel.Where) > 0 {
+				of = append(of, "Where: "+conditionsLiteral(rel.Where))
+			}
+			parts = append(parts, "Related: &loom.Related{"+strings.Join(of, ", ")+"}")
+		}
+		all[i] = "{" + strings.Join(parts, ", ") + "}"
+	}
+	return "[]loom.Condition{" + strings.Join(all, ", ") + "}"
 }
 
 func stringSlice(list []string) string {

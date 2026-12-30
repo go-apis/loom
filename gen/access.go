@@ -153,12 +153,65 @@ func accessRules(rules []*schema.Rule) string {
 		for _, f := range pairKeys(r.Own) {
 			parts = append(parts, fmt.Sprintf("its `%s` is the caller's `%s`", f, r.Own[f]))
 		}
+		for _, attr := range pairKeys(r.CallerIn) {
+			parts = append(parts, fmt.Sprintf("`%s` is one of %s", attr, quoted(r.CallerIn[attr])))
+		}
+		for _, c := range r.Where {
+			parts = append(parts, accessCondition("its", c))
+		}
 		said[i] = strings.Join(parts, " and ")
 	}
 	return strings.Join(said, "; **or** ")
 }
 
-func pairKeys(m map[string]string) []string {
+// accessCondition reads aloud what a rule asks of a record; whose says
+// which: "its", or "whose" for one related to it.
+func accessCondition(whose string, c *schema.Condition) string {
+	if rel := c.Related; rel != nil {
+		var of []string
+		for _, f := range pairKeys(rel.On) {
+			of = append(of, fmt.Sprintf("whose `%s` is its `%s`", f, rel.On[f]))
+		}
+		for _, in := range rel.Where {
+			of = append(of, accessCondition("whose", in))
+		}
+		there := "there is a"
+		if c.Not {
+			there = "there is no"
+		}
+		return fmt.Sprintf("%s %s %s", there, rel.Entity, strings.Join(of, " and "))
+	}
+	is, contains := "is", "contains"
+	if c.Not {
+		is, contains = "is not", "does not contain"
+	}
+	what := quoted(c.Values)
+	switch {
+	case c.Attr != "":
+		what = fmt.Sprintf("the caller's `%s`", c.Attr)
+	case c.List != "":
+		what = fmt.Sprintf("one of the caller's `%s` in that namespace", c.List)
+	case len(c.Values) > 1:
+		what = "one of " + what
+	}
+	switch c.Op {
+	case schema.OpBlank:
+		return fmt.Sprintf("%s `%s` %s blank", whose, c.Field, is)
+	case schema.OpContains:
+		return fmt.Sprintf("%s `%s` %s %s", whose, c.Field, contains, what)
+	}
+	return fmt.Sprintf("%s `%s` %s %s", whose, c.Field, is, what)
+}
+
+func quoted(vals []string) string {
+	out := make([]string, len(vals))
+	for i, v := range vals {
+		out[i] = "`" + v + "`"
+	}
+	return strings.Join(out, ", ")
+}
+
+func pairKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)

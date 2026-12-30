@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 
 	gql "github.com/graphql-go/graphql"
 	"github.com/graphql-go/graphql/language/ast"
@@ -151,7 +152,7 @@ func (h *handler) Allowed(ctx context.Context, field string) bool {
 		spaces = []string{AllNamespaces}
 	}
 	for _, ns := range spaces {
-		if decide(ctx, Decision{Kind: g.kind, Field: field, Namespace: ns, Roles: g.roles, Rules: g.rules, Probe: true}) == nil {
+		if _, err := decideRows(ctx, Decision{Kind: g.kind, Field: field, Namespace: ns, Roles: g.roles, Rules: g.rules, Probe: true}, g.gate); err == nil {
 			return true
 		}
 	}
@@ -175,6 +176,9 @@ func result(r *gql.Result) Result {
 	out.Data, _ = r.Data.(map[string]any)
 	for _, e := range r.Errors {
 		out.Errors = append(out.Errors, e.Message)
+		if e.Extensions["code"] == FieldHidden && !slices.Contains(out.Hidden, e.Message) {
+			out.Hidden = append(out.Hidden, e.Message)
+		}
 	}
 	return out
 }

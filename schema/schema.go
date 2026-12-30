@@ -193,12 +193,54 @@ func ParseArchive(s string) (int, error) {
 // (kind: session). Own pairs a field of the thing operated on with the
 // caller attribute it must equal (project_id: caller.project) — the
 // field read from the stored state, and for a command from its payload
-// too. Every pair of a rule must hold; an operation with several rules
+// too. CallerIn is Caller with several values that will do
+// (kind in [admin, staff]), and Where is what else the stored state must
+// satisfy. Every part of a rule must hold; an operation with several rules
 // is allowed when any one holds. Attribute names and values are the
 // deployment's: loom compares strings, nothing more.
+//
+// A `scope` of the .loom source has no trace here: each rule that uses one
+// carries its conditions.
 type Rule struct {
-	Caller map[string]string `yaml:"caller,omitempty" json:"caller,omitempty"`
-	Own    map[string]string `yaml:"own,omitempty" json:"own,omitempty"`
+	Caller   map[string]string   `yaml:"caller,omitempty" json:"caller,omitempty"`
+	Own      map[string]string   `yaml:"own,omitempty" json:"own,omitempty"`
+	CallerIn map[string][]string `yaml:"caller_in,omitempty" json:"caller_in,omitempty"`
+	Where    []*Condition        `yaml:"where,omitempty" json:"where,omitempty"`
+}
+
+// The comparisons of a Condition.
+const (
+	OpEq       = "eq"       // this.status: open
+	OpIn       = "in"       // this.status in [open, held], this.region in caller.regions
+	OpContains = "contains" // this.tags contains urgent
+	OpBlank    = "blank"    // this.closed_at blank
+)
+
+// Condition is one thing a rule asks of the row: how a field of it compares
+// with literal Values, with one of the caller's attributes (Attr) or with
+// the caller's list of that name in the row's namespace (List) — or, with
+// Related, that a related row exists. Not turns it round.
+type Condition struct {
+	Field   string   `yaml:"field,omitempty" json:"field,omitempty"`
+	Op      string   `yaml:"op,omitempty" json:"op,omitempty"`
+	Not     bool     `yaml:"not,omitempty" json:"not,omitempty"`
+	Values  []string `yaml:"values,omitempty" json:"values,omitempty"`
+	Attr    string   `yaml:"attr,omitempty" json:"attr,omitempty"`
+	List    string   `yaml:"list,omitempty" json:"list,omitempty"`
+	Related *Related `yaml:"related,omitempty" json:"related,omitempty"`
+}
+
+// Related is a row of another entity, @table aggregate or record of the
+// same service and namespace:
+//
+//	exists Grant(depot_id: this.depot_id, status: active)
+//
+// On pairs a field of it with the field of the first row it equals; Where is
+// what else it must satisfy.
+type Related struct {
+	Entity string            `yaml:"entity" json:"entity"`
+	On     map[string]string `yaml:"on,omitempty" json:"on,omitempty"`
+	Where  []*Condition      `yaml:"where,omitempty" json:"where,omitempty"`
 }
 
 type Upload struct {
@@ -730,9 +772,11 @@ type Payload struct {
 	//
 	// A caller no rule holds for still reads the record; this field comes
 	// back empty, and the gateway says it was hidden rather than unset.
-	// Rules here compare the caller alone (attr: value): what is hidden
-	// is then the same on every record a caller reads, so it can be told
-	// before it asks. Whose record it is stays a rule on the record.
+	// A rule that asks something of the record (this.status: open) shows
+	// the field on the records it holds on and hides it on the others. One
+	// that compares the caller alone is the same on every record, so what is
+	// hidden can be told before it asks. Whose record it is stays a rule on
+	// the record.
 	Allow []*Rule `yaml:"allow,omitempty" json:"allow,omitempty"`
 	// Doc is the `///` doc comment written directly above a field —
 	// see Aggregate.Doc.
@@ -1044,8 +1088,11 @@ func (s *Schema) Validate() error {
 	// of the state, or for a command of its payload too
 	checkAllow := func(kind, name string, rules []*Rule, state, payload *Payload) {
 		for _, r := range rules {
-			if len(r.Caller) == 0 && len(r.Own) == 0 {
+			if len(r.Caller)+len(r.CallerIn)+len(r.Own)+len(r.Where) == 0 {
 				fail("%s %s declares an empty @allow", kind, name)
+			}
+			if err := s.checkConditions(state, r.Where); err != nil {
+				fail("%s %s: @allow %v", kind, name, err)
 			}
 			for f := range r.Own {
 				_, inState := state.Properties[f]
@@ -1060,7 +1107,7 @@ func (s *Schema) Validate() error {
 		}
 	}
 	// a field's @allow gates a read of the record the field is on: it
-	// belongs on a state or entity field, and compares the caller alone
+	// belongs on a state or entity field, and leaves ownership to the record
 	checkFieldAllow := func(kind, name string, pl *Payload, readable bool) {
 		if pl == nil {
 			return
@@ -1075,10 +1122,13 @@ func (s *Schema) Validate() error {
 			}
 			for _, r := range f.Allow {
 				if len(r.Own) > 0 {
-					fail("%s %s: field %s's @allow compares a field of the record (caller.…): a field's rule compares the caller alone; put ownership on the %s", kind, name, field, kind)
+					fail("%s %s: field %s's @allow compares a field of the record (caller.…): without `this.`, a field's rule compares the caller alone; put ownership on the %s", kind, name, field, kind)
 				}
-				if len(r.Caller) == 0 {
+				if len(r.Caller)+len(r.CallerIn)+len(r.Own)+len(r.Where) == 0 {
 					fail("%s %s: field %s declares an empty @allow", kind, name, field)
+				}
+				if err := s.checkConditions(pl, r.Where); err != nil {
+					fail("%s %s: field %s's @allow %v", kind, name, field, err)
 				}
 			}
 		}

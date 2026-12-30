@@ -404,7 +404,7 @@ func (c *Client) queryTable(ctx context.Context, ts *tableSQL, q Query) ([]Row, 
 	if ts.sqlite {
 		build = sqliteTableListSQL
 	}
-	q.versioned = ts.agg != nil
+	q.versioned, q.rows = ts.agg != nil, c.rows
 	query, args, err := build(ts.def, c.reg.Service, q)
 	if err != nil {
 		return nil, err
@@ -459,32 +459,13 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 	}
 
 	idsSQL(&b, &args, q.ids)
-	for _, f := range q.Filters {
-		typ, ok := colType[f.Field]
-		if !ok {
-			return "", nil, fmt.Errorf("loom: bad filter field %q", f.Field)
-		}
-		if typ == "jsonb" {
-			return "", nil, fmt.Errorf("loom: field %q is not a scalar column and cannot be filtered", f.Field)
-		}
-		if f.Op == "like" {
-			if typ != "text" {
-				return "", nil, fmt.Errorf("loom: like filter needs a string field, %q is %s", f.Field, typ)
-			}
-			args = append(args, "%"+f.Value+"%")
-			fmt.Fprintf(&b, " AND %s ILIKE $%d", quoteIdent(f.Field), len(args))
-			continue
-		}
-		op, ok := map[string]string{
-			"": "=", "eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=",
-		}[f.Op]
-		if !ok {
-			return "", nil, fmt.Errorf("loom: bad filter op %q", f.Op)
-		}
-		// the column type drives the comparison: the text value is bound as
-		// an untyped parameter and Postgres parses it as the column's type
-		args = append(args, f.Value)
-		fmt.Fprintf(&b, " AND %s %s $%d", quoteIdent(f.Field), op, len(args))
+	if where, err := q.narrowed(&args, def.Entity, "t", service, false); err != nil {
+		return "", nil, err
+	} else if where != "" {
+		b.WriteString(" AND " + where)
+	}
+	if err := tableFiltersSQL(&b, &args, colType, q.Filters); err != nil {
+		return "", nil, err
 	}
 
 	orderCol, desc, notNull := "updated_at", true, true
@@ -515,6 +496,39 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 	}
 	fmt.Fprintf(&b, " ORDER BY %s %s, id %s LIMIT %d", orderCol, dir, idDir, q.Limit)
 	return b.String(), args, nil
+}
+
+// tableFiltersSQL adds the filters of a read of a @table, whose columns
+// have these types by name.
+func tableFiltersSQL(b *strings.Builder, args *[]any, colType map[string]string, filters []Filter) error {
+	for _, f := range filters {
+		typ, ok := colType[f.Field]
+		if !ok {
+			return fmt.Errorf("loom: bad filter field %q", f.Field)
+		}
+		if typ == "jsonb" {
+			return fmt.Errorf("loom: field %q is not a scalar column and cannot be filtered", f.Field)
+		}
+		if f.Op == "like" {
+			if typ != "text" {
+				return fmt.Errorf("loom: like filter needs a string field, %q is %s", f.Field, typ)
+			}
+			*args = append(*args, "%"+f.Value+"%")
+			fmt.Fprintf(b, " AND %s ILIKE $%d", quoteIdent(f.Field), len(*args))
+			continue
+		}
+		op, ok := map[string]string{
+			"": "=", "eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=",
+		}[f.Op]
+		if !ok {
+			return fmt.Errorf("loom: bad filter op %q", f.Op)
+		}
+		// the column type drives the comparison: the text value is bound as
+		// an untyped parameter and Postgres parses it as the column's type
+		*args = append(*args, f.Value)
+		fmt.Fprintf(b, " AND %s %s $%d", quoteIdent(f.Field), op, len(*args))
+	}
+	return nil
 }
 
 // ListSQL exposes tableListSQL to callers outside this package — namely

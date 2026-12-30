@@ -40,6 +40,7 @@ type loader struct {
 	open    map[groupKey]*batch
 	lists   map[listKey][]loom.Row
 	listsOn map[listGroup]*listBatch
+	shown   map[ruledField]*shownBatch // row_rules.go
 }
 
 // listGroup is the batching unit for list joins: one QueryEntityGroups

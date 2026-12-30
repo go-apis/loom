@@ -11,6 +11,7 @@ import (
 	"github.com/graphql-go/graphql/language/ast"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // --- resolvers ---
@@ -33,8 +34,8 @@ func toDoc(state any, ns string, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc := map[string]any{}
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	doc, err := jsondoc.Decode(raw)
+	if err != nil {
 		return nil, err
 	}
 	if ns != "" {
@@ -202,81 +203,132 @@ func listFields(p gql.ResolveParams) []string {
 	return out
 }
 
-// parseNsID authorizes a read of one doc and returns where it lives.
-// load reads that doc for the gate's @allow rules, and only when one of
-// them compares a field of it.
-func parseNsID(p gql.ResolveParams, g gate, load stateLoader) (string, uuid.UUID, error) {
+// parseNsID authorizes a read of one doc and returns where it lives, and
+// what a later read of it is held to. load reads that doc for the rules and
+// the policy, and only when one of them compares a field of it.
+func parseNsID(p gql.ResolveParams, g gate, load stateLoader) (*rowDecision, string, uuid.UUID, error) {
 	ns, _ := p.Args["namespace"].(string)
 	if ns == AllNamespaces {
-		return "", uuid.Nil, fmt.Errorf(`"*" is for lists — fetching one doc needs its namespace`)
+		return nil, "", uuid.Nil, fmt.Errorf(`"*" is for lists — fetching one doc needs its namespace`)
 	}
 	raw := fmt.Sprint(p.Args["id"])
 	id, idErr := uuid.Parse(raw)
 	d := Decision{Kind: opKind(p), Field: p.Info.FieldName, Namespace: ns, Args: p.Args, Fields: selectedFields(p), Roles: g.roles, Rules: g.rules}
-	if len(g.rules) > 0 {
-		d.Target = func() (map[string]any, error) {
-			if idErr != nil {
-				return nil, fmt.Errorf("bad id %q", raw)
-			}
-			return load(p.Context, ns, id)
+	d.Target = func() (map[string]any, error) {
+		if idErr != nil {
+			return nil, fmt.Errorf("bad id %q", raw)
 		}
+		return load(p.Context, ns, id)
 	}
-	if err := decide(p.Context, d); err != nil {
-		return "", uuid.Nil, err
+	held, err := decideRows(p.Context, d, g)
+	if err != nil {
+		return nil, "", uuid.Nil, err
 	}
 	if idErr != nil {
-		return "", uuid.Nil, fmt.Errorf("bad id %q", raw)
+		return nil, "", uuid.Nil, fmt.Errorf("bad id %q", raw)
 	}
-	return ns, id, nil
+	return held, ns, id, nil
 }
 
-func aggregateGet(cli *loom.Client, agg *loom.AggregateDef, g gate, obj *gql.Object) *gql.Field {
-	// Keep the unredacted rule target separate from the public read.
-	return rootGet(obj, g, len(agg.StatePII)+len(agg.StateSecret) == 0, aggregateState(cli, agg.Name), func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
-		state, version, err := cli.Load(ctx, agg.Name, ns, id)
-		if err != nil || version == 0 {
-			return nil, err
-		}
-		return versioned{loom.RedactSecrets(state, agg.StateSecret), version}, nil
-	})
+// rowReader reads one thing: its state, and which fields of it the gateway
+// never gives out (@secret reads back as a fingerprint).
+type rowReader struct {
+	load    rootRead
+	secrets []string
 }
 
 type rootRead func(context.Context, string, uuid.UUID) (any, error)
 
-func docGet(obj *gql.Object, g gate, plain bool, load rootRead) *gql.Field {
-	stored := func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
-		state, err := load(ctx, ns, id)
-		if err != nil || state == nil || reflect.ValueOf(state).IsNil() {
-			return nil, err
-		}
-		return toDoc(state, ns, id.String())
+// read is the state, or nil for a thing that is not there.
+func (r rowReader) read(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+	state, err := r.load(ctx, ns, id)
+	if err != nil || state == nil {
+		return nil, err
 	}
-	return rootGet(obj, g, plain, stored, load)
+	if v := reflect.ValueOf(state); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil, nil
+	}
+	return state, nil
 }
 
-func rootGet(obj *gql.Object, g gate, plain bool, stored stateLoader, load rootRead) *gql.Field {
+// public is what a caller is given of a state.
+func (r rowReader) public(state any, ns string, id uuid.UUID) (map[string]any, error) {
+	if state == nil {
+		return nil, nil
+	}
+	if v, ok := state.(versioned); ok {
+		return toDoc(versioned{loom.RedactSecrets(v.state, r.secrets), v.version}, ns, id.String())
+	}
+	return toDoc(loom.RedactSecrets(state, r.secrets), ns, id.String())
+}
+
+// stored is the state as rules compare it, secrets and all.
+func (r rowReader) stored(state any, ns string, id uuid.UUID) (map[string]any, error) {
+	if state == nil {
+		return nil, nil
+	}
+	return toDoc(state, ns, id.String())
+}
+
+func (r rowReader) target(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+	state, err := r.read(ctx, ns, id)
+	if err != nil {
+		return nil, err
+	}
+	return r.stored(state, ns, id)
+}
+
+func aggregateReader(cli *loom.Client, agg *loom.AggregateDef) rowReader {
+	return rowReader{secrets: agg.StateSecret, load: func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
+		state, version, err := cli.Load(ctx, agg.Name, ns, id)
+		if err != nil || version == 0 {
+			return nil, err
+		}
+		return versioned{state, version}, nil
+	}}
+}
+
+// docGet is rootGet of a doc with nothing in it to redact.
+func docGet(obj *gql.Object, g gate, plain bool, load rootRead) *gql.Field {
+	return rootGet(obj, g, plain, rowReader{load: load})
+}
+
+// rootGet is the get of one thing. plain says none of its state is sealed:
+// only that is kept for a request's other reads of it.
+func rootGet(obj *gql.Object, g gate, plain bool, from rowReader) *gql.Field {
 	field := &gql.Field{Type: obj, Args: nsIDArgs()}
 	eligible := plain && len(g.rules) == 0 && len(g.fields) == 0
 	field.Resolve = func(p gql.ResolveParams) (any, error) {
-		ns, id, err := parseNsID(p, g, stored)
-		if err != nil {
-			return nil, err
+		// what is answered is what was decided on, read once
+		var state any
+		done := false
+		read := func(ctx context.Context, ns string, id uuid.UUID) (err error) {
+			if done {
+				return nil
+			}
+			if l := loaderFrom(ctx); l != nil && eligible && opKind(p) == "query" {
+				state, err = l.readRoot(ctx, rootKey{field, ns, id}, from.read)
+			} else {
+				state, err = from.read(ctx, ns, id)
+			}
+			done = err == nil
+			return err
 		}
 		// Gate every alias separately, even on a hit. Hand custom joins a
 		// fresh document, never a mutable map shared by sibling resolvers.
-		var state any
-		if l := loaderFrom(p.Context); l != nil && eligible && opKind(p) == "query" {
-			state, err = l.readRoot(p.Context, rootKey{field, ns, id}, load)
-		} else {
-			state, err = load(p.Context, ns, id)
-		}
-		if err != nil || state == nil {
+		_, ns, id, err := parseNsID(p, g, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+			if err := read(ctx, ns, id); err != nil {
+				return nil, err
+			}
+			return from.stored(state, ns, id)
+		})
+		if err != nil {
 			return nil, err
 		}
-		if v := reflect.ValueOf(state); v.Kind() == reflect.Pointer && v.IsNil() {
-			return nil, nil
+		if err := read(p.Context, ns, id); err != nil || state == nil {
+			return nil, err
 		}
-		return toDoc(state, ns, id.String())
+		return from.public(state, ns, id)
 	}
 	return field
 }

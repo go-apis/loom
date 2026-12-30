@@ -54,6 +54,9 @@ func ParseFiles(files []File) (*schema.Schema, error) {
 	if err := p.resolveUpcasts(); err != nil {
 		return nil, err
 	}
+	if err := p.resolveScopes(); err != nil {
+		return nil, err
+	}
 	p.out.Sort()
 	if err := p.out.Validate(); err != nil {
 		return nil, err
@@ -78,6 +81,10 @@ type parser struct {
 	// @allow reads them here, and every other site refuses the
 	// directive by its name in the map, as it does any unknown one.
 	allows []*schema.Rule
+	// scopes is every `scope`, by name, and uses every rule that names
+	// one, which may be declared further on or in another file (rules.go)
+	scopes map[string]*schema.Rule
+	uses   []scopeUse
 }
 
 func (p *parser) peek() token { return p.toks[p.pos] }
@@ -181,6 +188,8 @@ func (p *parser) schema() error {
 			err = p.typeDecl()
 		case "enum":
 			err = p.enumDecl()
+		case "scope":
+			err = p.scope()
 		default:
 			return p.errf(t, "unexpected %q at top level", t.text)
 		}
@@ -252,63 +261,6 @@ func (p *parser) directives() (map[string][]string, error) {
 		out[name] = args
 	}
 	return out, nil
-}
-
-// allowRule parses one @allow's pairs:
-//
-//	@allow(kind: session, job_kind: build, project_id: caller.project)
-//
-// `attr: value` says the caller's attribute must have that value;
-// `field: caller.attr` says the field of what is operated on must equal
-// the caller's attribute.
-func (p *parser) allowRule() (*schema.Rule, error) {
-	at := p.peek()
-	if err := p.expect("("); err != nil {
-		return nil, err
-	}
-	rule := &schema.Rule{}
-	for {
-		key, err := p.ident()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.expect(":"); err != nil {
-			return nil, err
-		}
-		v := p.next()
-		switch {
-		case v.kind == tIdent && v.text == "caller" && p.peek().text == ".":
-			p.next()
-			attr, err := p.ident()
-			if err != nil {
-				return nil, err
-			}
-			if _, dup := rule.Own[key]; dup {
-				return nil, p.errf(v, "@allow names field %s twice", key)
-			}
-			if rule.Own == nil {
-				rule.Own = map[string]string{}
-			}
-			rule.Own[key] = attr
-		case v.kind == tIdent || v.kind == tString || v.kind == tNumber:
-			if _, dup := rule.Caller[key]; dup {
-				return nil, p.errf(v, "@allow names caller attribute %s twice", key)
-			}
-			if rule.Caller == nil {
-				rule.Caller = map[string]string{}
-			}
-			rule.Caller[key] = v.text
-		default:
-			return nil, p.errf(v, "bad @allow value %q (a value, or caller.<attribute>)", v.text)
-		}
-		if p.accept(")") {
-			break
-		}
-		if err := p.expect(","); err != nil {
-			return nil, p.errf(at, "@allow takes pairs: attribute: value, or field: caller.attribute")
-		}
-	}
-	return rule, nil
 }
 
 // schedule parses a command dispatched on an interval:

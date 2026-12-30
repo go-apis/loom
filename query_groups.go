@@ -50,6 +50,7 @@ func (c *Client) QueryEntityGroups(ctx context.Context, entity, via string, valu
 		}
 	}
 	sqlite := c.pool == nil
+	q.rows = c.rows
 
 	out := make(map[string][]Row, len(values))
 	var batch []string
@@ -248,17 +249,8 @@ func docsGroupsSQL(table, typeCol, typeName, service, via string, values []strin
 	}
 	args = append(args, typeName)
 	fmt.Fprintf(&b, " AND %s=$%d", typeCol, len(args))
-	for _, f := range q.Filters {
-		frag, arg, err := filterSQL(f)
-		if err != nil {
-			return "", nil, err
-		}
-		args = append(args, arg)
-		if sqlite && f.Op == "like" {
-			fmt.Fprintf(&b, ` AND (loom_lower(%s) LIKE loom_lower($%d) ESCAPE '\')`, sqliteDocText(f.Field), len(args))
-		} else {
-			fmt.Fprintf(&b, " AND %s$%d)", frag, len(args))
-		}
+	if err := docsFilterSQL(&b, &args, table, typeName, service, q, sqlite); err != nil {
+		return "", nil, err
 	}
 	// the single-list filter is (data->>'via') = $n on both stores
 	groupIn(&b, &args, fmt.Sprintf("(data->>'%s')", via), values)
@@ -278,9 +270,9 @@ func tableGroupsSQL(def *TableDef, service, via string, values []string, q Query
 		colType[col.Name] = col.Type
 	}
 	doc := tableDoc(q.versioned)
-	from := def.Name + " t"
+	from, as := def.Name+" t", "t"
 	if sqlite {
-		doc, from = sqliteTableDoc(def), def.Name
+		doc, from, as = sqliteTableDoc(def), def.Name, quoteIdent(def.Name)
 	}
 	if len(q.Fields) > 0 {
 		var pairs []string
@@ -360,6 +352,11 @@ func tableGroupsSQL(def *TableDef, service, via string, values []string, q Query
 		}
 		args = append(args, arg)
 		fmt.Fprintf(&b, " AND %s %s $%d", quoteIdent(f.Field), op, len(args))
+	}
+	if where, err := q.narrowed(&args, def.Entity, as, service, sqlite); err != nil {
+		return "", nil, err
+	} else if where != "" {
+		b.WriteString(" AND " + where)
 	}
 	groupIn(&b, &args, viaCol, values)
 	return groupWrap(b.String(), "loom_doc"+version, limit), args, nil

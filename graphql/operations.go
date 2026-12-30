@@ -133,11 +133,12 @@ func (b *builder) operationFields(services []*loom.Client) error {
 }
 
 func (b *builder) operationField(cli *loom.Client, agg *loom.AggregateDef) error {
-	name, g := lowerFirst(agg.Name)+"Operation", gate{roles: agg.ReadRoles, rules: agg.ReadAllow}
+	name, g := lowerFirst(agg.Name)+"Operation", gate{roles: agg.ReadRoles, rules: agg.ReadAllow, cli: cli, typ: agg.Name}
 	args := nsIDArgs()
 	args["operationId"] = &gql.ArgumentConfig{Type: gql.NewNonNull(gql.String)}
+	state := aggregateState(cli, agg.Name)
 	open := func(p gql.ResolveParams) (func(context.Context) (map[string]any, error), error) {
-		ns, id, err := parseNsID(p, g, aggregateState(cli, agg.Name))
+		held, ns, id, err := parseNsID(p, g, state)
 		if err != nil {
 			return nil, err
 		}
@@ -146,6 +147,17 @@ func (b *builder) operationField(cli *loom.Client, agg *loom.AggregateDef) error
 			return nil, errors.New("operationId is empty")
 		}
 		return func(ctx context.Context) (map[string]any, error) {
+			// a stream is held to the rules it was opened under, as the
+			// aggregate's own is (docChanged)
+			if len(held.where) > 0 {
+				doc, err := state(ctx, ns, id)
+				if err == nil {
+					err = held.still(ctx, doc)
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
 			return operationDoc(ctx, cli, agg.Name, ns, id, operation)
 		}, nil
 	}

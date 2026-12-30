@@ -102,14 +102,12 @@ func approvalReads(cli *loom.Client, explicit loom.ApprovalVisibility) loom.Appr
 		var failed error // a target that could not be read is no refusal
 		d := Decision{Kind: "query", Field: lowerFirst(r.Aggregate), Namespace: r.Namespace,
 			Args: map[string]any{"namespace": r.Namespace, "id": r.ID.String()}, Roles: agg.ReadRoles, Rules: agg.ReadAllow}
-		if len(d.Rules) > 0 {
-			d.Target = func() (map[string]any, error) {
-				var target map[string]any
-				target, failed = aggregateState(cli, r.Aggregate)(ctx, r.Namespace, r.ID)
-				return target, failed
-			}
+		d.Target = func() (map[string]any, error) {
+			var target map[string]any
+			target, failed = aggregateState(cli, r.Aggregate)(ctx, r.Namespace, r.ID)
+			return target, failed
 		}
-		err := decide(ctx, d)
+		_, err := decideRows(ctx, d, gate{cli: cli, typ: r.Aggregate})
 		if failed != nil {
 			return false, failed
 		}
@@ -261,7 +259,7 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 			// alone takes the wildcard role as well, and every-namespace
 			// access with no role model answers as whatever is asked for.
 			access, scoped := AccessFrom(p.Context)
-			answer.Attrs = access.Attrs
+			answer.Attrs, answer.Lists = access.Attrs, access.Lists
 			switch {
 			case asked != nil && asked.Command != "":
 				answer.Roles = []string{access.roleFor(ns)}
@@ -295,9 +293,10 @@ func decideAnswer(p gql.ResolveParams, cli *loom.Client, r loom.ApprovalRecord) 
 			if def.Name != r.Command {
 				continue
 			}
-			return decide(p.Context, Decision{Kind: "mutation", Field: lowerFirst(def.Name), Namespace: r.Namespace, Args: p.Args,
+			_, err := decideRows(p.Context, Decision{Kind: "mutation", Field: lowerFirst(def.Name), Namespace: r.Namespace, Args: p.Args,
 				Roles: def.Roles, Rules: def.Allow, Stage: StageAnswer,
-				Target: docTarget(p.Context, r.Namespace, r.ID, aggregateState(cli, agg.Name))})
+				Target: docTarget(p.Context, r.Namespace, r.ID, aggregateState(cli, agg.Name))}, gate{cli: cli, typ: agg.Name})
+			return err
 		}
 	}
 	return nil // the runtime refuses a command that has left the schema

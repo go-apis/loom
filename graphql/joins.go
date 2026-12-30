@@ -2,13 +2,13 @@ package graphql
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/google/uuid"
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // declaredJoin turns a schema-declared JoinDef into a Join with the
@@ -27,8 +27,8 @@ func declaredJoin(jd *loom.JoinDef, target entityReader) Join {
 			}
 			out := make([]map[string]any, 0, len(rows))
 			for _, r := range rows {
-				doc := map[string]any{}
-				if err := json.Unmarshal(r.Data, &doc); err != nil {
+				doc, err := jsondoc.Decode(r.Data)
+				if err != nil {
 					return nil, err
 				}
 				doc["id"], doc["namespace"] = r.ID, r.Namespace

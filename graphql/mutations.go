@@ -9,6 +9,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 func (b *builder) mutation(cli *loom.Client, name string, newCmd func() loom.Command, g gate, required []string, stored stateLoader, plan bool) error {
@@ -41,16 +42,14 @@ func (b *builder) mutation(cli *loom.Client, name string, newCmd func() loom.Com
 			if plan {
 				d.Stage = StagePlan
 			}
-			if len(g.rules) > 0 {
-				// the payload by snake names, as the rules write them
-				given := map[string]any{}
-				if raw, err := json.Marshal(conv(args)); err == nil {
-					_ = json.Unmarshal(raw, &given)
-				}
-				target, _ := uuid.Parse(fmt.Sprint(args["aggregateId"]))
-				d.Target = commandTarget(p.Context, g.rules, ns, target, given, stored)
+			// the payload by snake names, as the rules write them
+			given := map[string]any{}
+			if raw, err := json.Marshal(conv(args)); err == nil {
+				given, _ = jsondoc.Decode(raw)
 			}
-			if err := decide(p.Context, d); err != nil {
+			target, _ := uuid.Parse(fmt.Sprint(args["aggregateId"]))
+			d.Target, d.stored = commandTarget(p.Context, g.rules, ns, target, given, stored)
+			if _, err := decideRows(p.Context, d, g); err != nil {
 				return nil, err
 			}
 			raw, err := json.Marshal(conv(args))

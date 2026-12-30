@@ -160,25 +160,43 @@ func payloadSource(p gql.ResolveParams) (any, error) {
 // while it does not exist, then a fresh copy on every change — driven by
 // the same log wake-ups as the services' SSE doc streams. graphql-go
 // re-executes the selection per emitted payload.
+// The caller is held to the rules it was let in by on every read: when the
+// row, or a row related to it, no longer passes them, the stream ends with
+// the refusal a get would then have.
 // version names an aggregate's version field: an event that moves only the
 // version is a change to a caller that selected it, and to no other.
-func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, load stateLoader) *gql.Field {
+func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, from rowReader) *gql.Field {
 	return &gql.Field{
 		Type:        obj,
 		Description: "The object as it is now, null while it does not exist, then again on every change.",
 		Args:        nsIDArgs(),
 		Resolve:     payloadSource,
 		Subscribe: func(p gql.ResolveParams) (any, error) {
-			ns, id, err := parseNsID(p, g, load)
+			held, ns, id, err := parseNsID(p, g, from.target)
 			if err != nil {
 				return nil, err
 			}
 			asksVersion := version != "" && slices.Contains(selectedFields(p), version)
 			ctx := p.Context
+			ruled := g.rowFields(ctx, listFields(p))
+			load := func() (map[string]any, error) {
+				state, err := from.read(ctx, ns, id)
+				if err != nil {
+					return nil, err
+				}
+				stored, err := from.stored(state, ns, id)
+				if err == nil {
+					err = held.still(ctx, stored)
+				}
+				if err != nil {
+					return nil, err
+				}
+				return from.public(state, ns, id)
+			}
 			return streamed(ctx, func(emit func(any) error) error {
 				send := changes(emit)
 				return watched(ctx, cli, func() (bool, error) {
-					doc, err := load(ctx, ns, id)
+					doc, err := load()
 					if err != nil {
 						return false, err
 					}
@@ -187,7 +205,7 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 						return false, err
 					}
 					if done { // it may have changed since it was read
-						if doc, err = load(ctx, ns, id); err != nil {
+						if doc, err = load(); err != nil {
 							return false, err
 						}
 					}
@@ -196,6 +214,9 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 					}
 					if !asksVersion {
 						delete(doc, versionKey)
+					}
+					if err := ruled.mark(ctx, []map[string]any{doc}); err != nil {
+						return false, err
 					}
 					return done, send(doc)
 				})
@@ -219,8 +240,9 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 			if err != nil {
 				return nil, err
 			}
-			q.Fields = withOrderField(narrow(listFields(p)), q.OrderBy)
-			ctx := p.Context
+			ctx, asked := p.Context, listFields(p)
+			ruled := g.rowFields(ctx, asked)
+			q.Fields = ruled.fetch(withOrderField(narrow(asked), q.OrderBy))
 			return streamed(ctx, func(emit func(any) error) error {
 				send := changes(emit)
 				return watched(ctx, cli, func() (bool, error) {
@@ -232,7 +254,11 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 					if err != nil {
 						return false, err
 					}
-					return done, send(rowDocs(rows, q.OrderBy))
+					docs := rowDocs(rows, q.OrderBy)
+					if err := ruled.mark(ctx, docs); err != nil {
+						return false, err
+					}
+					return done, send(docs)
 				})
 			}), nil
 		},
@@ -246,7 +272,7 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 func (b *builder) listAdded(cli *loom.Client, name string, obj *gql.Object, g gate, narrow func([]string) []string) *gql.Field {
 	args := listArgs()
 	delete(args, "order")
-	args["limit"] = &gql.ArgumentConfig{Type: gql.Int, Description: "The most rows in one page. One the filter leaves out counts, so a page can have fewer with more to come."}
+	args["limit"] = &gql.ArgumentConfig{Type: gql.Int, Description: "The most rows in one page."}
 	args["after"] = &gql.ArgumentConfig{Type: gql.String, Description: "Resume past a row: the `cursor` of the last row received from this subscription."}
 	return &gql.Field{
 		Type:        gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
@@ -264,8 +290,9 @@ func (b *builder) listAdded(cli *loom.Client, name string, obj *gql.Object, g ga
 					return nil, err
 				}
 			}
-			q.Fields = narrow(listFields(p))
-			ctx := p.Context
+			ctx, asked := p.Context, listFields(p)
+			ruled := g.rowFields(ctx, asked)
+			q.Fields = ruled.fetch(narrow(asked))
 			return streamed(ctx, func(emit func(any) error) error {
 				opened := false
 				return watched(ctx, cli, func() (bool, error) {
@@ -280,7 +307,11 @@ func (b *builder) listAdded(cli *loom.Client, name string, obj *gql.Object, g ga
 						}
 						// say at once that there is nothing yet
 						if len(page.Rows) > 0 || (!opened && !page.More) {
-							if err := emit(addedDocs(name, page.Rows)); err != nil {
+							docs := addedDocs(name, page.Rows)
+							if err := ruled.mark(ctx, docs); err != nil {
+								return false, err
+							}
+							if err := emit(docs); err != nil {
 								return false, err
 							}
 							opened = true

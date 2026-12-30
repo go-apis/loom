@@ -30,7 +30,7 @@ func uploadGates(cli *loom.Client, u *loom.UploadDef) ([]gate, stateLoader) {
 		for _, name := range []string{u.OnStarted, u.OnUploaded} {
 			for _, def := range agg.Commands {
 				if def.Name == name {
-					add(gate{roles: def.Roles, rules: def.Allow})
+					add(gate{roles: def.Roles, rules: def.Allow, cli: cli, typ: u.Owner})
 				}
 			}
 		}
@@ -43,7 +43,7 @@ func uploadGates(cli *loom.Client, u *loom.UploadDef) ([]gate, stateLoader) {
 		for _, name := range []string{u.OnStarted, u.OnUploaded} {
 			for _, def := range rec.Commands {
 				if def.Name == name {
-					add(gate{roles: def.Roles, rules: def.Allow})
+					add(gate{roles: def.Roles, rules: def.Allow, cli: cli, typ: u.Owner})
 				}
 			}
 		}
@@ -74,6 +74,10 @@ func (b *builder) uploadMutation(cli *loom.Client, u *loom.UploadDef) error {
 	// store's word and not the caller's. So the caller answers to each
 	// command's gate here, where there is still a caller to ask
 	gates, stored := uploadGates(cli, u)
+	owner := gate{}
+	if stored != nil {
+		owner = gate{cli: cli, typ: u.Owner}
+	}
 	shown := gate{}
 	if len(gates) > 0 {
 		shown = gates[len(gates)-1]
@@ -88,16 +92,16 @@ func (b *builder) uploadMutation(cli *loom.Client, u *loom.UploadDef) error {
 			id, idErr := uuid.Parse(fmt.Sprint(args["id"]))
 			asked := gates
 			if len(asked) == 0 {
-				asked = []gate{{}}
+				asked = []gate{owner}
 			}
 			for _, g := range asked {
 				d := Decision{Kind: "mutation", Field: field, Namespace: ns, Args: args, Roles: g.roles, Rules: g.rules}
-				if len(g.rules) > 0 {
+				if stored != nil {
 					// an upload's command carries a file and nothing
 					// else, so only the stored state says whose it is
-					d.Target = commandTarget(p.Context, g.rules, ns, id, nil, stored)
+					d.Target, d.stored = commandTarget(p.Context, g.rules, ns, id, nil, stored)
 				}
-				if err := decide(p.Context, d); err != nil {
+				if _, err := decideRows(p.Context, d, g); err != nil {
 					return nil, err
 				}
 			}

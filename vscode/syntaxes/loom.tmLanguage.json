@@ -52,7 +52,7 @@
       }
     },
     "declaration": {
-      "match": "\\b(service|aggregate|record|entity|policy|process|projection|upload|upcast|consume|command|event|type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "match": "\\b(service|aggregate|record|entity|policy|process|projection|upload|upcast|consume|command|event|type|scope)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "captures": {
         "1": { "name": "storage.type.loom" },
         "2": { "name": "entity.name.type.loom" }

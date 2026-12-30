@@ -11,6 +11,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 func listArgs() gql.FieldConfigArgument {
@@ -65,17 +66,19 @@ func pageQuery(p gql.ResolveParams, g gate) (loom.Query, error) {
 func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 	args := p.Args
 	ns := fmt.Sprint(args["namespace"])
-	if err := decide(p.Context, Decision{Kind: opKind(p), Field: p.Info.FieldName, Namespace: ns, Args: args, Fields: selectedFields(p), Roles: g.roles, Rules: g.rules, List: true}); err != nil {
+	rows, err := decideRows(p.Context, Decision{Kind: opKind(p), Field: p.Info.FieldName, Namespace: ns, Args: args, Fields: selectedFields(p), Roles: g.roles, Rules: g.rules, List: true}, g)
+	if err != nil {
 		return loom.Query{}, err
 	}
-	if ns == AllNamespaces {
-		ns = ""
-	}
+	ns = listNamespace(ns)
 	q := loom.Query{Namespace: ns, AllNamespaces: ns == ""}
+	// what the caller is held to comes before anything it asked for: its
+	// filters are tested, its order and page made, among these rows only
+	q.Where = append(rows.where, listRules(p.Context, g.rules)...)
 	if order, ok := args["order"].(string); ok {
 		// ordering by a field it is not shown would read the field back
 		// through the order of the rows
-		if err := hiddenListField(p.Context, strings.TrimPrefix(order, "-"), g.fields, "order"); err != nil {
+		if err := orderShown(p.Context, strings.TrimPrefix(order, "-"), g.fields); err != nil {
 			return loom.Query{}, err
 		}
 		q.OrderBy = order
@@ -90,9 +93,11 @@ func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 				continue
 			}
 			// and filtering by one, a comparison at a time
-			if err := hiddenListField(p.Context, fmt.Sprint(f["field"]), g.fields, "filter"); err != nil {
+			shown, err := filterShown(p.Context, fmt.Sprint(f["field"]), g.fields)
+			if err != nil {
 				return loom.Query{}, err
 			}
+			q.Where = append(q.Where, shown...)
 			q.Filters = append(q.Filters, loom.Filter{
 				Field: fmt.Sprint(f["field"]),
 				Op:    fmt.Sprint(f["op"]),
@@ -100,9 +105,6 @@ func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 			})
 		}
 	}
-	// the caller's @allow rule narrows the rows: whatever the caller
-	// filtered by, it sees only what the rule says it owns
-	q.Filters = append(q.Filters, ownFilters(p.Context, g.rules)...)
 	return q, nil
 }
 
@@ -111,8 +113,10 @@ func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 func rowDocs(rows []loom.Row, orderBy string) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
-		doc := map[string]any{}
-		_ = json.Unmarshal(r.Data, &doc)
+		doc, err := jsondoc.Decode(r.Data)
+		if err != nil {
+			doc = map[string]any{}
+		}
 		doc["id"] = r.ID
 		doc["namespace"] = r.Namespace
 		if r.Version > 0 {
@@ -151,12 +155,15 @@ func docList(obj *gql.Object, g gate, query func(ctx context.Context, q loom.Que
 			if err != nil {
 				return nil, err
 			}
-			q.Fields = withOrderField(narrow(listFields(p)), q.OrderBy)
+			asked := listFields(p)
+			ruled := g.rowFields(p.Context, asked)
+			q.Fields = ruled.fetch(withOrderField(narrow(asked), q.OrderBy))
 			rows, err := query(p.Context, q)
 			if err != nil {
 				return nil, err
 			}
-			return rowDocs(rows, q.OrderBy), nil
+			docs := rowDocs(rows, q.OrderBy)
+			return docs, ruled.mark(p.Context, docs)
 		},
 	}
 }
