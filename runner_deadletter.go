@@ -126,7 +126,8 @@ func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, erro
 // RedriveDeadLetter re-runs one parked delivery: the process reacts to the
 // parked event again (journaled effects replay, resolved-as-failed ones
 // re-run), or a parked timer command re-dispatches. The row is deleted on
-// success and kept on failure.
+// success and kept on failure. Effects that failed and that a successful
+// redrive does not call are marked superseded.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 	return c.redriveDeadLetter(ctx, id, true)
 }
@@ -192,7 +193,11 @@ func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte,
 		}
 	}
 	defer slots.give()
-	if err := c.react(ctx, p, evt); err != nil {
+	es, err := c.react(ctx, p, evt)
+	if err != nil {
+		return err
+	}
+	if err := c.retireEffects(ctx, c.db, es); err != nil {
 		return err
 	}
 	// foreign events parked instead of being marked processed; mark now so a

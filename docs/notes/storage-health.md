@@ -39,6 +39,15 @@ a deadline, since a store that does not answer holds it up.
   behind the application's operator access controls. An open probe can call
   `client.Readiness` and answer with `Ready` alone.
 
+## Failed effects
+
+`failed_effects` tells whether the journal holds a failed effect. It clears
+when a retry or a redrive makes the call, or succeeds without it. In the second
+case the row becomes `superseded` and keeps its error, attempts and times: read
+it with `client.Effects(ctx, "superseded", 0)` or `GET /effects?status=superseded`.
+Only effects of the same process and event are superseded. One in doubt is not:
+it needs an answer.
+
 ## Enable historical measurements
 
 Set limits in bytes on the service’s existing client configuration before

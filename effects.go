@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -49,6 +50,12 @@ import (
 // with redrive: true to re-run the parked reaction in the same call).
 // At-most-once, with loud ambiguity instead of silent repeats.
 //
+// A failed effect can become obsolete: a later delivery of the same event
+// succeeds and does not make the call. That delivery marks it superseded
+// (retireEffects). The row keeps its error, attempts and times, and is no
+// longer an active failure. If a further delivery does make the call, it
+// runs as after a failure.
+//
 // The schema declares which effects a process performs (`effect
 // iris_transmit` in its process block); an undeclared key is an error, not
 // a fresh journal identity.
@@ -90,21 +97,30 @@ type effectScope struct {
 	// plan is set while a plan runs the reaction: the calls it reaches
 	// are noted and not made (plans.go)
 	plan *plannedEffects
+
+	mu      sync.Mutex // a reaction may make its calls at once
+	invoked []string   // the keys this reaction called
 }
 
 type effectScopeKey struct{}
 
 func withEffectScope(ctx context.Context, c *Client, p *ReactorDef, evt *Event) context.Context {
+	ctx, _ = newEffectScope(ctx, c, p, evt)
+	return ctx
+}
+
+func newEffectScope(ctx context.Context, c *Client, p *ReactorDef, evt *Event) (context.Context, *effectScope) {
 	scope := fmt.Sprintf("process:%s/%s:%d", p.Name, evt.Service, evt.GlobalSeq)
 	// a replay's effects are its own: calling the outside world again
 	// is what it is for (replay.go)
 	if id, ok := ctx.Value(replayKey{}).(string); ok {
 		scope = "replay:" + id + "/" + scope
 	}
-	return context.WithValue(ctx, effectScopeKey{}, &effectScope{
+	es := &effectScope{
 		c: c, p: p, scope: scope,
 		target: EffectIntent{Namespace: evt.Namespace, AggregateType: evt.AggregateType, AggregateID: evt.AggregateID},
-	})
+	}
+	return context.WithValue(ctx, effectScopeKey{}, es), es
 }
 
 func effectCallScope(ctx context.Context, api, key string) (*effectScope, error) {
@@ -122,6 +138,9 @@ func effectCallScope(ctx context.Context, api, key string) (*effectScope, error)
 		es.plan.reached = append(es.plan.reached, key)
 		return nil, &errPlannedEffect{key: key}
 	}
+	es.mu.Lock()
+	es.invoked = append(es.invoked, key)
+	es.mu.Unlock()
 	return es, nil
 }
 
@@ -256,9 +275,9 @@ func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key stri
 	switch status {
 	case "done":
 		return result, false, nil
-	case "failed":
+	case "failed", "superseded":
 		// the previous attempt asserted the call did not happen: re-claim
-		return c.reclaimEffect(ctx, scope, key, "failed")
+		return c.reclaimEffect(ctx, scope, key, status)
 	case "running":
 		// an earlier attempt claimed and never settled: in doubt, unless
 		// the schema or a hook can say what happened
@@ -323,6 +342,41 @@ func (c *Client) settleEffect(ctx context.Context, scope, key string, result []b
 	return err
 }
 
+// retireEffects ends a delivery that succeeded: the effects of its scope that
+// failed before and that es, its last reaction, did not call are superseded.
+// Effects in doubt stay so. It is part of recording the delivery, so on an
+// error the delivery is not recorded either and comes again.
+func (c *Client) retireEffects(ctx context.Context, q dbConn, es *effectScope) error {
+	rows, err := q.Query(ctx, `
+		SELECT key, attempts FROM loom_effects WHERE service=$1 AND scope=$2 AND status='failed'`,
+		c.reg.Service, es.scope)
+	if err != nil {
+		return err
+	}
+	failed, err := collectRows(rows, func(row ScanRow) (r EffectRecord, err error) {
+		err = row.Scan(&r.Key, &r.Attempts)
+		return r, err
+	})
+	if err != nil {
+		return err
+	}
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	for _, r := range failed {
+		if contains(es.invoked, r.Key) {
+			continue
+		}
+		// a newer attempt is not this delivery's to retire
+		if _, err := q.Exec(ctx, `
+			UPDATE loom_effects SET status='superseded'
+			WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status='failed'`,
+			c.reg.Service, es.scope, r.Key, r.Attempts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // EffectRecord is one journal row, as listed by Effects and the /effects
 // endpoint.
 type EffectRecord struct {
@@ -346,7 +400,7 @@ func scanEffectRecord(row ScanRow) (r EffectRecord, err error) {
 }
 
 // Effects lists journal rows, optionally filtered by status
-// (running/done/failed), newest first.
+// (running/done/failed/superseded), newest first.
 func (c *Client) Effects(ctx context.Context, status string, limit int) ([]EffectRecord, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100

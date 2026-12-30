@@ -263,7 +263,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	if rec.LeaseWait && p.Retry == nil {
 		limit = processRetries
 	}
-	attempts, cause := c.reactWithRetry(ctx, p, evt, limit)
+	es, attempts, cause := c.reactWithRetry(ctx, p, evt, limit)
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -271,6 +271,9 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	defer tx.Rollback(ctx)
 	if cause == nil {
+		if err := c.retireEffects(ctx, tx, es); err != nil {
+			return err
+		}
 		if evt.Service != c.reg.Service {
 			if err := c.markProcessedOn(ctx, tx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq)); err != nil {
 				return err

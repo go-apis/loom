@@ -20,6 +20,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Effect status `superseded`: when a delivery of an event succeeds without calling an
+  effect that failed on an earlier try, such as after a redrive, that failure no longer
+  counts in health, status or the `loom.effects.failed` gauge. The journal keeps its
+  error, attempts and times (`GET /effects?status=superseded`). Effects in doubt, and
+  those of other events, processes and replays, stay as they were. A failure left by a
+  delivery that ended before the upgrade stays too, until the event is delivered again.
+  An earlier build that is handed the event again and calls a superseded effect
+  refuses the call and parks the event; redrive it on this build.
 - `Client.Readiness` and `GET /readiness` (200 or 503) tell whether this instance can
   serve, apart from health advice. It is unready when it cannot read Loom's own tables. Lag, a
   stalled runner or a failed storage scan leave it ready. `HealthReport` has the same

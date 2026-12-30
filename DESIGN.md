@@ -991,7 +991,12 @@ generated switches, folds from generated assignments.
   retries) is not an error — the next retry sees the resolution.
   At-most-once with loud ambiguity, the strongest guarantee non-idempotent
   APIs admit. Failed settles re-run on retry: an error return is the
-  handler asserting the call did not happen.
+  handler asserting the call did not happen. When a delivery succeeds and
+  its reaction did not call an effect of its scope that had failed, the row
+  becomes `superseded`: error, attempts and times stay, and health no longer
+  counts it. A failure the successful reaction itself met stays `failed`, and
+  a row in doubt stays in doubt. A later delivery that calls a superseded
+  effect re-claims it like a failed one.
   `loom.OnceReconciled` uses the same journal for calls that can be accepted
   despite an error. It commits the request intent, a scoped provider key,
   and a submission lease before calling the adapter. An explicit

@@ -111,55 +111,53 @@ func (c *Client) deliverLocal(ctx context.Context, runner string, p *ReactorDef,
 	if err != nil || pending {
 		return err
 	}
-	if attempts, err := c.reactWithRetry(ctx, p, decoded, processRetries); err != nil {
+	es, attempts, err := c.reactWithRetry(ctx, p, decoded, processRetries)
+	if err != nil {
 		return c.exhausted(ctx, runner, p, decoded, err, attempts)
 	}
-	return nil
+	return c.retireEffects(ctx, c.db, es)
 }
 
 // reactWithRetry counts reaction attempts that can proceed. A reaction
-// blocked by a live submission lease can resume without spending one.
-func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, limit int) (int, error) {
-	var err error
+// blocked by a live submission lease can resume without spending one. It
+// answers the effect scope of the last one: a caller that records a
+// successful delivery passes it to retireEffects.
+func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, limit int) (es *effectScope, attempts int, err error) {
 	for attempt := 0; attempt < limit; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return attempt, err
+			return es, attempt, err
 		}
-		err = c.react(ctx, p, evt)
+		es, err = c.react(ctx, p, evt)
 		if _, pending := submissionRetryAt(err); pending && !IsPersistent(err) {
-			return attempt, err
+			return es, attempt, err
 		}
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
 		_, classified := workflowRetryAt(err)
 		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) {
-			return attempt + 1, err
+			return es, attempt + 1, err
 		}
 		select {
 		case <-ctx.Done():
-			return attempt + 1, ctx.Err()
+			return es, attempt + 1, ctx.Err()
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
-	return limit, err
+	return es, limit, err
 }
 
-func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
-	ctx = withReader(ctx, c)
-	ctx = withEffectScope(ctx, c, p, evt)
+func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) (*effectScope, error) {
+	ctx, es := newEffectScope(withReader(ctx, c), c, p, evt)
 	cmds, err := p.React(ctx, evt)
-	if err != nil {
-		return err
-	}
-	if len(cmds) == 0 {
-		return nil
+	if err != nil || len(cmds) == 0 {
+		return es, err
 	}
 	ctx = WithMeta(ctx, Metadata{
 		CorrelationID: evt.Meta.CorrelationID,
 		CausationID:   fmt.Sprintf("evt:%s:%d", evt.Service, evt.GlobalSeq),
 		Actor:         evt.Meta.Actor,
 	})
-	return c.Dispatch(ctx, cmds...)
+	return es, c.Dispatch(ctx, cmds...)
 }
 
 // subscribeForeign consumes foreign events off the bus for one process:
@@ -230,8 +228,12 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			return err
 		}
 		defer slots.give()
-		if attempts, err := c.reactWithRetry(ctx, p, evt, processRetries); err != nil {
+		es, attempts, err := c.reactWithRetry(ctx, p, evt, processRetries)
+		if err != nil {
 			return c.exhausted(ctx, "process:"+p.Name, p, evt, err, attempts)
+		}
+		if err := c.retireEffects(ctx, c.db, es); err != nil {
+			return err
 		}
 		return c.markProcessed(ctx, p.Name, key)
 	})

@@ -973,7 +973,7 @@ func TestWorkflowW05JournalFailuresAcrossRestart(t *testing.T) {
 				evt := &Event{Service: c.reg.Service, GlobalSeq: 1, Namespace: "tenant-a", AggregateType: "Workflow", AggregateID: uuid.New()}
 				fault := &w05JournalFault{Storage: c.db, statement: tc.statement, committed: tc.committed}
 				c.db = fault
-				err := c.react(t.Context(), p, evt)
+				_, err := c.react(t.Context(), p, evt)
 				c.db = fault.Storage
 				if err == nil || !strings.Contains(err.Error(), "interrupted journal write") || !fault.fired || submits != tc.beforeSubmits || lookups != 0 {
 					t.Fatalf("journal failure: injected=%t submits=%d lookups=%d err=%v", fault.fired, submits, lookups, err)
@@ -982,7 +982,7 @@ func TestWorkflowW05JournalFailuresAcrossRestart(t *testing.T) {
 				if tc.expires {
 					w05Exec(t, c, `UPDATE loom_effects SET submit_until=now() - interval '1 second' WHERE service=$1`, c.reg.Service)
 				}
-				if err := c.react(t.Context(), p, evt); err != nil {
+				if _, err := c.react(t.Context(), p, evt); err != nil {
 					t.Fatal(err)
 				}
 				row := w05Record(t, c, "submit")

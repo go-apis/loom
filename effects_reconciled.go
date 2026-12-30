@@ -159,7 +159,7 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 			return receipt, nil
 		}
 		fallthrough
-	case "failed":
+	case "failed", "superseded":
 		if err := e.reclaim(ctx, row.status); err != nil {
 			return out, err
 		}

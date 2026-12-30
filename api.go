@@ -24,7 +24,7 @@ import (
 //	GET  /series/{Series}/buckets       bucketed aggregates (bucket=day|all&value=col&by=dim,dim&p=50,95 + range/filters)
 //	GET  /events                        log browser (repeatable type, aggregate_id, correlation_id, since, until, after_seq, before_seq)
 //	GET  /events/stats?since=           counts by event type
-//	GET  /effects?status=               effect journal (running = in doubt if sustained)
+//	GET  /effects?status=               effect journal (running = in doubt if sustained, superseded = a failure made obsolete)
 //	POST /effects/resolve               settle an in-doubt effect (body: scope, key, result?)
 //	GET  /dead_letters                  parked deliveries
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery

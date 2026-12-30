@@ -125,7 +125,7 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 			if err := slots.take(ctx); err != nil {
 				return res, err
 			}
-			_, err = c.reactWithRetry(withReplay(ctx, res.ID), p, decoded, processRetries)
+			es, _, err := c.reactWithRetry(withReplay(ctx, res.ID), p, decoded, processRetries)
 			slots.give()
 			if err != nil {
 				if ctx.Err() != nil {
@@ -136,6 +136,9 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 				}
 				res.Parked++
 				continue
+			}
+			if err := c.retireEffects(ctx, c.db, es); err != nil {
+				return res, err
 			}
 			res.Reacted++
 		}
