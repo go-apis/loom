@@ -39,6 +39,9 @@ type builder struct {
 	// gates is every root query and mutation's gate, by field name —
 	// what a probe decides over (handler.Allowed).
 	gates map[string]rootGate
+	// operator is the root fields that administer the services and are no
+	// part of what they offer callers: a REST handler leaves them out.
+	operator map[string]bool
 	// fieldRules is each type's per-field @allow rules, by type and then
 	// by snake-case field (fields.go).
 	fieldRules map[string]map[string][]loom.Rule
@@ -60,6 +63,16 @@ func (b *builder) gated(kind string, g gate, namespaced bool, fields ...string) 
 	}
 	for _, f := range fields {
 		b.gates[f] = rootGate{gate: g, kind: kind, namespaced: namespaced}
+	}
+}
+
+// administers marks root fields as the operators' (builder.operator).
+func (b *builder) administers(fields ...string) {
+	if b.operator == nil {
+		b.operator = map[string]bool{}
+	}
+	for _, f := range fields {
+		b.operator[f] = true
 	}
 }
 

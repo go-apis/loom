@@ -132,6 +132,7 @@ func (b *builder) forkFields(services []*loom.Client) error {
 		}
 	}
 
+	b.administers(forkField, compareField)
 	b.gated("mutation", gate{}, false, forkField)
 	forkArgs := args()
 	forkArgs["upTo"] = &gql.ArgumentConfig{Type: gql.Int, Description: "The last version copied: the step to re-run from is the next. Omit to copy the whole stream."}

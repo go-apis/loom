@@ -21,7 +21,8 @@ const (
 	// TransportClient is code that calls Client.AnswerApproval itself and
 	// names no other transport.
 	TransportClient = "client"
-	// TransportGraphQL is the gateway's GraphQL endpoint and Executor.
+	// TransportGraphQL is the gateway's GraphQL endpoint and Executor, and
+	// its REST handler (graphql.REST), which runs the same operations.
 	TransportGraphQL = "graphql"
 	// TransportMCP is the gateway's MCP tools.
 	TransportMCP = "mcp"

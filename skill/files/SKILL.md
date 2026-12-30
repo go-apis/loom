@@ -196,6 +196,14 @@ commands; never dispatch them yourself. Make every outside call through
 outside the transaction (a counter, a cache, a log of record) checks
 `loom.Planning(ctx)` first.
 
+## A public REST API is the gateway's
+
+Do not put your own auth in front of `cli.HTTPHandler()` for outside
+callers, or write REST handlers that check access again. Mount
+`graphql.REST(gateway)`: the reads, commands, fields, settings and
+approvals of the gateway under its own rules. Mount
+`cli.OperatorHandler()` apart, for operators only.
+
 ## A change to who may see what shows in the contract
 
 A service with a gateway keeps an access contract: a test calling

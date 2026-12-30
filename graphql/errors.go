@@ -32,6 +32,20 @@ type codedError struct{ code, msg string }
 func (e *codedError) Error() string              { return e.msg }
 func (e *codedError) Extensions() map[string]any { return map[string]any{"code": e.code} }
 
+// deniedError is a refusal of the caller, by the Policy or a field's rules.
+// It reads as the error it wraps.
+type deniedError struct{ err error }
+
+func (e *deniedError) Error() string { return e.err.Error() }
+func (e *deniedError) Unwrap() error { return e.err }
+
+func denied(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &deniedError{err}
+}
+
 // errorExtensions is what err, or an error it wraps, puts on the GraphQL
 // error (gqlerrors.ExtendedError). graphql-go looks at the outermost error
 // alone, and loses what a wrapped one says.

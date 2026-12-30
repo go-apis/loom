@@ -41,6 +41,9 @@ limits separate from normal project loading. For schema branches see
 | Aggregate reads | [reads](../../client_read.go) | `Load` |
 | Batched entity reads | [reads](../../client_read.go) | `Entities` |
 | HTTP routes | [API](../../api.go) | `HTTPHandler` |
+| Operator routes alone | [API](../../api.go) | `OperatorHandler` |
+| Public REST over the gateway | [REST](../../graphql/rest.go) | `REST` |
+| Operations REST and MCP offer | [catalogue](../../internal/gateway/catalogue.go) | `NewCatalogue` |
 | Command HTTP handler | [commands](../../api_service.go) | `apiDispatch` |
 | Batch jobs | [batches](../../api_batch.go) | `apiEnqueueBatch` |
 | Files | [uploads](../../api_upload.go) | `ServeFile` |

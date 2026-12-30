@@ -333,16 +333,17 @@ func policyFrom(ctx context.Context) Policy {
 }
 
 // decide completes a Decision with the context's Access and asks the
-// context's Policy — or DefaultPolicy when none is mounted.
+// context's Policy — or DefaultPolicy when none is mounted. What they
+// refuse with is a deniedError.
 func decide(ctx context.Context, d Decision) error {
 	if err := accessExpired(ctx); err != nil {
 		return err
 	}
 	d.Access, d.HasAccess = AccessFrom(ctx)
 	if p := policyFrom(ctx); p != nil {
-		return p(ctx, d)
+		return denied(p(ctx, d))
 	}
-	return DefaultPolicy(d)
+	return denied(DefaultPolicy(d))
 }
 
 // Protect wraps a handler (Files, Streams) with the same Auth the

@@ -46,27 +46,58 @@ import (
 //	POST /uploads/{session}/complete    s3-multipart dialect: assemble parts (body: {parts:[{number,etag}]}) — verified finalize
 //	GET  /files?key=                    stream a stored file's bytes
 //	GET  /stats                         ops health: outbox, dead letters, timers, effects
+//
+// These are the service's private routes, its administration among them, and
+// they take the caller's word for who it is (X-Actor). Keep them off the public
+// edge: the gateway and its REST handler (graphql.REST) are what serves
+// callers, and OperatorHandler is the administration alone.
 func (c *Client) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
+	c.serviceRoutes(mux)
+	c.operatorRoutes(mux)
+	return mux
+}
+
+// OperatorHandler mounts what operates the service, and none of HTTPHandler's
+// routes that dispatch commands, take uploads and series rows, queue batches
+// or serve files: the console, the events log, health and diagnostics, runners,
+// effects, dead letters, retention, and the levers that rebuild, replay, shred,
+// delete and reset. It also reads entities, records and aggregates, which the
+// console browses, with nothing narrowed by @role or @allow. Mount it apart
+// from the public routes, behind the operators' own authentication; it checks
+// nobody itself:
+//
+//	mux.Handle("/ops/", operatorsOnly(http.StripPrefix("/ops", cli.OperatorHandler())))
+func (c *Client) OperatorHandler() http.Handler {
+	mux := http.NewServeMux()
+	c.operatorRoutes(mux)
+	return mux
+}
+
+func (c *Client) serviceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /commands/{name}", c.apiDispatch)
 	mux.HandleFunc("POST /uploads", c.apiCreateUpload)
 	mux.HandleFunc("POST /uploads/{session}/parts", c.apiUploadPart)
 	mux.HandleFunc("POST /uploads/{session}/complete", c.apiUploadComplete)
 	mux.HandleFunc("GET /files", c.apiGetFile)
+	mux.HandleFunc("POST /series/{name}", c.apiAppendSeries)
+	mux.HandleFunc("POST /series/{name}/retract", c.apiRetractSeries)
+	mux.HandleFunc("GET /series/{name}", c.apiQuerySeries)
+	mux.HandleFunc("GET /series/{name}/buckets", c.apiSeriesBuckets)
+	mux.HandleFunc("GET /entities/{name}/{id}/stream", c.apiEntityStream)
+	mux.HandleFunc("GET /aggregates/{name}/{id}/stream", c.apiAggregateStream)
+	mux.HandleFunc("POST /batches", c.apiEnqueueBatch)
+}
+
+func (c *Client) operatorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /entities/{name}", c.apiList(c.QueryEntities))
 	mux.HandleFunc("GET /entities/{name}/{id}", c.apiGetEntity)
 	mux.HandleFunc("GET /records/{name}", c.apiList(c.QueryRecords))
 	mux.HandleFunc("GET /records/{name}/{id}", c.apiGetRecord)
 	mux.HandleFunc("GET /aggregates/{name}/{id}", c.apiGetAggregate)
-	mux.HandleFunc("POST /series/{name}", c.apiAppendSeries)
-	mux.HandleFunc("POST /series/{name}/retract", c.apiRetractSeries)
-	mux.HandleFunc("GET /series/{name}", c.apiQuerySeries)
-	mux.HandleFunc("GET /series/{name}/buckets", c.apiSeriesBuckets)
 	mux.HandleFunc("GET /events", c.apiEvents)
 	mux.HandleFunc("GET /events/stats", c.apiEventStats)
 	mux.HandleFunc("GET /events/stream", c.apiEventsStream)
-	mux.HandleFunc("GET /entities/{name}/{id}/stream", c.apiEntityStream)
-	mux.HandleFunc("GET /aggregates/{name}/{id}/stream", c.apiAggregateStream)
 	mux.HandleFunc("GET /stats", c.apiStats)
 	mux.HandleFunc("GET /dedup", func(w http.ResponseWriter, r *http.Request) {
 		stats, err := c.DedupStats(r.Context())
@@ -111,9 +142,7 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /resources", c.apiResources)
 	mux.HandleFunc("GET /timers", c.apiTimers)
 	mux.HandleFunc("GET /batches", c.apiBatches)
-	mux.HandleFunc("POST /batches", c.apiEnqueueBatch)
 	mux.HandleFunc("GET /batches/{id}", c.apiGetBatch)
 	mux.HandleFunc("GET /batches/{id}/failures", c.apiBatchFailures)
 	mux.HandleFunc("GET /batches/{id}/stream", c.apiBatchStream)
-	return mux
 }

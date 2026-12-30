@@ -92,8 +92,18 @@ func withActor(ctx context.Context, access Access) context.Context {
 }
 
 func (h *handler) Exec(ctx context.Context, query string, variables map[string]any) Result {
+	res, refused := h.run(ctx, query, variables)
+	if refused != nil {
+		return Result{Errors: []string{refused.msg}}
+	}
+	return result(res)
+}
+
+// run is Exec with the errors as they were raised. What is refused before
+// any resolver runs is a budgetError.
+func (h *handler) run(ctx context.Context, query string, variables map[string]any) (*gql.Result, *budgetError) {
 	if _, ok := AccessFrom(ctx); !ok && h.auth != nil {
-		return Result{Errors: []string{"unauthenticated"}}
+		return nil, &budgetError{status: http.StatusUnauthorized, msg: "unauthenticated"}
 	}
 	if h.policy != nil {
 		ctx = withPolicy(ctx, h.policy)
@@ -104,21 +114,21 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 	}
 	ctx = loom.WithTransport(ctx, transport)
 	if e := h.admit(ctx, query, variables, ""); e != nil {
-		return Result{Errors: []string{e.msg}}
+		return nil, e
 	}
 	if doc := parseQuery(query); doc != nil {
 		for _, op := range operations(doc, "") {
 			if op.Operation == ast.OperationTypeSubscription {
-				return Result{Errors: []string{"a subscription needs a stream: open it on the HTTP endpoint"}}
+				return nil, &budgetError{status: http.StatusBadRequest, msg: "a subscription needs a stream: open it on the HTTP endpoint"}
 			}
 		}
 	}
-	return result(gql.Do(gql.Params{
+	return gql.Do(gql.Params{
 		Schema:         h.schema,
 		RequestString:  query,
 		VariableValues: variables,
 		Context:        withLoader(ctx),
-	}))
+	}), nil
 }
 
 func (h *handler) Allowed(ctx context.Context, field string) bool {

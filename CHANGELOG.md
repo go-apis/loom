@@ -20,6 +20,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `graphql.REST(gateway)` serves a gateway as a REST API: `GET /parcels?label=box`, `GET /parcel/{id}`,
+  `POST /registerParcel`. Each request runs as one operation of the gateway, so it answers to the same
+  `Auth`, `Policy`, `@role` and `@allow` as GraphQL and shows the same rows and fields. Hand-written
+  `Field`s, settings and approvals are on it; `X-Actor` is not read, and the gateway's administration
+  (`Config.Status`, `Config.Fork`) is not served ([guide](README.md#rest-the-gateway-without-graphql)).
+- `Client.OperatorHandler` is the operator routes of `HTTPHandler` alone, to mount behind the
+  operators' own authentication. `HTTPHandler` keeps every route it had.
 - Series rows can be appended in the same transaction as events: pass a `loom.SeriesAppend` to
   `Dispatch` beside other commands. If any command rejects, neither the events nor the rows stay,
   and a retry stores each row once. It can also be put in a timer, a batch or a plan ([guide](README.md#series-time-series-observations)).
@@ -530,6 +537,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- On SQLite an idempotency key was forgotten at once, so a repeat under it ran again. It is
+  now kept for seven days there too.
 - `POST /commands/{Command}` and `POST /batches` hold a command body to the command's
   generated type. A property it does not declare, at any depth, is a 400 that names the
   path of each one (`unknown field "items[1].colour"`), and nothing is dispatched or

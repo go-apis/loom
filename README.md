@@ -1136,7 +1136,11 @@ converge.
 ## The service is the API
 
 `cli.HTTPHandler()` mounts the whole service over HTTP, driven entirely by
-the registry — no per-service handler code:
+the registry — no per-service handler code. It checks nobody and takes the
+caller's word for who it is (`X-Actor`), so keep it on the private network.
+What faces callers is [the gateway](#rest-the-gateway-without-graphql), and
+`cli.OperatorHandler()` is the operator routes alone, without commands,
+uploads, series or batch writes, to mount behind the operators' sign-in:
 
 ```
 POST /commands/PlaceOrder                      dispatch (JSON body; 400 on an unknown field, 409 on conflict)
@@ -1929,6 +1933,50 @@ under `DefaultPolicy` their empty namespace passes only god access, so
 scoped callers reach one only when a policy explicitly allows it. They
 are composed at the deployment, so the emitted SDL artifact does not
 carry them.
+
+### REST: the gateway without GraphQL
+
+`graphql.REST` serves the same gateway to callers that want plain HTTP:
+
+```go
+gateway, _ := graphql.New(graphql.Config{Services: services, Auth: auth, Policy: policy})
+api, err := graphql.REST(gateway)
+if err != nil { return err }
+mux.Handle("/graphql", gateway)
+mux.Handle("/api/", http.StripPrefix("/api", api))
+
+// administration is apart, behind the operators' own authentication
+private.Handle("/ops/", operatorsOnly(http.StripPrefix("/ops", cli.OperatorHandler())))
+```
+
+```
+GET  /api/parcels?namespace=acme&label=box&insured_cents.gte=100&order=-label&limit=20
+GET  /api/parcel/{id}?namespace=acme&fields=label,depotId
+POST /api/registerParcel     {"aggregateId": "…", "namespace": "acme", "label": "box", …}
+GET  /api/settings?namespace=acme
+POST /api/setSetting         {"namespace": "acme", "name": "parcel_cap", "value": "5", "reason": "rush"}
+GET  /api/approvals?namespace=acme
+POST /api/answerApproval     {"namespace": "acme", "aggregate": "Release", "id": "…", "name": "ship", "approve": true}
+```
+
+A route is named as the schema names its query or mutation, hand-written
+`Field`s included. Each request runs as one GraphQL operation in-process, so
+`Auth`, `Policy`, `@role`, `@allow`, `Limits` and redaction apply exactly as
+they do there. The caller is who `Auth` says; `X-Actor` is not read.
+
+- A read's arguments are query parameters. On a list, a parameter that is not
+  an argument filters by that column: `status=shipped`, or `.ne`, `.gt`,
+  `.gte`, `.lt`, `.lte` and `.like` after its name.
+- `fields` chooses the fields. Without it you get every plain one; nested
+  objects and joins come only when asked for (`fields=items.sku`).
+- The answer is `{"data": …}`. `hidden` beside it names the fields `@allow`
+  kept from this caller; asking for one by name is a 403.
+- A refusal is `{"errors": [{"message", "extensions"}]}`: 400, 401, 403, 404,
+  405, 409 for a lost race, 422 for a command that rejected, 429 when throttled.
+- `Idempotency-Key` works as over GraphQL.
+
+`Config.Status` and `Config.Fork` administer the service, so they stay off
+REST whoever asks. Subscriptions, `Files` and `Streams` keep their own mounts.
 
 ### Agents: the gateway over MCP
 

@@ -128,6 +128,7 @@ var (
 // statusQuery adds serviceStatus over the composed services.
 func (b *builder) statusQuery(services []*loom.Client) error {
 	b.gated("query", gate{}, false, statusField)
+	b.administers(statusField)
 	return b.addQuery(statusField, &gql.Field{
 		Description: "What each service's background work is doing now: which instance leads its processes, how far each projection and process is behind the event log, and what is waiting — timers, effects, the outbox, dead letters, planned commands. Ask for runners(onlyBehind: true) to see only what needs attention.",
 		Type:        gql.NewNonNull(gql.NewList(gql.NewNonNull(serviceStatus))),

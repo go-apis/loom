@@ -65,7 +65,7 @@ func New(cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	cat, err := newCatalogue(schema)
+	cat, err := gateway.NewCatalogue(schema)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +94,7 @@ func New(cfg Config) (http.Handler, error) {
 
 type server struct {
 	ex     gateway.Executor
-	cat    *catalogue
+	cat    *gateway.Catalogue
 	impl   *sdk.Implementation
 	refuse func(w http.ResponseWriter, r *http.Request)
 	http   http.Handler
@@ -160,28 +160,28 @@ func (s *server) serverFor(ctx context.Context) *sdk.Server {
 		if in.Key != "" {
 			keyed = gateway.WithIdempotencyKey(ctx, in.Key)
 		}
-		return s.call(keyed, in.callIn, kindCommand, false), nil, nil
+		return s.call(keyed, in.callIn, gateway.KindCommand, false), nil, nil
 	})
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "get",
 		Description: "Run a read that answers one record.",
 		Annotations: readOnly,
 	}, func(_ context.Context, _ *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
-		return s.call(ctx, in, kindRead, false), nil, nil
+		return s.call(ctx, in, gateway.KindRead, false), nil, nil
 	})
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "list",
 		Description: "Run a read that answers a list of records.",
 		Annotations: readOnly,
 	}, func(_ context.Context, _ *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
-		return s.call(ctx, in, kindRead, true), nil, nil
+		return s.call(ctx, in, gateway.KindRead, true), nil, nil
 	})
 	return srv
 }
 
 func (s *server) search(ctx context.Context, in searchIn) *sdk.CallToolResult {
-	if in.Kind != "" && in.Kind != kindCommand && in.Kind != kindRead {
-		return refused(fmt.Sprintf("kind is %q or %q, not %q", kindCommand, kindRead, in.Kind))
+	if in.Kind != "" && in.Kind != gateway.KindCommand && in.Kind != gateway.KindRead {
+		return refused(fmt.Sprintf("kind is %q or %q, not %q", gateway.KindCommand, gateway.KindRead, in.Kind))
 	}
 	limit := in.Limit
 	if limit <= 0 {
@@ -189,11 +189,11 @@ func (s *server) search(ctx context.Context, in searchIn) *sdk.CallToolResult {
 	}
 	limit = min(limit, 100)
 	found := []map[string]any{}
-	visible := func(op *operation) bool { return s.ex.Allowed(ctx, op.name) }
-	for _, op := range s.cat.search(in.Query, in.Kind, limit, visible) {
-		hit := map[string]any{"name": op.name, "kind": op.kind, "tool": s.toolFor(op)}
-		if op.desc != "" {
-			hit["summary"] = firstLine(op.desc)
+	visible := func(op *gateway.Operation) bool { return s.ex.Allowed(ctx, op.Name) }
+	for _, op := range s.cat.Search(in.Query, in.Kind, limit, visible) {
+		hit := map[string]any{"name": op.Name, "kind": op.Kind, "tool": s.toolFor(op)}
+		if op.Doc != "" {
+			hit["summary"] = firstLine(op.Doc)
 		}
 		found = append(found, hit)
 	}
@@ -201,36 +201,36 @@ func (s *server) search(ctx context.Context, in searchIn) *sdk.CallToolResult {
 }
 
 func (s *server) describe(ctx context.Context, in describeIn) *sdk.CallToolResult {
-	op := s.cat.ops[in.Name]
+	op := s.cat.Ops[in.Name]
 	// an operation the caller could never run is not there for it
-	if op != nil && !s.ex.Allowed(ctx, op.name) {
+	if op != nil && !s.ex.Allowed(ctx, op.Name) {
 		return refused(fmt.Sprintf("no operation or type is named %q; search for it", in.Name))
 	}
 	if op == nil {
-		if t := s.cat.describeType(in.Name, 3, s.ex.Hidden(ctx, in.Name)); t != nil {
+		if t := s.cat.DescribeType(in.Name, 3, s.ex.Hidden(ctx, in.Name)); t != nil {
 			return answer(t)
 		}
 		return refused(fmt.Sprintf("no operation or type is named %q; search for it", in.Name))
 	}
-	out := map[string]any{"name": op.name, "kind": op.kind, "tool": s.toolFor(op)}
-	if op.desc != "" {
-		out["description"] = op.desc
+	out := map[string]any{"name": op.Name, "kind": op.Kind, "tool": s.toolFor(op)}
+	if op.Doc != "" {
+		out["description"] = op.Doc
 	}
-	out["args"] = s.cat.describeFields(op.args, true, 3, nil)
-	returns := map[string]any{"type": op.typ.text}
-	if td := s.cat.types[op.typ.name]; td != nil && !s.cat.leaf(op.typ) {
-		returns["fields"] = s.cat.describeFields(td.fields, false, 0, s.ex.Hidden(ctx, td.name))
+	out["args"] = s.cat.DescribeFields(op.Args, true, 3, nil)
+	returns := map[string]any{"type": op.Type.Text}
+	if td := s.cat.Types[op.Type.Name]; td != nil && !s.cat.Leaf(op.Type) {
+		returns["fields"] = s.cat.DescribeFields(td.Fields, false, 0, s.ex.Hidden(ctx, td.Name))
 	}
 	out["returns"] = returns
 	return answer(out)
 }
 
 // toolFor names the tool that calls op.
-func (s *server) toolFor(op *operation) string {
+func (s *server) toolFor(op *gateway.Operation) string {
 	switch {
-	case op.kind == kindCommand:
+	case op.Kind == gateway.KindCommand:
 		return "dispatch"
-	case op.typ.list:
+	case op.Type.List:
 		return "list"
 	default:
 		return "get"
@@ -238,15 +238,15 @@ func (s *server) toolFor(op *operation) string {
 }
 
 func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool) *sdk.CallToolResult {
-	op := s.cat.ops[in.Name]
+	op := s.cat.Ops[in.Name]
 	if op == nil {
 		return refused(fmt.Sprintf("no operation is named %q; search for it", in.Name))
 	}
-	if tool := s.toolFor(op); op.kind != kind || (kind == kindRead && op.typ.list != wantList) {
-		return refused(fmt.Sprintf("%s is a %s: call it with the %s tool", op.name, op.kind, tool))
+	if tool := s.toolFor(op); op.Kind != kind || (kind == gateway.KindRead && op.Type.List != wantList) {
+		return refused(fmt.Sprintf("%s is a %s: call it with the %s tool", op.Name, op.Kind, tool))
 	}
-	v := &view{hidden: func(typ string) map[string]string { return s.ex.Hidden(ctx, typ) }}
-	doc, err := s.cat.document(op, in.Args, in.Fields, v)
+	v := &gateway.View{Hidden: func(typ string) map[string]string { return s.ex.Hidden(ctx, typ) }}
+	doc, err := s.cat.Document(op, in.Args, in.Fields, v)
 	if err != nil {
 		return refused(err.Error())
 	}
@@ -254,12 +254,12 @@ func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool
 	if len(res.Errors) > 0 {
 		return refused(strings.Join(res.Errors, "\n"))
 	}
-	out := answer(res.Data[op.name])
+	out := answer(res.Data[op.Name])
 	// the data is as asked; what was left out because it is not this
 	// caller's to see is said beside it, so an absent field is never
 	// read as an empty one
-	if len(v.left) > 0 && !out.IsError {
-		out.Content = append(out.Content, &sdk.TextContent{Text: "Left out because hidden from you: " + strings.Join(v.left, "; ")})
+	if len(v.Left) > 0 && !out.IsError {
+		out.Content = append(out.Content, &sdk.TextContent{Text: "Left out because hidden from you: " + strings.Join(v.Left, "; ")})
 	}
 	return out
 }

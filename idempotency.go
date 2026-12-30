@@ -21,6 +21,9 @@ import (
 // IdempotencyWindow is how long a key is remembered.
 const IdempotencyWindow = "7 days"
 
+// idempotencySeconds is IdempotencyWindow in the form both stores read.
+const idempotencySeconds = 7 * 24 * 60 * 60
+
 type idempotencyKey struct{}
 
 type idempotency struct {
@@ -53,7 +56,7 @@ func (c *Client) claimIdempotency(ctx context.Context, tx Tx, cmds []Command) (r
 	}
 	ns, id := cmds[0].CommandTarget()
 	key := fmt.Sprintf("%s|%s|%s|%s", i.key, cmds[0].LoomCommand(), ns, id)
-	if _, err := tx.Exec(ctx, `DELETE FROM loom_idempotency WHERE service=$1 AND at < now() - $2::interval`, c.reg.Service, IdempotencyWindow); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM loom_idempotency WHERE service=$1 AND at < now() - make_interval(secs => $2::float8)`, c.reg.Service, idempotencySeconds); err != nil {
 		return false, err
 	}
 	// a concurrent dispatch under the same key holds this row until it

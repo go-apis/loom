@@ -1238,6 +1238,15 @@ console, redrive) never face the internet. GraphQL numbers: schema
 `int` is int64 and emits/serves the `Long` scalar everywhere — money in
 cents must not squeeze through a 32-bit Int (decided 2026-07-17).
 
+The gateway serves REST too. `graphql.REST` writes each request as one
+GraphQL operation and runs it through the same handler, instead of putting
+Auth and Policy in front of `HTTPHandler`: with one set of resolvers there is
+no second place for a row or field rule to be missed. The catalogue of
+operations it routes by is the one the MCP server searches
+(`internal/gateway`). Fields that administer the service are marked where the
+builder adds them and are left out of it. A service's operator routes are a
+handler of their own, `Client.OperatorHandler`, which no public mount includes.
+
 The gateway serves agents too. `graphql.New` builds the MCP server
 (package `mcp`: search, describe, dispatch, get, list) over its own
 executor, and the handler answers any path ending in `/mcp` with it and

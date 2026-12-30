@@ -124,7 +124,7 @@ func (b *builder) registerFieldRules(reg *loom.Registry) {
 // field hidden from its caller, or nil.
 func hiddenListField(ctx context.Context, field string, fields map[string][]loom.Rule, doing string) error {
 	if rules := fields[field]; !fieldShown(ctx, rules) {
-		return fmt.Errorf("access denied: cannot %s by %s, which is hidden from this caller (it is shown when %s)", doing, field, shownWhen(rules))
+		return denied(fmt.Errorf("access denied: cannot %s by %s, which is hidden from this caller (it is shown when %s)", doing, field, shownWhen(rules)))
 	}
 	return nil
 }

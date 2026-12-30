@@ -539,6 +539,18 @@ command that cannot be undone.
 Makes unnecessary: hand-written resolvers, REST handlers and MCP tools
 over the same commands, and the access checks repeated in each.
 
+### A REST API under the gateway's rules
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`graphql.REST(gateway)` serves the gateway's reads, commands, hand-written
+fields, settings and approvals as REST, under the same `Auth`, `Policy` and
+`@allow` rules, with the caller `Auth` names. `Client.OperatorHandler` holds
+the operator routes, to mount apart.
+
+Makes unnecessary: REST handlers that repeat the gateway's access checks, and
+a proxy that filters operator routes out of `HTTPHandler`.
+
 ### Aggregate versions in the gateway
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

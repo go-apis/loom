@@ -214,7 +214,7 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   Prove submit, reconcile, cancel, expiry and replay with two implementations.
   Publish migration instructions and an import-boundary test before moving callers.
 - [ ] **A02 — Bounded tool discovery** (independent). Benchmark the existing
-  [MCP catalogue](../../mcp/catalogue.go) before adding profiles or lazy lookup.
+  [MCP catalogue](../../internal/gateway/catalogue.go) before adding profiles or lazy lookup.
   Compare small and large registries for initial tokens, calls and task success.
   Enforce authorisation at discovery and execution. Session protocols stay outside Loom.
 - [ ] **A03 — Purpose-scoped evidence export** (E01). Link outcomes, corrections,

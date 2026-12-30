@@ -1,5 +1,5 @@
 // Package gateway holds what the GraphQL gateway (loom/graphql) and the
-// surfaces built over it (loom/mcp) share, so that the gateway can serve
+// surfaces built over it (loom/mcp, and the REST handler) share, so that the gateway can serve
 // its MCP server itself without the two packages importing each other.
 // loom/graphql re-exports every name here; nothing outside loom names
 // this package.
