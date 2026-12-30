@@ -130,6 +130,7 @@ func TestLedgerSteps(t *testing.T) {
 		run("overdrawn pages", testStepOverdrawnPages)
 		run("ends of the range", testStepRange)
 		run("replaces", testStepReplaces)
+		run("a text with U+0000", testStepNUL)
 		run("other builds", testStepOtherBuilds)
 		run("together", testStepTogether)
 		if store.Postgres() {
@@ -976,4 +977,20 @@ func testStepStatements(t *testing.T, b *ledgerBooks) {
 			t.Errorf("%s sent %q\nwant %q\nin full:\n%s", tc.cmd.LoomCommand(), got, want, strings.Join(all, "\n"))
 		}
 	}
+}
+
+// testStepNUL: PostgreSQL has no U+0000 in a text, of a ledger or of anything else, though it is valid UTF-8. So a step that says one is
+// refused there, and leaves nothing. SQLite keeps it.
+func testStepNUL(t *testing.T, b *ledgerBooks) {
+	cmd := pay(uuid.New(), uuid.New(), 5)
+	b.must(cmd)
+	failed := fail(cmd.TransferID)
+	failed.Reason = "R\x0003"
+	if b.lite == nil {
+		b.refused("22P05", failed)
+		failed.Reason = "R03"
+	}
+	b.must(failed, failed)
+	b.wantStates("said without it, or on SQLite", "failed 2 "+failed.Reason, cmd)
+	b.sound()
 }

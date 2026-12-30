@@ -124,6 +124,12 @@ as each would save little: `TestLoopLooksAtEveryLiveInstance`, `TestAParentIsTol
 `TestApprovalTakesItsDeadlineAction`, `TestAParentIsToldItsChildFinishedOrItsWaitExpired`,
 `TestAnAgentThatNeverAnswersExpires` and `TestEveryCallsAFunctionOnAnInterval`, about 4 s each.
 
+## A test that is random
+
+`TestLedgerLaws` has new cases in every run, and prints the seed that makes them again. If it fails, the output has a shorter case to
+keep: [how](../measurements/ledger.md#if-a-law-breaks). On dl360 each of its parts takes about 5 s, and about a minute on SQLite with `-race`. Both
+stores together had 23 connections open at once with `-parallel=8`. `LOOM_LAWS_FOR=2m` makes it go on for longer.
+
 ## A test that was wrong
 
 `TestTimerBacklogsTakeTurnsForTheSlots` failed about once in 16 runs. It counted how many commands of each of three

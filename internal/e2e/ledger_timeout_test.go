@@ -318,9 +318,10 @@ func testTimeoutTogether(t *testing.T, b *ledgerBooks) {
 	}
 	b.pass(clock, 3*timeoutPoll)
 	wg.Wait()
-	waitFor(t, t.Context(), "all to end", func() bool {
+	// The bank's build knows no timeout, so what it settles leaves a timer, which ends when it is due and finds nothing to do.
+	waitFor(t, t.Context(), "all to end, and the timers to be gone", func() bool {
 		b.pass(clock, timeoutPoll)
-		return b.lines(`SELECT COUNT(*) FROM loom_ledger_pending`)[0] == "0"
+		return b.lines(`SELECT (SELECT COUNT(*) FROM loom_ledger_pending)+(SELECT COUNT(*) FROM loom_timers)`)[0] == "0"
 	})
 	if err := clock.Settle(); err != nil {
 		t.Fatal(err)

@@ -55,18 +55,28 @@ func (c *Client) PreviewDeleteStream(ctx context.Context, namespace string, id u
 	return c.deleteStream(ctx, namespace, id, false)
 }
 
+// maybeOfLedger is whether an event may be one of a ledger. It goes by the names that a ledger gives its events, and never by
+// what is in them: the data may be damaged. An event that is not stored plain, as in the archive, counts whatever its name is.
+// So it says yes too often, and never decides: refuseTransferDeletion does, by what the store has declared. A service without a
+// ledger pays one statement more for a stream with such an event, if the store has the ledgers of another service.
+const maybeOfLedger = `(to_regclass('loom_ledgers') IS NOT NULL AND (archive_state<>0 OR
+	type IN (aggregate_type || 'Pending', aggregate_type || 'Settled', aggregate_type || 'Failed', aggregate_type || 'Returned')))`
+
+// deleteStream sends a service without a ledger no more statements if another service of the store has one. So the first one also
+// asks for the tables of resources, which makes up for the lock, and the ledgers are asked for only if an event may be of one.
 func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUID, forReal bool) (*StreamDeletion, error) {
 	rows, err := c.db.Query(ctx, `
-		SELECT DISTINCT type, to_regclass('loom_ledgers') IS NOT NULL FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_id=$3`,
+		SELECT DISTINCT type, to_regclass('loom_ledgers') IS NOT NULL, to_regclass('loom_resources') IS NOT NULL FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_id=$3`,
 		c.reg.Service, namespace, id)
 	if err != nil {
 		return nil, err
 	}
 	types := map[string]bool{}
-	ledgers := false // some build has declared one to this store
+	ledgers := false   // some build has declared one to this store
+	resources := false // it has their tables, which are never dropped
 	for rows.Next() {
 		var t string
-		if err := rows.Scan(&t, &ledgers); err != nil {
+		if err := rows.Scan(&t, &ledgers, &resources); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -88,34 +98,43 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 			return nil, err
 		}
 	}
-	if err := c.deleteStreamResources(ctx, tx, namespace, id); err != nil {
-		return nil, err
+	if !resources { // Migrate may have made them since
+		if resources, err = resourcesKept(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	if resources {
+		if err := c.deleteStreamResources(ctx, tx, namespace, id); err != nil {
+			return nil, err
+		}
 	}
 	res := &StreamDeletion{}
 	// what it removed is what counts, not what was there before: a ledger and
 	// its first transfer may be new since the look above
 	rows, err = tx.Query(ctx, `
 		DELETE FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_id=$3
-		RETURNING aggregate_type, to_regclass('loom_ledgers') IS NOT NULL`,
+		RETURNING aggregate_type, `+maybeOfLedger,
 		c.reg.Service, namespace, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	removed := map[string]bool{}
+	removed, maybe := map[string]bool{}, false
 	for rows.Next() {
 		var t string
-		if err := rows.Scan(&t, &ledgers); err != nil {
+		var may bool
+		if err := rows.Scan(&t, &may); err != nil {
 			return nil, err
 		}
 		removed[t] = true
+		maybe = maybe || may
 		res.Events++
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	rows.Close()
-	if ledgers {
+	if maybe {
 		if err := c.refuseTransferDeletion(ctx, tx, namespace, id, removed); err != nil {
 			return nil, err
 		}

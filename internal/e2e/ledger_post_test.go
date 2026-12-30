@@ -847,6 +847,7 @@ func testPostDelete(t *testing.T, b *ledgerBooks) {
 	if got := b.everything(); got != before {
 		t.Errorf("before\n%s\nafter\n%s", before, got)
 	}
+	testPostDeleteDamaged(t, b)
 	// what is no transfer can go, also under the id that one has elsewhere
 	b.must(&booksgen.MarkPaid{CommandBase: loom.CommandBase{Namespace: "us", AggregateID: payment}})
 	if res, err := b.DeleteStream(t.Context(), "us", payment); err != nil || res.Events != 1 {
@@ -865,6 +866,38 @@ func testPostDelete(t *testing.T, b *ledgerBooks) {
 	for what, err := range map[string]error{"Migrate": other.Migrate(t.Context()), "Start": other.Start(t.Context(), time.Second)} {
 		if err == nil || !strings.Contains(err.Error(), "declare another ledger") {
 			t.Errorf("%s of a build with another scale: got %v", what, err)
+		}
+	}
+}
+
+// testPostDeleteDamaged: a transfer stays also if the content of its event is damaged, gone or in the archive.
+func testPostDeleteDamaged(t *testing.T, b *ledgerBooks) {
+	t.Helper()
+	damages := map[string]string{
+		"without its fields":            `data='{}'`,
+		"without content":               `data='null'`,
+		"of another shape":              `data='[1]'`,
+		"archived":                      `data='null', archive_state=1`,
+		"archived, and of another type": `data='null', archive_state=1, type='Unknown'`,
+	}
+	if b.lite != nil { // PostgreSQL keeps no such content
+		damages["that is no JSON"] = `data='{"transfer":'`
+	}
+	bare := noLedgers(t, b.store)
+	for damage, set := range damages {
+		cmd := purchase(uuid.New(), 5)
+		b.must(cmd)
+		b.exec(fmt.Sprintf(`UPDATE loom_events SET %s WHERE CAST(aggregate_id AS text)='%s'`, set, cmd.TransferID))
+		before := b.everything()
+		for build, c := range map[string]*loom.Client{"this build": b.Client, "one without ledgers": bare} {
+			for what, remove := range map[string]func(context.Context, string, uuid.UUID) (*loom.StreamDeletion, error){"PreviewDeleteStream": c.PreviewDeleteStream, "DeleteStream": c.DeleteStream} {
+				if _, err := remove(t.Context(), "eu", cmd.TransferID); !errors.Is(err, loom.ErrTransferStays) {
+					t.Errorf("%s of %s, of an event %s: got %v, want ErrTransferStays", what, build, damage, err)
+				}
+			}
+		}
+		if got := b.everything(); got != before {
+			t.Errorf("an event %s: before\n%s\nafter\n%s", damage, before, got)
 		}
 	}
 }

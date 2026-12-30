@@ -237,6 +237,10 @@ nothing.
 id, whatever the type. The store says what is a ledger, so a build that does not declare it refuses as well. The delete is judged by the events that it
 removed, under the log lock, and is rolled back.
 
+A service without a ledger deletes with no more statements than before, also if another service of the store has a ledger. So the store is asked
+for its ledgers only if a removed event may be of one: it has one of the four names that a ledger gives its events, or it is not stored plain, as
+in the archive. What is in the event does not count, because it may be damaged. A service that happens to name an event so pays one statement more.
+
 A Loom from before ledgers does not know this rule. So a new transfer also looks for entries with its id. If there are any and the event is gone, it is
 refused: posting it again would move the money twice. A unique index allows each step one entry for each account.
 
