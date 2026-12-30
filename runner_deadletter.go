@@ -291,7 +291,7 @@ func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, erro
 	for rows.Next() {
 		var d DeadLetter
 		var failure []byte
-		if err := rows.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure); err != nil {
+		if err := rows.Scan(&d.ID, &d.Runner, stored(&d.Envelope), &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure); err != nil {
 			return nil, err
 		}
 		if len(failure) > 0 {

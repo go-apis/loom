@@ -390,10 +390,10 @@ func (c *Client) sweepDeliveries(ctx context.Context, q dbStore, most int) (more
 			AND NOT EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1::text AND t.key='`+retryTimerType+`:process:' || `+process+` || '/' || `+key+` AND t.`+isRetry+`)
 			AND NOT EXISTS (SELECT 1 FROM loom_delivery_attempts a WHERE a.service=$1::text AND a.process=`+process+` AND a.event_key=`+key+` AND a.alive_until > now())
 			AND 'process:' || process || '/' || event_key NOT IN (
-				SELECT runner || '/' || coalesce(envelope->>'service', '') || ':' || coalesce(envelope->>'global_seq', '') FROM loom_dead_letters
+				SELECT runner || '/' || coalesce(`+c.letterKey()+`, '') FROM loom_dead_letters
 				WHERE service=$1::text AND runner LIKE 'process:%')
 			AND '`+retryTimerType+`:process:' || process || '/' || event_key NOT IN (
-				SELECT coalesce(retry_key, '') FROM loom_dead_letters WHERE service=$1::text AND runner='retry')
+				SELECT coalesce(`+c.letterRetryKey()+`, '') FROM loom_dead_letters WHERE service=$1::text AND runner='retry')
 		LIMIT $2`, args...)
 	if err != nil {
 		return false, err
@@ -471,8 +471,8 @@ func (c *Client) deliveryState(ctx context.Context, q querier, d delivery) (s de
 func (c *Client) triedDelivery(ctx context.Context, d delivery) (s deliveryState, parked, passed bool, err error) {
 	var version *int
 	err = c.db.QueryRow(ctx, `SELECT (SELECT version FROM loom_delivery_versions WHERE service=$1::text AND process=$2::text AND event_key=$3::text),
-		`+letterNamesSQL+`, coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1::text AND runner='process:' || $2::text), 0) >= $5::bigint`,
-		c.reg.Service, d.process, d.key(), d.service, d.seq).Scan(&version, &parked, &passed)
+		`+c.letterNamesSQL()+`, coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1::text AND runner='process:' || $2::text), 0) >= $4::bigint`,
+		c.reg.Service, d.process, d.key(), d.seq).Scan(&version, &parked, &passed)
 	if version != nil {
 		s.version, s.kept = *version, true
 	}
@@ -813,12 +813,10 @@ func (c *Client) dropPassed(ctx context.Context, q executor, process string, pas
 	const key, seq = `loom_delivery_versions.event_key`, deliverySeqSQL
 	_, err := q.Exec(ctx, `
 		DELETE FROM loom_delivery_versions WHERE service=$1::text AND process=$2::text AND version <= 0
-			AND CASE WHEN rtrim(event_key, '0123456789')=$1::text || ':' THEN `+seq+` <= $3::bigint
-				AND NOT EXISTS (SELECT 1 FROM loom_dead_letters l WHERE l.service=$1::text AND l.runner='process:' || $2::text
-					AND l.envelope->>'service'=$1::text AND (l.envelope->>'global_seq')::bigint=`+seq+`)
-				ELSE false END
+			AND CASE WHEN rtrim(event_key, '0123456789')=$1::text || ':' THEN `+seq+` <= $3::bigint ELSE false END
+			AND event_key NOT IN (SELECT coalesce(`+c.letterKey()+`, '') FROM loom_dead_letters WHERE service=$1::text AND runner='process:' || $2::text)
 			AND NOT EXISTS (SELECT 1 FROM loom_dead_letters l WHERE l.service=$1::text AND l.runner='retry'
-				AND l.retry_key='`+retryTimerType+`:process:' || $2::text || '/' || `+key+`)
+				AND `+c.letterRetryKey()+`='`+retryTimerType+`:process:' || $2::text || '/' || `+key+`)
 			AND NOT EXISTS (SELECT 1 FROM loom_timers t WHERE t.service=$1::text AND t.key='`+retryTimerType+`:process:' || $2::text || '/' || `+key+` AND t.`+isRetry+`)`,
 		c.reg.Service, process, passed)
 	return err
@@ -935,16 +933,19 @@ func (c *Client) dropUnneeded(ctx context.Context, tx Tx, d delivery, canceled, 
 	if err != nil {
 		return false, err
 	}
-	args := []any{c.reg.Service, d.process, d.key(), d.service, d.seq}
-	unnamed := `NOT ` + letterNamesSQL + ` AND NOT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='` + retryTimerType + `:process:' || $2::text || '/' || $3::text AND ` + isRetry + `)`
-	over := `(coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1::text AND runner='process:' || $2::text), 0) >= $5::bigint
-			OR NOT EXISTS (SELECT 1 FROM loom_events WHERE service=$1::text AND global_seq=$5::bigint)) AND ` + unnamed
-	if d.service != c.reg.Service {
+	args := []any{c.reg.Service, d.process, d.key()}
+	unnamed := `NOT ` + c.letterNamesSQL() + ` AND NOT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='` + retryTimerType + `:process:' || $2::text || '/' || $3::text AND ` + isRetry + `)`
+	var over string
+	if d.service == c.reg.Service {
+		args = append(args, d.seq)
+		over = `(coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1::text AND runner='process:' || $2::text), 0) >= $4::bigint
+			OR NOT EXISTS (SELECT 1 FROM loom_events WHERE service=$1::text AND global_seq=$4::bigint)) AND ` + unnamed
+	} else {
 		_, block, mask := receiptBit(d.key())
-		args = append(args, block, mask, canceled)
+		args = append(args, d.service, block, mask, canceled)
 		over = `(EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1::text AND process=$2::text AND event_key=$3::text)
-			OR EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1::text AND process=$2::text AND source=$4::text AND block=$6::bigint AND (mask & $7::bigint)<>0)
-			OR $8::bool AND version > 0 AND ` + unnamed + `)`
+			OR EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1::text AND process=$2::text AND source=$4::text AND block=$5::bigint AND (mask & $6::bigint)<>0)
+			OR $7::bool AND version > 0 AND ` + unnamed + `)`
 	}
 	if swept {
 		over += ` AND NOT EXISTS (SELECT 1 FROM loom_delivery_attempts WHERE service=$1::text AND process=$2::text AND event_key=$3::text AND alive_until > now())`
@@ -967,10 +968,11 @@ func (c *Client) dropDeliveryNow(ctx context.Context, d delivery) error {
 }
 
 // letterNamesSQL says whether a dead letter names a delivery to $2 in the service $1:
-// $3 is its key, and $4 and $5 are the service and the position in it.
-const letterNamesSQL = `EXISTS (SELECT 1 FROM loom_dead_letters WHERE service=$1::text AND (runner='process:' || $2::text
-				AND envelope->>'service'=$4::text AND (envelope->>'global_seq')::bigint=$5::bigint
-			OR runner='retry' AND retry_key='` + retryTimerType + `:process:' || $2::text || '/' || $3::text))`
+// $3 is its key.
+func (c *Client) letterNamesSQL() string {
+	return `EXISTS (SELECT 1 FROM loom_dead_letters WHERE service=$1::text AND (runner='process:' || $2::text AND ` + c.letterIs(3) + `
+			OR runner='retry' AND ` + c.letterRetryKey() + `='` + retryTimerType + `:process:' || $2::text || '/' || $3::text))`
+}
 
 // waitForUnversioned waits until every statement and dispatch has ended that could
 // have asked for a delivery's row before there was one, and holds up new ones until

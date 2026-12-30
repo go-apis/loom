@@ -275,7 +275,7 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 	}{
 		{"batch", `SELECT i.command_type, i.command_version, NULL FROM loom_batch_items i
 			JOIN loom_batches b ON b.service=i.service AND b.id=i.batch_id AND b.status='running'
-			WHERE i.service=$1 AND i.status IN ('pending','working') AND i.command->>'aggregate_id'=$3 AND i.command->>'namespace'=$2
+			WHERE i.service=$1 AND i.status IN ('pending','working') AND ` + c.member(`i.command`, `aggregate_id`) + `=$3 AND ` + c.member(`i.command`, `namespace`) + `=$2
 			ORDER BY i.command_type, i.batch_id`, args[:3]},
 		{"plan", `SELECT command_type, command_version, expires_at FROM loom_plans
 			WHERE service=$1 AND namespace=$2 AND target_id::text=$3 ORDER BY command_type, id`, args[:3]},

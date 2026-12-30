@@ -125,6 +125,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The
   letter had only the type, the service and the number, and a redrive had the reaction see an empty event. One that came without data stays parked. If the letter cannot
   hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that.
+- **On SQLite, `DeleteStream` and `ResolveEffectRedrive` no longer fail with `malformed JSON`** because some event of the service, or some dead letter, has more than 1,000 levels of lists and
+  objects. On PostgreSQL, `DeadLetters` and `Config.OnDeadLetter` no longer fail because of a letter with more than 10,000 ([what is left](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 - **An event without data never comes to an upcast.** One that fills in defaults made up an event of it, and one that expects data could panic. The event is
   parked now, as without upcasts.
 - **An upcast runs once on an event that is retried or redriven.** A durable `@retry` and a dead letter stored the data as upcast with the version from before, so the

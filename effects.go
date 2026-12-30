@@ -478,10 +478,10 @@ func (c *Client) redriveEffectLetter(ctx context.Context, scope, key string) (le
 	}
 	err = c.db.QueryRow(ctx, `
 		SELECT id FROM loom_dead_letters
-		WHERE service=$1 AND runner=$2 AND envelope->>'service'=$3 AND (envelope->>'global_seq')::bigint=$4
+		WHERE service=$1 AND runner=$2 AND `+c.letterIs(3)+`
 		ORDER BY id ASC
 		LIMIT 1`,
-		c.reg.Service, "process:"+process, service, seq).Scan(&letterID)
+		c.reg.Service, "process:"+process, delivery{service: service, seq: seq}.key()).Scan(&letterID)
 	if errors.Is(err, ErrNoRows) {
 		return 0, nil
 	}
