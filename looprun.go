@@ -175,6 +175,20 @@ func readLoopInput(version *int64, at, looked time.Time, observed *time.Time) lo
 	return loopInput{version: *version, pending: *version != 0 || (observed != nil && !at.Equal(*observed))}
 }
 
+// readLoopInputs is the event and outside input a row holds for its next look,
+// by the versions and observed times its last look left. state holds the row's
+// Looked, Event and Outside.
+func readLoopInputs(state LoopState, wakeVersion int64, eventVersion, outsideVersion *int64, eventObserved, outsideObserved *time.Time) (event, outside loopInput) {
+	event = readLoopInput(eventVersion, state.Event, state.Looked, eventObserved)
+	outside = readLoopInput(outsideVersion, state.Outside, state.Looked, outsideObserved)
+	// An older writer may change only outside_at if event_at repeats.
+	// Explicit wakes also change outside_at, with a separate wake version.
+	if wakeVersion == 0 && outsideObserved != nil && !state.Outside.Equal(*outsideObserved) {
+		event.pending = true
+	}
+	return event, outside
+}
+
 func (in loopInput) settledVersion(changed, succeeded bool) int64 {
 	if changed || (in.pending && !succeeded) {
 		// Carry legacy input forward as a pending version so recording the
@@ -403,13 +417,7 @@ func (l *dueLook) scanClaim(row ScanRow, prefix ...any) error {
 	if outside != nil {
 		l.state.Outside = *outside
 	}
-	l.eventInput = readLoopInput(eventVersion, l.state.Event, l.state.Looked, eventObserved)
-	l.outsideInput = readLoopInput(outsideVersion, l.state.Outside, l.state.Looked, outsideObserved)
-	// An older writer may change only outside_at if event_at repeats.
-	// Explicit wakes also change outside_at, with a separate wake version.
-	if l.wakeVersion == 0 && outsideObserved != nil && !l.state.Outside.Equal(*outsideObserved) {
-		l.eventInput.pending = true
-	}
+	l.eventInput, l.outsideInput = readLoopInputs(l.state, l.wakeVersion, eventVersion, outsideVersion, eventObserved, outsideObserved)
 	_ = json.Unmarshal(waits, &l.state.Waits)
 	_ = json.Unmarshal(fired, &l.fired)
 	l.notes, _ = decodeChildNotes(notes)
@@ -1074,6 +1082,10 @@ type LoopDue struct {
 	// hold requires Client.EndWait or RestartChild to resume. Its review
 	// deadline is carried by the parking wait.
 	NextLook time.Time `json:"next_look"`
+	// EventPending reports event input that no successful look has consumed:
+	// what a look claimed now is told in Looking.Event. Do not compare Event
+	// with Looked for this. The two times can tie, or move backwards.
+	EventPending bool `json:"event_pending"`
 	// Ready and Leased describe claimability at the database observation.
 	// An expired claim can be ready. Its worker is the last recorded claimant
 	// for that lease. Handoff pacing has no worker or lease deadline.
@@ -1125,20 +1137,25 @@ const loopDueSelect = `
 	       acting_sent, waits, failures, last_error, parked, parent_type, parent_id, restarted_at, restarted_by,
 	       leased_until, ` + loopLiveClaim + `, (` + loopDueNow + loopUnclaimed + `), handoff_pacing,
 	       CASE WHEN lease_worker_until = leased_until THEN coalesce(lease_worker, '') ELSE '' END,
-	       workflow_failure, workflow_retry_at, handoff_contention
+	       workflow_failure, workflow_retry_at, handoff_contention,
+	       wake_version, event_version, outside_version, event_observed_at, outside_observed_at
 	FROM inspected`
 
 func scanLoopDue(row ScanRow) (due LoopDue, err error) {
 	var (
-		parentType                 *string
-		parentID                   *uuid.UUID
-		looked, event, outside     *time.Time
-		waits, failure, contention []byte
-		pacing                     bool
+		parentType                     *string
+		parentID                       *uuid.UUID
+		looked, event, outside         *time.Time
+		eventObserved, outsideObserved *time.Time
+		waits, failure, contention     []byte
+		pacing                         bool
+		wakeVersion                    int64
+		eventVersion, outsideVersion   *int64
 	)
 	err = row.Scan(&due.Aggregate, &due.Namespace, &due.ID, &due.NextLook, &looked, &event, &outside,
 		&due.Acting, &due.Sent, &waits, &due.Failures, &due.LastError, &due.Parked, &parentType, &parentID,
-		&due.RestartedAt, &due.RestartedBy, &due.LeasedUntil, &due.Leased, &due.Ready, &pacing, &due.Worker, &failure, &due.RetryAt, &contention)
+		&due.RestartedAt, &due.RestartedBy, &due.LeasedUntil, &due.Leased, &due.Ready, &pacing, &due.Worker, &failure, &due.RetryAt, &contention,
+		&wakeVersion, &eventVersion, &outsideVersion, &eventObserved, &outsideObserved)
 	if err != nil {
 		return LoopDue{}, err
 	}
@@ -1154,6 +1171,8 @@ func scanLoopDue(row ScanRow) (due LoopDue, err error) {
 	if outside != nil {
 		due.Outside = *outside
 	}
+	input, _ := readLoopInputs(due.LoopState, wakeVersion, eventVersion, outsideVersion, eventObserved, outsideObserved)
+	due.EventPending = input.pending
 	if len(failure) > 0 {
 		if err := json.Unmarshal(failure, &due.Failure); err != nil {
 			return LoopDue{}, err

@@ -20,6 +20,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `LoopDue.EventPending` reports whether an event is waiting for a look of the instance:
+  what the next look is told in `Looking.Event`. It holds when the event and the last look
+  have the same time, and until a look succeeds
+  ([guide](docs/notes/workflow-recovery.md#diagnosing-a-stall)).
 - `Client.AdoptLoop` gives a first look to every existing instance of an aggregate that
   was newly marked `@loop`, without an event for it. It can be run again: waits and
   schedules stay as they are, and loops that ended stay ended

@@ -431,6 +431,16 @@ look ([guide](notes/workflow-recovery.md#marking-an-existing-aggregate-loop)).
 Makes unnecessary: a "touch" command or event sent to each old instance, or
 rows written to `loom_loop_due` by hand.
 
+### `LoopDue.EventPending`
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+Read whether an instance has an event that no look has consumed
+([guide](notes/workflow-recovery.md#diagnosing-a-stall)).
+
+Makes unnecessary: a comparison of `LoopDue.Event` with `LoopDue.Looked`,
+which misses an event at the time of the look.
+
 ### `Client.ListWaits`
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

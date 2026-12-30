@@ -971,6 +971,13 @@ status reads committed data and can change between the count and sample
 queries. PostgreSQL may skip an otherwise ready row when a concurrent
 transaction holds its lock. A status report includes up to 20 parked rows.
 
+`EventPending` says that an event is waiting for a look, as the next look is
+told in `Looking.Event`. It stays true while a look runs and after one that
+fails, and clears when a look that saw the event succeeds. An event that
+arrives during a look is pending for the next one. Use it instead of comparing
+`Event` with `Looked`, which can be the same time. An explicit wake or an inbox
+message alone does not set it.
+
 `NextLook` includes effective automatic retry and handoff pacing floors.
 A wake can move `NextLook` earlier on a classified hold. The action's
 deadline remains the review target and the hold still requires explicit resume.
