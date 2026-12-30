@@ -412,10 +412,15 @@ func (r ApprovalRecord) Withdraw(actor, reason string, at time.Time) (ApprovalRe
 // unsettled refuses an approval that is settled, or past its deadline, at at.
 func (r ApprovalRecord) unsettled(at time.Time) error {
 	if r.Settled() {
-		return fmt.Errorf("loom: approval %q is %s already, by %s", r.Name, r.Status, r.AnsweredBy)
+		why := ErrApprovalSettled
+		// an actor may be named "deadline" too, but answers before it
+		if r.AnsweredBy == ApprovalByDeadline && r.AnsweredAt != nil && !r.AnsweredAt.Before(r.Deadline) {
+			why = ErrApprovalExpired
+		}
+		return fmt.Errorf("%w: approval %q is %s already, by %s", why, r.Name, r.Status, r.AnsweredBy)
 	}
 	if !at.Before(r.Deadline) {
-		return fmt.Errorf("loom: approval %q passed its deadline at %s: what it declared for the deadline stands", r.Name, r.Deadline.Format(time.RFC3339))
+		return fmt.Errorf("%w: approval %q passed its deadline at %s: what it declared for the deadline stands", ErrApprovalExpired, r.Name, r.Deadline.Format(time.RFC3339))
 	}
 	return nil
 }

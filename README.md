@@ -1369,6 +1369,17 @@ way the look is called and reads the outcome:
 if refund, ok := told.Approval("refund"); ok && refund.Status == loom.ApprovalApproved { ... }
 ```
 
+A refused answer matches one of these with `errors.Is`; an error of the
+store matches none of them:
+
+| Error | The approval |
+| --- | --- |
+| `loom.ErrNotYourApproval` | asks for a role or grant the answerer lacks |
+| `loom.ErrApprovalMissing` | was never asked for |
+| `loom.ErrApprovalSettled` | was answered or withdrawn already |
+| `loom.ErrApprovalExpired` | had no answer by its deadline, whatever it became |
+| `loom.ErrApprovalTransport` | takes no answer over this transport |
+
 Through the gateway, `approvals` and `answerApproval` are served for
 any service with a `@loop` aggregate, and the caller must hold the
 approval's role in the namespace to answer. A caller with access to every

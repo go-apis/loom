@@ -26,6 +26,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   rollback leaves nothing behind, and log followers and the relay are woken only after the commit.
   `Client.LoadMany` folds many aggregates by id in batches, and `Client.Records` reads many records
   ([guide](README.md#many-commands-in-your-own-transaction)).
+- `loom.ErrApprovalMissing`, `loom.ErrApprovalSettled` and `loom.ErrApprovalExpired` say with `errors.Is` why an
+  approval could not be answered or withdrawn, beside `loom.ErrNotYourApproval`. An approval that took its
+  deadline action is expired, whatever it became. The messages now start with those errors' text
+  ([guide](README.md#loops-waits-and-approvals)).
 - `Client.Entities` reads the rows of a `@table` aggregate by id in one batch, with no projection, and
   `Client.Entity` and `loom.GetEntity` read one. An id with no row in the namespace is absent from the
   batch, as for an entity ([guide](README.md#execution-semantics-there-are-exactly-three)).

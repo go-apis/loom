@@ -276,8 +276,11 @@ func TestAnApprovalAWeekOutTakesItsDeadlineAction(t *testing.T) {
 		if _, ok := last.Told.ExpiredWait(loom.ApprovalWait("fire")); !ok || !last.At.Equal(start.Add(week)) || len(last.Events) != 1 {
 			t.Fatalf("the look at the week: at %s told %+v emitted %v", last.At.Sub(start), last.Told, last.Events)
 		}
-		if _, err := loop.Answer("fire", "user:master", loom.ApprovalAnswer{Approve: true, Roles: []string{"kiln-master"}}); err == nil {
-			t.Error("an answer after the deadline was taken")
+		if _, err := loop.Answer("fire", "user:master", loom.ApprovalAnswer{Approve: true, Roles: []string{"kiln-master"}}); !errors.Is(err, loom.ErrApprovalExpired) {
+			t.Errorf("an answer after the deadline: %v", err)
+		}
+		if _, err := loop.Answer("other", "user:master", loom.ApprovalAnswer{Approve: true, Roles: []string{"kiln-master"}}); !errors.Is(err, loom.ErrApprovalMissing) {
+			t.Errorf("an answer to what nobody asked: %v", err)
 		}
 
 		// asked again, and answered in time by its role
@@ -291,6 +294,9 @@ func TestAnApprovalAWeekOutTakesItsDeadlineAction(t *testing.T) {
 		answered := time.Now()
 		if _, err := loop.Answer("fire", "user:master", loom.ApprovalAnswer{Approve: true, Reason: "glaze is dry", Roles: []string{"kiln-master"}}); err != nil {
 			t.Fatal(err)
+		}
+		if _, err := loop.Answer("fire", "user:master", loom.ApprovalAnswer{Approve: true, Roles: []string{"kiln-master"}}); !errors.Is(err, loom.ErrApprovalSettled) {
+			t.Errorf("a second answer: %v", err)
 		}
 		loop.RunFor(time.Second)
 		looks := loop.Looks()

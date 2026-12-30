@@ -89,8 +89,8 @@ func (a Approval) command(agg *AggregateDef) (*CommandDef, error) {
 }
 
 // Answer is the approval once actor answers it at at. An approval
-// already settled, or past its deadline, is refused: the deadline's
-// action stands. So is an answerer who does not hold its role
+// already settled (ErrApprovalSettled), or past its deadline
+// (ErrApprovalExpired), is refused: the deadline's action stands. So is an answerer who does not hold its role
 // (ErrNotYourApproval), and a transport it does not take
 // (ErrApprovalTransport). One that names a Command is answered with
 // AnswerOn, and refused here.

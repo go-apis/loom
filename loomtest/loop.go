@@ -262,8 +262,8 @@ func (s *LoopScenario) Approval(name string) (loom.ApprovalRecord, bool) {
 // Answer answers an open approval at the clock's now, as
 // Client.AnswerApproval does: actor must hold its role and satisfy its
 // command's rules, over a transport it takes, and it must be open and before
-// its deadline. An answer is news for the loop: its
-// wait ends and the instance is looked at at once.
+// its deadline, or it is refused with the same errors. An answer is news for
+// the loop: its wait ends and the instance is looked at at once.
 func (s *LoopScenario) Answer(name, actor string, answer loom.ApprovalAnswer) (loom.ApprovalRecord, error) {
 	return s.settleApproval(name, func(rec loom.ApprovalRecord, at time.Time) (loom.ApprovalRecord, error) {
 		var state loom.AggregateState
@@ -287,7 +287,7 @@ func (s *LoopScenario) Withdraw(name, actor, reason string) (loom.ApprovalRecord
 func (s *LoopScenario) settleApproval(name string, settle func(loom.ApprovalRecord, time.Time) (loom.ApprovalRecord, error)) (loom.ApprovalRecord, error) {
 	rec, ok := s.approvals[name]
 	if !ok {
-		return rec, fmt.Errorf("loomtest: no approval %q", name)
+		return rec, fmt.Errorf("%w: the scenario has no approval %q", loom.ErrApprovalMissing, name)
 	}
 	now := time.Now()
 	rec, err := settle(rec, now)

@@ -110,6 +110,19 @@ func (r ApprovalRecord) Settled() bool { return r.Status != ApprovalOpen }
 // approval's role, or does not satisfy its command's rules.
 var ErrNotYourApproval = errors.New("loom: this approval is not yours to answer")
 
+// Why else an approval cannot be answered or withdrawn. An error matches at
+// most one of these and ErrNotYourApproval, and a failure of the store none.
+var (
+	// ErrApprovalMissing is an approval that was never asked for.
+	ErrApprovalMissing = errors.New("loom: there is no such approval")
+	// ErrApprovalSettled is an approval answered or withdrawn already.
+	ErrApprovalSettled = errors.New("loom: this approval is settled")
+	// ErrApprovalExpired is an approval nobody answered by its deadline,
+	// whether or not it has taken its deadline action yet, and whichever
+	// that is.
+	ErrApprovalExpired = errors.New("loom: this approval is past its deadline")
+)
+
 func (a Approval) check() error {
 	switch {
 	case a.Name == "":
@@ -184,7 +197,7 @@ func WithdrawApproval(ctx context.Context, name, reason string) error {
 	told := LookingAt(ctx)
 	rec, ok := told.Approval(name)
 	if !ok {
-		return fmt.Errorf("loom: %s %s has no approval %q", told.Aggregate, told.ID, name)
+		return fmt.Errorf("%w: %s %s has no approval %q", ErrApprovalMissing, told.Aggregate, told.ID, name)
 	}
 	rec, err := rec.Withdraw(ApprovalByLook, reason, told.At)
 	if err != nil {
@@ -303,7 +316,8 @@ type ApprovalAnswer struct {
 // Metadata.Actor) must hold the approval's role and satisfy its command's
 // rules (ErrNotYourApproval), by the Roles, Attrs and Lists given, and the answer
 // must come over a transport it takes (ErrApprovalTransport). An
-// approval that is not there, already settled, or past its deadline is
+// approval that is not there (ErrApprovalMissing), already settled
+// (ErrApprovalSettled), or past its deadline (ErrApprovalExpired) is
 // refused: the deadline's action stands. On an answer the approval's
 // wait ends and its instance is looked at at once.
 func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer) (*ApprovalRecord, error) {
@@ -335,7 +349,8 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 // record becomes ApprovalWithdrawn, by the context's Metadata.Actor. In
 // the same transaction the approval's wait ends and its instance is made
 // due at once. An approval that is not there, already settled, or past its
-// deadline is refused, so of an answer and a withdrawal one succeeds. No
+// deadline is refused, with the errors AnswerApproval gives, so of an answer
+// and a withdrawal one succeeds. No
 // role is checked: callers authorize who may withdraw.
 func (c *Client) WithdrawApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name, reason string) (*ApprovalRecord, error) {
 	return c.settleApproval(ctx, aggregate, namespace, id, name, func(_ Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
@@ -356,7 +371,7 @@ func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string
 		return nil, err
 	}
 	if rec == nil {
-		return nil, fmt.Errorf("loom: %s %s has no approval %q", aggregate, id, name)
+		return nil, fmt.Errorf("%w: %s %s has no approval %q", ErrApprovalMissing, aggregate, id, name)
 	}
 	var now time.Time
 	if c.pool == nil {
