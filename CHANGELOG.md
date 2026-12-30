@@ -20,6 +20,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `@key(site, door_number)` on a record or a `@table` aggregate declares a natural key, of one part or
+  several. Its get, its `{x}Changed` subscription and its commands then take `key` as well as `id` (or
+  `aggregateId`), over GraphQL, REST and MCP, and the server finds the id. An id and a key of different
+  things are refused, and a key of something the caller may not see is answered as a key nothing has.
+  `Client.ResolveKey` and `HasKey` are the same lookup in Go. Such a command's `aggregateId` is no longer
+  required by the schema ([guide](README.md#addressing-by-a-natural-key)).
 - `graphql.Config.Issuers` names more than one authorization server in the MCP sign-in document. `Issuer`
   still works alone, and comes first when both are set. `graphql.MCPOptions.MetadataURL` (and
   `mcp.SignIn.DocumentURL`) places that document at a public address of its own, as under a path prefix;

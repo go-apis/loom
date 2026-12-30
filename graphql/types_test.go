@@ -100,7 +100,7 @@ func TestBytesFieldsServeAsString(t *testing.T) {
 // optionals nullable) were rejected at the type layer.
 func TestCommandInputRequiredness(t *testing.T) {
 	b := &builder{types: map[string]*typeEntry{}, inputs: map[string]gql.Input{}}
-	in, _, err := b.commandInput("Sample", &sampleCmd{}, []string{"name"})
+	in, _, err := b.commandInput("Sample", &sampleCmd{}, []string{"name"}, gate{})
 	if err != nil {
 		t.Fatal(err)
 	}

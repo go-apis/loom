@@ -350,8 +350,8 @@ func (p *parser) aggregate() error {
 	}
 	agg := &schema.Aggregate{Name: name, Doc: doc, ReadAllow: p.allows}
 	for d := range dirs {
-		if d != "snapshot" && d != "table" && d != "role" && d != "allow" && d != "loop" && d != "supervised_by" && d != "archive" {
-			return fmt.Errorf("aggregate %s: unknown directive @%s (aggregates take @snapshot, @table, @role, @loop, @supervised_by, @archive)", name, d)
+		if d != "snapshot" && d != "table" && d != "role" && d != "allow" && d != "loop" && d != "supervised_by" && d != "archive" && d != "key" {
+			return fmt.Errorf("aggregate %s: unknown directive @%s (aggregates take @snapshot, @table, @key, @role, @loop, @supervised_by, @archive)", name, d)
 		}
 	}
 	// @role on the block gates the aggregate's generated READS (get +
@@ -371,6 +371,9 @@ func (p *parser) aggregate() error {
 	}
 	if _, ok := dirs["table"]; ok {
 		agg.Table = true
+	}
+	if agg.Key, err = keyDirective("aggregate", name, dirs); err != nil {
+		return err
 	}
 	if _, ok := dirs["loop"]; ok {
 		agg.Loop = true
@@ -666,6 +669,16 @@ func (p *parser) resource(agg string) (schema.Resource, error) {
 	return r, nil
 }
 
+// keyDirective is the state fields an aggregate or record is also addressed
+// by: @key(site, number).
+func keyDirective(kind, name string, dirs map[string][]string) ([]string, error) {
+	fields, ok := dirs["key"]
+	if ok && len(fields) == 0 {
+		return nil, fmt.Errorf("%s %s: @key wants at least one state field, e.g. @key(code)", kind, name)
+	}
+	return fields, nil
+}
+
 // record parses state-of-record declarations: like an aggregate but with
 // no snapshot directive (the row is the source of truth).
 func (p *parser) record() error {
@@ -681,8 +694,8 @@ func (p *parser) record() error {
 	}
 	rec := &schema.Record{Name: name, Doc: doc, ReadAllow: p.allows}
 	for d := range dirs {
-		if d != "role" && d != "allow" {
-			return p.errf(t, "record %s: unknown directive @%s (records take @role; @loop belongs to aggregates only)", name, d)
+		if d != "role" && d != "allow" && d != "key" {
+			return p.errf(t, "record %s: unknown directive @%s (records take @key, @role; @loop belongs to aggregates only)", name, d)
 		}
 	}
 	if args, ok := dirs["role"]; ok {
@@ -690,6 +703,9 @@ func (p *parser) record() error {
 			return fmt.Errorf("record %s: @role wants at least one role name", name)
 		}
 		rec.ReadRoles = args
+	}
+	if rec.Key, err = keyDirective("record", name, dirs); err != nil {
+		return err
 	}
 	if err := p.expect("{"); err != nil {
 		return err

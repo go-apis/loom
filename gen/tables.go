@@ -92,7 +92,7 @@ func (g *generator) tableDDL(name string, pl *schema.Payload) string {
 // tablePayloads lists every @table shape in declaration order: entities
 // first, then aggregates whose state mirrors into a typed table. Only an
 // entity may declare indexes (schema.Validate refuses them on an
-// aggregate's mirror table).
+// aggregate's mirror table); a mirror has the one its @key asks for.
 func (g *generator) tablePayloads() []struct {
 	Name    string
 	State   *schema.Payload
@@ -118,10 +118,18 @@ func (g *generator) tablePayloads() []struct {
 				Name    string
 				State   *schema.Payload
 				Indexes []*schema.Index
-			}{a.Name, a.State, nil})
+			}{a.Name, a.State, mirrorIndexes(a)})
 		}
 	}
 	return out
+}
+
+// mirrorIndexes are the indexes of an aggregate's mirror table.
+func mirrorIndexes(a *schema.Aggregate) []*schema.Index {
+	if idx := a.KeyIndex(); idx != nil {
+		return []*schema.Index{idx}
+	}
+	return nil
 }
 
 // indexDDL renders the full CREATE INDEX statement for one declared index.

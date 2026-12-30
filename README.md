@@ -2047,6 +2047,57 @@ Say what a field is for in `Doc`, and what its arguments are in `ArgDocs`
 (by argument name). A `Join` takes a `Doc` too. They are the descriptions
 GraphQL introspection and the OpenAPI document give.
 
+### Addressing by a natural key
+
+A caller often knows a thing by what is written on it, not by its UUID.
+`@key` names the state fields that also address it:
+
+```
+aggregate Door @table @key(site, door_number) { … }
+
+record Badge @key(code) { … }
+```
+
+Its get, its `{x}Changed` and its commands then take the key wherever they
+take the id. The server looks the id up, in the call's namespace:
+
+```graphql
+{ door(namespace: "acme", key: {site: "north", doorNumber: 7}) { id label } }
+mutation { labelDoor(input: {namespace: "acme", key: {site: "north", doorNumber: 7}, label: "Exit"}) { status } }
+```
+
+```
+GET  /api/badge?namespace=acme&key={"code":"b7"}        (URL-encoded)
+POST /api/noteBadge   {"namespace": "acme", "key": {"code": "b7"}, "note": "lost"}
+```
+
+Over MCP it is the same `key` in the `args` of `get`, and in the `input` of
+`dispatch`. The `key` beside `args` there is the idempotency key.
+
+- Give the id, the key, or both. Both must name the same thing, or the call
+  is refused. So is a call with neither, or with a part missing or blank.
+- Who may see the row is decided first. A caller whose `@allow` rules do not
+  reach a row gets the same refusal for its key as for a key nothing has.
+  One allowed whatever the row holds gets `null` (404 over REST) for a key
+  nothing has, and a command says so.
+- A key finds what exists. To create something, send its `aggregateId`.
+- Loom does not make the key unique. When two rows have it, the key is
+  refused and the id still works; keep it unique in your command handler if
+  you need that.
+- A part is a string, uuid, int, bool or enum field of the state, compared
+  exactly: `"007"` is not `"7"`. It cannot be `@pii`, `@secret` or have its
+  own `@allow`. A row has the key once the fields are stored on it.
+- An aggregate needs `@table`, and `Migrate` adds an index on the key. A
+  record gets no index, so a lookup reads the records of its type in the
+  namespace.
+- If a command changes the key itself, retry it by `aggregateId`: the old key
+  no longer finds the thing.
+- `{x}Operation`, approvals, uploads and entities take ids only.
+
+A `Policy` that reads `Args["id"]` or `Args["aggregateId"]` finds neither on
+a call by key. Use the row from `Decision.Target()`, or `Decision.Narrow`.
+In Go, `Client.ResolveKey` finds the id for a key and authorizes nobody.
+
 ### REST: the gateway without GraphQL
 
 `graphql.REST` serves the same gateway to callers that want plain HTTP:

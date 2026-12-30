@@ -204,28 +204,24 @@ func listFields(p gql.ResolveParams) []string {
 }
 
 // parseNsID authorizes a read of one doc and returns where it lives, and
-// what a later read of it is held to. load reads that doc for the rules and
+// what a later read of it is held to: uuid.Nil when it was asked for by a key
+// nothing has. load reads that doc for the rules and
 // the policy, and only when one of them compares a field of it.
 func parseNsID(p gql.ResolveParams, g gate, load stateLoader) (*rowDecision, string, uuid.UUID, error) {
 	ns, _ := p.Args["namespace"].(string)
 	if ns == AllNamespaces {
 		return nil, "", uuid.Nil, fmt.Errorf(`"*" is for lists — fetching one doc needs its namespace`)
 	}
-	raw := fmt.Sprint(p.Args["id"])
-	id, idErr := uuid.Parse(raw)
+	at := g.addressed(p.Context, ns, p.Args, "id")
 	d := Decision{Kind: opKind(p), Field: p.Info.FieldName, Namespace: ns, Args: p.Args, Fields: selectedFields(p), Roles: g.roles, Rules: g.rules}
-	d.Target = func() (map[string]any, error) {
-		if idErr != nil {
-			return nil, fmt.Errorf("bad id %q", raw)
-		}
-		return load(p.Context, ns, id)
-	}
+	d.Target = func() (map[string]any, error) { return at.target(load) }
 	held, err := decideRows(p.Context, d, g)
 	if err != nil {
 		return nil, "", uuid.Nil, err
 	}
-	if idErr != nil {
-		return nil, "", uuid.Nil, fmt.Errorf("bad id %q", raw)
+	id, err := at.settle()
+	if err != nil {
+		return nil, "", uuid.Nil, err
 	}
 	return held, ns, id, nil
 }
@@ -296,7 +292,7 @@ func docGet(obj *gql.Object, g gate, plain bool, load rootRead) *gql.Field {
 // rootGet is the get of one thing. plain says none of its state is sealed:
 // only that is kept for a request's other reads of it.
 func rootGet(obj *gql.Object, g gate, plain bool, from rowReader) *gql.Field {
-	field := &gql.Field{Type: obj, Args: nsIDArgs()}
+	field := &gql.Field{Type: obj, Args: g.identityArgs()}
 	eligible := plain && len(g.rules) == 0 && len(g.fields) == 0
 	field.Resolve = func(p gql.ResolveParams) (any, error) {
 		// what is answered is what was decided on, read once
@@ -324,6 +320,9 @@ func rootGet(obj *gql.Object, g gate, plain bool, from rowReader) *gql.Field {
 		})
 		if err != nil {
 			return nil, err
+		}
+		if id == uuid.Nil && p.Args["key"] != nil {
+			return nil, nil
 		}
 		if err := read(p.Context, ns, id); err != nil || state == nil {
 			return nil, err

@@ -60,6 +60,8 @@ limits separate from normal project loading. For schema branches see
 | Row rules on documents already read | [row match](../../row_rule_match.go) | `MatchRows` |
 | Documents read without rounding whole numbers | [documents](../../internal/jsondoc/jsondoc.go) | `Decode` |
 | Row rules at the gateway, policy narrowing | [gateway rows](../../graphql/row_rules.go) | `Narrow` |
+| Natural keys: the lookup | [natural keys](../../natural_key.go) | `ResolveKey` |
+| Natural keys at the gateway | [gateway keys](../../graphql/keys.go) | `addressed` |
 | List cursors | [lists](../../graphql/lists.go) | `pageQuery` |
 | Subscriptions | [subscriptions](../../graphql/subscriptions.go) | `streamed` |
 | Transport by operation | [transport](../../graphql/transport.go) | `streams` |

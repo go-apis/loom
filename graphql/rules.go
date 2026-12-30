@@ -25,6 +25,9 @@ type gate struct {
 	// for an operation with none.
 	cli *loom.Client
 	typ string
+	// key is the natural key the operation takes in place of an id, nil
+	// when the type declares none (keys.go).
+	key *naturalKey
 }
 
 // rootGate is a root field as a probe needs it: whether it is a query

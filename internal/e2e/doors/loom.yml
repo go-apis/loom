@@ -1,0 +1,3 @@
+schema: schema/doors.loom
+module: github.com/go-apis/loom/internal/e2e/doors
+package: doors

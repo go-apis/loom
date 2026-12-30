@@ -55,6 +55,8 @@ type builder struct {
 	services []*loom.Client
 	// planned is every @plan command, by command name (plan.go).
 	planned map[string]plannedOp
+	// keys is every @key type's natural key, by type name (keys.go).
+	keys map[string]*naturalKey
 	// joinFields is every join's {type, field}, known before the types are
 	// built: the names versionField leaves to them.
 	joinFields map[[2]string]bool
@@ -181,13 +183,17 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		version := b.versionField(agg.Name)
-		aggGate, err := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow, cli: cli, typ: agg.Name}.checked()
+		key, err := b.naturalKeyOf(agg.Name, agg.Key, agg.NewState())
+		if err != nil {
+			return err
+		}
+		aggGate, err := gate{key: key, roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow, cli: cli, typ: agg.Name}.checked()
 		if err != nil {
 			return err
 		}
 		from := aggregateReader(cli, agg)
 		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
-		if err := b.addQuery(lowerFirst(agg.Name), b.described(rootGet(obj, aggGate, len(agg.StatePII)+len(agg.StateSecret) == 0, from), "One "+agg.Name+" by id.", agg.Name)); err != nil {
+		if err := b.addQuery(lowerFirst(agg.Name), b.described(rootGet(obj, aggGate, len(agg.StatePII)+len(agg.StateSecret) == 0, from), "One "+agg.Name+" "+aggGate.byIdentity(), agg.Name)); err != nil {
 			return err
 		}
 		name := agg.Name
@@ -195,7 +201,7 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		for _, def := range agg.Commands {
-			g, err := gate{roles: def.Roles, rules: def.Allow, cli: cli, typ: agg.Name}.checked()
+			g, err := gate{key: key, roles: def.Roles, rules: def.Allow, cli: cli, typ: agg.Name}.checked()
 			if err != nil {
 				return fmt.Errorf("%s: %w", def.Name, err)
 			}
@@ -229,7 +235,11 @@ func (b *builder) service(cli *loom.Client) error {
 		if err != nil {
 			return err
 		}
-		recGate, err := gate{roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow, cli: cli, typ: rec.Name}.checked()
+		key, err := b.naturalKeyOf(rec.Name, rec.Key, rec.NewState())
+		if err != nil {
+			return err
+		}
+		recGate, err := gate{key: key, roles: rec.ReadRoles, rules: rec.ReadAllow, fields: rec.FieldAllow, cli: cli, typ: rec.Name}.checked()
 		if err != nil {
 			return err
 		}
@@ -239,7 +249,7 @@ func (b *builder) service(cli *loom.Client) error {
 		recFrom := rowReader{secrets: rec.StateSecret, load: func(ctx context.Context, ns string, id uuid.UUID) (any, error) {
 			return cli.Record(ctx, rec.Name, ns, id)
 		}}
-		if err := b.addQuery(lowerFirst(rec.Name), b.described(rootGet(obj, recGate, len(rec.StatePII)+len(rec.StateSecret) == 0, recFrom), "One "+rec.Name+" by id.", rec.Name)); err != nil {
+		if err := b.addQuery(lowerFirst(rec.Name), b.described(rootGet(obj, recGate, len(rec.StatePII)+len(rec.StateSecret) == 0, recFrom), "One "+rec.Name+" "+recGate.byIdentity(), rec.Name)); err != nil {
 			return err
 		}
 		recName := rec.Name
@@ -254,7 +264,7 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		for _, def := range rec.Commands {
-			g, err := gate{roles: def.Roles, rules: def.Allow, cli: cli, typ: rec.Name}.checked()
+			g, err := gate{key: key, roles: def.Roles, rules: def.Allow, cli: cli, typ: rec.Name}.checked()
 			if err != nil {
 				return fmt.Errorf("%s: %w", def.Name, err)
 			}

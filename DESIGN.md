@@ -21,7 +21,7 @@ header      := "service" IDENT          // later files: omit, or repeat the same
 decl        := aggregate | record | entity | series | event | consume
              | policy | process | projection | type | upcast | enum | scope
 aggregate   := "aggregate" IDENT directives? "{" (state | command | event | upload)* "}"
-record      := "record" IDENT "{" (state | command | event | upload)* "}"
+record      := "record" IDENT directives? "{" (state | command | event | upload)* "}"
 state       := "state" fields
 command     := "command" IDENT fields? "->" identList
 event       := "event" IDENT directives? fields?
@@ -51,6 +51,7 @@ directives  := "@snapshot(N)" | "@publish" | "@v(N)" | "@alias(A, B)"
              | "@retired"
              | "@from(head|origin)"      // process start position
              | "@retry(N, DUR..DUR)"     // process durable retry: max, min..max backoff
+             | "@key(A, B)"              // record or @table aggregate: state fields that also address it
              | "@loop"                   // aggregate only: one recurring look per type
 ```
 
@@ -960,6 +961,12 @@ generated switches, folds from generated assignments.
   tables with `DELETE`, never truncate or drop, so declared indexes (slow
   to build on a large table) survive both
   ([ADR 0009](docs/adr/0009-a-projection-declares-its-indexes.md)).
+- **Natural keys**: `@key` on a `@table` aggregate generates one more such
+  index on its mirror, `loom_key_<aggregate>_<parts>` over service,
+  namespace and the parts. A record gets none: its lookup walks the
+  primary key's service, namespace and type. The key is not unique. Loom
+  cannot promise that for rows written before it was declared, so a key two
+  rows have is refused and neither is picked.
 - **List reads select only the fields they ask**: `Query.Fields []string`
   is opt-in; nil/empty is the whole-row read, byte-identical SQL to before
   it existed. Named, it narrows a `@table` list read's SELECT to those
@@ -1248,6 +1255,13 @@ operations it routes by is the one the MCP server searches
 (`internal/gateway`). Fields that administer the service are marked where the
 builder adds them and are left out of it. A service's operator routes are a
 handler of their own, `Client.OperatorHandler`, which no public mount includes.
+
+A natural key is resolved in the gateway, before the row rules, and the
+result is a row or no row. The rules then refuse a hidden row and a missing
+one in the same words, and only after they pass is the caller told that
+nothing has the key, that several things do, or that the id beside it is
+another's. The command itself receives an id and never sees the key. REST
+and MCP get this from the same operations as everything else.
 
 The public OpenAPI document is written from the REST handler and not from the
 schema, so a route and its description cannot disagree. `graphql.OpenAPI` reads

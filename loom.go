@@ -410,6 +410,10 @@ type AggregateDef struct {
 	// ReadRoles (@role on the aggregate block) gates the generated
 	// GraphQL reads — the singular get and its Changed subscription.
 	ReadRoles []string
+	// Key (@key on the aggregate block) names the state fields that also
+	// address it: Client.ResolveKey maps their values to its id, read from
+	// its @table mirror.
+	Key []string
 	// ReadAllow (@allow on the block) gates the same reads by rule.
 	ReadAllow []Rule
 	// FieldAllow (@allow on a state field) says which callers are shown
@@ -492,6 +496,8 @@ type RecordDef struct {
 	// ReadRoles — see AggregateDef.ReadRoles; covers get, list, and the
 	// list subscription.
 	ReadRoles []string
+	// Key — see AggregateDef.Key; read from the record rows.
+	Key []string
 	// ReadAllow — see AggregateDef.ReadAllow.
 	ReadAllow []Rule
 	// FieldAllow — see AggregateDef.FieldAllow.

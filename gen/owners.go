@@ -166,12 +166,12 @@ var (
 	b.WriteString("}\n\n")
 
 	var state *schema.Payload
-	var readRoles []string
+	var readRoles, key []string
 	defType, cmdType, stateType := "AggregateDef", "CommandDef", "any"
 	if o.agg != nil {
-		state, readRoles, stateType = o.agg.State, o.agg.ReadRoles, "loom.AggregateState"
+		state, readRoles, key, stateType = o.agg.State, o.agg.ReadRoles, o.agg.Key, "loom.AggregateState"
 	} else {
-		state, readRoles, defType, cmdType = o.rec.State, o.rec.ReadRoles, "RecordDef", "RecordCommandDef"
+		state, readRoles, key, defType, cmdType = o.rec.State, o.rec.ReadRoles, o.rec.Key, "RecordDef", "RecordCommandDef"
 	}
 	fmt.Fprintf(&b, "func %s(h %sHandlers) *loom.%s {\n", o.defFunc(), o.name, defType)
 	fmt.Fprintf(&b, "\treturn &loom.%s{\n\t\tName: %q,\n", defType, o.name)
@@ -189,6 +189,9 @@ var (
 	}
 	if len(readRoles) > 0 {
 		fmt.Fprintf(&b, "\t\tReadRoles: %s,\n", stringSlice(readRoles))
+	}
+	if len(key) > 0 {
+		fmt.Fprintf(&b, "\t\tKey: %s,\n", stringSlice(key))
 	}
 	ownerDoc, readAllow := "", []*schema.Rule(nil)
 	if o.agg != nil {
@@ -329,7 +332,7 @@ func (g *generator) ownerRegistration(b *strings.Builder, o owner) {
 		}
 		if o.agg.Table {
 			b.WriteString("\t\tr.Tables = append(r.Tables,\n")
-			g.tableDef(b, "&loom.TableDef{", o.name, o.agg.State, nil)
+			g.tableDef(b, "&loom.TableDef{", o.name, o.agg.State, mirrorIndexes(o.agg))
 			b.WriteString("\t\t)\n")
 		}
 	} else if uploads := g.ownerUploads(o.name, o.rec.Commands, o.rec.Uploads); uploads != "" {

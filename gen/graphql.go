@@ -146,9 +146,9 @@ type SeriesRetractResult {
 	}
 
 	var mutations []string
-	addCommands := func(cmds []*schema.Command) {
+	addCommands := func(cmds []*schema.Command, keyed string) {
 		for _, c := range cmds {
-			gqlCommandInput(&b, c, enums)
+			gqlCommandInput(&b, c, keyed, enums)
 			// a @plan command's mutation answers what it would do; runPlan runs it
 			result := "DispatchResult"
 			if c.Plan {
@@ -164,19 +164,19 @@ type SeriesRetractResult {
 		}
 	}
 	for _, a := range s.Aggregates {
-		addCommands(a.Commands)
+		addCommands(a.Commands, gqlNaturalKey(&b, a.Name, a.Key, a.State, enums))
 		addUploads(a.Uploads)
 	}
 	for _, r := range s.Records {
-		addCommands(r.Commands)
+		addCommands(r.Commands, gqlNaturalKey(&b, r.Name, r.Key, r.State, enums))
 		addUploads(r.Uploads)
 	}
 
 	var queries, subscriptions []string
 	for _, a := range s.Aggregates {
 		gate := rolesDirective(a.ReadRoles)
-		queries = append(queries, fmt.Sprintf("  %s(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(a.Name), a.Name, gate))
-		subscriptions = append(subscriptions, fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(a.Name), a.Name, gate))
+		queries = append(queries, fmt.Sprintf("  %s(namespace: Namespace!, %s): %s%s", lowerFirst(a.Name), gqlIdentity(a.Name, a.Key), a.Name, gate))
+		subscriptions = append(subscriptions, fmt.Sprintf("  %sChanged(namespace: Namespace!, %s): %s%s", lowerFirst(a.Name), gqlIdentity(a.Name, a.Key), a.Name, gate))
 		if a.Table {
 			// @table: the state mirror serves entity-style list reads
 			queries = append(queries, fmt.Sprintf("  %ss(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
@@ -187,7 +187,7 @@ type SeriesRetractResult {
 	for _, r := range s.Records {
 		gate := rolesDirective(r.ReadRoles)
 		queries = append(queries,
-			fmt.Sprintf("  %s(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(r.Name), r.Name, gate),
+			fmt.Sprintf("  %s(namespace: Namespace!, %s): %s%s", lowerFirst(r.Name), gqlIdentity(r.Name, r.Key), r.Name, gate),
 			fmt.Sprintf("  %ss(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(r.Name), r.Name, gate))
 		subscriptions = append(subscriptions,
 			fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(r.Name), r.Name, gate))
@@ -281,8 +281,36 @@ func gqlType(b *strings.Builder, kind, name string, pl *schema.Payload, enums ma
 	b.WriteString("}\n\n")
 }
 
-func gqlCommandInput(b *strings.Builder, c *schema.Command, enums map[string]bool) {
-	fmt.Fprintf(b, "input %sInput {\n  aggregateId: UUID!\n  namespace: Namespace!\n", c.Name)
+// gqlNaturalKey writes the input a @key type is addressed by and answers its
+// name, "" when the type declares no key.
+func gqlNaturalKey(b *strings.Builder, name string, key []string, state *schema.Payload, enums map[string]bool) string {
+	if len(key) == 0 {
+		return ""
+	}
+	fmt.Fprintf(b, "input %sNaturalKey {\n", name)
+	for _, part := range key {
+		fmt.Fprintf(b, "  %s: %s!\n", gqlFieldName(part), gqlTypeCore(state.Properties[part], "Input", enums))
+	}
+	b.WriteString("}\n\n")
+	return name + "NaturalKey"
+}
+
+// gqlIdentity is the arguments a get names one thing by.
+func gqlIdentity(name string, key []string) string {
+	if len(key) == 0 {
+		return "id: UUID!"
+	}
+	return "id: UUID, key: " + name + "NaturalKey"
+}
+
+// gqlCommandInput writes a command's input; keyed is the natural key type of
+// what it addresses, "" when only an id does.
+func gqlCommandInput(b *strings.Builder, c *schema.Command, keyed string, enums map[string]bool) {
+	identity := "aggregateId: UUID!"
+	if keyed != "" {
+		identity = "aggregateId: UUID\n  key: " + keyed
+	}
+	fmt.Fprintf(b, "input %sInput {\n  %s\n  namespace: Namespace!\n", c.Name, identity)
 	if c.Payload != nil {
 		for _, field := range sortedFieldNames(c.Payload) {
 			fmt.Fprintf(b, "  %s: %s\n", gqlFieldName(field), gqlFieldType(c.Payload.Properties[field], c.Payload, field, "Input", enums))

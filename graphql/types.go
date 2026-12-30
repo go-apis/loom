@@ -312,7 +312,7 @@ func (b *builder) fileRefInput() (gql.Input, converter, error) {
 // inputs but never into Map-scalar values, whose keys belong to the user.
 type converter func(any) any
 
-func (b *builder) commandInput(name string, cmd loom.Command, required []string) (gql.Input, converter, error) {
+func (b *builder) commandInput(name string, cmd loom.Command, required []string, g gate) (gql.Input, converter, error) {
 	fields, err := structFields(reflect.TypeOf(cmd))
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", name, err)
@@ -329,7 +329,14 @@ func (b *builder) commandInput(name string, cmd loom.Command, required []string)
 		"aggregateId": {snake: "aggregate_id", conv: identity},
 		"namespace":   {snake: "namespace", conv: identity},
 	}
+	if g.key != nil {
+		cfg["aggregateId"] = &gql.InputObjectFieldConfig{Type: scalarUUID, Description: "The id. Give this, or key; a new " + g.typ + " takes its id."}
+		cfg["key"] = &gql.InputObjectFieldConfig{Type: g.key.input, Description: "The key of a " + g.typ + " there is, in place of its id. Given both, they must name the same one."}
+	}
 	for _, f := range fields {
+		if g.key != nil && f.camel == "key" {
+			return nil, nil, fmt.Errorf("%s.key: %s declares @key, and its commands take the natural key under that name", name, g.typ)
+		}
 		in, conv, err := b.inputType(f.t)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s.%s: %w", name, f.snake, err)

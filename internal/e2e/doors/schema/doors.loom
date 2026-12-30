@@ -1,0 +1,111 @@
+service doors
+
+// A service whose things have names of their own: the fixture for @key, one
+// part and several, on aggregates and on records. Whoever is not an admin
+// sees the rows that are theirs.
+
+enum Zone { public staff plant }
+
+/// A place with doors.
+aggregate Site @table @key(slug) @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+  state {
+    slug: string
+    keeper: string
+    title: string
+  }
+
+  command OpenSite @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    slug: string!
+    keeper: string!
+    title: string!
+  } -> SiteOpened
+
+  command RenameSite @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    title: string!
+    keeper: string
+  } -> SiteRenamed
+
+  event SiteOpened {
+    slug: string!
+    keeper: string!
+    title: string!
+  }
+
+  event SiteRenamed { title: string! }
+}
+
+/// A door, known at its site by its number.
+aggregate Door @table @key(site, door_number) @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+  state {
+    /// The slug of the site.
+    site: string
+    door_number: int
+    keeper: string
+    label: string
+  }
+
+  command HangDoor @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    site: string!
+    door_number: int!
+    keeper: string!
+    label: string!
+  } -> DoorHung
+
+  command LabelDoor @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    label: string!
+    keeper: string
+  } -> DoorLabelled
+
+  command RemoveLabel @plan @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) -> DoorLabelled
+
+  event DoorHung {
+    site: string!
+    door_number: int!
+    keeper: string!
+    label: string!
+  }
+
+  event DoorLabelled { label: string! }
+}
+
+record Badge @key(code) @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+  state {
+    code: string
+    keeper: string
+    note: string
+  }
+
+  command SaveBadge @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    code: string!
+    keeper: string!
+    note: string!
+  }
+
+  command NoteBadge @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    note: string!
+    keeper: string
+  }
+}
+
+record Permit @key(door_id, zone, night) @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+  state {
+    door_id: uuid
+    zone: Zone
+    night: bool
+    keeper: string
+    note: string
+  }
+
+  command SavePermit @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    door_id: uuid!
+    zone: Zone!
+    night: bool!
+    keeper: string!
+    note: string!
+  }
+
+  command NotePermit @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+    note: string!
+    keeper: string
+  }
+}

@@ -576,6 +576,18 @@ lists and subscriptions agree, and lists filter before they page.
 Makes unnecessary: a hand-written list that filters by what the caller may
 see, and an entity per audience to leave out a field.
 
+### Natural keys
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`@key(site, door_number)` on a record or a `@table` aggregate lets its get,
+its `{x}Changed` and its commands take the key in place of the id, over
+GraphQL, REST and MCP. The server finds the id, refuses an id and a key that
+disagree, and does not tell a caller whether a key it may not see exists.
+
+Makes unnecessary: a lookup endpoint from a code to a UUID, a list filtered to
+one row to learn its id, and ids derived from the key by each client.
+
 ### Aggregate versions in the gateway
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

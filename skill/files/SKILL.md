@@ -218,6 +218,14 @@ several rules share, and fill `Access.Attrs` and `Access.Lists` (by
 namespace) in `Auth`. A field takes the same rules. For what the schema
 cannot know, call `d.Narrow` in the gateway's `Policy`.
 
+## A thing known by a code is addressed by `@key`
+
+Do not write a lookup from a code to an id, or list with a filter to learn
+one. Put `@key(code)`, or `@key(site, door_number)`, on the record or the
+`@table` aggregate: its get, `{x}Changed` and commands take `key` in place of
+the id, under the same rules. The key is not made unique, and creating
+something still takes an `aggregateId`.
+
 ## A change to who may see what shows in the contract
 
 A service with a gateway keeps an access contract: a test calling

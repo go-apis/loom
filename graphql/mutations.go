@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/google/uuid"
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
@@ -17,7 +16,7 @@ func (b *builder) mutation(cli *loom.Client, name string, newCmd func() loom.Com
 	if _, dup := b.muts[field]; dup {
 		return fmt.Errorf("graphql: mutation %q defined by two services — rename one side", field)
 	}
-	input, conv, err := b.commandInput(name, newCmd(), required)
+	input, conv, err := b.commandInput(name, newCmd(), required, g)
 	if err != nil {
 		return err
 	}
@@ -44,15 +43,19 @@ func (b *builder) mutation(cli *loom.Client, name string, newCmd func() loom.Com
 			}
 			// the payload by snake names, as the rules write them
 			given := map[string]any{}
-			if raw, err := json.Marshal(conv(args)); err == nil {
+			if raw, err := json.Marshal(conv(withoutKey(g, args))); err == nil {
 				given, _ = jsondoc.Decode(raw)
 			}
-			target, _ := uuid.Parse(fmt.Sprint(args["aggregateId"]))
-			d.Target, d.stored = commandTarget(p.Context, g.rules, ns, target, given, stored)
+			at := g.addressed(p.Context, ns, args, "aggregateId")
+			d.Target, d.stored = at.commandTarget(given, stored)
 			if _, err := decideRows(p.Context, d, g); err != nil {
 				return nil, err
 			}
-			raw, err := json.Marshal(conv(args))
+			payload, err := at.payload(args)
+			if err != nil {
+				return nil, err
+			}
+			raw, err := json.Marshal(conv(payload))
 			if err != nil {
 				return nil, err
 			}

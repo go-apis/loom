@@ -236,6 +236,9 @@ func (w *openAPIWriter) read(op *gateway.Operation, tag string, byID bool) map[s
 	out := w.operation(op, id, tag, refused...)
 	params := []any{}
 	for _, arg := range op.Args {
+		if byID && arg.Name == "key" && arg.Type.Name == keyInputName(op.Type.Name) {
+			continue // the path has said which one
+		}
 		p := w.queryParam(arg)
 		if byID && arg.Name == "id" {
 			p["in"], p["required"] = "path", true

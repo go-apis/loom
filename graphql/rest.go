@@ -54,6 +54,7 @@ func Internal(operations ...string) RESTOption {
 //
 //	GET  /parcels?namespace=acme&label=box&insured_cents.gte=100&order=-label&limit=20
 //	GET  /parcel/{id}?namespace=acme      a read that takes an id; 404 when there is none
+//	GET  /badge?namespace=acme&key={"code":"b7"}   one of a type with a @key, by it; 404 likewise
 //	POST /registerParcel                  the command's input as JSON
 //	POST /setSetting                      a mutation of several arguments: them as JSON
 //
@@ -177,7 +178,7 @@ func (s *rest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, first.Message, first.Extensions)
 		return
 	}
-	if _, one := args["id"]; one && value == nil && op.Kind == gateway.KindRead {
+	if value == nil && op.Kind == gateway.KindRead && namesOne(op, args) {
 		writeError(w, http.StatusNotFound, "not found", nil)
 		return
 	}

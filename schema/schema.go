@@ -4,6 +4,8 @@
 package schema
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"regexp"
@@ -109,6 +111,11 @@ type Aggregate struct {
 	// transaction as the events — a queryable state mirror with no
 	// projection lag and no entity+projection boilerplate.
 	Table bool `yaml:"table,omitempty" json:"table,omitempty"`
+	// Key (@key(site, number)) names the state fields that also address the
+	// aggregate: the gateway maps their values to its id on the server, for
+	// the singular get, its Changed subscription and the commands. It needs
+	// @table, whose mirror is what the lookup reads.
+	Key []string `yaml:"key,omitempty" json:"key,omitempty"`
 	// Loop (@loop) gives the aggregate TYPE one recurring look, driven by
 	// the service-wide Look interface's method for it: loom calls it on
 	// an interval and waits between calls, built in, so an implementation
@@ -331,6 +338,8 @@ type Record struct {
 	ReadRoles []string `yaml:"read_roles,omitempty" json:"read_roles,omitempty"`
 	// ReadAllow (@allow) — see Aggregate.ReadAllow.
 	ReadAllow []*Rule `yaml:"read_allow,omitempty" json:"read_allow,omitempty"`
+	// Key (@key(code)) — see Aggregate.Key; the lookup reads the record rows.
+	Key []string `yaml:"key,omitempty" json:"key,omitempty"`
 }
 
 // Entity is a read model maintained by a projection.
@@ -1175,9 +1184,45 @@ func (s *Schema) Validate() error {
 		}
 	}
 
+	// a natural key is matched by equality against stored state, so its
+	// parts are plain scalars the row keeps in the clear, and one a caller
+	// may not read is not one they may probe
+	checkKey := func(kind, name string, key []string, state *Payload, commands []*Command) {
+		seen := map[string]bool{}
+		for _, part := range key {
+			if seen[part] {
+				fail("%s %s: @key names %s twice", kind, name, part)
+			}
+			seen[part] = true
+			f := payloadProps(state)[part]
+			switch {
+			case f == nil:
+				fail("%s %s: @key(%s) is not a state field", kind, name, part)
+			case f.PII || f.Secret:
+				fail("%s %s: @key(%s) cannot be a @pii or @secret field — a lookup would disclose it", kind, name, part)
+			case len(f.Allow) > 0:
+				fail("%s %s: @key(%s) cannot be a field with its own @allow — a lookup would disclose it", kind, name, part)
+			case !keyColumn(s, f):
+				fail("%s %s: @key(%s) must be a string, uuid, int, bool, or enum field", kind, name, part)
+			}
+		}
+		if len(key) == 0 {
+			return
+		}
+		for _, c := range commands {
+			if payloadProps(c.Payload)["key"] != nil {
+				fail("command %s field key: %s %s declares @key, and its commands take the natural key under that name", c.Name, kind, name)
+			}
+		}
+	}
+
 	for _, a := range s.Aggregates {
 		if a.State == nil || len(a.State.Properties) == 0 {
 			fail("aggregate %s has no state", a.Name)
+		}
+		checkKey("aggregate", a.Name, a.Key, a.State, a.Commands)
+		if len(a.Key) > 0 && !a.Table {
+			fail("aggregate %s: @key needs @table — the key is looked up in the table's columns", a.Name)
 		}
 		checkReadRoles("aggregate", a.Name, a.ReadRoles)
 		checkAllow("aggregate", a.Name, a.ReadAllow, a.State, nil)
@@ -1205,6 +1250,7 @@ func (s *Schema) Validate() error {
 		if r.State == nil || len(r.State.Properties) == 0 {
 			fail("record %s has no state", r.Name)
 		}
+		checkKey("record", r.Name, r.Key, r.State, r.Commands)
 		checkReadRoles("record", r.Name, r.ReadRoles)
 		checkAllow("record", r.Name, r.ReadAllow, r.State, nil)
 		for _, c := range r.Commands {
@@ -1787,6 +1833,34 @@ func (s *Schema) Validate() error {
 	}
 	return nil
 }
+
+// keyColumn reports whether a state field can be a part of a natural key: a
+// scalar whose equality is exact, which leaves out floats and timestamps.
+func keyColumn(s *Schema, pl *Payload) bool {
+	return scalarColumn(s, pl) && pl.Type != "number" && pl.Format != "date-time"
+}
+
+// KeyIndex is the index a @key declares over an aggregate's mirror table; nil
+// without one. Its name carries the parts, because Migrate creates an index by
+// name and never redefines one: a changed key has to be a new index.
+func (a *Aggregate) KeyIndex() *Index {
+	if len(a.Key) == 0 {
+		return nil
+	}
+	cols := []IndexColumn{{Name: "service"}, {Name: "namespace"}}
+	for _, part := range a.Key {
+		cols = append(cols, IndexColumn{Name: part})
+	}
+	name := "loom_key_" + snakeCase(a.Name) + "_" + strings.Join(a.Key, "_")
+	if len(name) > maxIndexName {
+		sum := sha256.Sum256([]byte(name))
+		name = name[:maxIndexName-9] + "_" + hex.EncodeToString(sum[:4])
+	}
+	return &Index{Name: name, Columns: cols}
+}
+
+// maxIndexName is the longest name PostgreSQL keeps whole.
+const maxIndexName = 63
 
 // scalarColumn reports whether a field compiles to a real comparable SQL
 // column (not jsonb) — the shape series identity fields must have.

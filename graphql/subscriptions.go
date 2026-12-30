@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
@@ -168,17 +169,22 @@ func payloadSource(p gql.ResolveParams) (any, error) {
 // The caller is held to the rules it was let in by on every read: when the
 // row, or a row related to it, no longer passes them, the stream ends with
 // the refusal a get would then have.
+// Asked for by its key, it is the thing that had the key when the stream
+// began that is followed.
 // version names an aggregate's version field: an event that moves only the
 // version is a change to a caller that selected it, and to no other.
 func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, from rowReader) *gql.Field {
 	return &gql.Field{
 		Type:    obj,
-		Args:    nsIDArgs(),
+		Args:    g.identityArgs(),
 		Resolve: payloadSource,
 		Subscribe: func(p gql.ResolveParams) (any, error) {
 			held, ns, id, err := parseNsID(p, g, from.target)
 			if err != nil {
 				return nil, err
+			}
+			if id == uuid.Nil && p.Args["key"] != nil { // there is no id to follow
+				return nil, fmt.Errorf("no %s has this key", g.typ)
 			}
 			asksVersion := version != "" && slices.Contains(selectedFields(p), version)
 			ctx := p.Context
