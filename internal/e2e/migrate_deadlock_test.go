@@ -362,6 +362,7 @@ func migrateOverAnInvalidIndex(t *testing.T, ctx context.Context, preserve bool)
 // answers their number and the error of PostgreSQL, and has let the migration
 // lock go. A context that ends stops it earlier.
 func TestMigrateGivesUpOnADeadlock(t *testing.T) {
+	needPG(t, t.Context())
 	const column = "ALTER TABLE loom_events ADD COLUMN IF NOT EXISTS command"
 	rig := func(t *testing.T) (*deadlockRig, context.Context) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

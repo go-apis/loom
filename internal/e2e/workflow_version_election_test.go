@@ -3,14 +3,12 @@ package e2e_test
 import (
 	"context"
 	"log/slog"
-	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/go-apis/loom"
 )
@@ -33,19 +31,11 @@ func (*itemNoted) LoomEvent() string { return "ItemNoted" }
 // which is then held. The older one leads again once the newer has gone, and
 // then releases what it fits. The same steps without versions elect the same.
 //
-// It needs PostgreSQL, and fails without LOOM_TEST_PG: SQLite has no election.
+// It needs PostgreSQL (see needPG): SQLite has no election.
 func TestWorkflowVersionElectionIsUnchanged(t *testing.T) {
-	dsn := os.Getenv("LOOM_TEST_PG")
-	if dsn == "" {
-		t.Fatal("this test needs a PostgreSQL server at LOOM_TEST_PG")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("no PostgreSQL server at LOOM_TEST_PG: %v", err)
-	}
-	_ = conn.Close(ctx)
+	needPG(t, ctx)
 	noAmbientGeneration(t)
 
 	elected := map[string][]string{}

@@ -3,7 +3,6 @@ package loom
 import (
 	"context"
 	"log/slog"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -85,11 +84,9 @@ func (g *gate) pass() { g.open.Do(func() { close(g.opened) }) }
 // declares no version, takes over and looks for held rows. Only then does C go on.
 // Every instance is released and looked at, with no restart of B.
 //
-// It needs PostgreSQL, and fails without LOOM_TEST_PG: SQLite has one process.
+// It needs PostgreSQL (see needPG): SQLite has one process.
 func TestAnOldBuildCannotLeaveAHold(t *testing.T) {
-	if os.Getenv("LOOM_TEST_PG") == "" {
-		t.Fatal("this test needs a PostgreSQL server at LOOM_TEST_PG")
-	}
+	needPG(t)
 	// It waits for PostgreSQL's own limits, in real time, so its cases run
 	// beside each other and beside other tests.
 	t.Parallel()
