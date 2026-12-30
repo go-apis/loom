@@ -146,7 +146,7 @@ func TestAMalformedInstanceStopsTheSweep(t *testing.T) {
 			t.Fatalf("a refused sweep stopped something; calls: %s", h.backend.log())
 		}
 		// Every sweep was refused, and only the first is on record.
-		refused := sweepAudit{outcome: "refused_ownership", reason: "cleanup"}
+		refused := sweepAudit{outcome: "refused_ownership", reason: "cleanup", evidence: "refused_ownership driver=fake"}
 		if got := h.sweepAudits(t); !slices.Equal(got, []sweepAudit{refused}) {
 			t.Fatalf("audited %+v", got)
 		}
@@ -182,7 +182,7 @@ func TestAMalformedInstanceStopsTheSweep(t *testing.T) {
 // refused, nothing is put on record.
 func TestTheFirstCompleteSweepIsReported(t *testing.T) {
 	const first, again = `level=INFO msg="resource sweep complete" `, `level=INFO msg="resource sweep complete again" `
-	refused := sweepAudit{outcome: "refused_ownership", reason: "report_only"}
+	refused := sweepAudit{outcome: "refused_ownership", reason: "report_only", evidence: "refused_ownership driver=fake"}
 	complete := sweepAudit{outcome: "complete", reason: "report_only"}
 	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		h := newHeldLease(t, store.Own(t), time.Minute, false)

@@ -253,6 +253,11 @@ type Config struct {
 	// Keep one registered for as long as the store holds attempts of it, also
 	// when no resource names it any more: they are probed, and released when
 	// their loop ends. A client with ResourceRunner refuses to start without it.
+	//
+	// One added to a store that is trusted already is quarantined until
+	// TrustResources accounts for its inventory. The others go on. A store
+	// that only a build from before trust went by driver has trusted is
+	// quarantined for all of them.
 	ResourceDrivers map[string]ResourceDriver
 	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
 	// in one installation. Required when the service declares resources, unless
@@ -294,7 +299,9 @@ type Config struct {
 	// OnEffectInDoubt.
 	//
 	// The runner also compares each driver's inventory with the store every
-	// LoopEvery, and reports instances no attempt accounts for: orphans.
+	// LoopEvery, and reports instances no attempt accounts for: orphans. A
+	// driver that cannot list everything is reported and left out, and the
+	// others are compared all the same.
 	ResourceRunner bool
 	// ResourceSweepCleanup lets the runner stop orphans. Off by default: they
 	// are only logged and audited. Enable it once the reports have been
@@ -307,8 +314,8 @@ type Config struct {
 	// orphaned before it may be stopped, and never less than two sweeps.
 	// Default 2*LoopEvery.
 	ResourceOrphanGrace time.Duration
-	// ResourceSweepMax is the most orphans, of all drivers together, that the
-	// runner still stops any of. Above it, it stops none and logs an error
+	// ResourceSweepMax is the most orphans of one driver that the runner still
+	// stops any of. Above it, it stops none of that driver's and logs an error
 	// until an operator has dealt with them. Default 50.
 	ResourceSweepMax int
 	// ResourceFreshness is how old the last observation of a running resource
@@ -423,10 +430,10 @@ type Client struct {
 	resourcesStored        atomic.Pointer[uuid.UUID]    // the installation the store was found bound to (resource_undeclared.go)
 	resourcesLeft          atomic.Pointer[heldByDriver] // what the store held at Start
 	startResourcesLate     atomic.Pointer[func()]
-	resourceTables         atomic.Bool            // the store was seen to have the resource tables
-	resourcesBarred        bool                   // it runs without the lock its local driver needs (resource_late.go)
-	resourceSwept          atomic.Pointer[string] // outcome of this client's last sweep, over its terms as leader
-	resourceNudge          chan struct{}          // there may be due work: wake the resource runner
+	resourceTables         atomic.Bool                          // the store was seen to have the resource tables
+	resourcesBarred        bool                                 // it runs without the lock its local driver needs (resource_late.go)
+	resourceSwept          atomic.Pointer[resourceSweepOutcome] // outcome of this client's last sweep, over its terms as leader
+	resourceNudge          chan struct{}                        // there may be due work: wake the resource runner
 	resourceFreshness      time.Duration
 	resourceProbe          chan struct{} // holds one value per probe under way
 	resourceMisses         resourceMisses

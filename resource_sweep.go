@@ -11,20 +11,24 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/metric"
 )
 
 // The sweep finds instances a backend runs that no attempt accounts for
 // (spec §7). A mistake here destroys work, so it reports by default, and
-// everything it is not sure of keeps it from stopping anything:
+// everything it is not sure of keeps it from stopping anything. It goes by
+// driver: what is in doubt about one stops nothing of that one, and the others
+// are swept all the same (resourceSweepReport.refused).
 //
-//   - it needs a trusted store, the lead, and every driver's whole inventory;
+//   - it needs the lead, and of each driver the trust and the whole inventory;
 //   - an instance is suspected only if its own metadata names it completely,
 //     and the store has no attempt for it or a released one;
 //   - it must be suspected in every sweep for ResourceOrphanGrace. The
 //     sweep's memory is what proves that, so it is never stored: a restart, a
-//     lost lead, a failed inventory or a changed binding starts it over;
-//   - all suspects of all drivers are counted before the first is stopped;
+//     lost lead or a trust reset starts it over, and a failed inventory
+//     that of its driver;
+//   - all suspects of a driver are counted before its first is stopped;
 //   - each is checked again under a claim that also excludes its adoption,
 //     and stopped by the backend identity that was observed.
 //
@@ -62,7 +66,7 @@ const (
 	sweepUnconfirmed = "unconfirmed"  // the last look at it failed: not stopped
 	sweepMissing     = "missing"      // the last look did not find it: not stopped, not proven gone
 	sweepDeferred    = "deferred"     // no probe slot was free: not stopped
-	sweepOverLimit   = "over_limit"   // the whole sweep: nothing is stopped
+	sweepOverLimit   = "over_limit"   // of a whole driver: nothing of it is stopped
 	sweepInterrupted = "interrupted"  // the controller is shutting down
 	sweepFailed      = "sweep_failed" // the store did not answer
 )
@@ -120,12 +124,12 @@ type resourceOrphan struct {
 // resourceSweep is one controller's unbroken watch over suspected orphans.
 // One goroutine uses it.
 type resourceSweep struct {
-	c        *Client
-	term     int64 // the leadership it began under
-	revision int64 // of the binding it was observed under
-	ended    time.Time
-	stopping time.Duration // spent on stops since ended, by this controller's clock
-	orphans  map[resourceInstanceID]*resourceOrphan
+	c           *Client
+	term        int64     // the leadership it began under
+	incarnation uuid.UUID // of the binding it was observed under
+	ended       time.Time
+	stopping    time.Duration // spent on stops since ended, by this controller's clock
+	orphans     map[resourceInstanceID]*resourceOrphan
 
 	// When each was last tried, counted in tries. It only sets the order, so
 	// it outlasts a grace that starts over. It is lost with the process, which
@@ -134,8 +138,8 @@ type resourceSweep struct {
 	tries int
 
 	// what was recorded last, so that a decision is recorded once
-	told    map[resourceInstanceID]string
-	outcome string // of the last whole sweep, or empty if that is not settled
+	told map[resourceInstanceID]string
+	last resourceSweepOutcome // of the last whole sweep, or zero if that is not settled
 	// the conflicting instances a warning was given of
 	warned map[resourceInstanceID]bool
 }
@@ -145,7 +149,48 @@ type resourceSweepReport struct {
 	listed, missing, orphans, matured int
 	removed                           int
 	conflicting                       int // instances of attempts resolved as gone
+
+	// The drivers of which nothing was stopped, or nothing more: for what was
+	// in doubt, and for having more orphans than the limit, which are counted.
+	// The rest of the report has neither the instances nor the orphans of one
+	// whose inventory was refused.
+	refused driverRefusals
+	over    map[string]int
 }
+
+// resourceSweepOutcome is what is put on record of a whole sweep.
+type resourceSweepOutcome struct {
+	code     string
+	drivers  []string // the code of each driver that was not swept, and its name
+	evidence string   // the same with counts
+}
+
+func (o resourceSweepOutcome) same(other resourceSweepOutcome) bool {
+	return o.code == other.code && slices.Equal(o.drivers, other.drivers)
+}
+
+// outcomeOf is the outcome of a sweep that nothing refused as a whole. Its code
+// is that of the first driver by name that is in doubt, if there is any.
+func (s *resourceSweep) outcomeOf(r *resourceSweepReport) resourceSweepOutcome {
+	var o resourceSweepOutcome
+	var evidence []string
+	for _, driver := range slices.Sorted(maps.Keys(r.refused)) {
+		code := sweepRefusal(r.refused[driver])
+		o.code = cmp.Or(o.code, code)
+		o.drivers = append(o.drivers, sweptNot(code, driver))
+		evidence = append(evidence, sweptNot(code, driver))
+	}
+	for _, driver := range slices.Sorted(maps.Keys(r.over)) {
+		o.code = cmp.Or(o.code, sweepOverLimit)
+		o.drivers = append(o.drivers, sweptNot(sweepOverLimit, driver))
+		evidence = append(evidence, fmt.Sprintf("orphans=%d limit=%d driver=%s", r.over[driver], s.c.resourceSweepMax, driver))
+	}
+	o.code = cmp.Or(o.code, sweepComplete)
+	o.evidence = strings.Join(evidence, ", ")
+	return o
+}
+
+func sweptNot(code, driver string) string { return code + " driver=" + driver }
 
 func (c *Client) newResourceSweep() *resourceSweep {
 	s := &resourceSweep{c: c, told: map[resourceInstanceID]string{}, tried: map[resourceInstanceID]int{}, warned: map[resourceInstanceID]bool{}}
@@ -155,7 +200,7 @@ func (c *Client) newResourceSweep() *resourceSweep {
 
 // reset forgets every observation: each suspect waits its whole grace again.
 func (s *resourceSweep) reset() {
-	s.term, s.revision, s.ended, s.stopping = s.c.resourceLeader.term.Load(), 0, time.Time{}, 0
+	s.term, s.incarnation, s.ended, s.stopping = s.c.resourceLeader.term.Load(), uuid.Nil, time.Time{}, 0
 	s.orphans = map[resourceInstanceID]*resourceOrphan{}
 }
 
@@ -166,17 +211,17 @@ func (c *Client) sweepResources(ctx context.Context) {
 	// A refusal that this controller logged and recorded in an earlier term is
 	// no news in this one, unless another has recorded something else since.
 	// Runners that lack different drivers lead in turns.
-	if was := c.resourceSwept.Load(); was != nil && *was != sweepComplete {
-		if last, err := c.lastSweepOutcome(ctx, c.db); err == nil && last == *was {
-			s.outcome = last
+	if was := c.resourceSwept.Load(); was != nil && was.code != sweepComplete {
+		if code, evidence, err := c.lastSweepOutcome(ctx, c.db); err == nil && code == was.code && evidence == was.evidence {
+			s.last = *was
 		}
 	}
 	t := c.clock.NewTicker(ctx, LoopEvery)
 	defer t.Stop()
 	for {
 		s.sweep(ctx)
-		if outcome := s.outcome; outcome != "" {
-			c.resourceSwept.Store(&outcome)
+		if last := s.last; last.code != "" {
+			c.resourceSwept.Store(&last)
 		}
 		select {
 		case <-ctx.Done():
@@ -192,69 +237,82 @@ func (s *resourceSweep) leads() bool {
 	return c.leadsResources() && c.resourceLeader.term.Load() == s.term
 }
 
-// sweep takes one inventory, and with ResourceSweepCleanup stops what it
-// proves orphaned. Any error forgets what was observed so far.
+// sweep takes the drivers' inventories, and with ResourceSweepCleanup stops
+// what it proves orphaned. An error is about all drivers, and forgets what was
+// observed so far.
 func (s *resourceSweep) sweep(ctx context.Context) (r resourceSweepReport) {
 	began := s.c.clock.Now()
 	err := s.observe(ctx, &r)
 	if err == nil {
 		err = s.decide(ctx, &r, began)
 	}
+	outcome := s.outcomeOf(&r)
 	if err != nil {
-		r.outcome = sweepRefusal(err)
+		outcome = resourceSweepOutcome{code: sweepRefusal(err)}
 		s.reset()
-		if errors.Is(err, errResourceLeadership) && s.c.resourceLeader.left.Load() {
-			return r // it gave the lead up itself, which is no trouble to tell
-		}
+	}
+	if r.outcome = outcome.code; r.outcome == sweepComplete {
+		r.outcome = ""
+	}
+	if errors.Is(err, errResourceLeadership) && s.c.resourceLeader.left.Load() {
+		return r // it gave the lead up itself, which is no trouble to tell
 	}
 	if r.outcome == sweepInterrupted || ctx.Err() != nil {
 		return r
 	}
-	s.c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.sweeps }, "", "", cmp.Or(r.outcome, sweepComplete))
+	s.c.countResource(ctx, func(r *resourceInstruments) metric.Int64Counter { return r.sweeps }, "", "", outcome.code)
 	log := s.c.log.With("cleanup", s.c.resourceSweepCleanup, "listed", r.listed, "missing", r.missing, "conflicting", r.conflicting, "orphans", r.orphans, "eligible", r.matured, "removed", r.removed)
-	switch {
-	case r.outcome == sweepOverLimit: // on every sweep: it waits for a person
+	if err == nil && len(r.over) > 0 { // on every sweep: it waits for a person
 		log.ErrorContext(ctx, "resource sweep suspects more orphans than its limit: it stops none of them until an operator reviews them",
-			"limit", s.c.resourceSweepMax, "by_driver", s.byDriver())
-	case r.outcome != "" && r.outcome != s.outcome:
-		log.WarnContext(ctx, "resource sweep refused: nothing more is stopped, and every suspect's grace starts over", "decision", r.outcome, "error", err)
-	case r.outcome == "" && s.outcome == "": // the first: what an earlier controller refused is over
-		log.InfoContext(ctx, "resource sweep complete")
-	case r.outcome == "" && s.outcome != sweepComplete:
-		log.InfoContext(ctx, "resource sweep complete again", "was", s.outcome)
+			"limit", s.c.resourceSweepMax, "by_driver", r.over)
 	}
-	outcome := cmp.Or(r.outcome, sweepComplete)
-	if outcome == s.outcome {
+	switch {
+	case err != nil && !outcome.same(s.last):
+		log.WarnContext(ctx, "resource sweep refused: nothing more is stopped, and every suspect's grace starts over", "decision", r.outcome, "error", err)
+	case err == nil:
+		for _, driver := range slices.Sorted(maps.Keys(r.refused)) {
+			code := sweepRefusal(r.refused[driver])
+			if slices.Contains(s.last.drivers, sweptNot(code, driver)) {
+				continue
+			}
+			log.WarnContext(ctx, "resource sweep refused for one driver: nothing more of it is stopped, and the grace of its suspects starts over",
+				"decision", code, "driver", driver, "error", r.refused[driver])
+		}
+	}
+	switch {
+	case r.outcome == "" && s.last.code == "": // the first: what an earlier controller refused is over
+		log.InfoContext(ctx, "resource sweep complete")
+	case r.outcome == "" && s.last.code != sweepComplete:
+		log.InfoContext(ctx, "resource sweep complete again", "was", s.last.code)
+	}
+	if outcome.same(s.last) {
 		return r
 	}
-	if err := s.settle(ctx, outcome, r.orphans); err != nil {
-		log.ErrorContext(ctx, "resource sweep decision not recorded", "decision", outcome, "error", err)
+	if err := s.settle(ctx, outcome); err != nil {
+		log.ErrorContext(ctx, "resource sweep decision not recorded", "decision", outcome.code, "error", err)
 		// To be recorded by the next. The commit may have landed, so a
 		// complete one after it must not rely on what was on record before.
-		if outcome != sweepComplete {
-			s.outcome = ""
+		if outcome.code != sweepComplete {
+			s.last = resourceSweepOutcome{}
 		}
 		return r
 	}
-	s.outcome = outcome
+	s.last = outcome
 	return r
 }
 
 // settle puts a new outcome of the whole sweep on record. A complete one is
 // only news if the last on record is another.
-func (s *resourceSweep) settle(ctx context.Context, outcome string, orphans int) error {
+func (s *resourceSweep) settle(ctx context.Context, outcome resourceSweepOutcome) error {
 	c := s.c
-	record := resourceAudit{action: "sweep", outcome: outcome, actor: s.actor(), reason: s.mode()}
-	if outcome == sweepOverLimit {
-		record.evidence = fmt.Sprintf("orphans=%d limit=%d", orphans, c.resourceSweepMax)
-	}
+	record := resourceAudit{action: "sweep", outcome: outcome.code, actor: s.actor(), reason: s.mode(), evidence: outcome.evidence}
 	return c.inTx(ctx, func(tx Tx) error {
-		if outcome == sweepComplete {
+		if outcome.code == sweepComplete {
 			// The lock keeps two controllers from both recording it.
 			if _, err := c.readResourceBinding(ctx, tx, " FOR UPDATE"); err != nil {
 				return err
 			}
-			if last, err := c.lastSweepOutcome(ctx, tx); err != nil || last == "" || last == sweepComplete {
+			if last, _, err := c.lastSweepOutcome(ctx, tx); err != nil || last == "" || last == sweepComplete {
 				return err
 			}
 		}
@@ -263,30 +321,23 @@ func (s *resourceSweep) settle(ctx context.Context, outcome string, orphans int)
 }
 
 // lastSweepOutcome is the last outcome on record of a whole sweep of the
-// service, or empty. The reason of a decision about one orphan also names its
-// driver (audit), which tells the two apart.
-func (c *Client) lastSweepOutcome(ctx context.Context, q querier) (outcome string, err error) {
-	err = q.QueryRow(ctx, `SELECT outcome FROM loom_resource_audit
+// service and its evidence, or empty. The reason of a decision about one orphan
+// also names its driver (audit), which tells the two apart.
+func (c *Client) lastSweepOutcome(ctx context.Context, q querier) (code, evidence string, err error) {
+	err = q.QueryRow(ctx, `SELECT outcome, evidence FROM loom_resource_audit
 		WHERE service=$1 AND action='sweep' AND reason IN ($2, $3) ORDER BY id DESC LIMIT 1`,
-		c.reg.Service, sweepCleanup, sweepReportOnly).Scan(&outcome)
+		c.reg.Service, sweepCleanup, sweepReportOnly).Scan(&code, &evidence)
 	if errors.Is(err, ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
-	return outcome, err
-}
-
-func (s *resourceSweep) byDriver() map[string]int {
-	n := map[string]int{}
-	for id := range s.orphans {
-		n[id.driver]++
-	}
-	return n
+	return code, evidence, err
 }
 
 // observe compares the drivers' inventories with the store and carries the
-// suspects over from the last sweep.
+// suspects over from the last sweep. A driver in doubt is refused by itself.
 func (s *resourceSweep) observe(ctx context.Context, r *resourceSweepReport) error {
 	c := s.c
+	r.refused, r.over = driverRefusals{}, map[string]int{}
 	if !s.leads() {
 		return errResourceLeadership
 	}
@@ -297,35 +348,56 @@ func (s *resourceSweep) observe(ctx context.Context, r *resourceSweepReport) err
 	if err := c.matchResourceBinding(before); err != nil {
 		return err
 	}
-	if !before.Trusted {
+	trusted := c.trustedDrivers(*before)
+	if len(trusted) == 0 {
 		return errResourceQuarantined
+	}
+	for _, driver := range c.quarantinedDrivers(*before) {
+		r.refused[driver] = fmt.Errorf("%w: driver %q", errResourceQuarantined, driver)
 	}
 	began, err := c.agentClock(ctx, c.db)
 	if err != nil {
 		return err
 	}
-	inventory, err := c.resourceInventory(ctx)
-	if err != nil {
+	inventories := c.resourceInventories(ctx, trusted)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.listed = len(inventory)
 	// Read the store after the drivers: whatever they list was launched by an
 	// attempt committed before that.
-	owners, ended, err := s.owners(ctx, before.revision)
+	owners, held, ended, err := s.owners(ctx, before.Incarnation)
 	if err != nil {
 		return err
 	}
 	if !s.leads() {
 		return errResourceLeadership
 	}
-	suspects, err := c.suspectOrphans(inventory, owners)
-	if err != nil {
-		return err
+	for driver, n := range c.unregistered(held) {
+		r.refused[driver] = heldByDriver{driver: n}.err(errResourceInventory)
 	}
-	c.lookForMissingResources(inventory, owners, r)
-	r.conflicting = s.warnOfConflicts(ctx, inventory, owners)
+	// swept has the inventories that nothing is in doubt about. Nothing is
+	// concluded about any other driver, neither from what it lists nor from
+	// what it does not.
+	swept, suspects := map[string][]ResourceHandle{}, map[resourceInstanceID]*resourceOrphan{}
+	for _, driver := range trusted {
+		inventory := inventories[driver]
+		if inventory.err != nil {
+			r.refused[driver] = inventory.err
+			continue
+		}
+		r.listed += len(inventory.handles)
+		found, err := c.suspectOrphans(inventory.handles, owners)
+		if err != nil {
+			r.refused[driver] = err
+			continue
+		}
+		swept[driver] = inventory.handles
+		maps.Copy(suspects, found)
+	}
+	c.lookForMissingResources(swept, owners, r)
+	r.conflicting = s.warnOfConflicts(ctx, swept, owners)
 
-	if s.revision != before.revision || !s.unbroken(began) {
+	if s.incarnation != before.Incarnation || !s.unbroken(began) {
 		s.reset()
 	}
 	for id, o := range suspects {
@@ -339,9 +411,15 @@ func (s *resourceSweep) observe(ctx context.Context, r *resourceSweepReport) err
 			r.matured++
 		}
 	}
-	s.revision, s.ended, s.stopping, s.orphans = before.revision, ended, 0, suspects
-	maps.DeleteFunc(s.told, func(id resourceInstanceID, _ string) bool { return suspects[id] == nil })
-	maps.DeleteFunc(s.tried, func(id resourceInstanceID, _ int) bool { return suspects[id] == nil })
+	// The suspects of a driver that was not swept are forgotten, so their grace
+	// starts over.
+	s.incarnation, s.ended, s.stopping, s.orphans = before.Incarnation, ended, 0, suspects
+	past := func(id resourceInstanceID) bool {
+		_, ok := swept[id.driver]
+		return ok && suspects[id] == nil
+	}
+	maps.DeleteFunc(s.told, func(id resourceInstanceID, _ string) bool { return past(id) })
+	maps.DeleteFunc(s.tried, func(id resourceInstanceID, _ int) bool { return past(id) })
 	r.orphans = len(suspects)
 	return nil
 }
@@ -360,56 +438,64 @@ func (s *resourceSweep) unbroken(now time.Time) bool {
 // warnOfConflicts warns once of each instance whose attempt an operator
 // resolved as gone, and answers how many there are. None of them is stopped:
 // its attempt is not released, so its loop or an operator decides.
-func (s *resourceSweep) warnOfConflicts(ctx context.Context, inventory []ResourceHandle, owners map[[2]string]*resourceOwnerRow) int {
+func (s *resourceSweep) warnOfConflicts(ctx context.Context, swept map[string][]ResourceHandle, owners map[[2]string]*resourceOwnerRow) int {
 	found := map[resourceInstanceID]bool{}
-	for _, h := range inventory {
-		owner := owners[[2]string{h.Key.Scope.Driver, h.Key.Name}]
-		if owner == nil || !owner.resolvedGone() {
-			continue
-		}
-		ref, err := canonicalResourceRef(h.Ref)
-		if err != nil { // suspectOrphans has refused it
-			continue
-		}
-		id := resourceInstanceID{h.Key.Scope.Driver, h.Key.Name, resourceBackendID(ref)}
-		if found[id] = true; !s.warned[id] {
-			s.c.log.WarnContext(ctx, "resource instance exists although its attempt was resolved as gone: it is not stopped until its loop or an operator releases the attempt",
-				"driver", id.driver, "outside", id.outside, "resource", owner.name, "attempt", owner.attempt)
+	for driver, inventory := range swept {
+		for _, h := range inventory {
+			owner := owners[[2]string{driver, h.Key.Name}]
+			if owner == nil || !owner.resolvedGone() {
+				continue
+			}
+			ref, err := canonicalResourceRef(h.Ref)
+			if err != nil { // suspectOrphans has refused it
+				continue
+			}
+			id := resourceInstanceID{driver, h.Key.Name, resourceBackendID(ref)}
+			if found[id] = true; !s.warned[id] {
+				s.c.log.WarnContext(ctx, "resource instance exists although its attempt was resolved as gone: it is not stopped until its loop or an operator releases the attempt",
+					"driver", id.driver, "outside", id.outside, "resource", owner.name, "attempt", owner.attempt)
+			}
 		}
 	}
-	s.warned = found
+	maps.DeleteFunc(s.warned, func(id resourceInstanceID, _ bool) bool {
+		_, ok := swept[id.driver]
+		return ok && !found[id]
+	})
+	maps.Copy(s.warned, found)
 	return len(found)
 }
 
-// owners reads the service's attempts by driver and outside name, in one
-// transaction with the binding they belong to.
-func (s *resourceSweep) owners(ctx context.Context, revision int64) (owners map[[2]string]*resourceOwnerRow, at time.Time, err error) {
+// owners is resourceOwnerRows in one transaction with the binding they belong
+// to. A reset refuses it. A driver trusted meanwhile is no matter to the others,
+// and waits for the next sweep.
+func (s *resourceSweep) owners(ctx context.Context, incarnation uuid.UUID) (owners map[[2]string]*resourceOwnerRow, held heldByDriver, at time.Time, err error) {
 	c := s.c
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
-		return nil, at, err
+		return nil, nil, at, err
 	}
 	defer tx.Rollback(ctx)
-	b, err := c.trustedResourceBinding(ctx, tx)
+	b, err := c.lockTrustedBinding(ctx, tx)
 	if err != nil {
-		return nil, at, err
+		return nil, nil, at, err
 	}
-	if b.revision != revision {
-		return nil, at, errResourceStale
+	if b.Incarnation != incarnation {
+		return nil, nil, at, errResourceStale
 	}
-	if owners, err = c.resourceOwnerRows(ctx, tx); err != nil {
-		return nil, at, err
+	if owners, held, err = c.resourceOwnerRows(ctx, tx); err != nil {
+		return nil, nil, at, err
 	}
 	at, err = c.agentClock(ctx, tx)
-	return owners, at, err
+	return owners, held, at, err
 }
 
-// resourceOwnerRows reads the service's attempts by driver and outside name.
-func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]string]*resourceOwnerRow, error) {
+// resourceOwnerRows reads the service's attempts by driver and outside name, and
+// counts those not released.
+func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]string]*resourceOwnerRow, heldByDriver, error) {
 	rows, err := q.Query(ctx, `SELECT driver, outside, owner_digest, spec_digest, status, handle, uncertain_start, aggregate_type, namespace, aggregate_id, name, attempt
 		FROM loom_resources WHERE installation=$1 AND service=$2`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	owners, held := map[[2]string]*resourceOwnerRow{}, heldByDriver{}
@@ -419,7 +505,7 @@ func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]strin
 		var ref []byte
 		if err := rows.Scan(&driver, &o.key.Name, &o.key.OwnerDigest, &o.key.SpecDigest, &o.status, &ref, &o.uncertain,
 			&o.instance.aggregate, &o.instance.namespace, &o.instance.id, &o.name, &o.attempt); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if o.status != ResourceReleased {
 			held[driver]++
@@ -427,17 +513,11 @@ func (c *Client) resourceOwnerRows(ctx context.Context, q querier) (map[[2]strin
 		o.key.Scope, o.ref = c.resourceScope(driver), ref
 		owners[[2]string{driver, o.key.Name}] = &o
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if missing := c.unregistered(held); len(missing) > 0 {
-		return nil, missing.err(errResourceInventory)
-	}
-	return owners, nil
+	return owners, held, rows.Err()
 }
 
-// suspectOrphans answers the instances no attempt accounts for. One whose
-// ownership is in doubt fails the inventory as a whole: if one is not what
+// suspectOrphans answers the instances of one driver that no attempt accounts
+// for. One whose ownership is in doubt fails its whole inventory: if one is not what
 // it seems, the others may not be either.
 func (c *Client) suspectOrphans(inventory []ResourceHandle, owners map[[2]string]*resourceOwnerRow) (map[resourceInstanceID]*resourceOrphan, error) {
 	suspects := map[resourceInstanceID]*resourceOrphan{}
@@ -489,14 +569,17 @@ func (o *resourceOwnerRow) expected() bool {
 }
 
 // lookForMissingResources has the runner probe the attempts that should have
-// an instance and are not listed. Only what the probe says is recorded.
-func (c *Client) lookForMissingResources(inventory []ResourceHandle, owners map[[2]string]*resourceOwnerRow, r *resourceSweepReport) {
-	listed := make(map[[2]string]bool, len(inventory))
-	for _, h := range inventory {
-		listed[[2]string{h.Key.Scope.Driver, h.Key.Name}] = true
+// an instance and are not listed, by a driver that was swept. Only what the
+// probe says is recorded.
+func (c *Client) lookForMissingResources(swept map[string][]ResourceHandle, owners map[[2]string]*resourceOwnerRow, r *resourceSweepReport) {
+	listed := map[[2]string]bool{}
+	for driver, inventory := range swept {
+		for _, h := range inventory {
+			listed[[2]string{driver, h.Key.Name}] = true
+		}
 	}
 	for name, o := range owners {
-		if listed[name] {
+		if _, ok := swept[name[0]]; !ok || listed[name] {
 			continue
 		}
 		if o.expected() {
@@ -512,12 +595,15 @@ func (s *resourceSweep) decide(ctx context.Context, r *resourceSweepReport, bega
 	c := s.c
 	// Suspects still in their grace count too. Otherwise a mass
 	// misjudgement would be acted on in portions as it matured.
-	if r.orphans > c.resourceSweepMax {
-		r.outcome = sweepOverLimit
-		return nil
+	for id := range s.orphans {
+		r.over[id.driver]++
 	}
+	maps.DeleteFunc(r.over, func(_ string, n int) bool { return n <= c.resourceSweepMax })
 	for _, id := range slices.SortedFunc(maps.Keys(s.orphans), s.compareTurns) {
 		o := s.orphans[id]
+		if o == nil || r.over[id.driver] > 0 { // nil: its driver was refused meanwhile
+			continue
+		}
 		switch {
 		case !o.matured:
 			// One sweep alone often catches an instance that is just being
@@ -539,10 +625,15 @@ func (s *resourceSweep) decide(ctx context.Context, r *resourceSweepReport, bega
 		s.tries++
 		s.tried[id] = s.tries
 		tried := c.clock.Now()
-		decision, err := s.clean(ctx, o)
+		decision, doubt, err := s.clean(ctx, o)
 		s.stopping += min(c.clock.Since(tried), c.orphanStopTimeout(id.driver)+resourceCleanOverhead)
 		if err != nil {
 			return err
+		}
+		if doubt != nil {
+			r.refused[id.driver] = fmt.Errorf("%w: driver %q", doubt, id.driver)
+			maps.DeleteFunc(s.orphans, func(other resourceInstanceID, _ *resourceOrphan) bool { return other.driver == id.driver })
+			continue
 		}
 		if decision == sweepRemoved {
 			r.removed++
@@ -561,16 +652,17 @@ func (s *resourceSweep) compareTurns(a, b resourceInstanceID) int {
 	return cmp.Or(cmp.Compare(s.tried[a], s.tried[b]), s.orphans[a].since.Compare(s.orphans[b].since), a.compare(b))
 }
 
-// clean stops one orphan under a cleanup claim. An error means that the
-// ground for stopping any of them is gone. The decision is on record.
-func (s *resourceSweep) clean(ctx context.Context, o *resourceOrphan) (decision string, err error) {
+// clean stops one orphan under a cleanup claim. With a doubt the ground for
+// stopping any other of its driver is gone, and with an error that for stopping
+// any at all. The decision is on record.
+func (s *resourceSweep) clean(ctx context.Context, o *resourceOrphan) (decision string, doubt, err error) {
 	c := s.c
 	claim, ok, err := c.claimResourceCleanup(ctx, o.handle, c.loopWorker, resourceCleanOverhead)
-	if err == nil && !ok {
-		err = errResourceClaimed
-	}
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	if !ok {
+		return "", errResourceClaimed, nil
 	}
 	if decision, err = s.stop(ctx, o, claim); err != nil {
 		decision = sweepRefusal(err)
@@ -579,12 +671,16 @@ func (s *resourceSweep) clean(ctx context.Context, o *resourceOrphan) (decision 
 	// Record what happened even if the controller is shutting down.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resourceClaimMargin)
 	defer cancel()
-	return decision, errors.Join(err, c.inTx(ctx, func(tx Tx) error {
+	unrecorded := c.inTx(ctx, func(tx Tx) error {
 		if _, err := c.settleResourceInstance(ctx, tx, claim, decision); err != nil {
 			return err
 		}
 		return c.auditResource(ctx, tx, s.audit(o, decision, claim.epoch))
-	}))
+	})
+	if unrecorded == nil && (errors.Is(err, errResourceIdentity) || errors.Is(err, errResourceClaimed)) {
+		return decision, err, nil
+	}
+	return decision, nil, errors.Join(err, unrecorded)
 }
 
 func (s *resourceSweep) stop(ctx context.Context, o *resourceOrphan, claim resourceInstanceClaim) (decision string, err error) {
@@ -626,17 +722,17 @@ func (s *resourceSweep) stop(ctx context.Context, o *resourceOrphan, claim resou
 }
 
 // confirm is the last check before a stop, and puts the stop on record. In
-// one transaction the binding is the one observed, no attempt accounts for
-// the instance, this controller leads, and the claim, which keeps an
+// one transaction the binding is the one observed and trusts the driver, no
+// attempt accounts for the instance, this controller leads, and the claim, which keeps an
 // adoption out, is extended over the stop.
 func (s *resourceSweep) confirm(ctx context.Context, o *resourceOrphan, claim resourceInstanceClaim, lease time.Duration) error {
 	c := s.c
 	return c.inTx(ctx, func(tx Tx) error {
-		b, err := c.trustedResourceBinding(ctx, tx)
+		b, err := c.trustedResourceBinding(ctx, tx, o.id.driver)
 		if err != nil {
 			return err
 		}
-		if b.revision != s.revision {
+		if b.Incarnation != s.incarnation {
 			return errResourceStale
 		}
 		tag, err := tx.Exec(ctx, `UPDATE loom_resource_cleanups SET lease_until=clock_timestamp() + $8 * interval '1 microsecond', updated_at=clock_timestamp()

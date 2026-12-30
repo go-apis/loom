@@ -49,7 +49,10 @@ grant used since, both from the exported audit, and only then reconcile --trust.
 first binding, or without any backup, do the same between reconcile --bind and --trust.
 
 reconcile alone reports how the drivers' inventories differ from the store, and changes nothing. While a driver
-refuses its inventory it still prints bound, trusted and incarnation, and fails with refused_inventory.
+refuses its inventory it still prints bound, trusted and incarnation, and the difference for the drivers under
+compared, and fails with refused_inventory.
+--trust ends the quarantine by driver. If some are refused it prints the others under trusted_drivers, and fails:
+correct what the error names, and trust again. A store that an older Loom trusted needs it once, without a reset.
 --trust lists as superseded the attempts that an adopted later one proves to have been released.
 On SQLite, while a controller in another process holds the lock in ResourceStateDir, list and reconcile
 alone say so, and the others are refused with refused_controller_running.
@@ -350,7 +353,8 @@ type reconciled struct {
 	Action      string   `json:"action"`
 	Outcome     string   `json:"outcome"`
 	Incarnation string   `json:"incarnation,omitempty"`
-	Trusted     bool     `json:"trusted"`
+	Trusted     bool     `json:"trusted"`                   // every driver
+	Drivers     []string `json:"trusted_drivers,omitempty"` // that this trusted, if others were refused
 	Adopted     []string `json:"adopted,omitempty"`
 	Missing     []string `json:"missing,omitempty"`
 	Superseded  []string `json:"superseded,omitempty"` // proven released by a later attempt that was adopted
@@ -361,7 +365,7 @@ type reconciled struct {
 func (c *command) reconcile(ctx context.Context, args []string) error {
 	required := c.authorityFlags()
 	bind := c.flags.Bool("bind", false, "provision the store for this installation and host")
-	trust := c.flags.Bool("trust", false, "end the quarantine if the store accounts for the inventory")
+	trust := c.flags.Bool("trust", false, "end the quarantine of each driver whose inventory the store accounts for")
 	reset := c.flags.Bool("reset-trust", false, "quarantine the store, after a restore")
 	if err := c.parse(args); err != nil {
 		return err
@@ -381,6 +385,13 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 		}
 		report, err := c.client.InspectResourceInventory(ctx)
 		if refusal := loom.ResourceRefusal(err); refusal == "refused_inventory" {
+			if len(report.Compared) > 0 {
+				return errors.Join(c.failed(err), c.print(struct {
+					Outcome string `json:"outcome"`
+					loom.ResourceInventory
+					Controller string `json:"controller,omitempty"`
+				}{refusal, report, c.controller()}))
+			}
 			// Nothing was compared, but --reset-trust and reauthorize need the
 			// incarnation, and no other command shows it.
 			unprinted := c.print(struct {
@@ -420,11 +431,11 @@ func (c *command) reconcile(ctx context.Context, args []string) error {
 		result := reconciled{Action: "trust", Outcome: "applied", Incarnation: c.auth.Incarnation.String(), Trusted: true,
 			Adopted: found.Adopted, Missing: found.Missing, Superseded: found.Superseded, Unaccounted: found.Unaccounted}
 		if err != nil {
+			result.Outcome, result.Trusted, result.Drivers = loom.ResourceRefusal(err), false, found.Trusted
 			err = c.failed(err)
-			if len(found.Unaccounted) == 0 {
+			if result.Outcome == "" || len(found.Trusted)+len(found.Unaccounted) == 0 {
 				return err
 			}
-			result.Outcome, result.Trusted = "refused_unaccounted", false
 		}
 		return errors.Join(err, c.print(result))
 	}

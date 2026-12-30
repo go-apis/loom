@@ -618,12 +618,14 @@ generated switches, folds from generated assignments.
   An attempt's outside name derives from the installation, the store's
   incarnation, the full owner and the attempt number, so it is never used
   twice. A store holds nothing until an operator binds it
-  (`Client.BindResources`) and has its inventory accounted for
-  (`Client.TrustResources`); `Client.ResetResourceTrust` quarantines a
+  (`Client.BindResources`) and has its inventory accounted for, driver by driver
+  (`Client.TrustResources`), which a store trusted as a whole by an older build needs too; `Client.ResetResourceTrust` quarantines a
   restored one, whose revocations and used grants since the backup an operator
   repeats from an exported audit (`ReleaseResource`, `SettleResourceGrant`)
   before it is trusted again. Orphans are reported, and stopped only with
-  `Config.ResourceSweepCleanup` and within `Config.ResourceSweepMax`.
+  `Config.ResourceSweepCleanup` and within `Config.ResourceSweepMax` for
+  each driver. A driver that is not trusted, or cannot list everything, is left out
+  and reported, and its peers are swept.
   A client without a runner cannot keep others from the work, and warns if
   nobody does it. Local drivers need one controller on one host, under a file lock. At
   10,000 held attempts a round of probes took 8 to 11 s on PostgreSQL, and 87 s on

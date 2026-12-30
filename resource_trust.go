@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +19,10 @@ import (
 // nothing about trust: an operator binds it, resets it after a restore, and
 // has it trusted once the backend's inventory is accounted for. Until then
 // Loom opens, launches, stops and removes no resource on it.
+//
+// Each driver is trusted by itself, on its own inventory. One that cannot list
+// what it has, or lists what the store does not account for, stays quarantined
+// alone.
 
 var (
 	errResourceQuarantined  = errors.New("loom: the resource store is quarantined until TrustResources accounts for its inventory")
@@ -43,13 +49,60 @@ type ResourceBinding struct {
 	// Incarnation is part of the identity of every attempt opened under it.
 	// Each trust reset mints another; existing attempts keep their own.
 	Incarnation uuid.UUID
-	// Trusted is false while the store is quarantined.
+	// Trusted holds if every driver that the client which read it registers is
+	// trusted. Trusts tells for one.
 	Trusted   bool
 	BoundAt   time.Time
-	TrustedAt *time.Time
+	TrustedAt *time.Time // when a driver was last trusted
 
 	revision int64
+	drivers  string // a resourceTrust of this incarnation, or empty
 }
+
+// resourceTrust is the column trusted_drivers. A driver joins it once its own
+// inventory was accounted for, and only a reset, which mints another
+// incarnation, takes one out. So trust in one driver is the same trust for as
+// long as the incarnation is, whatever becomes of its peers.
+//
+// A build from before it writes the column trusted alone. That does not say
+// which drivers were accounted for, and such a build also works for one that
+// was registered later. So it is no trust in any. Its reset ends this one by
+// the incarnation.
+type resourceTrust struct {
+	Incarnation uuid.UUID `json:"incarnation"`
+	Drivers     []string  `json:"drivers"`
+}
+
+// Trusts reports that a driver's inventory was accounted for under this
+// binding. Nothing of any other driver is opened, launched, stopped or removed.
+func (b ResourceBinding) Trusts(driver string) bool { return slices.Contains(b.trusts(), driver) }
+
+// trusts answers the trusted drivers. Some may be none of this client's.
+func (b ResourceBinding) trusts() []string {
+	if b.drivers == "" {
+		return nil
+	}
+	var t resourceTrust
+	if json.Unmarshal([]byte(b.drivers), &t) != nil { // readResourceBinding has read it
+		return nil
+	}
+	return t.Drivers
+}
+
+// trustsAny is false for a store that is quarantined as a whole.
+func (b ResourceBinding) trustsAny() bool { return len(b.trusts()) > 0 }
+
+// trustedDrivers are this client's drivers that b trusts, by name.
+func (c *Client) trustedDrivers(b ResourceBinding) []string {
+	return slices.DeleteFunc(c.driverNames(), func(name string) bool { return !b.Trusts(name) })
+}
+
+// quarantinedDrivers are this client's others.
+func (c *Client) quarantinedDrivers(b ResourceBinding) []string {
+	return slices.DeleteFunc(c.driverNames(), b.Trusts)
+}
+
+func (c *Client) driverNames() []string { return slices.Sorted(maps.Keys(c.resourceDrivers)) }
 
 // ResourceAuthority is an operator's explicit confirmation of what a binding
 // operation acts on. Take the installation and host from a record kept apart
@@ -83,6 +136,9 @@ type ResourceOwnership struct {
 
 // ResourceReconciliation lists outside names by what TrustResources found.
 type ResourceReconciliation struct {
+	// Trusted drivers left the quarantine. With an error beside them, the ones
+	// it names did not.
+	Trusted []string
 	// Adopted instances matched an unreleased attempt or valid evidence.
 	Adopted []string
 	// Missing attempts are unreleased, with no instance in the inventory.
@@ -94,8 +150,8 @@ type ResourceReconciliation struct {
 	// the loop is not asked about them, and the driver still has to confirm
 	// their release.
 	Superseded []string
-	// Unaccounted instances keep the store quarantined. Nothing is adopted
-	// while there are any. One whose name Loom did not write is given as
+	// Unaccounted instances keep their driver quarantined. Nothing of it is
+	// adopted while there are any. One whose name Loom did not write is given as
 	// ResourceUnrecognized: such a name can be any text of the backend's.
 	// Two attempts of one resource that are both listed contradict each other,
 	// so both are given, and so is evidence of an attempt that the store has a
@@ -103,18 +159,33 @@ type ResourceReconciliation struct {
 	Unaccounted []string
 }
 
-const resourceBindingColumns = `installation, host_id, incarnation, trusted, bound_at, trusted_at, revision`
+const resourceBindingColumns = `installation, host_id, incarnation, trusted, bound_at, trusted_at, revision, trusted_drivers`
 
 // readResourceBinding answers nil for a store nobody has bound.
 func (c *Client) readResourceBinding(ctx context.Context, q querier, lock string) (*ResourceBinding, error) {
 	var b ResourceBinding
+	var trusted bool
+	var drivers string
 	err := q.QueryRow(ctx, `SELECT `+resourceBindingColumns+` FROM loom_resource_bindings WHERE service=$1`+lock, c.reg.Service).
-		Scan(&b.InstallationID, &b.HostID, &b.Incarnation, &b.Trusted, &b.BoundAt, &b.TrustedAt, &b.revision)
+		Scan(&b.InstallationID, &b.HostID, &b.Incarnation, &trusted, &b.BoundAt, &b.TrustedAt, &b.revision, &drivers)
 	if errors.Is(err, ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("loom: reading the resource binding: %w", err)
+	}
+	if drivers != "" {
+		var t resourceTrust
+		if err := json.Unmarshal([]byte(drivers), &t); err != nil {
+			return nil, fmt.Errorf("loom: reading the trusted resource drivers: %w", err)
+		}
+		if t.Incarnation == b.Incarnation {
+			b.drivers = drivers
+		}
+	}
+	b.Trusted = trusted && b.trustsAny()
+	if len(c.resourceDrivers) > 0 {
+		b.Trusted = len(c.quarantinedDrivers(b)) == 0
 	}
 	return &b, nil
 }
@@ -139,16 +210,29 @@ func (c *Client) checkStoredResourceBinding(ctx context.Context) error {
 	if err := c.matchResourceBinding(b); err != nil {
 		return err
 	}
-	if !b.Trusted {
+	switch quarantined := c.quarantinedDrivers(*b); {
+	case !b.trustsAny():
 		c.log.WarnContext(ctx, "resource store is quarantined: no resource starts or stops until an operator trusts its inventory", "service", c.reg.Service)
+	case len(quarantined) > 0:
+		c.log.WarnContext(ctx, "resource drivers are quarantined: no resource of theirs starts or stops until an operator trusts their inventory", "service", c.reg.Service, "drivers", quarantined)
 	}
 	return nil
 }
 
-// trustedResourceBinding is the gate before any launch or deletion. Call it
-// in the transaction that opens or claims the work: it holds the binding
-// against a concurrent reset until that commits.
-func (c *Client) trustedResourceBinding(ctx context.Context, tx Tx) (*ResourceBinding, error) {
+// trustedResourceBinding is the gate before any launch or deletion by a driver.
+// Call it in the transaction that opens or claims the work: it holds the
+// binding against a concurrent reset until that commits.
+func (c *Client) trustedResourceBinding(ctx context.Context, tx Tx, driver string) (*ResourceBinding, error) {
+	b, err := c.lockTrustedBinding(ctx, tx)
+	if err == nil && !b.Trusts(driver) {
+		return nil, fmt.Errorf("%w: driver %q", errResourceQuarantined, driver)
+	}
+	return b, err
+}
+
+// lockTrustedBinding is trustedResourceBinding before a driver is chosen: the
+// store trusts at least one.
+func (c *Client) lockTrustedBinding(ctx context.Context, tx Tx) (*ResourceBinding, error) {
 	b, err := c.readResourceBinding(ctx, tx, " FOR SHARE")
 	if err != nil {
 		return nil, err
@@ -159,7 +243,7 @@ func (c *Client) trustedResourceBinding(ctx context.Context, tx Tx) (*ResourceBi
 	if err := c.matchResourceBinding(b); err != nil {
 		return nil, err
 	}
-	if !b.Trusted {
+	if !b.trustsAny() {
 		return nil, errResourceQuarantined
 	}
 	return b, nil
@@ -245,7 +329,7 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 		if err := c.confirmResourceBinding(auth, b); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE loom_resource_bindings SET incarnation=$2, trusted=false, trusted_at=NULL, revision=revision+1
+		if _, err := tx.Exec(ctx, `UPDATE loom_resource_bindings SET incarnation=$2, trusted=false, trusted_drivers='', trusted_at=NULL, revision=revision+1
 			WHERE service=$1`, c.reg.Service, uuid.New()); err != nil {
 			return err
 		}
@@ -253,19 +337,28 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 	})
 }
 
-// TrustResources ends the quarantine if the store accounts for everything
-// its drivers list. It reads each driver's complete inventory, adopts the
+// TrustResources ends the quarantine of each driver whose inventory the store
+// accounts for in full. It reads each driver's complete inventory, adopts the
 // instances that match an attempt under their original identity, and records
-// attempts missing from a restored store when evidence proves them. Any
-// instance left over keeps the store quarantined and is reported.
+// attempts missing from a restored store when evidence proves them.
+//
+// A driver stays quarantined if it cannot list everything, if any instance of
+// its own is left over, or if it holds attempts and this client does not
+// register it. The others are trusted all the same. The error then names each
+// that was refused and why, ResourceReconciliation.Trusted the others, and the
+// audit has both. Correct what it says and call again: that is about the
+// refused ones alone. Evidence that matches no instance refuses the call.
 //
 // An adopted attempt proves that every earlier one of its resource was
 // released. Those that a restored store still shows as held are withdrawn, so
 // that their end is not taken for that of the resource
-// (ResourceReconciliation.Superseded).
+// (ResourceReconciliation.Superseded). That needs the inventory of the driver
+// of each: without it the adopting driver stays quarantined too.
 //
-// A store that is trusted already is refused, and no driver is asked: call
-// ResetResourceTrust first to have its inventory checked again.
+// If every driver is trusted already the call is refused, and no driver is
+// asked: call ResetResourceTrust first to have the inventory checked again. A
+// driver registered later is not trusted yet, and neither is any driver of a
+// store that only a build from before trust went by driver has trusted.
 func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evidence ...ResourceOwnership) (ResourceReconciliation, error) {
 	var report ResourceReconciliation
 	auth, err := c.checkResourceAuthority(auth, true)
@@ -281,15 +374,15 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 	if err != nil {
 		return report, err
 	}
-	// The drivers answer before the transaction opens. Nothing launches in
-	// between: the store is quarantined, and the revision shows any change.
-	var inventory []ResourceHandle
-	var incomplete error
+	// The drivers answer before the transaction opens. Nothing of a quarantined
+	// one launches in between, and the revision shows any change.
+	var inventories map[string]driverInventory
 	if c.confirmResourceBinding(auth, read) == nil && !read.Trusted {
-		if inventory, incomplete = c.resourceInventory(ctx); ctx.Err() != nil {
+		if inventories = c.resourceInventories(ctx, c.driverNames()); ctx.Err() != nil {
 			return report, ctx.Err()
 		}
 	}
+	var refused driverRefusals
 	_, err = c.administerResources(ctx, "trust", auth, func(tx Tx, b *ResourceBinding) error {
 		switch err := c.confirmResourceBinding(auth, b); {
 		case err != nil:
@@ -298,17 +391,67 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 			return errResourceStale
 		case b.Trusted:
 			return errResourceTrusted
-		case incomplete != nil:
-			return incomplete
 		}
 		var err error
-		if report, err = c.reconcileResources(ctx, tx, inventory, evidence); err != nil {
+		if report, refused, err = c.trustDrivers(ctx, tx, *b, inventories, evidence); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE loom_resource_bindings SET trusted=true, trusted_at=clock_timestamp(), revision=revision+1 WHERE service=$1`, c.reg.Service)
-		return err
+		if len(report.Trusted) == 0 {
+			return refused.err()
+		}
+		names := append(b.trusts(), report.Trusted...)
+		slices.Sort(names)
+		trust, err := json.Marshal(resourceTrust{Incarnation: b.Incarnation, Drivers: names})
+		if err != nil {
+			return err
+		}
+		// A build from before trusted_drivers goes by trusted alone.
+		if _, err := tx.Exec(ctx, `UPDATE loom_resource_bindings SET trusted=$2, trusted_drivers=$3, trusted_at=clock_timestamp(), revision=revision+1 WHERE service=$1`,
+			c.reg.Service, len(refused) == 0, string(trust)); err != nil {
+			return err
+		}
+		for _, driver := range slices.Sorted(maps.Keys(refused)) {
+			if err := c.auditResource(ctx, tx, resourceAudit{action: "trust", outcome: resourceRefusal(refused[driver]), incarnation: b.Incarnation,
+				actor: auth.Actor, reason: auth.Reason + " driver=" + driver, evidence: auth.Evidence}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
+	if err == nil {
+		err = refused.err()
+	}
 	return report, err
+}
+
+// driverRefusals is why something was refused to each of some drivers.
+type driverRefusals map[string]error
+
+// err names them all, or is nil if there are none.
+func (r driverRefusals) err() error {
+	var all refusedDrivers
+	for _, driver := range slices.Sorted(maps.Keys(r)) {
+		all = append(all, r[driver])
+	}
+	switch len(all) {
+	case 0:
+		return nil
+	case 1:
+		return all[0]
+	}
+	return all
+}
+
+type refusedDrivers []error
+
+func (e refusedDrivers) Unwrap() []error { return e }
+
+func (e refusedDrivers) Error() string {
+	said := make([]string, len(e))
+	for i, err := range e {
+		said[i] = err.Error()
+	}
+	return strings.Join(said, "; ")
 }
 
 // checkResourceAuthority refuses what cannot be put on record. Go on with the
@@ -485,30 +628,65 @@ func (c *Client) distrustResourceAttempts(ctx context.Context, tx Tx) error {
 	return err
 }
 
-// resourceInventory lists every registered driver. Its errors name the driver
-// and carry a safe code, and the objects that a ResourceInventoryRefused
-// names, not the backend's text.
-func (c *Client) resourceInventory(ctx context.Context) ([]ResourceHandle, error) {
+// driverInventory is all that a driver has, or why that is not known. With an
+// error it holds no instance: nothing may be concluded from a part.
+type driverInventory struct {
+	handles []ResourceHandle
+	err     error
+}
+
+// resourceInventories lists each of the named drivers. They are asked at once,
+// each with its own time, so one that hangs or fails takes nothing from the
+// others.
+func (c *Client) resourceInventories(ctx context.Context, drivers []string) map[string]driverInventory {
+	all := make(map[string]driverInventory, len(drivers))
+	if len(drivers) == 1 {
+		all[drivers[0]] = c.resourceInventory(ctx, drivers[0])
+		return all
+	}
+	answers := make([]driverInventory, len(drivers))
+	var left atomic.Int64
+	left.Store(int64(len(drivers)))
+	done := make(chan struct{})
+	resume := c.clock.Park(ctx)
+	for i, name := range drivers {
+		c.clock.Go(ctx, func(ctx context.Context) {
+			answers[i] = c.resourceInventory(ctx, name)
+			if left.Add(-1) == 0 {
+				resume() // before this goroutine ends, so that time stands still between
+				close(done)
+			}
+		})
+	}
+	if len(drivers) > 0 {
+		<-done
+	}
+	for i, name := range drivers {
+		all[name] = answers[i]
+	}
+	return all
+}
+
+// resourceInventory lists one driver. The error names the driver and carries a
+// safe code, and the objects that a ResourceInventoryRefused names, not the
+// backend's text.
+func (c *Client) resourceInventory(ctx context.Context, name string) driverInventory {
 	ctx, cancel := c.clock.WithTimeout(ctx, resourceInventoryTimeout)
 	defer cancel()
-	var all []ResourceHandle
-	for name, driver := range c.resourceDrivers {
-		scope := c.resourceScope(name)
-		handles, err := c.listResources(ctx, driver, scope)
-		if err == nil {
-			err = ctx.Err()
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: driver %q: %s%s", errResourceInventory, name, resourceErrorCode(err), refusedResourceObjects(err))
-		}
-		for _, h := range handles {
-			if h.Key.Scope != scope {
-				return nil, fmt.Errorf("%w: driver %q listed another scope", errResourceInventory, name)
-			}
-		}
-		all = append(all, handles...)
+	scope := c.resourceScope(name)
+	handles, err := c.listResources(ctx, c.resourceDrivers[name], scope)
+	if err == nil {
+		err = ctx.Err()
 	}
-	return all, nil
+	if err != nil {
+		return driverInventory{err: fmt.Errorf("%w: driver %q: %s%s", errResourceInventory, name, resourceErrorCode(err), refusedResourceObjects(err))}
+	}
+	for _, h := range handles {
+		if h.Key.Scope != scope {
+			return driverInventory{err: fmt.Errorf("%w: driver %q listed another scope", errResourceInventory, name)}
+		}
+	}
+	return driverInventory{handles: handles}
 }
 
 // listResources is List, where a panic is one more failed inventory.
@@ -526,7 +704,85 @@ func (c *Client) listResources(ctx context.Context, d ResourceDriver, scope Reso
 	return handles, err
 }
 
-func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []ResourceHandle, evidence []ResourceOwnership) (ResourceReconciliation, error) {
+// trustDrivers reconciles the store with the drivers that b does not trust yet,
+// and answers in report.Trusted those that it accounts for. What it found out
+// about the others is undone. If there is none, report only has the instances
+// that are unaccounted for.
+func (c *Client) trustDrivers(ctx context.Context, tx Tx, b ResourceBinding, inventories map[string]driverInventory, evidence []ResourceOwnership) (report ResourceReconciliation, refused driverRefusals, err error) {
+	refused = driverRefusals{}
+	held, err := c.resourcesHeldByDriver(ctx, tx)
+	if err != nil {
+		return report, nil, err
+	}
+	for driver, n := range c.unregistered(held) {
+		if !b.Trusts(driver) {
+			refused[driver] = heldByDriver{driver: n}.err(errResourceInventory)
+		}
+	}
+	drivers := c.quarantinedDrivers(b)
+	for _, driver := range drivers {
+		if err := inventories[driver].err; err != nil {
+			refused[driver] = err
+		}
+	}
+	unaccounted := map[string][]string{}
+	for {
+		drivers = slices.DeleteFunc(drivers, func(driver string) bool { return refused[driver] != nil })
+		report = ResourceReconciliation{}
+		if len(drivers) > 0 {
+			step, err := tx.Begin(ctx)
+			if err != nil {
+				return report, nil, err
+			}
+			defer step.Rollback(ctx)
+			r := driverReconciliation{c: c, drivers: drivers, inventories: inventories, before: refused, refused: driverRefusals{}, unaccounted: unaccounted}
+			if report, err = r.run(ctx, step, evidence); err != nil {
+				return ResourceReconciliation{}, nil, err
+			}
+			if len(r.refused) > 0 {
+				// The others may have relied on it: they are looked at anew.
+				if err := step.Rollback(ctx); err != nil {
+					return ResourceReconciliation{}, nil, err
+				}
+				maps.Copy(refused, r.refused)
+				continue
+			}
+			if err := step.Commit(ctx); err != nil {
+				return ResourceReconciliation{}, nil, err
+			}
+			report.Trusted = drivers
+		}
+		for _, driver := range slices.Sorted(maps.Keys(unaccounted)) {
+			report.Unaccounted = append(report.Unaccounted, unaccounted[driver]...)
+		}
+		return report, refused, nil
+	}
+}
+
+// driverReconciliation is one attempt to account for the inventories of
+// drivers. It finds out which of them have to be refused.
+type driverReconciliation struct {
+	c           *Client
+	drivers     []string
+	inventories map[string]driverInventory // of every registered driver
+	before      driverRefusals             // refused by an earlier attempt, or before the first
+	refused     driverRefusals
+	unaccounted map[string][]string
+}
+
+// leaves refuses a driver for instances of its own.
+func (r *driverReconciliation) leaves(driver string, outside ...string) {
+	for _, name := range outside {
+		// The other of two that contradict each other may be of another driver.
+		if name == ResourceUnrecognized || !slices.Contains(r.unaccounted[driver], name) {
+			r.unaccounted[driver] = append(r.unaccounted[driver], name)
+		}
+	}
+	r.refused[driver] = fmt.Errorf("%w: driver %q", errResourceUnaccounted, driver)
+}
+
+func (r *driverReconciliation) run(ctx context.Context, tx Tx, evidence []ResourceOwnership) (ResourceReconciliation, error) {
+	c := r.c
 	var none, report ResourceReconciliation
 	claimed := make(map[ResourceKey]ResourceOwnership, len(evidence))
 	for _, e := range evidence {
@@ -541,48 +797,50 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 		}
 		claimed[key] = e
 	}
-	found := make(map[ResourceKey]bool, len(inventory))
+	found := map[ResourceKey]bool{}
+	for driver, inventory := range r.inventories {
+		if !slices.Contains(r.drivers, driver) { // trusted already, or refused: it adopts nothing
+			for _, h := range inventory.handles {
+				found[h.Key] = true
+			}
+		}
+	}
 	var adopted []adoptedResource
-	for _, h := range inventory {
-		a, ok, err := c.adoptResource(ctx, tx, h, claimed)
-		if err != nil {
-			return none, err
+	for _, driver := range r.drivers {
+		for _, h := range r.inventories[driver].handles {
+			a, ok, err := c.adoptResource(ctx, tx, h, claimed)
+			if err != nil {
+				return none, err
+			}
+			if ok {
+				found[h.Key] = true
+				adopted = append(adopted, a)
+				report.Adopted = append(report.Adopted, h.Key.Name)
+			} else {
+				r.leaves(driver, publicResourceName(h.Key))
+			}
 		}
-		if ok {
-			found[h.Key] = true
-			adopted = append(adopted, a)
-			report.Adopted = append(report.Adopted, h.Key.Name)
-		} else {
-			report.Unaccounted = append(report.Unaccounted, publicResourceName(h.Key))
+	}
+	if len(r.refused) > 0 {
+		return none, nil
+	}
+	for key := range claimed {
+		// A refused driver's evidence was not looked at.
+		if r.before[key.Scope.Driver] == nil {
+			return none, errResourceEvidence
 		}
 	}
-	if len(report.Unaccounted) > 0 {
-		return ResourceReconciliation{Unaccounted: report.Unaccounted}, errResourceUnaccounted
-	}
-	if len(claimed) > 0 {
-		return none, errResourceEvidence
-	}
-	superseded, contradictory, err := c.supersedeResources(ctx, tx, adopted, found)
-	if err != nil {
+	superseded, err := r.supersede(ctx, tx, adopted, found)
+	if err != nil || len(r.refused) > 0 {
 		return none, err
-	}
-	if len(contradictory) > 0 {
-		return ResourceReconciliation{Unaccounted: contradictory}, errResourceUnaccounted
 	}
 	report.Superseded = superseded
 	held, err := c.queryResourceAttempts(ctx, tx, `installation=$1 AND service=$2 AND status<>'released' ORDER BY opened_at, seq`, c.resourceInstallation(), c.reg.Service)
 	if err != nil {
 		return none, err
 	}
-	byDriver := heldByDriver{}
 	for _, a := range held {
-		byDriver[a.driver]++
-	}
-	if missing := c.unregistered(byDriver); len(missing) > 0 {
-		return none, missing.err(errResourceInventory)
-	}
-	for _, a := range held {
-		if !found[a.key(c.reg.Service)] && !slices.Contains(superseded, a.outside) {
+		if slices.Contains(r.drivers, a.driver) && !found[a.key(c.reg.Service)] && !slices.Contains(superseded, a.outside) {
 			report.Missing = append(report.Missing, a.outside)
 		}
 		// Later attempts follow every one known to have existed.
@@ -593,7 +851,7 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 	return report, nil
 }
 
-// supersedeResources withdraws every earlier unreleased attempt of a resource
+// supersede withdraws every earlier unreleased attempt of a resource
 // whose attempt N was adopted. Loom starts N only after each earlier one was
 // released, so the instance of N, verified, proves that they were, whatever a
 // restored store says. If the loop were still asked about them, it would find
@@ -604,37 +862,46 @@ func (c *Client) reconcileResources(ctx context.Context, tx Tx, inventory []Reso
 // alone (prepareLookResources).
 //
 // That proof fails if an earlier attempt is listed too, and for evidence of an
-// attempt that the store has a later one of, or another of that number. Those
-// are answered as contradictory, and the caller undoes everything.
-func (c *Client) supersedeResources(ctx context.Context, tx Tx, adopted []adoptedResource, found map[ResourceKey]bool) (superseded, contradictory []string, err error) {
+// attempt that the store has a later one of, or another of that number. It is
+// not looked for where the earlier attempt's driver has no whole inventory.
+// Each refuses the driver that would adopt, and the caller undoes everything.
+func (r *driverReconciliation) supersede(ctx context.Context, tx Tx, adopted []adoptedResource, found map[ResourceKey]bool) (superseded []string, err error) {
+	c := r.c
+	contradictory := map[string][]string{}
 	for _, a := range adopted {
 		if _, _, err := c.lockResourceInstance(ctx, tx, a.instance); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if _, err := c.lockResourceMark(ctx, tx, a.instance, a.name); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		others, err := c.queryResourceAttempts(ctx, tx, resourceInstanceIs+` AND name=$6 AND outside<>$7 AND (status<>'released' OR attempt>=$8)
 			ORDER BY attempt, seq FOR UPDATE`, c.resourceInstanceArgs(a.instance, a.name, a.outside, a.attempt)...)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, o := range others {
+			inventory, listed := r.inventories[o.driver]
 			switch {
 			case found[o.key(c.reg.Service)]: // which holds the other way round too
-				contradictory = append(contradictory, a.outside, o.outside)
+				contradictory[a.driver] = append(contradictory[a.driver], a.outside, o.outside)
+			case o.attempt < a.attempt && (!listed || inventory.err != nil):
+				r.refused[a.driver] = fmt.Errorf("%w: driver %q has a later attempt of a resource that driver %q holds, and that one has no complete inventory", errResourceInventory, a.driver, o.driver)
 			case o.attempt < a.attempt:
 				if err := c.withdrawSuperseded(ctx, tx, o); err != nil {
-					return nil, nil, err
+					return nil, err
 				}
 				superseded = append(superseded, o.outside)
 			case a.byEvidence:
-				contradictory = append(contradictory, a.outside)
+				contradictory[a.driver] = append(contradictory[a.driver], a.outside)
 			}
 		}
 	}
-	slices.Sort(contradictory)
-	return superseded, slices.Compact(contradictory), nil
+	for driver, outside := range contradictory {
+		slices.Sort(outside)
+		r.leaves(driver, slices.Compact(outside)...)
+	}
+	return superseded, nil
 }
 
 // withdrawSuperseded also drops the notes that no look has heard. The loop

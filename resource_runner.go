@@ -156,11 +156,12 @@ func (c *Client) runResources(ctx context.Context) {
 
 // dispatchResources gives each lane's free workers its longest due attempts.
 func (c *Client) dispatchResources(ctx context.Context, busy []map[string]bool, worked chan<- resourceWorked) error {
-	// A quarantined store holds everything. Start has said so.
+	// A quarantined driver has nothing to do. Start has said so.
 	b, err := c.readResourceBinding(ctx, c.db, "")
-	if err != nil || b == nil || !b.Trusted {
+	if err != nil || b == nil || !b.trustsAny() {
 		return err
 	}
+	trusted := c.trustedDrivers(*b)
 	if err := c.hastenHintedResources(ctx); err != nil {
 		return err
 	}
@@ -169,7 +170,7 @@ func (c *Client) dispatchResources(ctx context.Context, busy []map[string]bool, 
 			continue
 		}
 		// A worker's attempt stays due until it is claimed.
-		due, err := c.dueResourceAttempts(ctx, resourceWorkers, only)
+		due, err := c.dueAttemptsOf(ctx, trusted, resourceWorkers, only)
 		if err != nil {
 			return err
 		}

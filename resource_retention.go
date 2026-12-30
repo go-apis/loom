@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,9 +41,9 @@ const resourceArchivable = `installation=$1 AND service=$2 AND aggregate_type=$3
 		AND held.aggregate_type=loom_resources.aggregate_type AND held.namespace=loom_resources.namespace
 		AND held.aggregate_id=loom_resources.aggregate_id AND held.status<>'released'))`
 
-// archiveResources applies an aggregate's archive policy to its attempts. A
-// quarantined store keeps them all: they may be needed to account for what
-// its drivers list.
+// archiveResources applies an aggregate's archive policy to its attempts. Those
+// of a quarantined driver are all kept: they may be needed to account for what
+// it lists.
 func (c *Client) archiveResources(ctx context.Context, aggregate string, cutoff time.Time) error {
 	if c.resourceInstallation() == uuid.Nil {
 		return nil
@@ -54,11 +55,17 @@ func (c *Client) archiveResources(ctx context.Context, aggregate string, cutoff 
 		n := 0
 		err := c.inTx(ctx, func(tx Tx) error {
 			b, err := c.readResourceBinding(ctx, tx, " FOR SHARE")
-			if err != nil || b == nil || !b.Trusted || b.InstallationID != c.resourceInstallation() {
+			if err != nil || b == nil || !b.trustsAny() || b.InstallationID != c.resourceInstallation() {
 				return err
 			}
-			settled, err := c.queryResourceAttempts(ctx, tx, resourceArchivable+fmt.Sprintf(` ORDER BY ended_at LIMIT %d FOR UPDATE SKIP LOCKED`, resourceArchiveBatch),
-				c.resourceInstallation(), c.reg.Service, aggregate, cutoff)
+			where, args := resourceArchivable, []any{c.resourceInstallation(), c.reg.Service, aggregate, cutoff}
+			var trusted []string
+			for _, name := range b.trusts() {
+				args = append(args, name)
+				trusted = append(trusted, fmt.Sprintf("$%d", len(args)))
+			}
+			where += ` AND driver IN (` + strings.Join(trusted, ", ") + `)`
+			settled, err := c.queryResourceAttempts(ctx, tx, where+fmt.Sprintf(` ORDER BY ended_at LIMIT %d FOR UPDATE SKIP LOCKED`, resourceArchiveBatch), args...)
 			if err != nil {
 				return err
 			}

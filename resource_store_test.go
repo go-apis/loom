@@ -27,6 +27,7 @@ type inventoryTestDriver struct {
 
 	handles []ResourceHandle
 	err     error
+	mu      sync.Mutex // of lists: one under two keys is asked for both at once
 	lists   int
 	onList  func()
 }
@@ -35,7 +36,9 @@ func (d *inventoryTestDriver) Local() bool                        { return d.loc
 func (d *inventoryTestDriver) ValidateSpec(json.RawMessage) error { return nil }
 
 func (d *inventoryTestDriver) List(context.Context, ResourceScope) ([]ResourceHandle, error) {
+	d.mu.Lock()
 	d.lists++
+	d.mu.Unlock()
 	if d.onList != nil {
 		d.onList()
 	}
@@ -119,6 +122,29 @@ func openResource(t testing.TB, c *Client, in loopInstance, name string) resourc
 		t.Fatal(err)
 	}
 	return a
+}
+
+// vouchForResources has the store trust the drivers and no other, as
+// TrustResources does, without asking any for its inventory.
+func vouchForResources(t testing.TB, c *Client, drivers ...string) {
+	t.Helper()
+	b, ok, err := c.ResourceBinding(t.Context())
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	trust, err := json.Marshal(resourceTrust{Incarnation: b.Incarnation, Drivers: drivers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execResource(t, c, `UPDATE loom_resource_bindings SET trusted=$2, trusted_drivers=$3, revision=revision+1 WHERE service=$1`, c.reg.Service, true, string(trust))
+}
+
+// rebindResources is a trust reset, and trust of every driver of c after it,
+// with no regard to what they have.
+func rebindResources(t testing.TB, c *Client) {
+	t.Helper()
+	execResource(t, c, `UPDATE loom_resource_bindings SET incarnation=$2, revision=revision+1 WHERE service=$1`, c.reg.Service, uuid.New())
+	vouchForResources(t, c, c.driverNames()...)
 }
 
 func execResource(t testing.TB, c *Client, sql string, args ...any) {

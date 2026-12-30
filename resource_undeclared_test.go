@@ -432,11 +432,10 @@ func TestARenamedDriverIsNotSilent(t *testing.T) {
 
 		t.Run("many, and trust is withdrawn meanwhile", func(t *testing.T) {
 			h := many(t)
-			trust := func(yes bool) {
-				execResource(t, h.Client, `UPDATE loom_resource_bindings SET trusted=$1`, yes)
-			}
-			defer trust(true)
-			h.db = &beforeBeginStore{h.db, sync.OnceFunc(func() { trust(false) })}
+			defer func() { vouchForResources(t, h.Client, "fake") }()
+			h.db = &beforeBeginStore{h.db, sync.OnceFunc(func() {
+				execResource(t, h.Client, `UPDATE loom_resource_bindings SET trusted=$1, trusted_drivers=''`, false)
+			})}
 			doubt(t, h) // it ends, although nothing it read can be changed
 			if n := doubted(t, h); n != 0 {
 				t.Fatalf("%d attempts of a quarantined store were changed", n)
@@ -453,9 +452,7 @@ func TestARenamedDriverIsNotSilent(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Later cases share the store.
-			defer func() {
-				execResource(t, h.Client, `UPDATE loom_resource_bindings SET trusted=true`)
-			}()
+			defer func() { vouchForResources(t, h.Client, "fake") }()
 			if asked := doubt(t, h); asked > 10 {
 				t.Errorf("%d statements for a store that may not be changed", asked)
 			}

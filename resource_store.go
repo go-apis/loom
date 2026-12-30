@@ -223,7 +223,7 @@ func (c *Client) raiseResourceAttempt(ctx context.Context, tx Tx, in loopInstanc
 // refused. The caller decides whether the name may have another attempt.
 func (c *Client) openResourceAttempt(ctx context.Context, tx Tx, in loopInstance, name, driver string, spec json.RawMessage, barrier int64) (resourceAttempt, error) {
 	var none resourceAttempt
-	binding, err := c.trustedResourceBinding(ctx, tx)
+	binding, err := c.trustedResourceBinding(ctx, tx, driver)
 	if err != nil {
 		return none, err
 	}
@@ -486,7 +486,7 @@ func (c *Client) claimResourceCleanup(ctx context.Context, h ResourceHandle, wor
 		return none, false, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := c.trustedResourceBinding(ctx, tx); err != nil {
+	if _, err := c.trustedResourceBinding(ctx, tx, h.Key.Scope.Driver); err != nil {
 		return none, false, err
 	}
 	claim, ok, err := c.takeResourceInstance(ctx, tx, h, resourceCleanup, worker, lease)

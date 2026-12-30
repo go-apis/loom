@@ -33,7 +33,7 @@ var resourceLease = time.Minute
 // store's clock as it is now. After that clock stepped back, everything
 // written before lies up to the size of the step too far ahead, and would
 // hold up a retry, a probe or a claim's successor for that long. The runner
-// that leads calls it, on a trusted store, when it takes the lead and then
+// that leads calls it, once any driver is trusted, when it takes the lead and then
 // every LoopEvery, so nothing waits longer than that and its proper time.
 //
 //   - No retry is ever put off by more than LoopEvery. One further ahead is due
@@ -52,7 +52,7 @@ var resourceLease = time.Minute
 //   - An ending keeps its window, counted from now.
 //   - What happened in the future happened now.
 func (c *Client) boundResourceTimes(ctx context.Context) error {
-	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.Trusted {
+	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.trustsAny() {
 		return err
 	}
 	const (
@@ -222,7 +222,12 @@ const resourceDueIs = `(lease_until IS NULL OR lease_until <= clock_timestamp())
 // of the drivers this client has and matching every condition in only.
 // Reading one gives no right to it: only claimResourceAttempt does.
 func (c *Client) dueResourceAttempts(ctx context.Context, limit int, only ...string) ([]resourceAttempt, error) {
-	if len(c.resourceDrivers) == 0 {
+	return c.dueAttemptsOf(ctx, c.driverNames(), limit, only...)
+}
+
+// dueAttemptsOf is dueResourceAttempts of the named drivers.
+func (c *Client) dueAttemptsOf(ctx context.Context, names []string, limit int, only ...string) ([]resourceAttempt, error) {
+	if len(names) == 0 {
 		return nil, nil
 	}
 	where := `installation=$1 AND service=$2 AND ` + resourceDueIs
@@ -231,7 +236,7 @@ func (c *Client) dueResourceAttempts(ctx context.Context, limit int, only ...str
 	}
 	args := []any{c.resourceInstallation(), c.reg.Service, limit}
 	var drivers []string
-	for name := range c.resourceDrivers {
+	for _, name := range names {
 		args = append(args, name)
 		drivers = append(drivers, fmt.Sprintf("$%d", len(args)))
 	}
@@ -250,7 +255,7 @@ func (c *Client) claimResourceAttempt(ctx context.Context, a resourceAttempt, wo
 		return a, false, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := c.trustedResourceBinding(ctx, tx); err != nil {
+	if _, err := c.trustedResourceBinding(ctx, tx, a.driver); err != nil {
 		return a, false, err
 	}
 	if a.desired == resourceRelease {

@@ -176,7 +176,7 @@ func TestAHangingStopDoesNotStarveOtherOrphans(t *testing.T) {
 				h.other.onList = nil
 			}},
 			"another binding": {hang, func(h *sweeps) {
-				execResource(h.t, h.Client, `UPDATE loom_resource_bindings SET revision=revision+2 WHERE service=$1`, h.reg.Service)
+				rebindResources(h.t, h.Client)
 			}},
 			"a controller that stood still during it": {func(h *sweeps, _ *hangingBackend) { h.pass(timeout + time.Hour) }, func(*sweeps) {}},
 			"the store's clock set forward during it": {func(h *sweeps, _ *hangingBackend) {

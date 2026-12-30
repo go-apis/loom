@@ -70,9 +70,10 @@ func (c *Client) watchUnworkedResources(ctx context.Context, elected bool) {
 
 // unworkedResource answers the attempt that is due longest if no controller
 // shows: none leads the resource work, and none has a claim. A controller
-// with local drivers has no lead to see. An untrusted store has no work.
+// with local drivers has no lead to see. An untrusted driver has no work.
 func (c *Client) unworkedResource(ctx context.Context) (*unworkedResource, error) {
-	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.Trusted {
+	b, err := c.readResourceBinding(ctx, c.db, "")
+	if err != nil || b == nil || !b.trustsAny() {
 		return nil, err
 	}
 	if c.pool != nil && !c.localResources() {
@@ -92,8 +93,9 @@ func (c *Client) unworkedResource(ctx context.Context) (*unworkedResource, error
 	}
 	// By lane, as the runner reads it, so that each has its index.
 	var first *resourceAttempt
+	trusted := c.trustedDrivers(*b)
 	for _, only := range resourceLanes {
-		due, err := c.dueResourceAttempts(ctx, 1, only)
+		due, err := c.dueAttemptsOf(ctx, trusted, 1, only)
 		if err != nil {
 			return nil, err
 		}

@@ -114,7 +114,14 @@ type ResourceDifference struct {
 // ResourceInventory compares the drivers' inventories with the store.
 type ResourceInventory struct {
 	Bound   bool `json:"bound"`
-	Trusted bool `json:"trusted"`
+	Trusted bool `json:"trusted"` // every driver
+	// Quarantined drivers are not trusted, although others are.
+	Quarantined []string `json:"quarantined,omitempty"`
+	// Refused drivers have no complete inventory, or hold attempts and are not
+	// registered. Compared has the others then, and the rest of the report is
+	// about those alone. Both are empty if every driver was compared.
+	Refused  []string `json:"refused,omitempty"`
+	Compared []string `json:"compared,omitempty"`
 	// Incarnation is the binding's current one, which its operations need. The
 	// installation and the host are left out here, and the installation of
 	// ResourceInspection's JSON too: an operator confirms both from a record
@@ -137,8 +144,9 @@ type ResourceInventory struct {
 // InspectResourceInventory lists what every driver has and reports how it
 // differs from the store. It changes neither, decides nothing and needs no
 // trusted binding. Work in progress can show up as a difference. Any
-// incomplete inventory is an error. With that one (refused_inventory) the
-// report has the binding all the same: Bound, Trusted and Incarnation.
+// incomplete inventory is an error, which names its driver. With that one
+// (refused_inventory) the report has the binding all the same, and compares the
+// other drivers (Refused, Compared).
 func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventory, error) {
 	report := ResourceInventory{Missing: []ResourceDifference{}, Orphaned: []ResourceDifference{}, Conflicting: []ResourceDifference{}}
 	if len(c.resourceDrivers) == 0 {
@@ -153,15 +161,35 @@ func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventor
 			return report, err
 		}
 		report.Bound, report.Trusted, report.Incarnation = true, b.Trusted, b.Incarnation.String()
+		if b.trustsAny() {
+			report.Quarantined = c.quarantinedDrivers(*b)
+		}
 	}
-	inventory, err := c.resourceInventory(ctx)
-	if err != nil {
+	inventories := c.resourceInventories(ctx, c.driverNames())
+	if err := ctx.Err(); err != nil {
 		return report, err
 	}
 	// After the drivers, as the sweep does: what they list was committed first.
-	owners, err := c.resourceOwnerRows(ctx, c.db)
+	owners, held, err := c.resourceOwnerRows(ctx, c.db)
 	if err != nil {
 		return report, err
+	}
+	refused := driverRefusals{}
+	for driver, n := range c.unregistered(held) {
+		refused[driver] = heldByDriver{driver: n}.err(errResourceInventory)
+	}
+	var inventory []ResourceHandle
+	var compared []string
+	for _, driver := range c.driverNames() {
+		if err := inventories[driver].err; err != nil {
+			refused[driver] = err
+			continue
+		}
+		compared = append(compared, driver)
+		inventory = append(inventory, inventories[driver].handles...)
+	}
+	if len(refused) > 0 {
+		report.Refused, report.Compared = slices.Sorted(maps.Keys(refused)), compared
 	}
 	report.Listed = len(inventory)
 	listed, backends := map[[2]string]bool{}, map[[2]string]bool{}
@@ -191,11 +219,11 @@ func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventor
 		}
 	}
 	for _, name := range slices.SortedFunc(maps.Keys(owners), func(a, b [2]string) int { return slices.Compare(a[:], b[:]) }) {
-		if o := owners[name]; !listed[name] && o.expected() {
+		if o := owners[name]; !listed[name] && refused[name[0]] == nil && o.expected() {
 			report.Missing = append(report.Missing, o.difference())
 		}
 	}
-	return report, nil
+	return report, refused.err()
 }
 
 func (o *resourceOwnerRow) difference() ResourceDifference {

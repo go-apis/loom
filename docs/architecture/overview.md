@@ -131,8 +131,12 @@ together. The local drivers are
 [Podman](../../providers/podman/README.md); the runtime imports neither.
 
 Resource storage and look settlement call no driver. Pass
-`trustedResourceBinding` in the same transaction before opening or claiming
-anything that starts or stops work. Make driver calls through `workResource`:
+`trustedResourceBinding` for the driver, in the same transaction, before opening or
+claiming anything that starts or stops work. Trust is kept by driver
+(`ResourceBinding.Trusts`), in `loom_resource_bindings.trusted_drivers`. Ask it for the
+driver at hand: `Trusted` is about all of them. The column `trusted` alone, as an older
+build leaves it, is trust in none. A driver stays trusted for one incarnation, so compare
+that, and not the revision, to see whether its trust is still the same. Make driver calls through `workResource`:
 it holds no transaction during the call, records a possible start before it,
 and refuses the answer of a claim that expired or was superseded.
 The resource runner is off unless `Config.ResourceRunner` is set. With remote
@@ -159,8 +163,11 @@ The sweep compares each driver's inventory with the store, reading the store
 last. It only reports unless `Config.ResourceSweepCleanup` is set. What it saw
 in earlier sweeps is kept in memory alone, so whatever breaks the watch starts
 the grace over (`reset`). Its own stops do not break it (`unbroken`), and the
-least recently tried orphan is next (`compareTurns`). Add a doubt as an error: an error stops nothing and
-resets, for every driver. Stop an orphan only through `clean`, whose cleanup
+least recently tried orphan is next (`compareTurns`). Add a doubt about one driver to
+`resourceSweepReport.refused`: nothing of that driver is stopped or concluded, and its
+suspects are forgotten. An error of `observe` or `decide` does that for every
+driver, so keep it for the store, the binding and the lead. List drivers only through
+`resourceInventories`, which has no part of an inventory that failed. Stop an orphan only through `clean`, whose cleanup
 claim excludes adoption and whose `confirm` repeats the checks. An attempt
 that is not listed is only probed. The outcome of a whole sweep is recorded when
 it changes. A complete one is recorded only if the last on record is not

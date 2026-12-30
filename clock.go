@@ -84,6 +84,16 @@ func (k runnerClock) Go(ctx context.Context, f func(context.Context)) {
 	go f(ctx)
 }
 
+// Park says that the goroutine of ctx now waits for others that the same clock
+// started. The last of them calls resume before it ends. It does nothing in
+// real time.
+func (k runnerClock) Park(ctx context.Context) (resume func()) {
+	if k.simulated != nil {
+		return k.simulated.Park(ctx, false)
+	}
+	return func() {}
+}
+
 // Idle says that the goroutine of ctx now waits for something other than
 // time. It does nothing in real time.
 func (k runnerClock) Idle(ctx context.Context) {

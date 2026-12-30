@@ -68,6 +68,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_resources", "error_detail", sqlitedialect.ResourceErrorDetailColumnDDL},
 			{"loom_resource_archive", "error_detail", sqlitedialect.ResourceArchiveErrorDetailColumnDDL},
 			{"loom_checkpoints", "ahead", sqlitedialect.CheckpointAheadColumnDDL},
+			{"loom_resource_bindings", "trusted_drivers", sqlitedialect.ResourceTrustedDriversColumnDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err

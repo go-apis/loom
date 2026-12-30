@@ -282,7 +282,7 @@ that knew at `Start` does.
 | `ResourceFreshness` | How old an observation may be at a look before it is refreshed | `LoopSoon` (1s) |
 | `ResourceSweepCleanup` | Lets the sweep stop orphans. Off, it only reports them | off |
 | `ResourceOrphanGrace` | How long every sweep must suspect an orphan, and at least two sweeps | `2*LoopEvery` (2m) |
-| `ResourceSweepMax` | With more orphans than this, none is stopped | 50 |
+| `ResourceSweepMax` | With more orphans of one driver than this, none of that driver is stopped | 50 |
 
 Call `Client.Migrate`, then bind and trust the store ([First
 binding](#first-binding)). `Client.Start` refuses a store that is not bound, or
@@ -469,8 +469,8 @@ know. If what it lacks is the **loop**, see
 | either | **not registered** | Nobody can probe or stop it. A client with `ResourceRunner` refuses to start, and names each driver and how many attempts it holds. Any other client logs that as an error and starts. Both log it again every ten minutes, also if it appears later. `next` is `driver` |
 
 An attempt nobody probes becomes `unknown` after about three minutes, with one
-note and the error `driver_missing`. In a quarantined store it keeps its last
-state until the store is trusted, which needs the driver too. The log goes on.
+note and the error `driver_missing`. While its driver is quarantined it keeps its last
+state until that is trusted, which needs the driver registered too. The log goes on.
 `Restart` is refused for such an attempt. If its loop ends, the ending stays open
 and the loop hears `stop_failed` when its time is over. Resources opened before it
 in the same loop wait as well: releases go one at a time, the last opened first.
@@ -571,15 +571,38 @@ driver's first attempts can take a minute or two for each older runner still up:
   if it has a newer generation.
 - Runners that lack different drivers take turns of half a minute to a minute and a half.
   Each probes what it can at the beginning of its turn. That keeps two of them going,
-  and is no way to run a service: no orphan sweep is made meanwhile, since it needs every driver.
+  and is no way to run a service: meanwhile no sweep looks for orphans of the driver that the leader lacks.
 
 To avoid all of this, register before you use:
 
 1. Register the driver under the new key on every client with `ResourceRunner`, and
    leave the schema as it is. Deploy.
+   A driver that the store never trusted is quarantined, alone: nothing of it starts
+   until its inventory is accounted for. Trust it as in step 4 of
+   [first binding](#first-binding). What is trusted already is not checked again.
 2. Check that no runner of the older build is left. One that restarts after step 3
    refuses to start.
 3. Declare the resource that uses the key, generate and deploy.
+
+### Upgrade from trust of a whole store
+
+An earlier Loom trusted a store as a whole, and did not record which drivers it had
+accounted for. This one trusts each driver by itself, so it finds such a store
+**quarantined**: loops run, but nothing starts, is probed or stops, until each driver's
+inventory was checked once. What runs goes on running.
+
+1. If the store may have been restored since it was last trusted, do a
+   [trust reset](#backup-restore-and-trust-reset) instead of the steps below.
+2. While the older build still runs, look at `resources reconcile`. An instance under
+   `orphaned` or `conflicting` keeps its driver quarantined: settle it first.
+3. Run `Client.Migrate`, and deploy.
+4. Trust the store at once, as in step 4 of [first binding](#first-binding), with the
+   `incarnation` that `reconcile` prints. **Do not reset the trust before it.** On
+   SQLite stop the service for this, as for every such command.
+
+An older build still goes by the whole store: it goes on as before if every driver was
+trusted, and is quarantined while one is refused. What it trusts itself does not count
+here, so repeat step 4 if `reconcile` then says `"trusted": false`.
 
 ### Rename a driver key
 
@@ -689,12 +712,14 @@ otherwise.
   and `Reset` are refused while anything is not released. Attempt numbers and
   barriers survive both.
 - **Orphans** are instances no attempt accounts for. They are compared at startup
-  and every `LoopEvery`, and reported. A stop needs `ResourceSweepCleanup`, a
-  trusted store, the lead for resource work, complete inventories and the whole grace. A stop that
+  and every `LoopEvery`, and reported. A stop needs `ResourceSweepCleanup`, the
+  lead for resource work, the trust and the complete inventory of its driver, and the
+  whole grace. What is in doubt about one driver keeps no other from being swept. A stop that
   hangs lasts one `stop_timeout`. The least recently tried orphan is always next,
   so one that hangs is tried again but does not keep the others waiting. The time
   such stops take does not count as a gap in the sweeps. Any other gap of more
-  than three `LoopEvery` starts every grace over, and so does a restart.
+  than three `LoopEvery` starts every grace over, and so does a restart or a trust
+  reset. Trusting one driver changes nothing for the others.
 
 - **A step back of the store's clock** delays nothing for longer than a minute or
   two. The runner corrects times that lie further ahead than Loom writes them. The
@@ -828,15 +853,19 @@ Once for each new store, after `Client.Migrate` and before the service starts.
    done. The commands are those of a restore,
    [step 5](#backup-restore-and-trust-reset). Without the exported audit go through
    [without a complete record](#without-a-complete-record).
-4. Trust it. This needs every driver's whole inventory, and is refused
-   (`refused_unaccounted`) while an instance is listed that the store does not know.
+4. Trust it. This goes by driver. Each needs its whole inventory, and is refused
+   (`refused_unaccounted`) while it lists an instance that the store does not know.
 
    ```sh
    leasectl resources reconcile --trust --installation "$INSTALLATION" --host "$HOST_ID" \
      --binding-incarnation "$BINDING" --actor "$ACTOR" --reason "inventory checked" --evidence "$EVIDENCE"
    ```
 
-   `refused_trusted` means that the store is trusted already. No driver was asked,
+   If some drivers are refused, the command fails and names each with the reason. The
+   others, under `trusted_drivers`, are trusted and work. Correct what it says and
+   repeat the command: it is about the refused ones alone.
+
+   `refused_trusted` means that every driver is trusted already. No driver was asked,
    and the evidence was not looked at. On a store you just made that is wrong: it
    is not the store you think, or it was restored. Go to
    [trust reset](#backup-restore-and-trust-reset).
@@ -868,9 +897,11 @@ leasectl resources reconcile
 
 Work in progress can show up as a difference, so repeat it before you act.
 `refused_inventory` means that a driver could not list everything, or refused to:
-see [refused sweep](#refused-sweep). Nothing is compared then, but `bound`, `trusted`
-and `incarnation` are printed beside the refusal, for `--reset-trust` and
-`reauthorize`.
+see [refused sweep](#refused-sweep). `refused` names each, and the fields above are
+about the drivers under `compared` alone. If there is none, nothing is compared. `bound`,
+`trusted` and `incarnation` are always printed beside the refusal, for `--reset-trust`
+and `reauthorize`. `trusted` is true if every driver is; `quarantined` names those that
+are not, if others are.
 
 Without the operator binary, list what a running service holds. `URL` is where
 its API is mounted, which must stay private:
@@ -927,7 +958,9 @@ A restore without this record is still possible, but then
 
 A restored store cannot know that it was restored. Until its trust is reset,
 everything started since the backup looks orphaned, `reconcile --trust` is
-`refused_trusted`, and what was revoked since can be held again. Have the
+`refused_trusted`, and what was revoked since can be held again. A backup from a Loom that
+trusted [whole stores](#upgrade-from-trust-of-a-whole-store) is quarantined, and is not
+refused: reset it all the same. Have the
 [audit export](#audit-export) at hand. If the old store can still be read, export
 it once more before you replace it.
 
@@ -936,7 +969,8 @@ it once more before you replace it.
    `--trust` runs beside the attempt that its loop then opens, and is only
    reported as a suspected orphan.
 2. Restore the store. Run `Client.Migrate`. **Do not start the service.**
-3. Read the binding. It still says `"trusted": true`, from before the backup. Put
+3. Read the binding. It still says `"trusted": true`, from before the backup, unless an
+   earlier Loom [trusted it as a whole](#upgrade-from-trust-of-a-whole-store). Put
    its `incarnation` in `BINDING`, and keep the report. While a driver refuses its
    inventory this fails with `refused_inventory`, and still prints `bound`,
    `trusted` and `incarnation`, which is all that step 4 needs.
@@ -1025,7 +1059,8 @@ it once more before you replace it.
    ```
 
    `refused_unaccounted` lists the instances started since the backup, and adopts
-   nothing. Settle each of them, then repeat this step:
+   nothing of their driver, which stays quarantined. The drivers under
+   `trusted_drivers` are trusted. Settle each of them, then repeat this step:
 
    - **Keep it**, if you can prove whose it is. The command line cannot take that
      proof, so call `TrustResources` from the service's binary, with every such
@@ -1255,10 +1290,11 @@ An answer that still arrives from the old claim is refused and counted in
 
 ### Over-limit sweep
 
-The sweep logs an error and stops **none**, because so many orphans usually mean
-a wrong or restored store.
+One driver has more orphans than `ResourceSweepMax`. The sweep logs an error and stops
+**none** of them, because so many usually mean a wrong or restored store. The limit is
+counted for each driver, and those within it are swept.
 
-1. Confirm it. `evidence` has the number of orphans and the limit, and `reason`
+1. Confirm it. `evidence` has the number of orphans, the limit and the driver, and `reason`
    whether cleanup is on.
 
    ```sql
@@ -1290,10 +1326,11 @@ a wrong or restored store.
 
 ### Refused sweep
 
-One instance whose identity is in doubt stops the whole sweep: if one is not what
-it seems, the others may not be either. While it is there, **no orphan of any
-driver is stopped**, and every suspect's grace starts over. This is deliberate,
-and no setting turns it off. What is held goes on: it is still probed, released
+One instance whose identity is in doubt stops the sweep of its driver: if one is not
+what it seems, the others may not be either. While it is there, or while the driver
+cannot list everything, **no orphan of that driver is stopped**, and the grace of its
+suspects starts over. This is deliberate, and no setting turns it off. The other drivers
+are swept all the same, and may stop orphans under this outcome. What is held goes on: it is still probed, released
 and started.
 
 | Outcome | Means | `reconcile` says |
@@ -1301,14 +1338,18 @@ and started.
 | `refused_ownership` | A driver lists an instance with incomplete metadata, or metadata that contradicts the store: another owner, spec or instance than its attempt's, or one listed twice | It lists it under `conflicting`. One [with `"status": "gone"`](#instance-after-a-resolution) is not the reason |
 | `refused_inventory` | A driver refused to list. `providers/podman` does so for a container or pod of this installation whose labels it cannot trust, and names it. A backend that does not answer is refused too, and names nothing | `refused_inventory` as well, with the driver's name and, if the driver gave them, the kind and ID of the object |
 
-A **trusted** store stays trusted. On a quarantined one `TrustResources`
+A **trusted** driver stays trusted. For a quarantined one `TrustResources`
 (`reconcile --trust`) is refused as well, with `refused_unaccounted` for the first
-form and `refused_inventory` for the second. Until it succeeds, no resource
-starts or stops. On a trusted one it is `refused_trusted`, and looks at nothing.
+form and `refused_inventory` for the second. Until it succeeds, no resource of that
+driver starts or stops. Once every driver is trusted it is `refused_trusted`, and looks
+at nothing.
 
 **Where it shows.** The metric `loom.resource.sweeps` counts **every** sweep, with
-its outcome in `loom.resource.outcome`. The warning `resource sweep refused` and
-the audit row are written only when the outcome **changes**, or a new controller
+its outcome in `loom.resource.outcome`. The warning `resource sweep refused for one driver` names
+the driver and its `decision`; without a driver, `resource sweep refused` is about all. The
+audit row's `evidence` names each driver with its outcome, as in
+`refused_inventory driver=podman`. If several are in doubt, `outcome` is that of the first by
+name. The warning and the row are written only when that **changes**, or a new controller
 takes over. One old row can therefore mean that sweeps are still refused.
 
 The end shows without metrics. The first complete sweep after a refused one, or
@@ -1325,7 +1366,7 @@ Alert on the metric, if one of these lasts for more than a few sweeps:
 | --- | --- |
 | `refused_ownership`, `refused_inventory` | This section |
 | `over_limit` | [Over-limit sweep](#over-limit-sweep) |
-| `refused_quarantined`, `refused_unbound`, `refused_installation_mismatch`, `refused_host_mismatch` | [First binding](#first-binding), or [trust reset](#backup-restore-and-trust-reset) after a restore |
+| `refused_quarantined`, `refused_unbound`, `refused_installation_mismatch`, `refused_host_mismatch` | [First binding](#first-binding), or [trust reset](#backup-restore-and-trust-reset) after a restore, or [the upgrade](#upgrade-from-trust-of-a-whole-store) |
 | `sweep_failed` | The store does not answer |
 
 Alert also if no sweep is counted for some minutes: then no controller sweeps,
@@ -1533,7 +1574,7 @@ waiting.
 | `refused_unverified` | The driver could not confirm that it finds none |
 | `refused_settled` | The start is not uncertain any more |
 | `refused_proof` | `--evidence`, `--terminated` or `--no-pending-launch` is missing |
-| `refused_quarantined` | The store is not trusted |
+| `refused_quarantined` | The attempt's driver is not trusted |
 | `refused_controller_running` | On SQLite, the service runs in another process. Stop it, or run this inside it |
 
 ### Instance after a resolution

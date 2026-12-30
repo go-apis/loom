@@ -305,8 +305,13 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 	if len(stale) == 0 {
 		return nil
 	}
-	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.Trusted {
+	b, err := c.readResourceBinding(ctx, c.db, "")
+	if err != nil || b == nil {
 		return err
+	}
+	stale = slices.DeleteFunc(stale, func(a resourceAttempt) bool { return !b.Trusts(a.driver) })
+	if len(stale) == 0 {
+		return nil
 	}
 	wait, cancel := c.clock.WithTimeout(ctx, LoopSoon)
 	defer cancel()

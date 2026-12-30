@@ -121,7 +121,7 @@ func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, act
 		if err != nil {
 			return err
 		}
-		if _, ok := target.in(attempts); !ok && (b.Trusted || !c.forgottenResource(target, attempts)) {
+		if _, ok := target.in(attempts); !ok && (c.trustsOwner(b, target.ResourceOwner) || !c.forgottenResource(target, attempts)) {
 			return errResourceTarget
 		}
 		if record.barrierGeneration, err = c.barResource(ctx, tx, in, target.Resource); err != nil {
@@ -170,8 +170,11 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 	record := owner.audit("reauthorize", grant)
 	record.barrierGeneration = int64(generation)
 	_, err = c.decideResources(ctx, &record, func(tx Tx, b *ResourceBinding) error {
-		if err := c.confirmTrustedBinding(grant, b); err != nil {
+		if err := c.confirmResourceBinding(grant, b); err != nil {
 			return err
+		}
+		if !c.trustsOwner(b, owner) {
+			return errResourceQuarantined
 		}
 		if grant.Evidence == "" {
 			return errResourceGrant
@@ -280,8 +283,11 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 		record := r.audit("resolve", auth)
 		record.incarnation, record.attempt, record.claimEpoch = r.Incarnation, r.Attempt, int64(r.ClaimEpoch)
 		_, err := c.decideResources(ctx, &record, func(tx Tx, b *ResourceBinding) error {
-			if err := c.confirmTrustedBinding(auth, b); err != nil {
+			if err := c.confirmResourceBinding(auth, b); err != nil {
 				return err
+			}
+			if !b.trustsAny() {
+				return errResourceQuarantined
 			}
 			if auth.Evidence == "" || !r.Terminated || !r.NoPendingLaunch {
 				return errResourceProof
@@ -293,6 +299,9 @@ func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth
 			a, ok := r.in(attempts)
 			if !ok || a.claimEpoch != int64(r.ClaimEpoch) {
 				return errResourceTarget
+			}
+			if !b.Trusts(a.driver) {
+				return errResourceQuarantined
 			}
 			now, err := c.agentClock(ctx, tx)
 			if err != nil {
@@ -448,16 +457,17 @@ func (c *Client) lockCurrentResources(ctx context.Context, tx Tx, o ResourceOwne
 		ORDER BY seq FOR UPDATE`, c.resourceInstanceArgs(in, o.Resource)...)
 }
 
-// confirmTrustedBinding refuses an authority from before a trust reset, and
-// any decision that relies on a store nobody vouches for.
-func (c *Client) confirmTrustedBinding(auth ResourceAuthority, b *ResourceBinding) error {
-	if err := c.confirmResourceBinding(auth, b); err != nil {
-		return err
+// trustsOwner reports that b trusts the driver that the schema gives a resource
+// now. One that is not declared may have been of any driver.
+func (c *Client) trustsOwner(b *ResourceBinding, o ResourceOwner) bool {
+	if def := c.reg.aggregateDef(o.Aggregate); def != nil {
+		for _, r := range def.Resources {
+			if r.Name == o.Resource {
+				return b.Trusts(r.Driver)
+			}
+		}
 	}
-	if !b.Trusted {
-		return errResourceQuarantined
-	}
-	return nil
+	return b.Trusted
 }
 
 // checkResourceOperation is checkResourceAuthority for a decision about one

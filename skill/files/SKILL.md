@@ -314,7 +314,8 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
 - Nothing starts without `Config.ResourceDrivers`,
   `Config.ResourceInstallationID`, a running client with `Config.ResourceRunner`
   (not every replica needs it) and a store that an
-  operator bound and trusted. Binding, trusting, resetting trust, releasing,
+  operator bound and trusted. Trust goes by driver, so one added later needs
+  `TrustResources` too, and so does a store that a build without that trusted. Binding, trusting, resetting trust, releasing,
   resolving, settling grants after a restore and `Config.ResourceSweepCleanup` are the operator's decisions:
   propose the command, do not run it. Never edit `loom_resource*` tables.
 - A client that shares the schema but manages no resources sets

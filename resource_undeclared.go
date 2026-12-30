@@ -331,7 +331,7 @@ func (c *Client) offerResourceLead(missing, news bool) {
 // some other client probes is not touched. Once its driver is registered
 // again it is probed like any unknown one, and its loop hears "recovered".
 //
-// A quarantined store keeps every attempt as it is until an operator trusts
+// A quarantined driver's attempts stay as they are until an operator trusts
 // it, and TrustResources needs the driver as well. Each attempt is visited at
 // most once in a call, whether or not it could be changed: one that was
 // claimed or changed meanwhile is for the next turn.
@@ -339,11 +339,15 @@ func (c *Client) doubtUnattendedResources(ctx context.Context, missing heldByDri
 	if len(missing) == 0 {
 		return nil
 	}
-	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.Trusted {
+	b, err := c.readResourceBinding(ctx, c.db, "")
+	if err != nil || b == nil {
 		return err
 	}
 	const batch = 100
 	for driver := range missing {
+		if !b.Trusts(driver) {
+			continue
+		}
 		for after, more := "", true; more; {
 			// A retry_at beyond LoopEvery is from before the store's clock
 			// stepped back (boundResourceTimes).
@@ -372,7 +376,7 @@ func (c *Client) doubtResource(ctx context.Context, a resourceAttempt) error {
 	told := false
 	err := c.inTx(ctx, func(tx Tx) error {
 		b, err := c.readResourceBinding(ctx, tx, " FOR SHARE")
-		if err != nil || b == nil || !b.Trusted {
+		if err != nil || b == nil || !b.Trusts(a.driver) {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE loom_resources SET status='unknown', error=$9, error_detail='', observation_rev=observation_rev+1

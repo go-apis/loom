@@ -577,3 +577,7 @@ const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_wor
 const ResourceErrorDetailColumnDDL = `ALTER TABLE loom_resources ADD COLUMN error_detail text NOT NULL DEFAULT '';`
 const ResourceArchiveErrorDetailColumnDDL = `ALTER TABLE loom_resource_archive ADD COLUMN error_detail text NOT NULL DEFAULT '';`
 const CheckpointAheadColumnDDL = `ALTER TABLE loom_checkpoints ADD COLUMN ahead text NOT NULL DEFAULT '';`
+
+// ResourceTrustedDriversColumnDDL adds which drivers' inventories were
+// accounted for.
+const ResourceTrustedDriversColumnDDL = `ALTER TABLE loom_resource_bindings ADD COLUMN trusted_drivers text NOT NULL DEFAULT '';`

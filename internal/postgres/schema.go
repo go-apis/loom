@@ -443,6 +443,8 @@ CREATE TABLE IF NOT EXISTS loom_resource_bindings (
 	trusted_at   timestamptz,
 	PRIMARY KEY (service)
 );
+-- the drivers accounted for, and under which incarnation (resource_trust.go)
+ALTER TABLE loom_resource_bindings ADD COLUMN IF NOT EXISTS trusted_drivers text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS loom_resources (
 	installation    uuid NOT NULL,

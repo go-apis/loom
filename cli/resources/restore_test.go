@@ -203,6 +203,63 @@ func TestReconcileShowsTheBindingWithoutAnInventory(t *testing.T) {
 	})
 }
 
+// One driver's refusal hides neither what the others have nor that they were
+// trusted.
+func TestReconcileGoesByDriver(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		var other *loomtest.FakeDriver
+		s := newService(t, store, func(cfg *loom.Config) {
+			other = loomtest.NewFakeDriver(loomtest.FakeDriverConfig{
+				Scope: loom.ResourceScope{InstallationID: cfg.ResourceInstallationID.String(), Service: "lease", Driver: "other"},
+			})
+			cfg.ResourceDrivers["other"] = other
+		})
+		b, err := s.client.BindResources(t.Context(), loom.ResourceAuthority{
+			InstallationID: s.installation, HostID: "host-1", Actor: "operator", Reason: "test", Evidence: "record-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.PartialInventory(true)
+		refused := func(into any, args ...string) {
+			t.Helper()
+			out, err := s.run(args...)
+			if err == nil || !strings.Contains(err.Error(), "refused_inventory") || !strings.Contains(err.Error(), `driver "other"`) {
+				t.Fatalf("not refused: %v\n%s", err, out)
+			}
+			if err := json.Unmarshal([]byte(out), into); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		}
+		var trust struct {
+			Outcome string
+			Trusted bool
+			Drivers []string `json:"trusted_drivers"`
+		}
+		refused(&trust, "reconcile", "--trust", "--installation", s.installation.String(), "--host", "host-1",
+			"--binding-incarnation", b.Incarnation.String(), "--actor", "operator", "--reason", "test", "--evidence", "record-1")
+		if trust.Outcome != "refused_inventory" || trust.Trusted || !slices.Equal(trust.Drivers, []string{"fake"}) {
+			t.Fatalf("%+v", trust)
+		}
+		orphan, err := s.driver.PlantOrphan("pod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var shown struct {
+			Outcome                        string
+			Trusted                        bool
+			Quarantined, Refused, Compared []string
+			Orphaned                       []struct{ Outside string }
+		}
+		refused(&shown, "reconcile")
+		if shown.Outcome != "refused_inventory" || shown.Trusted || !slices.Equal(shown.Quarantined, []string{"other"}) ||
+			!slices.Equal(shown.Refused, []string{"other"}) || !slices.Equal(shown.Compared, []string{"fake"}) ||
+			len(shown.Orphaned) != 1 || shown.Orphaned[0].Outside != orphan.Key.Name {
+			t.Fatalf("%+v", shown)
+		}
+	})
+}
+
 // A backup from before the first binding, or none at all, is bound and not
 // reset, and has forgotten just as much.
 func TestBindNamesWhatTheStoreMayHaveForgotten(t *testing.T) {

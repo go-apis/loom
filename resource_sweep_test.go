@@ -277,6 +277,22 @@ func (h *sweeps) kept(handles ...ResourceHandle) {
 	}
 }
 
+// keptBy is kept for one driver, while the orphan of its peer was stopped.
+func (h *sweeps) keptBy(driver *sweepBackend, peers ResourceHandle, handles ...ResourceHandle) {
+	h.t.Helper()
+	for _, live := range handles {
+		if !driver.has(live) {
+			h.t.Fatalf("%s was stopped", live.Key.Name)
+		}
+	}
+	if n := driver.count("stop"); n != 0 {
+		h.t.Fatalf("%d stops", n)
+	}
+	if h.fake.has(peers) || h.other.has(peers) {
+		h.t.Fatal("the other driver's orphan is still there")
+	}
+}
+
 func TestAnOrphanIsStoppedAndAnOwnedOneKept(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		t.Run("after opt-in and grace", func(t *testing.T) {
@@ -423,18 +439,20 @@ func TestTheSweepStopsAtItsLimit(t *testing.T) {
 			fake, other int
 			limit       int // 0 is the default, 50
 			removed     int
+			over        string // what is on record of the drivers above it
 		}{
-			{name: "60 of two drivers", fake: 30, other: 30},
-			{name: "one above", fake: 1, other: 50},
-			{name: "at the limit", fake: 25, other: 25, removed: 50},
-			{name: "one above a configured limit", fake: 2, other: 1, limit: 2},
-			{name: "at a configured limit", fake: 1, other: 1, limit: 2, removed: 2},
+			{name: "60 of two drivers", fake: 30, other: 30, removed: 60},
+			{name: "one above", fake: 1, other: 51, removed: 1, over: "orphans=51 limit=50 driver=other"},
+			{name: "at the limit", fake: 50, other: 1, removed: 51},
+			{name: "one above a configured limit", fake: 3, other: 2, limit: 2, removed: 2, over: "orphans=3 limit=2 driver=fake"},
+			{name: "two above it", fake: 3, other: 4, limit: 2, over: "orphans=3 limit=2 driver=fake, orphans=4 limit=2 driver=other"},
+			{name: "at a configured limit", fake: 2, other: 2, limit: 2, removed: 4},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newSweeps(t, store, func(cfg *Config) { cfg.ResourceSweepMax = tc.limit })
 				plant(h, tc.fake, tc.other)
 				outcome := ""
-				if tc.removed == 0 {
+				if tc.over != "" {
 					outcome = sweepOverLimit
 				}
 				h.run(outcome, 0)
@@ -442,30 +460,44 @@ func TestTheSweepStopsAtItsLimit(t *testing.T) {
 				if r := h.run(outcome, tc.removed); r.matured != tc.fake+tc.other {
 					t.Fatalf("%+v", r)
 				}
-				if tc.removed > 0 {
+				if tc.over == "" {
 					return
 				}
 				h.advance(LoopEvery)
 				h.run(outcome, 0)
-				if h.fake.count("find")+h.other.count("find") != 0 {
+				if h.fake.count("find")+h.other.count("find") != tc.removed {
 					t.Fatal("a sweep above its limit went on to an instance")
 				}
 				// The alert repeats, its record does not.
 				if n := strings.Count(h.logs.String(), "level=ERROR"); n != 3 {
 					t.Fatalf("%d alerts:\n%s", n, h.logs)
 				}
-				h.wantAudit(fmt.Sprintf("orphans=%d limit=%d", tc.fake+tc.other, cmp.Or(tc.limit, 50)), "over_limit cleanup")
-				if all := h.audit("%"); len(all) != 1 {
-					t.Fatalf("records %q", all)
+				h.wantAudit(tc.over, "over_limit cleanup")
+				// Nothing else is on record but the stops of a driver within the limit.
+				want := map[string]int{"over_limit cleanup " + tc.over: 1}
+				for driver, n := range map[string]int{"fake": tc.fake, "other": tc.other} {
+					if n <= cmp.Or(tc.limit, 50) {
+						want["stopping cleanup driver="+driver], want["removed cleanup driver="+driver] = n, n
+					}
+				}
+				got := map[string]int{}
+				for _, line := range h.audit("%") {
+					if i := strings.LastIndex(line, " "); strings.Contains(line, " cleanup driver=") {
+						line = line[:i] // without the instance's name
+					}
+					got[line]++
+				}
+				if !maps.Equal(got, want) {
+					t.Fatalf("records %v, want %v", got, want)
 				}
 			})
 		}
 
 		t.Run("suspects in their grace count", func(t *testing.T) {
-			h := newSweeps(t, store, func(cfg *Config) { cfg.ResourceSweepMax = 2 })
+			h := newSweeps(t, store, func(cfg *Config) { cfg.ResourceSweepMax = 1 })
 			h.ripe()
 			late := h.fake.plant(h.key("fake"))
-			if r := h.run(sweepOverLimit, 0); r.matured != 2 || r.orphans != 3 {
+			if r := h.run(sweepOverLimit, 1); r.matured != 2 || r.orphans != 3 {
 				t.Fatalf("%+v", r)
 			}
 			// An operator removed it: the others were suspected all along.
@@ -473,20 +505,21 @@ func TestTheSweepStopsAtItsLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.advance(LoopEvery)
-			h.run("", 2)
+			h.fake.calls = nil
+			h.run("", 1)
 		})
 
 		t.Run("reporting alerts too", func(t *testing.T) {
 			h := newSweeps(t, store, func(cfg *Config) { cfg.ResourceSweepMax, cfg.ResourceSweepCleanup = 2, false })
-			plant(h, 2, 1)
+			plant(h, 3, 1)
 			h.run(sweepOverLimit, 0)
-			h.wantAudit("orphans=3 limit=2", "over_limit report_only")
+			h.wantAudit("orphans=3 limit=2 driver=fake", "over_limit report_only")
 		})
 	})
 }
 
 // Each case disturbs a sweep that would otherwise stop an orphan of each
-// driver, and nothing may be stopped.
+// driver, and nothing may be stopped of a driver that it is about.
 func TestResourceSweepQuarantine(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		ctx := t.Context()
@@ -576,7 +609,7 @@ func TestResourceSweepQuarantine(t *testing.T) {
 		t.Run("trust reset and restored between sweeps", func(t *testing.T) {
 			h := newSweeps(t, store)
 			fake, other := h.ripe()
-			execResource(t, h.Client, `UPDATE loom_resource_bindings SET revision=revision+2 WHERE service=$1`, h.reg.Service)
+			rebindResources(t, h.Client)
 			h.run("", 0) // the grace starts over
 			h.kept(fake, other)
 		})
@@ -585,7 +618,7 @@ func TestResourceSweepQuarantine(t *testing.T) {
 			h := newSweeps(t, store)
 			fake, other := h.ripe()
 			h.other.onList = func(all []ResourceHandle) ([]ResourceHandle, error) {
-				execResource(t, h.Client, `UPDATE loom_resource_bindings SET revision=revision+2 WHERE service=$1`, h.reg.Service)
+				rebindResources(t, h.Client)
 				return all, nil
 			}
 			h.run("refused_stale", 0)
@@ -603,16 +636,16 @@ func TestResourceSweepQuarantine(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					h := newSweeps(t, store)
 					fake, other := h.ripe()
-					h.other.onList = answer // one driver's fault spares the other's too
-					h.run("refused_inventory", 0)
+					h.other.onList = answer
+					h.run("refused_inventory", 1)
 					h.other.onList = nil
 					h.advance(time.Second)
 					h.run("", 0)
 					h.advance(2*LoopEvery - time.Second)
 					h.run("", 0)
-					h.kept(fake, other)
+					h.keptBy(h.other, fake, other)
 					h.advance(time.Second)
-					h.run("", 2) // a whole grace after the fault
+					h.run("", 1) // a whole grace after the fault
 				})
 			}
 		})
@@ -622,8 +655,12 @@ func TestResourceSweepQuarantine(t *testing.T) {
 			a, _ := h.held()
 			fake, other := h.ripe()
 			execResource(t, h.Client, `UPDATE loom_resources SET driver='retired' WHERE outside=$1`, a.outside)
-			h.run("refused_inventory", 0)
-			h.kept(fake, other)
+			// What the attempt was moved from now lists an instance without one.
+			h.run("refused_inventory", 2)
+			if h.fake.has(fake) || h.other.has(other) {
+				t.Fatal("the drivers that are registered were not swept")
+			}
+			h.wantAudit("%driver=retired%", "refused_inventory cleanup")
 		})
 
 		t.Run("interrupted grace", func(t *testing.T) {
@@ -697,8 +734,8 @@ func TestResourceSweepQuarantine(t *testing.T) {
 					h.fake.onList = func(all []ResourceHandle) ([]ResourceHandle, error) {
 						return append(all[:len(all)-1:len(all)-1], odd), nil
 					}
-					h.run(tc.outcome, 0)
-					h.kept(fake, other)
+					h.run(tc.outcome, 1)
+					h.keptBy(h.fake, other, fake)
 				})
 			}
 			for name, add := range map[string]func(*sweeps){
@@ -719,8 +756,8 @@ func TestResourceSweepQuarantine(t *testing.T) {
 					h := newSweeps(t, store)
 					fake, other := h.ripe()
 					add(h)
-					h.run("refused_ownership", 0)
-					h.kept(fake, other)
+					h.run("refused_ownership", 1)
+					h.keptBy(h.fake, other, fake)
 				})
 			}
 		})
@@ -768,8 +805,8 @@ func TestResourceSweepQuarantine(t *testing.T) {
 					t.Fatalf("%+v %v", r, err)
 				}
 				h.set(a, ResourceRunning, live.Ref)
-				if err := h.sweep.decide(ctx, &r, time.Now()); !errors.Is(err, errResourceClaimed) {
-					t.Fatal(err)
+				if err := h.sweep.decide(ctx, &r, time.Now()); err != nil || !errors.Is(r.refused["fake"], errResourceClaimed) {
+					t.Fatalf("%v, refused %v", err, r.refused)
 				}
 				h.kept(live)
 			})
@@ -1051,7 +1088,7 @@ func TestTheEndOfARefusedSweepIsRecorded(t *testing.T) {
 			h.restart()
 			h.run("", 0)
 			h.run("", 0)
-			h.wantAudit("", "refused_inventory cleanup", "complete cleanup")
+			h.wantAudit("%", "refused_inventory cleanup refused_inventory driver=fake", "quarantined cleanup driver=fake loom-pod-x", "complete cleanup ")
 		})
 		t.Run("a refusal of one orphan", func(t *testing.T) {
 			h := newSweeps(t, store)
@@ -1075,7 +1112,7 @@ func TestTheEndOfARefusedSweepIsRecorded(t *testing.T) {
 					t.Fatalf("%+v", r)
 				}
 			}
-			h.wantAudit("orphans=2 limit=1", "over_limit cleanup")
+			h.wantAudit("orphans=2 limit=1 driver=fake", "over_limit cleanup")
 			h.wantAudit("", "complete report_only")
 		})
 		t.Run("a record that fails", func(t *testing.T) {
@@ -1094,7 +1131,7 @@ func TestTheEndOfARefusedSweepIsRecorded(t *testing.T) {
 			h.db, h.fake.onList = whole, nil
 			h.run("", 0)
 			h.run("", 0)
-			h.wantAudit("", "refused_inventory cleanup", "complete cleanup")
+			h.wantAudit("%", "refused_inventory cleanup refused_inventory driver=fake", "complete cleanup ")
 		})
 	})
 }

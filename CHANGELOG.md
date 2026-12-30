@@ -20,6 +20,22 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Trust, failed inventories and sweep decisions of held resources go by driver. A driver
+  that cannot list everything, or lists what the store does not account for, is reported
+  and left out, and nothing is stopped on what it listed. Its peers are trusted and swept
+  all the same ([guide](docs/notes/held-resources.md#refused-sweep)).
+  `ResourceBinding.Trusts` tells for one driver, and `Trusted` for all that the client
+  registers. `TrustResources` can now trust some drivers
+  (`ResourceReconciliation.Trusted`) and return an error that names the others.
+  `ResourceInventory` has `Quarantined`, `Refused` and `Compared`. Three things change
+  for a running service: `ResourceSweepMax` limits the orphans of each driver, no longer
+  of all together; a driver registered after its store was trusted is quarantined until
+  `TrustResources`; and the audit row of a refused sweep names the drivers in `evidence`.
+  **A store that an earlier build trusted is quarantined after the upgrade**, since
+  that build did not record which drivers were accounted for. No resource on it starts, is
+  probed or stops until an operator runs `TrustResources` (`reconcile --trust`) once, with no
+  reset before it ([steps](docs/notes/held-resources.md#upgrade-from-trust-of-a-whole-store)).
+  Run `Migrate` first: it adds `trusted_drivers` to `loom_resource_bindings`.
 - `Config.ProcessConcurrency`: a process, by its name, can react to the local events
   of that many instances at once. Each namespace, aggregate and ID keeps its order,
   and a slow reaction holds up its own instance alone, as does an event that waits for
