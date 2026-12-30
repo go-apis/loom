@@ -66,6 +66,9 @@ const (
 	DiffersHeld = "held"
 	// DiffersUnit is a unit whose balances do not add up to zero in a namespace.
 	DiffersUnit = "unit"
+	// DiffersReplaced is a second live replacement of one transfer, whose TransferID it has. The balances may be right all the
+	// same, so no rebuild does anything about it: let one of the two fail or come back, or both are paid.
+	DiffersReplaced = "replaced"
 	// DiffersTotal is a yearly total that is not what the entries say, or is not filled.
 	DiffersTotal = "total"
 )
@@ -90,6 +93,7 @@ var ErrLedgerDiffers = errors.New("the tables of a ledger differ from its log")
 //   - each step in the log with what Loom would write for it, and with the other steps of its transfer,
 //   - each entry, and the list of what is pending, with the steps in the log,
 //   - each balance with the sum of its entries,
+//   - the transfers that replace the same one with each other, as only one of these may live,
 //   - each yearly total, and the steps that it counted, with the entries, and
 //   - the sum of all balances of a unit in a namespace with zero.
 //
@@ -107,7 +111,7 @@ var ErrLedgerDiffers = errors.New("the tables of a ledger differ from its log")
 // its years, whatever the size of the ledger and however many units an account has, and the ids of the returns in these. On PostgreSQL the snapshot keeps VACUUM from removing what was
 // deleted since, for as long as it takes.
 func (c *Client) VerifyLedgers(ctx context.Context, found func(LedgerDifference) error) (LedgerProof, error) {
-	w := &ledgerWalk{c: c, forms: true, log: true, steps: true, balances: true, units: true, unknown: true, total: func(string, string) bool { return true }}
+	w := &ledgerWalk{c: c, forms: true, log: true, steps: true, balances: true, units: true, replacements: true, unknown: true, total: func(string, string) bool { return true }}
 	w.found = func(d LedgerDifference) error {
 		w.proof.Differences++
 		if found == nil {
@@ -151,6 +155,8 @@ type ledgerWalk struct {
 	// with zero, and the entries with those totals.
 	steps, balances, units bool
 	total                  func(ledger, total string) bool
+	// replacements finds the transfers that have two live ones.
+	replacements bool
 	// unknown finds the rows of totals that the store does not declare.
 	unknown bool
 
@@ -360,6 +366,11 @@ func (w *ledgerWalk) walkLedger(ctx context.Context, l ledgerOf) error {
 			}); err != nil {
 				return err
 			}
+		}
+	}
+	if w.replacements && w.ledgers[l.name] != nil {
+		if err := w.page(func(q querier) error { return w.compareReplacements(ctx, q, l) }); err != nil {
+			return fmt.Errorf("the transfers that are replaced: %w", err)
 		}
 	}
 	if err := w.each(func(q querier, last *string) (string, bool, error) { return w.nextAccount(ctx, q, l, last) }, func(account string) error {

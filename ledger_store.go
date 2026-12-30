@@ -62,6 +62,8 @@ type ledgerEntry struct {
 	// transfer is the declared name, such as Pay
 	transfer, step, unit string
 	at, countsFrom       time.Time
+	// replaces is the transfer that this one is posted in place of, uuid.Nil for none
+	replaces uuid.UUID
 	// reported is a step that says what has happened already. No limit refuses it
 	reported bool
 }
@@ -85,8 +87,16 @@ const addToBalanceSQL = `
 const insertEntrySQL = `
 	INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
 		available, balance, pending_in, pending_out, moved_in, moved_out,
-		global_seq, transfer_id, transfer, version, step, at, counts_from, recorded_at)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`
+		global_seq, transfer_id, transfer, version, step, at, counts_from, recorded_at, replaces)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`
+
+// keptReplaces is how an entry has the transfer that its own replaces: null for none.
+func keptReplaces(id uuid.UUID) *uuid.UUID {
+	if id == uuid.Nil {
+		return nil
+	}
+	return &id
+}
 
 // writeLedgerStep writes the entries of a step and adds them to the balances. The caller
 // holds the log lock and has appended the event. The changes are made in the order of
@@ -131,7 +141,7 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 			continue
 		}
 		if _, err := tx.Exec(ctx, insertEntrySQL,
-			append(args[:12:12], e.evt.GlobalSeq, e.evt.AggregateID, e.transfer, e.evt.Version, e.step, e.at, e.countsFrom, e.evt.At)...); err != nil {
+			append(args[:12:12], e.evt.GlobalSeq, e.evt.AggregateID, e.transfer, e.evt.Version, e.step, e.at, e.countsFrom, e.evt.At, keptReplaces(e.replaces))...); err != nil {
 			return err
 		}
 	}

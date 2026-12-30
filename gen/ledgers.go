@@ -138,7 +138,7 @@ func (g *generator) ledgerPost(b *strings.Builder, l *schema.Ledger, t *schema.L
 		}
 	}
 	b.WriteString(ledgerAt)
-	b.WriteString("\t// Replaces is the transfer that this one is posted in place of, if any. It\n\t// failed or came back in full.\n\tReplaces uuid.UUID `json:\"replaces,omitzero\"`\n}\n\n")
+	b.WriteString("\t// Replaces is the transfer that this one is posted in place of, if any. It\n\t// failed or came back in full, and has no other live replacement.\n\tReplaces uuid.UUID `json:\"replaces,omitzero\"`\n}\n\n")
 	ledgerTarget(b, c.Name)
 	g.validateDef(b, c.Name, t.Fields, schema.LedgerGoName)
 }

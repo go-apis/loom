@@ -1145,9 +1145,9 @@ func testGatewayHiddenAccount(t *testing.T, o *outside) {
 	o.sameAnswers("a full total", cases, "LEDGER_RANGE", "earned", "!"+employer.String(), "!INSUFFICIENT")
 }
 
-// testGatewaySeveralTransfers: a policy may post more than one transfer for a command. The first that is
-// refused ends them all, so what a later one says would tell that the ones before it were not refused.
-func testGatewaySeveralTransfers(t *testing.T, o *outside) {
+// openFollowing is openOutside with a policy that answers the command Approve with those that approve is given.
+func openFollowing(t *testing.T, store e2e.ResourceStore) (o *outside, approve func(who string, cmds ...loom.Command) map[string]string) {
+	t.Helper()
 	reg := books.NewRegistry()
 	var follow []loom.Command
 	for _, p := range reg.Policies {
@@ -1155,12 +1155,8 @@ func testGatewaySeveralTransfers(t *testing.T, o *outside) {
 			p.React = func(context.Context, *loom.Event) (loom.Commands, error) { return follow, nil }
 		}
 	}
-	o = openOutsideWith(t, o.store, reg)
-	o.must(purchase(o.buyer, 5))
-	open, failed := pay(o.org, o.payee, 5), pay(o.org, o.payee, 6)
-	o.must(open, failed)
-	o.must(fail(failed.TransferID))
-	approve := func(who string, cmds ...loom.Command) map[string]string {
+	o = openOutsideWith(t, store, reg)
+	return o, func(who string, cmds ...loom.Command) map[string]string {
 		follow = cmds
 		id := uuid.NewString()
 		return map[string]string{
@@ -1169,6 +1165,16 @@ func testGatewaySeveralTransfers(t *testing.T, o *outside) {
 			"MCP":     o.tool(who, "dispatch", "approve", fmt.Sprintf(`{"input":{"namespace":"eu","aggregateId":%q,"org":%q,"payee":%q,"amount":1}}`, id, o.org, o.payee)),
 		}
 	}
+}
+
+// testGatewaySeveralTransfers: a policy may post more than one transfer for a command. The first that is
+// refused ends them all, so what a later one says would tell that the ones before it were not refused.
+func testGatewaySeveralTransfers(t *testing.T, o *outside) {
+	o, approve := openFollowing(t, o.store)
+	o.must(purchase(o.buyer, 5))
+	open, failed := pay(o.org, o.payee, 5), pay(o.org, o.payee, 6)
+	o.must(open, failed)
+	o.must(fail(failed.TransferID))
 	limit := func(minimum string) {
 		o.exec(`UPDATE loom_ledger_accounts SET minimum=` + minimum + ` WHERE ledger='Payouts' AND account='org'`)
 	}

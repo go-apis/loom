@@ -679,14 +679,19 @@ func refusingAccount(err error) *LedgerAccount {
 	return nil
 }
 
-// takenIDError is the refusal of a new transfer whose id the ledger has already. asNew is what the
-// ledger says to the same transfer with an id that is free, nil if it would post it.
-type takenIDError struct{ err, asNew error }
+// takenIDError is the refusal of a new transfer because of another one, by: that has its id already, or is the live
+// replacement of the transfer that it replaces. asNew is what the ledger says to the same transfer without
+// that (takenID), nil if it would post it. It may be a takenIDError as well.
+type takenIDError struct {
+	err   error
+	by    uuid.UUID
+	asNew error
+}
 
 func (e *takenIDError) Error() string { return e.err.Error() }
 func (e *takenIDError) Unwrap() error { return e.err }
 
-// errNotPosted stands for the refusal of an id that is taken, for a caller who may not know that it is.
+// errNotPosted stands for the refusal of an id that is taken, or of a second replacement, for a caller who may not know that it is.
 var errNotPosted = errors.New("the ledger does not post it")
 
 // freeIDError is err with another ledgerCommandError in it, and its text in the place of the
@@ -701,15 +706,18 @@ func (e *freeIDError) Unwrap() error { return e.failed }
 
 // forFreeID is err, in which e is, as the caller may have it: if e refuses an id that a transfer
 // has which they may not read, it is what they would get for an id that is free. Otherwise a
-// transfer that the balance does not allow would tell whether the id is taken, and move nothing.
+// transfer that the balance does not allow would tell whether the id is taken, and move nothing. The same goes
+// for a transfer that they may replace, and whose live replacement they may not read.
 func (e *ledgerCommandError) forFreeID(ctx context.Context, err error) (error, *ledgerCommandError) {
+	free, changed := *e, false
 	var taken *takenIDError
-	if !errors.As(e.err, &taken) || e.readsTransfer(ctx, e.transfer) {
-		return err, e
+	for errors.As(free.err, &taken) && !e.readsTransfer(ctx, taken.by) {
+		if free.err, changed = taken.asNew, true; free.err == nil {
+			free.err = errNotPosted
+		}
 	}
-	free := *e
-	if free.err = taken.asNew; free.err == nil {
-		free.err = errNotPosted
+	if !changed {
+		return err, e
 	}
 	return &freeIDError{text: strings.Replace(err.Error(), e.Error(), free.Error(), 1), failed: &free}, &free
 }
@@ -742,6 +750,8 @@ const (
 	CodeTransferState = "TRANSFER_STATE"
 	// CodeTransferMismatch — see TransferMismatchError.
 	CodeTransferMismatch = "TRANSFER_MISMATCH"
+	// CodeTransferReplaced — see TransferReplacedError.
+	CodeTransferReplaced = "TRANSFER_REPLACED"
 	// CodeLedgerRange — see LedgerRangeError.
 	CodeLedgerRange = "LEDGER_RANGE"
 	// CodeAccountHeld — see AccountHeldError.
@@ -822,6 +832,7 @@ func LedgerOutside(ctx context.Context, err error) error {
 	var short *InsufficientError
 	var state *TransferStateError
 	var mismatch *TransferMismatchError
+	var second *TransferReplacedError
 	var tooLarge *LedgerRangeError
 	var held *AccountHeldError
 	var notFilled *TotalNotFilledError
@@ -892,6 +903,8 @@ func LedgerOutside(ctx context.Context, err error) error {
 		}
 		return refusal(CodeTransferMismatch, mismatch, "ledger", ledger, "transfer_id", mismatch.TransferID.String(),
 			"step", string(mismatch.Step), "return_id", returnID, "fields", strings.Join(mismatch.Fields, ","))
+	case errors.As(failed.err, &second): // both may be read: see unseenBefore and forFreeID
+		return refusal(CodeTransferReplaced, second, "ledger", ledger, "transfer_id", second.TransferID.String(), "replaced_by", second.ReplacedBy.String())
 	}
 	// Something else: the store does not answer, or another build has written what this one cannot
 	// read. That is no refusal of the ledger, and has no code.
@@ -920,9 +933,10 @@ func byLedger(err error) bool {
 	var held *AccountHeldError
 	var state *TransferStateError
 	var mismatch *TransferMismatchError
+	var second *TransferReplacedError
 	var ask *ledgerAskError
 	return errors.As(err, &short) || errors.As(err, &tooLarge) || errors.As(err, &held) || errors.As(err, &state) || errors.As(err, &mismatch) ||
-		errors.As(err, &ask) || errors.Is(err, errNotPosted)
+		errors.As(err, &second) || errors.As(err, &ask) || errors.Is(err, errNotPosted)
 }
 
 // OutsidePlan is a plan as a caller from outside may have it: with amounts as strings of

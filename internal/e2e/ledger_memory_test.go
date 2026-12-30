@@ -62,8 +62,48 @@ func testLifeLoomtest(t *testing.T, b *ledgerBooks) {
 		}[r.IntN(5)]
 	}
 
+	// salaries in the place of those that failed, which fail and come back as well. They have a source of
+	// their own and a worker of their own, and so leave the commands above as they are
+	var over, instead []uuid.UUID
+	r2, other := rand.New(rand.NewPCG(9, 13)), booksgen.WagesWorker(uuid.NewSHA1(uuid.NameSpaceOID, []byte("other")))
+	replacement := func() loom.Command {
+		at := time.Date(2025+r2.IntN(2), 6, 1, 0, 0, 0, 0, time.UTC)
+		if len(instead) > 0 && r2.IntN(3) == 0 {
+			id := instead[len(instead)-1]
+			return []loom.Command{
+				&booksgen.FailWages{Namespace: "eu", TransferID: id, Reason: "R01", At: at},
+				&booksgen.SettleWages{Namespace: "eu", TransferID: id, At: at},
+				&booksgen.ReturnWages{Namespace: "eu", TransferID: id, ReturnID: ids[0], Amount: 5, Reason: "R01", At: at},
+			}[r2.IntN(3)]
+		}
+		id := uuid.NewSHA1(uuid.NameSpaceOID, fmt.Append(nil, "instead ", r2.Int64()))
+		return &booksgen.PostSalary{Namespace: "eu", TransferID: id, Employer: booksgen.WagesEmployer(ids[0]), Worker: other, Amount: 5, Unit: "USD", At: at,
+			Replaces: over[max(0, len(over)-1-r2.IntN(2))]}
+	}
+
 	kinds := map[string]int{}
 	var last []loom.Command
+	give := func(n int, cmds ...loom.Command) {
+		t.Helper()
+		stored := b.Dispatch(t.Context(), cmds...)
+		kept := memory.When(cmds...).Err()
+		if fmt.Sprint(stored) != fmt.Sprint(kept) || reflect.TypeOf(root(stored)) != reflect.TypeOf(root(kept)) {
+			t.Fatalf("command %d, %+v:\n  the store says %v\n loomtest says %v", n, cmds[len(cmds)-1], stored, kept)
+		}
+		kinds[fmt.Sprintf("%T", root(stored))]++
+		for _, cmd := range cmds {
+			switch cmd := cmd.(type) {
+			case *booksgen.FailWages:
+				if stored == nil && !slices.Contains(over, cmd.TransferID) {
+					over = append(over, cmd.TransferID)
+				}
+			case *booksgen.PostSalary:
+				if stored == nil && cmd.Worker == other {
+					instead = append(instead, cmd.TransferID)
+				}
+			}
+		}
+	}
 	for n := range 160 {
 		cmds := []loom.Command{command()}
 		if r.IntN(5) == 0 {
@@ -72,15 +112,16 @@ func testLifeLoomtest(t *testing.T, b *ledgerBooks) {
 		if last != nil && r.IntN(6) == 0 {
 			cmds = last // again
 		}
-		stored := b.Dispatch(t.Context(), cmds...)
-		kept := memory.When(cmds...).Err()
-		if fmt.Sprint(stored) != fmt.Sprint(kept) || reflect.TypeOf(root(stored)) != reflect.TypeOf(root(kept)) {
-			t.Fatalf("command %d, %+v:\n  the store says %v\n loomtest says %v", n, cmds[len(cmds)-1], stored, kept)
-		}
-		kinds[fmt.Sprintf("%T", root(stored))]++
+		give(n, cmds...)
 		last = cmds
+		if len(over) > 0 && r2.IntN(3) == 0 {
+			give(n, replacement())
+		}
 	}
-	for _, kind := range []string{"<nil>", "*loom.InsufficientError", "*loom.LedgerRangeError", "*loom.TransferMismatchError", "*loom.TransferStateError"} {
+	if len(instead) < 5 {
+		t.Errorf("only %d salaries were posted in the place of others", len(instead))
+	}
+	for _, kind := range []string{"<nil>", "*loom.InsufficientError", "*loom.LedgerRangeError", "*loom.TransferMismatchError", "*loom.TransferReplacedError", "*loom.TransferStateError"} {
 		if kinds[kind] < 3 {
 			t.Errorf("the commands gave %d times %s, too few to compare: %v", kinds[kind], kind, kinds)
 		}
@@ -107,6 +148,7 @@ func testLifeLoomtest(t *testing.T, b *ledgerBooks) {
 		id := uuid.NewSHA1(uuid.NameSpaceOID, fmt.Append(nil, "id ", n))
 		accounts = append(accounts, booksgen.CreditsCustomer(id), booksgen.WagesWorker(id), booksgen.WagesEmployer(id))
 	}
+	accounts = append(accounts, other)
 	read, takenOff := 0, 0
 	for _, account := range accounts {
 		for _, unit := range []string{"", "USD", "credit", " USD"} {
@@ -157,6 +199,7 @@ func testLifeLoomtest(t *testing.T, b *ledgerBooks) {
 			}
 		}
 	}
+	ids = append(ids, instead...)
 	slices.SortFunc(ids, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
 	for _, id := range slices.Compact(ids) {
 		for _, ledger := range []string{"Credits", "Wages", "None"} {

@@ -104,6 +104,8 @@ type posting struct {
 	unit      string
 	// replaces is the transfer that this one is posted in place of, uuid.Nil for none
 	replaces uuid.UUID
+	// anyway leaves out whether that one has a live replacement (takenID)
+	anyway bool
 	// at is nil if the caller gave no date. Whether they did is not asked of the
 	// date itself: what is kept of the earliest ones is the zero time
 	at *time.Time
@@ -277,7 +279,7 @@ func (c *Client) postTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 	}
 	if len(first) > 0 {
 		if err := c.sameTransfer(ctx, tx, p, cmd, first[0]); err != nil {
-			return nil, c.takenID(ctx, tx, p, cmd, meta, totals, err)
+			return nil, c.takenID(ctx, tx, p, p.id, cmd, meta, totals, err)
 		}
 		return nil, nil
 	}
@@ -303,10 +305,10 @@ func (c *Client) sameTransfer(ctx context.Context, tx Tx, p *posting, cmd Comman
 	return nil
 }
 
-// takenID adds to the refusal of an id what the ledger says to the same transfer with one that is
-// free, for a caller from outside who may not know that it is taken (forFreeID). It
-// is tried in a savepoint, under the same lock, and rolled back.
-func (c *Client) takenID(ctx context.Context, tx Tx, p *posting, cmd Command, meta Metadata, totals []totalRule, refused error) error {
+// takenID adds to a refusal that tells of another transfer, by, what the ledger says to the same one without that: with
+// an id that is free, or in the place of a transfer that has no live replacement. That is for a caller from outside who may
+// not know of by (forFreeID). It is tried in a savepoint, under the same lock, and rolled back.
+func (c *Client) takenID(ctx context.Context, tx Tx, p *posting, by uuid.UUID, cmd Command, meta Metadata, totals []totalRule, refused error) error {
 	if ledgerGate(ctx) == nil {
 		return refused
 	}
@@ -315,12 +317,12 @@ func (c *Client) takenID(ctx context.Context, tx Tx, p *posting, cmd Command, me
 		return refused
 	}
 	free := *p
-	free.id = uuid.New()
+	free.id, free.anyway = uuid.New(), by != p.id
 	_, asNew := c.postNew(ctx, try, &free, cmd, meta, totals, true)
 	if err := try.Rollback(ctx); err != nil {
 		return errors.Join(refused, err)
 	}
-	return &takenIDError{err: refused, asNew: asNew}
+	return &takenIDError{err: refused, by: by, asNew: asNew}
 }
 
 // postNew posts a transfer that the log does not have. With try it appends no event, and leaves the
@@ -337,11 +339,21 @@ func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, me
 		if try {
 			return nil, err
 		}
-		return nil, c.takenID(ctx, tx, p, cmd, meta, totals, err)
+		return nil, c.takenID(ctx, tx, p, p.id, cmd, meta, totals, err)
 	}
 	if p.replaces != uuid.Nil {
 		if err := c.refuseReplaces(ctx, tx, p); err != nil {
 			return nil, err
+		}
+		if !p.anyway {
+			err := c.refuseSecond(ctx, tx, p)
+			var second *TransferReplacedError
+			if errors.As(err, &second) {
+				return nil, c.takenID(ctx, tx, p, second.ReplacedBy, cmd, meta, totals, err)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	// an account that the store does not know may have a minimum that it does
@@ -421,7 +433,7 @@ func (c *Client) firstEvent(p *posting, minimum *int64, now time.Time, meta Meta
 		Type: name, SchemaVersion: schemaVersion, At: recorded, Meta: meta, Data: payload, Command: p.transfer.Command,
 	}
 	payer, receiver := stepCounters(step, true, p.amount)
-	entry = ledgerEntry{evt: evt, transfer: p.transfer.Name, step: string(step), unit: p.unit, at: at, countsFrom: at}
+	entry = ledgerEntry{evt: evt, transfer: p.transfer.Name, step: string(step), unit: p.unit, at: at, countsFrom: at, replaces: p.replaces}
 	return entry, []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}, nil
 }
 

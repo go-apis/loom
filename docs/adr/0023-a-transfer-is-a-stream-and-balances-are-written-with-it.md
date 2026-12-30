@@ -49,7 +49,7 @@ No aggregate or record may emit them: an event without its balances would be mon
 
 The transaction that appends the event also writes two tables:
 
-- `loom_ledger_entries`: one row for each account and step, only ever added to.
+- `loom_ledger_entries`: one row for each account and step, only ever added to. It also says which transfer its own one replaces.
 - `loom_ledger_balances`: one row for each account and unit.
 
 A balance is changed by adding in the database, never by reading it and writing it back. A missing row is
@@ -100,7 +100,11 @@ later, so the steps of a transfer count in the order in which they were recorded
 recorded it.
 
 **`Replaces` is checked when the new transfer is posted**, after the lock: the old one is of the same ledger and namespace, and failed or came back in full.
-How many transfers may name the same one is not asked.
+
+**A transfer has one live replacement** ([law 9](../../specs/loom-ledger-laws.md)). One that is pending, or that settled and has not come back in full, is live, and a second one is refused with a `TransferReplacedError`. That is asked under the same lock, after a repeat has got its
+answer, so two that are posted at the same moment take turns, in one process or in several, and the second of one dispatch sees the first. The log has no index by which to find who replaces a transfer, and one on `loom_events` would cost every service. So each entry has the transfer
+that its own one replaces, in a column with an index of only those rows that have one. One statement finds the replacements there and adds up what of each is left: a transfer that failed or came back in full adds up to nothing. No step has to write that a replacement has ended, and a transfer that replaces none sends
+no more statements than without this rule. Verify compares the column with the log, and a rebuild writes it again, as the rest of an entry.
 
 **No minimum refuses a step.** An account may end below it, and `Client.OverdrawnAccounts` compares what is available, which is
 what a new transfer is measured by, with the minimum that the store keeps. Nothing is stored for the list, so it cannot be
@@ -167,6 +171,7 @@ they put it, also after a transfer.
 **An id that is taken is answered as a free one.** Loom looks for the id before it looks at the balance. A caller who asks for more than they have would then learn from the answer whether the id is taken, and spend
 nothing. So for a caller from outside, the refusal of a taken id also says what a free one would have got: the same transfer is tried with a new id, in a savepoint under the same lock, and rolled back. The gateway gives that answer if the caller may not read
 the transfer. If the balance allows the transfer, the id is refused where a free one would have moved the money, which no answer can hide. The same goes for a plan. A transfer to replace has to be one that the caller may read.
+Its live replacement need not be, since anybody may have posted that one. So a second replacement is tried without this rule in the same way, and a caller who may not read the first one gets the answer for an id that is taken.
 
 **An id is said only to who sent it or may read its transfer.** A policy may name transfers that the caller has never heard of. That one is not there, or not for them, is said without its id, or the answer would hand it to them. For the same reason a
 transfer and a plan leave out what a transfer replaces if the caller may not read that one, and a plan has zeros for the id of a transfer that they may not read.
@@ -351,6 +356,9 @@ Under the log lock a step comes after the one before it, so its place in the log
 and never changes or removes one, and a step has to be right by one of the forms of its transfer. Which one it was posted by is not kept: any does. It has to do so as a whole. The event has all fields of all transfers of the ledger, and those without a value are null, so a form also lists the fields that only the other transfers have, and a step without one of its fields is damaged. Only a form from before a field was declared lets a step lack it. A step whose transfer the store does not know is not sound. That costs a transfer nothing.
 
 **A ReturnID that comes twice is found by the database.** A transfer may come back in any number of parts. Within a page their ids are compared in memory. For a transfer that goes on after a page, one query finds the first step that has the id of one before it.
+
+**Two live replacements are a difference of their own**, `replaced`. Each of the two steps is one that Loom could have written, and all sums may be right, so the log is not called broken and a rebuild goes on. What is wrong is that both would be paid, and only a person can say which one is not to be: once it fails or
+comes back, verify finds nothing. It asks who lives now, and not who lived when the second one was posted, or a log that was put right in this way would never be clean again. It goes by the log alone, in one pass over the first steps of a ledger, and only verify asks for it.
 
 **A log that is broken stops the repair of its ledger.** Which accounts a step moved cannot be known once it is not sound, neither from it nor from its entries, since one of these can be missing or have the id of another account. So nothing is written in that ledger, in no namespace and with no option, and no account
 is let go. That also stops the repair of accounts which have nothing to do with the step. It is the safe side, and ends when the log is restored. The mark is still set on what differs: it changes no number, and without it a balance that is too high could be spent for as long as the log is broken.

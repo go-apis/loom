@@ -23,11 +23,13 @@ type keptTable struct {
 	name, kind string
 	// small are whole numbers of 32 bits, and large of 64.
 	texts, ids, small, large, times []string
+	// refs are ids that may be null.
+	refs []string
 }
 
 var (
 	entryTable = keptTable{name: "loom_ledger_entries", kind: DiffersEntry, texts: []string{"service", "namespace", "ledger", "account", "unit", "transfer", "step"},
-		ids: []string{"account_id", "transfer_id"}, small: []string{"version"}, large: []string{"global_seq"}, times: []string{"at", "counts_from", "recorded_at"}}
+		ids: []string{"account_id", "transfer_id"}, small: []string{"version"}, large: []string{"global_seq"}, times: []string{"at", "counts_from", "recorded_at"}, refs: []string{"replaces"}}
 	balanceTable = keptTable{name: "loom_ledger_balances", kind: DiffersBalance, texts: []string{"service", "namespace", "ledger", "account", "unit"}, ids: []string{"account_id"}}
 	pendingTable = keptTable{name: "loom_ledger_pending", kind: DiffersPending, texts: []string{"service", "namespace", "ledger", "transfer"},
 		ids: []string{"transfer_id"}, large: []string{"global_seq"}, times: []string{"recorded_at"}}
@@ -43,7 +45,7 @@ var (
 )
 
 func (t *keptTable) columns() []string {
-	return slices.Concat(t.texts, t.ids, t.small, t.large, t.times)
+	return slices.Concat(t.texts, t.ids, t.small, t.large, t.times, t.refs)
 }
 
 // uuidGlob is an id as Loom writes it.
@@ -60,9 +62,12 @@ func (c *Client) asWritten(t *keptTable, column string) string {
 		}
 		return ""
 	}
+	id := "typeof(" + column + ")='text' AND length(CAST(" + column + " AS blob))=36 AND " + column + " GLOB '" + uuidGlob + "'" // GLOB ends at a zero byte
 	switch {
-	case slices.Contains(t.ids, column): // GLOB ends at a zero byte
-		return "typeof(" + column + ")='text' AND length(CAST(" + column + " AS blob))=36 AND " + column + " GLOB '" + uuidGlob + "'"
+	case slices.Contains(t.ids, column):
+		return id
+	case slices.Contains(t.refs, column):
+		return "(" + column + " IS NULL OR " + id + ")"
 	case slices.Contains(t.small, column):
 		return fmt.Sprintf("typeof(%s)='integer' AND %s BETWEEN %d AND %d", column, column, math.MinInt32, math.MaxInt32)
 	case slices.Contains(t.texts, column):

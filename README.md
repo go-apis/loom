@@ -649,7 +649,9 @@ several transfers in one dispatch are all posted or none, and a refused transfer
 - **Without a `timeout` a transfer waits for ever.** `Client.PendingTransfers(ctx, olderThan, after, limit)` lists those of all ledgers that were recorded that long ago or
   before, page by page: pass the `GlobalSeq` of the last one as `after`. The gauge `loom.ledger.pending` counts all that are pending by ledger and transfer. Watch both.
 - **`Replaces`** names the transfer that a new one is posted in place of: one of the same ledger and namespace that failed or came back in full. The
-  step that ends the old one and the new transfer can go in one dispatch, in this order. Loom does not refuse a second transfer that replaces the same one.
+  step that ends the old one and the new transfer can go in one dispatch, in this order.
+- **A transfer has one live replacement.** While a replacement is pending, or has settled and not come back in full, another transfer that `Replaces` the same one is a `*loom.TransferReplacedError`, which names both, whoever posts
+  it and at whatever moment. Once the first replacement failed or came back in full, a new one is taken. So a failed payment cannot be split into two that replace it. The first replacement again does nothing, as any transfer.
 - **No minimum refuses a step**, so an account may end below its `min`. `Client.OverdrawnAccounts(ctx, after, limit)` lists the accounts that have less available than
   the minimum that the store keeps, page by page, until they have it again.
 - **`Client.Balance(ctx, namespace, loomgen.PayoutsOrg(id), "USD")`** gives what is `Available`, the `Balance`, and what is pending in and out, as whole
@@ -697,7 +699,7 @@ settle @role(clerk, finance)
 - **A caller who may not read an account learns nothing of it**, not even from an error. If a command is refused, they get `TRANSFER_REFUSED` or `TRANSFER_NOT_FOUND`,
   whatever the reason was. That holds too where a policy posts the transfer for another command. Whoever may read the accounts gets the reason, and whoever may read one
   of the two gets the reason of that one, in the same words whatever the other one has. An id that
-  a transfer has which they may not read is answered as a free one is, and `replaces` takes only a transfer that they may read. The id of a transfer that a
+  a transfer has which they may not read is answered as a free one is, and `replaces` takes only a transfer that they may read. If that one has a live replacement which they may not read, the answer is the one for a taken id. The id of a transfer that a
   policy named, and not the caller, is in no `TRANSFER_NOT_FOUND`, and a plan (`@plan`) has zeros for that of one that they may not read.
 - **An amount is a string of digits, both ways**: `"9007199254740993"`. JSON readers round such a number, so one that is sent as a number is refused, as are `"10.9"` and
   `"1e3"`. In GraphQL the type is `LedgerAmount`. It is always in the smallest part of the unit, also in the text of an error.
@@ -710,6 +712,7 @@ settle @role(clerk, finance)
 | `LEDGER_RANGE` | 422 | `*loom.LedgerRangeError` |
 | `TRANSFER_STATE` | 409 | `*loom.TransferStateError` |
 | `TRANSFER_MISMATCH` | 409 | `*loom.TransferMismatchError` |
+| `TRANSFER_REPLACED` | 409 | `*loom.TransferReplacedError` |
 | `ACCOUNT_HELD` | 409 | `*loom.AccountHeldError`: [a rebuild](#proving-the-balances) has not put its balance right yet |
 | `TOTAL_NOT_FILLED` | 409 | `*loom.TotalNotFilledError` |
 | `TRANSFER_NOT_FOUND` | 404 | no transfer with this id that the caller may read |
@@ -753,7 +756,7 @@ After the zone come the step that counts, `pending` or `settled`, and the transf
 The log says what is right. Entries, balances and yearly totals are written with it, and only something other than Loom, such as SQL by hand, a disk or a restore of some of the tables, makes them differ.
 
 **`loom ledger verify --service NAME (--postgres | --sqlite FILE)`** compares each entry with its step in the log, each balance with the sum of its entries, and each yearly total with the entries that it
-counts, and checks that the balances of each unit in a namespace add up to zero. It prints one JSON line for each difference, then one with what it has compared, and ends with an error if there was any difference, also if an entry is wrong and the balance is right.
+counts, and checks that the balances of each unit in a namespace add up to zero and that no transfer has two live replacements. It prints one JSON line for each difference, then one with what it has compared, and ends with an error if there was any difference, also if an entry is wrong and the balance is right.
 
 - **It changes nothing and runs beside a busy service.** It reads one snapshot and takes no lock, so a transfer that commits meanwhile is no difference. It keeps a page of steps or units in memory, whatever the size of the ledger, however many units an account has and however often a transfer came back.
   On PostgreSQL a snapshot keeps `VACUUM` from cleaning up for as long as it is open, so run it when that is no trouble.
@@ -765,6 +768,7 @@ counts, and checks that the balances of each unit in a namespace add up to zero.
 | `pending` | the list of what is pending has a transfer too many, too few, or a wrong one |
 | `balance` | a balance is not the sum of its entries |
 | `unit` | the balances of a unit do not add up to zero |
+| `replaced` | the transfer replaces one that has another live replacement: something other than Loom has changed the log. The balances may be right, so a rebuild does nothing about it. Let one of the two fail or come back, or both are paid |
 | `total` | a yearly total or its steps are not what the entries say, or it is not filled yet |
 | `held` | a rebuild holds the account, or was stopped |
 | `log` | the log itself lacks a step or has one that is not sound (see below). With an account it is an entry of such a step. Nothing repairs that but a backup |

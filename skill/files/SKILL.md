@@ -381,7 +381,9 @@ return loom.Issue(&loomgen.PostPay{
   for ever: list those with `Client.PendingTransfers(ctx, olderThan, after, limit)`, and
   alarm on the gauge `loom.ledger.pending`.
 - To pay again, post a new transfer with `Replaces`, once the old one
-  failed or came back in full.
+  failed or came back in full. While that new one is pending or settled, a
+  second one for the same transfer is a `*loom.TransferReplacedError`. Do
+  not post it without `Replaces` instead: that pays twice.
 - Amounts are whole numbers of the smallest part: 1250 at scale 2 is
   12.50. Never pass a float.
 - `TransferID` names the transfer. Take an id that a repeat has too.

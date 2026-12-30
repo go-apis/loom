@@ -8,7 +8,8 @@ package postgres
 // that wrote it, and totals is set once a total was declared. has_id is false for an account that is declared without an id. loom_ledger_transfers has a row for each
 // form in which a transfer was ever declared, by which verify and rebuild judge its steps. loom_ledger_entries has one row for each account and step,
 // and is only ever added to: what the step adds to each counter of the
-// account. Its key is the order of a statement. loom_ledger_balances has the
+// account. Its key is the order of a statement. replaces is the transfer that this one is posted in place of, in each of its
+// entries, so that its live replacement is found (Client.refuseSecond). loom_ledger_balances has the
 // sums, and held is set while loom ledger rebuild has not put a row right that was not the sum:
 // it is the id of the rebuild that will. account_id is all zeros for an account that is declared without an id.
 // loom_ledger_pending has one row for each transfer that is pending, and only for as long.
@@ -62,10 +63,13 @@ CREATE TABLE IF NOT EXISTS loom_ledger_entries (
 	at          timestamptz NOT NULL,
 	counts_from timestamptz NOT NULL,
 	recorded_at timestamptz NOT NULL,
+	replaces    uuid,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, global_seq)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS loom_ledger_entries_transfer ON loom_ledger_entries (service, namespace, ledger, transfer_id, version, account, account_id);
+
+CREATE INDEX IF NOT EXISTS loom_ledger_entries_replaces ON loom_ledger_entries (service, namespace, ledger, replaces) WHERE replaces IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	service     text NOT NULL,

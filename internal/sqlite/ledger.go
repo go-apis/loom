@@ -50,10 +50,13 @@ CREATE TABLE IF NOT EXISTS loom_ledger_entries (
 	at          timestamp NOT NULL,
 	counts_from timestamp NOT NULL,
 	recorded_at timestamp NOT NULL,
+	replaces    text,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, global_seq)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS loom_ledger_entries_transfer ON loom_ledger_entries (service, namespace, ledger, transfer_id, version, account, account_id);
+
+CREATE INDEX IF NOT EXISTS loom_ledger_entries_replaces ON loom_ledger_entries (service, namespace, ledger, replaces) WHERE replaces IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	service     text NOT NULL,

@@ -524,7 +524,7 @@ func (r *ledgerRepair) writeEntries(ctx context.Context, tx Tx, l ledgerOf, entr
 			args.add(n.n)
 		}
 		if _, err := tx.Exec(ctx, insertEntrySQL, append(args, e.row.seq, of.id, e.row.transfer, of.version, e.row.step,
-			microsTime(e.row.at), microsTime(e.row.countsFrom), microsTime(e.row.when))...); err != nil {
+			microsTime(e.row.at), microsTime(e.row.countsFrom), microsTime(e.row.when), keptReplaces(e.row.replaces))...); err != nil {
 			return err
 		}
 	}

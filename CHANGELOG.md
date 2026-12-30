@@ -180,7 +180,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `*loom.TransferStateError`. The same step again does nothing, also after later steps, and one that was reported in another way is a
   `*loom.TransferMismatchError`, which now says the `Step` and the `ReturnID`. No minimum refuses a step: `Client.OverdrawnAccounts` lists the accounts that have less
   than theirs. `At` may lie before the step that came earlier. The event keeps it, and `counts_from` says from when it counts.
-  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full.
+  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full. A transfer has one live replacement: while that one is pending, or has settled and not come back in full,
+  a second one is a `*loom.TransferReplacedError` (`TRANSFER_REPLACED` outside, status 409).
 - **A transfer does not wait unseen.** One with a `timeout` that is still pending fails with the reason `timed_out` (`loom.ReasonTimedOut`), once, that long after Loom
   recorded it, whatever its `At` says. A settle that comes first wins. The timeout is a timer that is stored with the transfer, so it outlives a restart. Without a `timeout` a
   transfer waits for ever: `Client.PendingTransfers` lists those older than a given age, page by page, and the gauge `loom.ledger.pending` counts them by ledger and
@@ -200,7 +201,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **`loom ledger rebuild`**, and `Client.RebuildLedgers`, fill a total that was declared after transfers were posted. Until then, reading it is a
   `*loom.TotalNotFilledError`. It takes one account at a time while transfers go on, and goes on where it was when it is stopped and run again.
 - **`loom ledger verify` proves the balances**, as does `Client.VerifyLedgers`: it compares the log, each entry, each balance and each yearly total in one snapshot, and checks that the balances of each unit add
-  up to zero. It only reads, beside a busy service too, keeps one page in memory however many units an account has, prints each difference and ends with an error (`loom.ErrLedgerDiffers`) if there is any, also if an entry is wrong and the balance is right.
+  up to zero and that no transfer has two live replacements. It only reads, beside a busy service too, keeps one page in memory however many units an account has, prints each difference and ends with an error (`loom.ErrLedgerDiffers`) if there is any, also if an entry is wrong and the balance is right.
 - **`loom ledger rebuild` repairs what differs**: entries, the list of what is pending, balances and yearly totals, from the log and while transfers go on. It runs only on request. It first holds each account that differs: until the
   balance of one with a `min` is right, a new transfer out of it is a `*loom.AccountHeldError` (`ACCOUNT_HELD` outside, status 409). Stopped at any moment, it leaves them held, and the next run goes on. Entries whose step is gone
   from the log stay, and their accounts stay held, unless you say `--drop-lost`, which takes only those of a transfer of which the log has no event at all. A step in the log is sound only if it is what Loom itself would have written, and agrees with the other steps of its transfer. If one step of a ledger is not, or is missing, nothing is written in that ledger and no account of it is let go until the log is restored, also with `--drop-lost`.
@@ -212,7 +213,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   Behind `graphql.Protect`, the service's own `HTTPHandler` obeys the same rules, and gives what goes by no account, such as `/events`, only to a caller who may read
   all of them, in every namespace, and no role is enough while the store has an account that the build does not declare, also if it declares no ledger. A custom surface gets all of this from `Client.LedgerGateway`.
 - **The commands of a ledger are closed to callers from outside unless the schema opens them** with `@role` or `@allow` on the transfer, or with `settle @role(…)`,
-  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`, `ACCOUNT_HELD`,
+  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `TRANSFER_REPLACED`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`, `ACCOUNT_HELD`,
   `TRANSFER_NOT_FOUND` or `TRANSFER_REFUSED`, also in the failures of a batch (`BatchFailure.Code`) and in the answer to `POST /batches`. Amounts and balances are strings of digits on every surface, and an amount that is sent as a number is refused.
 - **`loomtest.Ledgers` holds ledgers in memory**: it posts and steps transfers, and reads balances, statements, totals and transfers with no database, by the rules and with the errors of the
   runtime. `loomtest.Reader` has a field `Ledgers` for handlers that read one.

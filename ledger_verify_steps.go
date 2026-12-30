@@ -43,12 +43,17 @@ type entryRow struct {
 	transfer, step       string
 	counters             keptCounters
 	at, countsFrom, when int64
+	replaces             uuid.UUID // uuid.Nil for null
 }
 
-var entryNames = append([]string{"global_seq", "transfer", "step", "at", "counts_from", "recorded_at"}, counterNames[:]...)
+var entryNames = append([]string{"global_seq", "transfer", "step", "at", "counts_from", "recorded_at", "replaces"}, counterNames[:]...)
 
 func (r *entryRow) words() []string {
-	return append([]string{strconv.FormatInt(r.seq, 10), r.transfer, r.step, microsWord(r.at), microsWord(r.countsFrom), microsWord(r.when)}, r.counters.words()...)
+	replaces := "none"
+	if r.replaces != uuid.Nil {
+		replaces = r.replaces.String()
+	}
+	return append([]string{strconv.FormatInt(r.seq, 10), r.transfer, r.step, microsWord(r.at), microsWord(r.countsFrom), microsWord(r.when), replaces}, r.counters.words()...)
 }
 
 type entry struct {
@@ -62,7 +67,7 @@ func loggedEntries(step TransferState, said *transferStep) [2]entry {
 	payer, receiver := stepCounters(step, evt.Version == 1, said.Amount)
 	of := func(account string, id uuid.UUID, by ledgerCounters) entry {
 		e := entry{of: entryOf{stepKey{evt.AggregateID, evt.Version}, account, accountUnit{id, said.Unit}}}
-		e.row = entryRow{seq: evt.GlobalSeq, transfer: said.Transfer, step: string(step), at: said.At.UnixMicro(), countsFrom: said.CountsFrom.UnixMicro(), when: evt.At.UnixMicro()}
+		e.row = entryRow{seq: evt.GlobalSeq, transfer: said.Transfer, step: string(step), at: said.At.UnixMicro(), countsFrom: said.CountsFrom.UnixMicro(), when: evt.At.UnixMicro(), replaces: said.Replaces}
 		for i, n := range by.list() {
 			e.row.counters[i] = kept64{n: n}
 		}
@@ -198,7 +203,7 @@ func (w *ledgerWalk) compareEntries(ctx context.Context, q querier, p *stepPage)
 	if p.after != nil {
 		in += ` AND (transfer_id, version) > (` + args.add(p.after.id) + `,` + args.add(p.after.version) + `)`
 	}
-	rows, err := q.Query(ctx, `SELECT transfer_id, version, account, account_id, unit, global_seq, transfer, step, at, counts_from, recorded_at, `+counterColumns+`
+	rows, err := q.Query(ctx, `SELECT transfer_id, version, account, account_id, unit, global_seq, transfer, step, at, counts_from, recorded_at, replaces, `+counterColumns+`
 		FROM `+w.from(&entryTable)+` WHERE `+transferKey+in+` ORDER BY transfer_id, version`, args...)
 	if err != nil {
 		return err
@@ -210,11 +215,15 @@ func (w *ledgerWalk) compareEntries(ctx context.Context, q querier, p *stepPage)
 		var of entryOf
 		var has entryRow
 		var at, countsFrom, when time.Time
+		var replaces *uuid.UUID
 		if err := rows.Scan(append([]any{&of.stepKey.id, &of.version, &of.account, &of.accountUnit.id, &of.unit,
-			&has.seq, &has.transfer, &has.step, &at, &countsFrom, &when}, has.counters.into()...)...); err != nil {
+			&has.seq, &has.transfer, &has.step, &at, &countsFrom, &when, &replaces}, has.counters.into()...)...); err != nil {
 			return err
 		}
 		has.at, has.countsFrom, has.when = at.UnixMicro(), countsFrom.UnixMicro(), when.UnixMicro()
+		if replaces != nil {
+			has.replaces = *replaces
+		}
 		if p.unread[of.stepKey] {
 			// nobody can say whether it is right, so neither is what its account has
 			if err := differs(DiffersLog, of, has.seq, saidOf(entryNames, has.words(), nil), "a step in the log that is as Loom writes it"); err != nil {
@@ -257,6 +266,48 @@ func (w *ledgerWalk) compareEntries(ctx context.Context, q querier, p *stepPage)
 		}
 	}
 	return doubts.compare(ctx, q)
+}
+
+// compareReplacements finds the transfers that have more than one live replacement, which no build with ledgers posts (refuseSecond). It goes
+// by the log alone, in one pass over the first steps of the ledger, and looks for the end only of those that replace the same one.
+func (w *ledgerWalk) compareReplacements(ctx context.Context, q querier, l ledgerOf) error {
+	replaces, left := `data->>'replaces'`, `data->>'left'`
+	if w.c.pool == nil {
+		replaces = `CASE WHEN json_valid(data) THEN json_extract(data, '$.replaces') END`
+		left = `CASE WHEN json_valid(data) THEN CAST(json_extract(data, '$.left') AS text) END`
+	}
+	rows, err := q.Query(ctx, `
+		SELECT replaces, aggregate_id, global_seq, (
+			SELECT COUNT(*) FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=f.aggregate_id AND (type=$4 OR type=$5 AND `+left+`='0'))
+		FROM (SELECT replaces, aggregate_id, global_seq, COUNT(*) OVER (PARTITION BY replaces) AS n FROM (
+			SELECT `+replaces+` AS replaces, aggregate_id, global_seq FROM `+w.from(&eventTable)+` WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND version=1) AS e
+			WHERE replaces IS NOT NULL) AS f
+		WHERE n>1 ORDER BY replaces, global_seq`, w.c.reg.Service, l.namespace, l.name, l.name+"Failed", l.name+"Returned")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var of string // the transfer that is replaced, and its first live replacement
+	var live uuid.UUID
+	for rows.Next() {
+		var old string
+		var by uuid.UUID
+		var seq, over int64
+		if err := rows.Scan(&old, &by, &seq, &over); err != nil {
+			return err
+		}
+		switch {
+		case over > 0:
+		case live == uuid.Nil || old != of:
+			of, live = old, by
+		default:
+			if err := w.found(LedgerDifference{Kind: DiffersReplaced, Namespace: l.namespace, Ledger: l.name, TransferID: by, Version: 1, GlobalSeq: seq,
+				Has: fmt.Sprintf("it replaces transfer %s, as transfer %s does, and neither has failed or come back in full", old, live), Want: "one live replacement"}); err != nil {
+				return err
+			}
+		}
+	}
+	return rows.Err()
 }
 
 // comparePending compares the rows of the transfers whose first step is in the page.

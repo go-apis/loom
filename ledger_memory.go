@@ -142,6 +142,9 @@ func (m *memoryLedgers) post(p *posting, cmd Command, now time.Time) (*Event, er
 		if was, err = m.transfer(p.ledger, p.namespace, p.replaces); err == nil {
 			err = p.mayReplace(was)
 		}
+		if err == nil {
+			err = m.refuseSecond(p)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -167,6 +170,23 @@ func (m *memoryLedgers) post(p *posting, cmd Command, now time.Time) (*Event, er
 			&transferTimeout{Ledger: p.ledger.Name, Namespace: p.namespace, TransferID: p.id}})
 	}
 	return entry.evt, nil
+}
+
+// refuseSecond is Client.refuseSecond.
+func (m *memoryLedgers) refuseSecond(p *posting) error {
+	for _, e := range m.entries {
+		if e.replaces != p.replaces || e.evt.Version > 1 || e.evt.Namespace != p.namespace || e.evt.AggregateType != p.ledger.Name {
+			continue
+		}
+		was, err := m.transfer(p.ledger, p.namespace, e.evt.AggregateID)
+		if err != nil {
+			return err
+		}
+		if was.state == TransferPending || was.state == TransferSettled {
+			return &TransferReplacedError{Ledger: p.ledger.Name, TransferID: p.replaces, ReplacedBy: e.evt.AggregateID}
+		}
+	}
+	return nil
 }
 
 // record is appendEvents and writeLedgerStep.

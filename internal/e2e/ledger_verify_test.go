@@ -440,7 +440,7 @@ func testVerifyCapitals(t *testing.T, b *ledgerBooks) {
 		func() { b.capitals("loom_ledger_entries", "account_id", "account='customer' AND balance<0") },
 		func() { b.capitals("loom_ledger_entries", "transfer_id", "balance<0 AND account='customer'") },
 		func() { // beside the right one
-			b.exec(`INSERT INTO loom_ledger_entries SELECT service, namespace, ledger, account, upper(account_id), unit, global_seq, transfer_id, transfer, version, step, 1000, 1000, 0, 0, 1000, 0, at, counts_from, recorded_at FROM loom_ledger_entries WHERE account='customer' AND balance<0`)
+			b.exec(`INSERT INTO loom_ledger_entries SELECT service, namespace, ledger, account, upper(account_id), unit, global_seq, transfer_id, transfer, version, step, 1000, 1000, 0, 0, 1000, 0, at, counts_from, recorded_at, replaces FROM loom_ledger_entries WHERE account='customer' AND balance<0`)
 		},
 		func() {
 			b.exec(`INSERT INTO loom_ledger_balances (service, namespace, ledger, account, account_id, unit, available, balance) SELECT service, namespace, ledger, account, upper(account_id), unit, 1000, 1000 FROM loom_ledger_balances WHERE account='customer'`)

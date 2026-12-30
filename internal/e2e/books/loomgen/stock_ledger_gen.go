@@ -92,7 +92,7 @@ type PostReceive struct {
 	// At is when it happened, if that is not now.
 	At time.Time `json:"at,omitzero"`
 	// Replaces is the transfer that this one is posted in place of, if any. It
-	// failed or came back in full.
+	// failed or came back in full, and has no other live replacement.
 	Replaces uuid.UUID `json:"replaces,omitzero"`
 }
 

@@ -30,10 +30,11 @@ type ledgerAsk struct {
 	Body    json.RawMessage
 }
 
-// ledgerAnswer is an answer of the child: State, if the error is one.
+// ledgerAnswer is an answer of the child: State or Replaced, if the error is one.
 type ledgerAnswer struct {
-	Error string
-	State *loom.TransferStateError
+	Error    string
+	State    *loom.TransferStateError
+	Replaced *loom.TransferReplacedError
 }
 
 const ledgerAnswerMark = "answer: "
@@ -74,6 +75,8 @@ func ledgerProcessChild(t *testing.T) bool {
 		}
 		var cmd loom.Command
 		switch ask.Command {
+		case "PostPay":
+			cmd = &booksgen.PostPay{}
 		case "SettlePayouts":
 			cmd = &booksgen.SettlePayouts{}
 		case "FailPayouts":
@@ -90,6 +93,7 @@ func ledgerProcessChild(t *testing.T) bool {
 		if err := c.Dispatch(t.Context(), cmd); err != nil {
 			a.Error = err.Error()
 			errors.As(err, &a.State)
+			errors.As(err, &a.Replaced)
 		}
 		answer(a)
 	}
@@ -180,6 +184,8 @@ func (p *ledgerProcess) answer() error {
 			p.t.Fatal("the other process has ended")
 		case a.State != nil:
 			return a.State
+		case a.Replaced != nil:
+			return a.Replaced
 		case a.Error != "":
 			return errors.New(a.Error)
 		}

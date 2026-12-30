@@ -50,6 +50,20 @@ func (e *TransferStateError) Error() string {
 	return fmt.Sprintf("transfer %s of ledger %s is %s, so it cannot be %s", e.TransferID, e.Ledger, e.State, e.Asked)
 }
 
+// TransferReplacedError refuses a new transfer that Replaces one which has a live replacement already: one that
+// is pending, or that settled and has not come back in full. Both could then be paid. Nothing of its unit of work is kept.
+// Once the first replacement failed or came back in full, a new one is taken. The first replacement again is no error,
+// and does nothing.
+type TransferReplacedError struct {
+	Ledger string
+	// TransferID is the transfer that both name in Replaces, and ReplacedBy its live replacement.
+	TransferID, ReplacedBy uuid.UUID
+}
+
+func (e *TransferReplacedError) Error() string {
+	return fmt.Sprintf("transfer %s of ledger %s is replaced by transfer %s already, which has not failed or come back in full", e.TransferID, e.Ledger, e.ReplacedBy)
+}
+
 // laterStep is a step of a transfer that was posted, as its command asks for it. The
 // fields have the names that the generated commands have in JSON.
 type laterStep struct {
@@ -360,7 +374,7 @@ func (c *Client) laterEvent(s *laterStep, was *transferSoFar, amount int64, now 
 		return entry, nil, err
 	}
 	payer, receiver := stepCounters(s.to, false, amount)
-	entry = ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: step.CountsFrom, reported: true}
+	entry = ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: step.CountsFrom, replaces: first.Replaces, reported: true}
 	return entry, []ledgerChange{
 		{account: LedgerAccount{Ledger: l.Name, Name: first.From, ID: first.FromID}, by: payer},
 		{account: LedgerAccount{Ledger: l.Name, Name: first.To, ID: first.ToID}, by: receiver},
@@ -417,6 +431,25 @@ func (p *posting) mayReplace(was *transferSoFar) error {
 	}
 	return fmt.Errorf("replaces must name a transfer that failed or came back in full: %w",
 		&TransferStateError{Ledger: p.ledger.Name, TransferID: p.replaces, State: was.state, Asked: "replaced"})
+}
+
+// refuseSecond refuses a new transfer in place of one that has a live replacement: both could then be paid. The
+// entries of a transfer say what it replaces and add up to what is left of it, which is nothing once it failed or
+// came back in full. The caller holds the log lock, so no other replacement comes between.
+func (c *Client) refuseSecond(ctx context.Context, tx Tx, p *posting) error {
+	var by uuid.UUID
+	err := tx.QueryRow(ctx, `
+		SELECT transfer_id FROM loom_ledger_entries
+		WHERE service=$1 AND namespace=$2 AND ledger=$3 AND replaces=$4
+		GROUP BY transfer_id HAVING SUM(moved_out)>0 ORDER BY MIN(global_seq) LIMIT 1`,
+		c.reg.Service, p.namespace, p.ledger.Name, p.replaces).Scan(&by)
+	if errors.Is(err, ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return &TransferReplacedError{Ledger: p.ledger.Name, TransferID: p.replaces, ReplacedBy: by}
 }
 
 // lockLedger takes the log lock, before a command of the ledger reads anything that it
