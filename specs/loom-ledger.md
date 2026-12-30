@@ -56,6 +56,8 @@ pending ───┤
 - A step that is not in the picture is refused: a failed transfer does not settle. To pay again is
   a new transfer. It can name the one that it replaces (`replaces`), which must have failed or been
   returned in full.
+  A transfer has one live replacement at most: a second one is refused, unless the first replacement failed or came back in full
+  (law 9 of [the laws](loom-ledger-laws.md), decided on 30 December 2026). So a failed payment cannot be split into two.
 - **Returns in parts:** each has a `ReturnID`. What was returned so far and what is left are kept, and
   the transfer is returned in full once nothing is left. More than is left is refused.
 - **A limit refuses only a new transfer.** Settled, failed and returned report what has happened
