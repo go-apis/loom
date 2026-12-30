@@ -20,6 +20,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.WatchChanges` is `Watch` with a filter: a channel of the committed events of the
+  given event types, aggregate types, aggregate IDs and namespaces, by any instance, with
+  their sequence, version, time and metadata. A dispatch that appends nothing, fails or
+  appends only other events does not wake it. `Watch` is as before
+  ([guide](docs/cloud-run.md#watch-and-streaming-behavior)).
 - Each tick of a schedule or `Client.Every` runs in a `loom.schedule.tick` span, marked
   failed when the tick returns an error or panics. The commands it dispatches and the log
   of its failure share its trace. The context given to `OnDeadLetter`, `OnRunnerLag`,

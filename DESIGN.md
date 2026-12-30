@@ -1104,7 +1104,10 @@ generated switches, folds from generated assignments.
   commit, so every append serialised on it. Notifies coalesce — one
   pending at a time, so the appends that commit while one is in flight
   share the next — and a lost one (a crash between commit and notify) is
-  a lost wake the other instances' poll recovers. A
+  a lost wake the other instances' poll recovers. `WatchChanges` filters
+  by reading the log from its own cursor at each wake, not by a payload in
+  the NOTIFY: only committed events match, and a lost or coalesced wake
+  loses none. A
   gRPC transport can be added from the same registry later if a genuine
   internal-RPC need appears.
 - **Storage is behind an interface; SQLite is the one-process backend**

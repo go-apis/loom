@@ -145,6 +145,30 @@ Consumers must tolerate duplicate hints and need a bounded polling
 fallback if progress cannot depend on a notification. A client that
 never calls `Start` has no cross-instance LISTEN session.
 
+`WatchChanges(ctx, loom.ChangeFilter{...})` wakes only for what the caller
+asks for: event types, aggregate types, aggregate IDs and namespaces.
+
+```go
+changes, err := cli.WatchChanges(ctx, loom.ChangeFilter{
+    Types:      []string{"OrderPlaced"},
+    Namespaces: []string{"tenant-1"},
+})
+if err != nil {
+    return err
+}
+for change := range changes { // until ctx ends or the client closes
+    refresh(change.AggregateID, change.Version)
+}
+```
+
+Each matching event that commits after the call arrives once, in log order,
+with its sequence, version, time and metadata, and without its payload. It
+is read back from the log, so nothing is sent before its commit, and a slow
+receiver loses nothing. Every watch reads the log at each wake and every 2s;
+the poll finds other instances' writes when a notify is lost, before `Start`,
+and on SQLite. To resume in a new process, page `QueryLog` from the last
+`GlobalSeq`.
+
 LISTEN now probes idle sessions after 30s with a 5s probe deadline. On
 reconnection it clears cached data keys/key aliases and decrypted log
 tails, wakes watchers/readers, and nudges generation checking. The probe

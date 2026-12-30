@@ -421,6 +421,17 @@ cursor loop: newest-first lists are read oldest first and reversed.
 
 Makes unnecessary: hand-written `for cursor != ""` loops over a list read.
 
+### `Client.WatchChanges`
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+Be told of the committed events of some event types, aggregates and
+namespaces, whichever instance wrote them, with their sequence, version and
+metadata ([guide](cloud-run.md#watch-and-streaming-behavior)).
+
+Makes unnecessary: a `Watch` loop that reloads on every write of the service
+to find out that nothing it follows has changed.
+
 ## Data and audit
 
 ### `@pii`, data keys and shredding

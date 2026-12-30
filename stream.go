@@ -27,7 +27,8 @@ import (
 // log may have advanced — local dispatches and, via LISTEN, other
 // instances'. The signal is a coalesced hint with no payload: reload
 // and diff. cancel unregisters. This is the primitive behind the SSE
-// endpoints and the gateway's subscriptions.
+// endpoints and the gateway's subscriptions. WatchChanges tells which
+// events committed, and takes a filter.
 func (c *Client) Watch() (<-chan struct{}, func()) {
 	return c.watchLog()
 }
