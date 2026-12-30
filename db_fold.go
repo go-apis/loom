@@ -224,7 +224,7 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 			source.shut = err
 			return nil, 0, err
 		}
-		payload, err := c.decodeAt(ctx, e.v, e.typ, e.sv, data)
+		payload, err := c.decode(ctx, e.typ, e.sv, data)
 		if err != nil {
 			return nil, 0, err
 		}

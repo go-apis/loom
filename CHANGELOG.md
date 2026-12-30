@@ -87,6 +87,10 @@ In this order, for the service that goes back: here `orders`, so put its name in
      ```sql
      UPDATE loom_event_floors SET release = 41 WHERE service = 'orders' AND event_type = 'OrderPlaced';
      ```
+   - **Keep the `@pii` declarations that you have added since `v0.223.0`, in the schema of the old build too**, with the same `Config.Keys`. The new build seals such a field, also in
+     the dead letter of a command that `v0.223.0` had scheduled before. With the declaration the old build reads the value. Without it, it takes the sealed text (`pii:v1:…`) for
+     the value of a string: a redrive gives that to your code, and removes the letter if your code accepts it. If you cannot keep one, redrive or dismiss the letters
+     with that field, let the retries, timers and batches with it end, and let each command plan with it (`loom_plans`) expire or run it, before you stop the new build. [That is not always enough](docs/notes/shredded-streams.md#a-field-that-is-pii-only-in-the-newer-build).
 3. **Take `migrate verify` and `migrate apply` of `v0.223.0` out of the deploy.** Both fail for every service on the database, because of 16 columns that this release has added to
    the tables that all share (`extra column; Migrate does not remove it`). **Leave the columns in place**: services on this release use them, and so does the next upgrade:
 
@@ -100,7 +104,7 @@ In this order, for the service that goes back: here `orders`, so put its name in
    | `loom_operation_runs` | `advanced_by`, `policy_revision` |
    | `loom_effects` | `definition_version`, `ended` |
    | `loom_dead_letters` | `redrive_claim`, `redriving_until`, `retry_key` |
-4. **Stop the new build and start the old one**, with its generated code from `v0.223.0`:
+4. **Stop the new build and start the old one**, with its generated code from `v0.223.0`, made from a schema with the `@pii` declarations of step 2:
    - End the requests to the new build. Wait until this lists, as caught up, each projection of the old build and each of its processes that reacts to the
      service's own events. `v0.223.0` [cannot read every event](docs/notes/shredded-streams.md#going-back-to-v02230) that they have yet to pass:
 
@@ -251,13 +255,15 @@ In this order, for the service that goes back: here `orders`, so put its name in
   until it has wrapped every key itself, 30 times at most. Then it answers an error. Several at once take turns, and one that has waited a minute for its turn answers an error too: run it again. An instance that still wraps with the old master can make
   a key right after, so the README says [when it is safe to retire it](README.md#pii-encrypted-at-rest-shreddable-forever).
 - **Loom replaces the `@pii` values that it recognises in the error of a dead letter**, of a failed batch item and of a halted projection, in the reason of a retry
-  and in the texts of a `WorkflowFailure`, by `[protected]`, before it stores the text. A `Shred` cannot reach a text. Loom looks for
+  and in the texts of the `WorkflowFailure` of a reaction (not of a look), by `[protected]`, before it stores the text. A `Shred` cannot reach a text. Loom looks for
   [the usual forms](docs/notes/shredded-streams.md#which-forms-loom-looks-for) of the event's or the command's values, also in a list and as the key of a map. A search cannot recognise every form, so
   a text can still hold a value, also after a `Shred`, as every text in `v0.223.0` can: do not write personal data into a reason or an error. What is sealed as data is not affected.
   When a letter is dismissed or a halted event is skipped, its texts are looked through again, and all withheld if the values cannot be read any more. `RedriveDeadLetter`, the log and traces still give the whole
   error ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
-- **The error of an event with `@pii` fields that cannot be decoded no longer has the text of the decoder**, which can quote a value. It names the type of the event, the field and the Go type of
-  the decoder's error, and `errors.As` still finds that one. A command that has no such value itself could fail with it, and the value was stored with the failure.
+- **Loom replaces the text of the decoder where it recognises it in what it stores of an event with `@pii` fields that cannot be decoded**, since that can quote a value. What it puts there names the type of the event and the Go type of
+  the decoder's error, or [less](docs/notes/shredded-streams.md#what-is-stored-after-a-shred), and no field or value. It does not
+  recognise every such text: [these](docs/notes/shredded-streams.md#what-the-decoder-says-of-an-event) are stored as they came.
+  Of an event without `@pii` fields the decoder's text is stored as in `v0.223.0`, but for the `@pii` values of the point above, and for what an event with such fields, which failed beside it, says too: [the whole text or a part of it](docs/notes/shredded-streams.md#what-the-decoder-says-of-an-event). A caller still gets the decoder's error, and `errors.As` finds it. A command that has no such value itself could fail with it, and the value was stored with the failure.
 - After the store's clock steps back, a held resource that a look was busy with at that moment is probed or stopped a
   second later. It waited another minute each time, in `v0.223.0` too.
 - `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
@@ -303,11 +309,12 @@ In this order, for the service that goes back: here `orders`, so put its name in
   Go type of such a value.
 - **A `KeyWrapper` or an `ArchiveStore` that panics no longer ends the process** when Loom seals or reads a value: the work that needed it fails, as if it had answered an error, with the
   Go type of the panic. The log has its text and the stack. [What is still not caught](docs/notes/shredded-streams.md).
-- **A `@pii` value that itself begins with `pii:v1:` is sealed.** It was taken for a sealed one, so it rested in plain text, and the stream could not be read any more.
-- **A dead letter or a retry no longer has a `@pii` field in plain text because its key could not be had.** Without the key nothing is written, and the event comes again. What an encoder of yours
+- **A new `@pii` value that itself begins with `pii:v1:` is sealed.** It was taken for a sealed one, so it rested in plain text, and the stream could not be read any more.
+- **A new dead letter or retry no longer has a `@pii` field in plain text because its key could not be had.** Without the key nothing is written, and the event comes again. What an encoder of yours
   writes under another name than the field's is still not sealed ([more](docs/notes/shredded-streams.md#in-a-dead-letter)).
 - **An error whose text has a zero byte or invalid UTF-8 no longer keeps a failure from being recorded** on PostgreSQL, which refused it: the command of a batch, a timer or a retry then ran again and again.
-- **A `@pii` field that an encoder writes twice, and last as `null`, rests nowhere on SQLite.** The first value was stored in plain text.
+- **A `@pii` field that an encoder writes twice, and last as `null`, is no longer written to SQLite in plain text.** The first value was. A timer, a process letter or a retry that `v0.223.0` wrote so can keep it, also in
+  the dead letter and the dismissal that this release makes of it ([the limit](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
 - **An error of your own type that panics when it is asked what it is no longer keeps Loom from recording a failure**: that of a timer, a schedule, a batch's command, a retry, a reaction, a stored event, a fold, a look or a migration,
   also if the error panics with itself. What a call returns still holds your error itself.
 - **`loom generate` refuses two reactors whose names are too alike**: `process shipOrder` beside `process ship_order`, a policy and a process of one name, or

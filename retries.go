@@ -448,7 +448,7 @@ func (c *Client) hideEvent(evt *Event, err error) error {
 	given := []any{evt.Data}
 	if len(evt.raw) > 0 {
 		data, panicked := guarded(func() (any, error) {
-			data, _, _, _ := c.unwrapped(evt.Type, evt.SchemaVersion, evt.raw)
+			data, _, _ := c.unwrapped(evt.Type, evt.SchemaVersion, evt.raw)
 			return data, nil // nil if it cannot be decoded: then there are no other values
 		})
 		if panicked != nil {

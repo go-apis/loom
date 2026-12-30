@@ -763,7 +763,7 @@ func TestTheErrorOfAnEffectReachesItsReaction(t *testing.T) {
 				s.ok(s.RedriveDeadLetter(ctx, openLetters(t, s.Client)[0]))
 				var stored string
 				s.ok(s.db.QueryRow(ctx, `SELECT error FROM loom_effects`).Scan(&stored))
-				if !reacted || strings.Count(stored, "event at version 1: decode Told: its ") != 2 || strings.Contains(stored, trapped) {
+				if !reacted || strings.Count(stored, "decode Told: its data is refused (*errors.errorString)") != 2 || strings.Contains(stored, trapped) {
 					t.Errorf("%s, loaded by %s: the record says %q", name, from, stored)
 				}
 				pagingExec(t, s.db, `DELETE FROM loom_effects`)
@@ -903,7 +903,7 @@ func TestADecoderErrorIsAskedOnce(t *testing.T) {
 			_, _, err := s.Load(s.t.Context(), "Person", "default", id)
 			return err
 		}},
-		"effect":                     {1, wrapped, ofEffect, "event at version 1: " + kept, effect(func(err error) error { return err })},
+		"effect":                     {1, wrapped, ofEffect, kept, effect(func(err error) error { return err })},
 		"effect with the bare cause": {3, "", ofEffect, "asked 2 times", effect(errors.Unwrap)},
 		"retry": {1, "", ofLetter, kept, func(s replacedStore, _ uuid.UUID, undecodable func()) error {
 			p := s.reg.Processes[0]

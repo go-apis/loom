@@ -694,7 +694,7 @@ func TestARedriveKeepsWhatToHide(t *testing.T) {
 // TestWhatIsKeptOfAnUndecodableEvent: whatever is around the error, what Loom stores has not what the decoder said.
 func TestWhatIsKeptOfAnUndecodableEvent(t *testing.T) {
 	def := &EventDef{Name: "Told", PII: []string{"tin"}, New: func() any { return new(tinTold) }}
-	err := undecoded(t.Context(), 0, "Told", def, []byte(`{"tin":"x"}`), errors.New(`no <time> "123-45-6789"`))
+	err := undecoded(t.Context(), "Told", def, errors.New(`no <time> "123-45-6789"`))
 	const kept = "decode Told: its data is refused (*errors.errorString)"
 	inJSON, _ := json.Marshal(err.Error())
 	for name, around := range map[string]error{
@@ -710,6 +710,10 @@ func TestWhatIsKeptOfAnUndecodableEvent(t *testing.T) {
 			t.Errorf("%s: %q", name, text)
 		}
 	}
+	other := undecoded(t.Context(), "Moved", def, errors.New("no 123-45-6789"))
+	if text := keptText(errors.Join(err, other)); text != "its data is refused\nits data is refused" {
+		t.Errorf("of two types of event, %q is stored", text)
+	}
 }
 
 // TestWhatIsKeptOfAnEffect: the record of an effect has no more of an undecodable event than any other, however the service passes the error on, and also if the
@@ -720,8 +724,8 @@ func TestWhatIsKeptOfAnEffect(t *testing.T) {
 	inner := withEffectScope(outer, c, &ReactorDef{Name: "b"}, &Event{})
 	es := outer.Value(effectScopeKey{}).(*effectScope)
 	def := &EventDef{Name: "Told", PII: []string{"tin"}, New: func() any { return new(tinTold) }}
-	err := undecoded(inner, 3, "Told", def, []byte(`{"tin":"x"}`), errors.New("no 123-45-6789"))
-	longer := undecoded(outer, 0, "Told", def, []byte(`{"tin":"x"}`), errors.New("no 123-45-6789-0"))
+	err := undecoded(inner, "Told", def, errors.New("no 123-45-6789"))
+	longer := undecoded(outer, "Told", def, errors.New("no 123-45-6789-0"))
 	for _, around := range []error{err, longer, fmt.Errorf("because: %w", err), fmt.Errorf("because %q%.0w", err.Error(), err), errors.Join(longer, err)} {
 		if text := es.errorText(around); text != keptText(around) || strings.Contains(text, "123-45-6789") {
 			t.Errorf("stored as %q, want %q", text, keptText(around))
@@ -729,12 +733,12 @@ func TestWhatIsKeptOfAnEffect(t *testing.T) {
 	}
 	// Whoever makes a scope need not think of this.
 	for _, bare := range []*effectScope{{}, {outer: &effectScope{}}} {
-		err := undecoded(context.WithValue(t.Context(), effectScopeKey{}, bare), 3, "Told", def, []byte(`{"tin":"x"}`), errors.New("no 123-45-6789"))
+		err := undecoded(context.WithValue(t.Context(), effectScopeKey{}, bare), "Told", def, errors.New("no 123-45-6789"))
 		if text := bare.errorText(err); text != keptText(err) {
 			t.Errorf("a scope that only has its zero value stores %q", text)
 		}
 	}
-	if text := es.errorText(errors.New("x: " + err.Error())); text != "x: event at version 3: decode Told: its data is refused (*errors.errorString)" {
+	if text := es.errorText(errors.New("x: " + err.Error())); text != "x: decode Told: its data is refused (*errors.errorString)" {
 		t.Errorf("of the text alone, %q is stored", text)
 	}
 }

@@ -880,16 +880,17 @@ Loom replaces the values of the event's `@pii` fields that it recognises in a te
 stores the text. It looks for the usual forms. A search cannot recognise every form, so a text can still hold a
 value, also after a `Shred`, as every text in `v0.223.0` can. Say what the reaction waits for, and name nobody.
 This is about texts only: the reason of a retry, the error of a dead letter, of a failed batch item and of a halted projection,
-and the texts of a `WorkflowFailure`. What is stored as data is not affected: the `@pii` fields of the event are
-sealed, and `Shred` makes them unreadable. The list never holds the event's payload.
+and the texts of the `WorkflowFailure` of a reaction, but [not of a look](docs/notes/shredded-streams.md#what-a-shred-does-not-reach). What is stored as data is not affected: the `@pii` fields of the event are
+sealed, and `Shred` makes them unreadable, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach).
+The list never holds the event's payload.
 
 [The forms that Loom looks for](docs/notes/shredded-streams.md#which-forms-loom-looks-for), also in a list and as the key of a map, are:
 as the event's JSON has it, as `fmt` prints the Go value by default (a `[]byte` as text too), and each of these as it is
 within the quotes of `%q` or of `json.Marshal`, in upper or lower case as `strings.ToUpper` and `ToLower` make it. One of fewer than four characters is looked for only as a word of its own. If
 one of the values is a boolean, the words `true` and `false` are both looked for. A reason that `v0.223.0`
 stored is withheld until the next attempt, unless this build knows the event to have no `@pii` fields. Loom
-does not look for any other form that your code makes, nor for a value that comes from elsewhere,
-and it leaves what is not `@pii` as it is. The log, traces and the error that a call returns are not filtered
+does not look for any other form that your code makes, nor for a value that comes from elsewhere.
+The log, traces and the error that a call returns are not filtered
 ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
 
 Whoever reaches `/dead_letters` reaches `/retries`: Loom authorizes neither, so
@@ -949,8 +950,8 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   with a `Note`. Settle it with `ResolveEffect`, as before.
 - **The records are kept until `Reset` empties the store.** They do not expire, and
   neither archiving nor `DeleteStreams` removes them.
-- `Shred` makes the `@pii` data of dismissed letters unreadable, as of every other
-  copy: the record keeps those fields sealed. It cannot reach a text. The values that Loom recognises are replaced in the error that the
+- `Shred` makes the sealed `@pii` data of dismissed letters unreadable, as of every other
+  sealed copy: the record keeps those fields sealed, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach). It cannot reach a text. The values that Loom recognises are replaced in the error that the
   record keeps, [as in the reason of a retry](#seeing-why-a-reaction-waits) and with
   the same limits, so the error can still hold one. The same goes for the `Class`, `Code`, `Owner` and `Remedy` of its failure. If they can no longer be read, as after a `Shred`, or the event never could be,
   all of these texts are withheld, but for a class that is one of Loom's. If a `Shred` comes while the letter is being dismissed, the same
@@ -1250,9 +1251,10 @@ cli, _ := loom.New(loom.Config{DB: db, Registry: reg, Keys: keys})
 `@pii` fields are sealed with a per-stream data key everywhere they rest —
 log, snapshots, read models, records, dead letters — and open on folds and
 typed reads. `cli.Shred(ctx, ns, id)` (or `POST /shred`) deletes the key:
-every copy of that stream's PII is permanently unreadable, reads and
+what was sealed with it is permanently unreadable, reads and
 rebuilds continue with the fields redacted to zero values. That's erasure
-for an append-only store. The stream can go on: new `@pii` data gets a new
+for an append-only store, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach):
+a copy that was never sealed can still be read. The stream can go on: new `@pii` data gets a new
 key and opens, and the older data stays erased
 ([shredded streams](docs/notes/shredded-streams.md)). That is so for data, which is sealed. In
 a text, such as a reason or an error, Loom replaces the values that it recognises, and one that it does not
@@ -2172,8 +2174,10 @@ verified: 1204 events of orders (namespace acme), ending at 88213, exported 2026
 fails on an event that was changed, dropped, added or moved, naming the
 first one that does not check, and on a file cut short or signed by
 another key. `Signer` is an interface: a product signs with the key its
-identity service issued it. Events are exported as stored, so a `@pii`
-field leaves sealed.
+identity service issued it. Events are exported as stored: a `@pii`
+field that is sealed in the log leaves sealed, and one that
+[rests there in plain text](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)
+leaves in plain text.
 
 ## Settings
 

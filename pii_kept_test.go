@@ -656,7 +656,7 @@ func TestNothingErasedIsKeptAsUnkept(t *testing.T) {
 				t.Fatalf("%+v, %v", letters, err)
 			}
 			for what, text := range map[string]string{"the batch": failed[0].Error, "the letter": letters[0].Error} {
-				if strings.Contains(text, tin) || !strings.Contains(text, `event at version 1: decode Told: its field "tin" is refused (*time.ParseError)`) {
+				if strings.Contains(text, tin) || !strings.Contains(text, `decode Told: its data is refused (*time.ParseError)`) {
 					t.Errorf("%s says %q", what, text)
 				}
 			}
