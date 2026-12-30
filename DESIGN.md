@@ -951,6 +951,11 @@ generated switches, folds from generated assignments.
   processes see them) but never rebuild the record. Deliberately a separate
   table from `loom_entities`: projection Rebuild empties entities and
   must never touch records.
+  A record that becomes an aggregate keeps its state through a baseline
+  (`loom_baselines`, `record_migration.go`): `FormerRecord.Map` turns the
+  row's state into the aggregate's, stored once at the row's version. Folds
+  start there and apply only the events above it. A stream whose record has
+  no baseline yet is refused, not folded from announcements.
 - **Timers** (`loom_timers`): durable scheduled commands, written in the
   scheduling unit's transaction. Keyed idempotently (default: command type
   + target) so redelivered reactions overwrite; `loom.CancelTimer` deletes

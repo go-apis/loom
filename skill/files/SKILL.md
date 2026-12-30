@@ -110,6 +110,9 @@ for CLI examples, drift handling and limits of catalog inspection.
   `*time.Time`. Check `IsZero()` on the first, `nil` on the second.
 - A `record` handler mutates state directly; its events are
   announcements, never a rebuild source.
+  To change a `record` into an `aggregate`, set `FormerRecord` on its
+  definition and run `client.MigrateRecords` before serving. Without it the
+  fold loses every field those events do not carry.
 - Commands declare what they emit (`-> A, B`) and reactions what they
   dispatch (`on X -> C, D`). Both are enforced at runtime: emitting or
   dispatching anything undeclared is an error.

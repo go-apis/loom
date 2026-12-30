@@ -37,6 +37,21 @@ CREATE TABLE IF NOT EXISTS loom_snapshots (
 	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
 );
 
+-- the state an aggregate's stream takes over from the record it was
+-- (AggregateDef.FormerRecord), at the version the record's row had. Folds
+-- start here: the record's own events, at or below it, are not folded
+CREATE TABLE IF NOT EXISTS loom_baselines (
+	service        text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_type text NOT NULL,
+	aggregate_id   text NOT NULL,
+	version        int NOT NULL,
+	state          text NOT NULL,
+	record_type    text NOT NULL,
+	recorded_at    timestamp NOT NULL,
+	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
+);
+
 CREATE TABLE IF NOT EXISTS loom_outbox (
 	id           INTEGER PRIMARY KEY AUTOINCREMENT,
 	service      text NOT NULL,

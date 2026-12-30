@@ -421,6 +421,17 @@ cursor loop: newest-first lists are read oldest first and reversed.
 
 Makes unnecessary: hand-written `for cursor != ""` loops over a list read.
 
+### `Client.MigrateRecords`
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+Turn a `record` into an `aggregate` and keep its state: declare
+`AggregateDef.FormerRecord` with a mapping, and each stream starts at the
+mapped state ([guide](notes/migrations.md#turning-a-record-into-an-aggregate)).
+
+Makes unnecessary: an "Imported" event that carries the whole old state, or
+a script that copies `loom_records` rows into snapshots.
+
 ### `Client.AdoptLoop`
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

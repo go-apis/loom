@@ -132,3 +132,52 @@ On plain PostgreSQL the planner checks partitioned parents, their range key and 
 If Migrate stopped partway through a deployment, inspect again. Earlier steps may already have committed. A table that exists after a failed backfill can have the correct shape and incomplete data. Check its contents separately before resuming.
 
 Review the plan for **each service**, rehearse Migrate on a restorable copy, and run the existing deployment migration under the intended role. Migrate still performs its normal locking, schema changes, backfills, index maintenance, series maintenance and stored-data compatibility checks. A plan is a snapshot. Another deployment can change the database before execution.
+
+## Turning a record into an aggregate
+
+A record's row is its state. Its events are announcements and need not carry every field a handler wrote. When a `record` is changed to an `aggregate`, a fold of those events alone would lose what they leave out. Declare the former record and how its state maps, and `Client.MigrateRecords` gives each stream a **baseline**: the mapped state, at the version the record's row had. Loads and rebuilds start at the baseline and fold only the events after it.
+
+Set the declaration on the definition before the registry goes to `loom.New`, in the same build that makes the change:
+
+```go
+reg := loomgen.NewRegistry(impl)
+for _, a := range reg.Aggregates {
+    if a.Name == "Account" {
+        a.FormerRecord = &loom.FormerRecord{
+            StatePII: []string{"email"}, // the record's @pii state fields, opened for Map
+            Map: func(record json.RawMessage) (loom.AggregateState, error) {
+                var was struct {
+                    Owner, Email   string
+                    Credit, Balance int64
+                }
+                if err := json.Unmarshal(record, &was); err != nil {
+                    return nil, err
+                }
+                return &AccountState{Owner: was.Owner, Email: was.Email, Limit: was.Credit, Balance: was.Balance}, nil
+            },
+        }
+    }
+}
+```
+
+If the aggregate has another name, put the record's in `FormerRecord.Record`. Then, for each service:
+
+1. Take a backup, and stop every build that still declares the record.
+2. Run `Client.Migrate(ctx)` with the new build. It adds `loom_baselines`.
+3. Run `Client.MigrateRecords(ctx, "Account")`. It answers how many streams it migrated.
+4. Start the new build.
+
+Until a stream is migrated, a load or command on it returns a `*loom.RecordNotMigratedError`. It never answers with a partial state.
+
+**The pass is resumable.** It commits one stream at a time. After an error or a restart, run it again: it carries on with the streams that have no baseline. Several clients may run it at once. **A rerun overwrites nothing.** A baseline is written once, and the pass leaves the later events, snapshots and table rows of a migrated stream alone. If an old build wrote a record after its baseline was taken, the pass finishes the others and then returns an error that names it. The aggregate keeps its own state, and you decide what to do with the late write.
+
+**Keep the declaration** for as long as the streams live. `Migrate` refuses a build that drops it while baselines exist.
+
+What to know before you run it:
+
+- `Map` runs once per record. The baseline holds its result as JSON, so a later build must still be able to read those state fields. Unlike a snapshot, it cannot be made again from events.
+- A field is sealed in the baseline if the **aggregate** declares it `@pii`. Shredding the stream redacts it there too.
+- If the aggregate ran for a while without the declaration, its events may have taken versions that the record's row had already used. The pass stops at such a stream with an error, since a baseline would hide those events.
+- No event is appended. Projections and `Watch` are not told of the migration, and `AdoptLoop` does not find a stream that has a baseline but no events.
+- `InspectHistory` and `ForkStream` start at the baseline. They refuse a position among the record's own writes.
+- The record's row stays in `loom_records`. `DeleteStream` removes it with the baseline, so a rerun does not bring a deleted stream back.

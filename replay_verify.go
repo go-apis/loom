@@ -232,14 +232,29 @@ func (c *Client) replayOrigin(ctx context.Context, q querier, a *AggregateDef, a
 	state := a.NewState()
 	var docs replayDocuments
 	var after int64
-	var version int
+	var version, read int
+	base, err := c.baseline(ctx, q, a, args[1].(string), args[3].(uuid.UUID))
+	var pending *RecordNotMigratedError
+	switch {
+	case errors.As(err, &pending):
+		return docs, ReplayIncomplete
+	case err != nil:
+		return docs, ReplayUnavailable
+	case base != nil:
+		// the record's own events are in the baseline
+		if json.Unmarshal(base.state, state) != nil ||
+			q.QueryRow(ctx, replayHead+" AND version<=$5", append(args, base.version)...).Scan(&after) != nil {
+			return docs, ReplayUnavailable
+		}
+		version = base.version
+	}
 	for after < ob.Head {
-		if version == budget {
+		if read == budget {
 			return docs, ReplayOverBudget
 		}
 		events, err := c.queryEvents(ctx, q, `SELECT global_seq, namespace, aggregate_type, aggregate_id, version, type, schema_version, at,
 			correlation_id, causation_id, actor, `+eventPayloadSQL+` FROM loom_events WHERE `+replayStream+`
-			AND global_seq>$5 ORDER BY global_seq LIMIT $6`, append(args, after, min(replayBatch, budget-version))...)
+			AND global_seq>$5 ORDER BY global_seq LIMIT $6`, append(args, after, min(replayBatch, budget-read))...)
 		if err != nil {
 			return docs, ReplayUnavailable
 		}
@@ -250,6 +265,7 @@ func (c *Client) replayOrigin(ctx context.Context, q querier, a *AggregateDef, a
 			if ctx.Err() != nil {
 				return docs, ReplayUnavailable
 			}
+			read++
 			version++
 			if version != e.Version {
 				return docs, ReplayIncomplete
@@ -270,7 +286,6 @@ func (c *Client) replayOrigin(ctx context.Context, q querier, a *AggregateDef, a
 	if ob.SnapshotVersion > version {
 		return docs, ReplayIncomplete
 	}
-	var err error
 	docs.head, err = replayDocument(state)
 	if err != nil {
 		return docs, ReplayUnavailable

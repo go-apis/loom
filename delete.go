@@ -17,12 +17,15 @@ type StreamDeletion struct {
 	Outbox      int64    `json:"outbox"`
 	Rows        int64    `json:"rows"`
 	Projections []string `json:"projections"`
+	// FormerRecords counts the rows an aggregate's former record left:
+	// the record's own and the baseline made from it.
+	FormerRecords int64 `json:"former_records,omitempty"`
 }
 
 // DeleteStream permanently removes one aggregate's history: its events,
 // snapshots, outbox rows, read-model rows keyed by the stream id (the
-// doc store and every @table), and — via Shred — its data key and blob
-// files. This is the junk lever, for test streams and bad imports, NOT
+// doc store and every @table), what its former record left, and — via
+// Shred — its data key and blob files. This is the junk lever, for test streams and bad imports, NOT
 // the erasure lever: for personal data use a tombstone event plus Shred,
 // which keeps the history honest. Two things it cannot undo: events
 // already published to the bus have been consumed by other services,
@@ -64,19 +67,22 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 		types[t] = true
 	}
 	rows.Close()
-	if len(types) == 0 {
-		return nil, fmt.Errorf("loom: no such stream %s/%s", namespace, id)
-	}
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	res := &StreamDeletion{}
+	if res.FormerRecords, err = c.deleteFormerRecords(ctx, tx, namespace, id); err != nil {
+		return nil, err
+	}
+	if len(types) == 0 && res.FormerRecords == 0 {
+		return nil, fmt.Errorf("loom: no such stream %s/%s", namespace, id)
+	}
 	if err := c.deleteStreamResources(ctx, tx, namespace, id); err != nil {
 		return nil, err
 	}
-	res := &StreamDeletion{}
 	ct, err := tx.Exec(ctx, `
 		DELETE FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_id=$3`,
 		c.reg.Service, namespace, id)

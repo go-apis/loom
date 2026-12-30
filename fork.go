@@ -34,6 +34,9 @@ import (
 // key wherever it was copied: shredding the source makes the fork's copy
 // unreadable too, and shredding the fork redacts the fork alone.
 //
+// A stream that starts at a former record's state (record_migration.go) is
+// copied with it, and cannot be forked from before it.
+//
 // A fork is refused for an @table aggregate (its typed row is written by
 // command handling, which a fork does not run).
 
@@ -93,6 +96,21 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		return nil, err
 	}
 	if exists {
+		return nil, fmt.Errorf("loom: fork: %s %s already exists in %s", agg.Name, opts.ID, opts.ToNamespace)
+	}
+
+	base, err := c.baseline(ctx, tx, agg, opts.Namespace, opts.ID)
+	if err != nil {
+		return nil, err
+	}
+	if base != nil && opts.UpTo != 0 && opts.UpTo < base.version {
+		return nil, fmt.Errorf("loom: fork: %s %s was a record until version %d: its state before that is not in the log", agg.Name, opts.ID, base.version)
+	}
+	into, err := c.baseline(ctx, tx, agg, opts.ToNamespace, opts.ID)
+	if err != nil {
+		return nil, err
+	}
+	if into != nil {
 		return nil, fmt.Errorf("loom: fork: %s %s already exists in %s", agg.Name, opts.ID, opts.ToNamespace)
 	}
 
@@ -159,10 +177,23 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		}
 	}
 
+	if base != nil {
+		// copied as it rests: sealed, like the events
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO loom_baselines (service, namespace, aggregate_type, aggregate_id, version, state, record_type, recorded_at)
+			SELECT service, $5, aggregate_type, aggregate_id, version, state, record_type, recorded_at FROM loom_baselines
+			WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4`,
+			c.reg.Service, opts.Namespace, agg.Name, opts.ID, opts.ToNamespace); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.appendEvents(ctx, tx, evts); err != nil {
 		return nil, err
 	}
 	res := &ForkResult{Namespace: opts.ToNamespace, ID: opts.ID, Version: evts[len(evts)-1].Version, Events: len(evts), Seqs: map[int64]int64{}}
+	if base != nil {
+		res.Version = max(res.Version, base.version)
+	}
 	for i, e := range evts {
 		res.Seqs[from[i]] = e.GlobalSeq
 	}

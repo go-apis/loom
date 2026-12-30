@@ -465,6 +465,10 @@ handlers mutate state directly; emitted events are announcements into the
 log, never a rebuild source), and `series` (append-only time-series
 observations — see below).
 
+To turn a `record` into an `aggregate` without losing what its events left
+out, declare its `FormerRecord` and run `client.MigrateRecords`
+([guide](docs/notes/migrations.md#turning-a-record-into-an-aggregate)).
+
 Projections handle parent–child (1-\*) shapes without the parent
 aggregate folding its children: `key(field)` routes an event onto the
 row named by that payload field, and `@fold` hands the fold to a

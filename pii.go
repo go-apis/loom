@@ -482,7 +482,7 @@ func (r *Registry) hasPII() bool {
 		}
 	}
 	for _, a := range r.Aggregates {
-		if len(a.StatePII) > 0 {
+		if len(a.StatePII) > 0 || a.FormerRecord != nil && len(a.FormerRecord.StatePII) > 0 {
 			return true
 		}
 	}

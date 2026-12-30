@@ -483,6 +483,9 @@ func New(cfg Config) (*Client, error) {
 		if a.ArchiveDays < 0 || a.ArchiveDays > int((1<<63-1)/(24*time.Hour)) {
 			return nil, fmt.Errorf("loom: invalid ArchiveDays for %s", a.Name)
 		}
+		if err := cfg.Registry.checkFormerRecord(a); err != nil {
+			return nil, err
+		}
 	}
 	for _, s := range cfg.Registry.Series {
 		if len(s.Keys) > 0 && s.CompressDays > 0 {

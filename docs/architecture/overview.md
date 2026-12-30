@@ -88,6 +88,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | Storage contracts | [interfaces](../../db.go) | `Storage` |
 | Migration orchestration | [migration](../../db_migrate.go) | `Migrate` |
 | Aggregate mirror versions | [versions](../../table_version.go) | `migrateMirrorVersion` |
+| Records that became aggregates | [baselines](../../record_migration.go) | `MigrateRecords` |
 | PostgreSQL schema | [DDL](../../internal/postgres/schema.go) | `DDL` |
 | SQLite schema | [DDL](../../internal/sqlite/schema.go) | `DDL` |
 | SQLite translation | [translation](../../internal/sqlite/translate.go) | `Translate` |

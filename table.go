@@ -303,16 +303,19 @@ func indexValid(ctx context.Context, conn Conn, name string) (valid, exists bool
 
 // backfillAggregateTable fills a freshly created @table aggregate mirror
 // from the event log: every stream of the aggregate type is loaded
-// (snapshot + events) and upserted. Entity tables are skipped — their
-// remediation is projection Rebuild.
+// (snapshot + events) and upserted, those with a former record's baseline
+// and no event included. One whose record is still to be migrated is left to
+// MigrateRecords. Entity tables are skipped — their remediation is
+// projection Rebuild.
 func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error {
 	agg := ts.agg
 	if agg == nil {
 		return nil
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT DISTINCT namespace, aggregate_id FROM loom_events
-		WHERE service=$1 AND aggregate_type=$2`, c.reg.Service, agg.Name)
+		SELECT namespace, aggregate_id FROM loom_events WHERE service=$1 AND aggregate_type=$2
+		UNION
+		SELECT namespace, aggregate_id FROM loom_baselines WHERE service=$1 AND aggregate_type=$2`, c.reg.Service, agg.Name)
 	if err != nil {
 		return err
 	}
@@ -331,6 +334,10 @@ func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error
 	}
 	for _, s := range streams {
 		state, version, err := c.loadState(ctx, c.db, agg, s.ns, s.id)
+		var pending *RecordNotMigratedError
+		if errors.As(err, &pending) {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
 		}

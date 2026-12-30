@@ -92,6 +92,9 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if err := c.seedFloors(ctx); err != nil {
 		return err
 	}
+	if err := c.checkBaselines(ctx); err != nil {
+		return err
+	}
 	if err := c.migrateTables(ctx); err != nil {
 		return err
 	}

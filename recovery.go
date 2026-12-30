@@ -160,6 +160,32 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 	if s.Erased && err == nil {
 		return "erasure_failed"
 	}
+	a := c.reg.aggregateDef(m.Aggregate)
+	states := [2]AggregateState{a.NewState(), a.NewState()}
+	key := recoveryKey{wrapped: wrapped}
+	version, from := 0, 0
+	erasedBefore := report.FieldsErased
+	if a.FormerRecord != nil {
+		var state []byte
+		err := q.QueryRow(ctx, "SELECT version,state FROM loom_baselines WHERE "+replayStream, m.Service, m.Namespace, m.Aggregate, s.ID).Scan(&from, &state)
+		switch {
+		case errors.Is(err, ErrNoRows):
+			// folded from its events alone; the manifest's digest decides
+		case err != nil:
+			return "read_failed"
+		default:
+			state, reason := key.openFields(ctx, c, m.Namespace, s, state, a.StatePII, report)
+			if reason != "" {
+				return reason
+			}
+			for _, to := range states {
+				if json.Unmarshal(state, to) != nil {
+					return "replay_failed"
+				}
+			}
+			version = from
+		}
+	}
 
 	rows, err := q.Query(ctx, `SELECT e.global_seq,e.version,e.type,e.schema_version,e.archive_state,CASE WHEN e.archive_state<>1 THEN e.data END,
  a.packed,coalesce(a.raw_bytes,0),a.seq IS NULL FROM loom_events e LEFT JOIN loom_event_archive a ON a.seq=e.global_seq WHERE `+replayStream+` AND e.global_seq<=$5 ORDER BY e.global_seq`, m.Service, m.Namespace, m.Aggregate, s.ID, m.Watermark)
@@ -167,12 +193,7 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 		return "read_failed"
 	}
 	defer rows.Close()
-	a := c.reg.aggregateDef(m.Aggregate)
-	states := [2]AggregateState{a.NewState(), a.NewState()}
 	var cold verifyBlock
-	key := recoveryKey{wrapped: wrapped}
-	version := 0
-	erasedBefore := report.FieldsErased
 	for rows.Next() {
 		var row verifyRow
 		var v, sv, location int
@@ -181,9 +202,13 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 		if rows.Scan(&row.seq, &v, &kind, &sv, &location, &data, &row.payload, &row.rawSize, &row.missing) != nil {
 			return "read_failed"
 		}
-		version++
-		if version != v || v > s.Version {
-			return "incomplete_history"
+		// a former record's own events are in the baseline; their
+		// archives are still checked
+		if v > from {
+			version++
+			if version != v || v > s.Version {
+				return "incomplete_history"
+			}
 		}
 		switch location {
 		case 1:
@@ -203,6 +228,10 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 			}
 		default:
 			return "invalid_archive_state"
+		}
+		if v <= from {
+			report.EventsRead++
+			continue
 		}
 		def := c.reg.eventDef(kind)
 		if def == nil {

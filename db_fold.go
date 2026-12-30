@@ -11,8 +11,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// loadState folds an aggregate from its snapshot (if any) plus subsequent
-// events, in explicit version order. Returns the current version.
+// loadState folds an aggregate from its snapshot (if any), or else the
+// baseline a former record left it, plus subsequent events, in explicit
+// version order. Returns the current version.
 func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID) (AggregateState, int, error) {
 	return c.foldState(ctx, q, agg, namespace, id, nil)
 }
@@ -49,11 +50,17 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		return nil
 	}
 
+	base, err := c.baseline(ctx, q, agg, namespace, id)
+	if err != nil {
+		return nil, 0, err
+	}
 	snapshots := agg.SnapshotEvery > 0 && (source == nil || source.each == nil)
-	combined := snapshots && nativePGTx(q) != nil
+	combined := snapshots && base == nil && nativePGTx(q) != nil
 	if snapshots && !combined {
 		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id).Scan(&snapVersion, &snap)
 		switch {
+		case err == nil && base != nil && snapVersion <= base.version:
+			// folded without the baseline
 		case err == nil:
 			if err := restore(snap); err != nil {
 				return nil, 0, err
@@ -65,8 +72,19 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		}
 	}
 
+	if base != nil && version == 0 {
+		if err := json.Unmarshal(base.state, state); err != nil {
+			return nil, 0, fmt.Errorf("baseline %s/%s: %w", agg.Name, id, err)
+		}
+		version = base.version
+		if source != nil && source.each != nil {
+			if err := source.each(state, version); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+
 	var rows Rows
-	var err error
 	if combined {
 		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id)
 	} else {

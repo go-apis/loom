@@ -66,8 +66,8 @@ func (c *Client) ClearAggregateCache() { c.stateCache.clear() }
 type foldSource struct {
 	last      int64
 	protected bool
-	// each, when set, folds the stream from its first event, whatever its
-	// snapshot, and sees the state at every version on the way.
+	// each, when set, folds the stream from its baseline or first event,
+	// whatever its snapshot, and sees the state at every version on the way.
 	each func(state AggregateState, version int) error
 }
 
@@ -81,6 +81,9 @@ func (c *Client) cachedLoad(ctx context.Context, a *AggregateDef, ns string, id 
   WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
   ORDER BY version DESC LIMIT 1`, c.reg.Service, ns, a.Name, id).Scan(&seq, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if a.FormerRecord != nil { // its state needs no event
+			return c.loadState(ctx, c.db, a, ns, id)
+		}
 		return a.NewState(), 0, nil
 	}
 	if err != nil {

@@ -20,6 +20,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `AggregateDef.FormerRecord` declares that an aggregate was a `record`, and a mapping from
+  the record's state to its own. `Client.MigrateRecords` then gives each stream a baseline:
+  the mapped state, at the version of the record's row. Loads and rebuilds start there, so
+  fields that the record's events never carried are kept, and fold later events once. The
+  pass can be interrupted and run again, and never writes over a migrated stream
+  ([guide](docs/notes/migrations.md#turning-a-record-into-an-aggregate)). Run `Migrate`
+  before this build: it adds `loom_baselines`.
 - `LoopDue.EventPending` reports whether an event is waiting for a look of the instance:
   what the next look is told in `Looking.Event`. It holds when the event and the last look
   have the same time, and until a look succeeds

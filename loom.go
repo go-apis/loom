@@ -378,6 +378,10 @@ type AggregateDef struct {
 	StateSecret []string
 	NewState    func() AggregateState
 	Commands    []*CommandDef
+	// FormerRecord names the record this aggregate was before, whose
+	// state its streams take over (record_migration.go). Nil for an
+	// aggregate that never was one.
+	FormerRecord *FormerRecord
 	// Look (@loop) is the aggregate's look: called for each live
 	// instance, which it reads with LookingAt(ctx), at least every
 	// LoopEvery and sooner when an event arrives for it (loop.go,
