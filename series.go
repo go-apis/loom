@@ -117,7 +117,7 @@ func (c *Client) migrateSeries(ctx context.Context) error {
 				return fmt.Errorf("loom: index %s: %w", def.Table, err)
 			}
 			if retained {
-				if err := c.maintainSeriesPartitions(ctx, def); err != nil {
+				if err := c.maintainSeriesPartitions(ctx, c.db, def); err != nil {
 					return err
 				}
 			}
@@ -190,7 +190,9 @@ func (c *Client) MaintainSeries(ctx context.Context) error {
 	// One replica at a time: CREATE/DROP of the same partition from two
 	// instances can trip a catalog uniqueness race even with IF NOT
 	// EXISTS. The lock is transaction-scoped and released at commit; a
-	// replica that does not get it simply skips this tick.
+	// replica that does not get it simply skips this tick. Everything below
+	// runs on tx: a pool of one connection has no other, and a failure
+	// undoes the whole tick as it lets the lock go.
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -205,17 +207,17 @@ func (c *Client) MaintainSeries(ctx context.Context) error {
 	}
 	// A runtime role without DDL rights maintains through the functions
 	// Migrate created as the owner (seriesfuncs.go).
-	if ok, err := c.haveSeriesFuncs(ctx); err != nil {
+	if ok, err := c.haveSeriesFuncs(ctx, tx); err != nil {
 		return err
 	} else if ok {
-		if _, err := c.db.Exec(ctx, `SELECT `+c.seriesFuncName("maintain")+`($1)`, c.seriesAhead); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT `+c.seriesFuncName("maintain")+`($1)`, c.seriesAhead); err != nil {
 			return fmt.Errorf("loom: series maintenance: %w", err)
 		}
 		return tx.Commit(ctx)
 	}
 	for _, ss := range sortedSeries(c.series) {
 		if ss.def.RetainDays > 0 && ss.def.PartitionDDL != "" {
-			if err := c.maintainSeriesPartitions(ctx, ss.def); err != nil {
+			if err := c.maintainSeriesPartitions(ctx, tx, ss.def); err != nil {
 				return err
 			}
 		}
@@ -223,12 +225,14 @@ func (c *Client) MaintainSeries(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 
-func (c *Client) maintainSeriesPartitions(ctx context.Context, def *SeriesDef) error {
+// maintainSeriesPartitions creates and drops def's partitions on db: the
+// pool in Migrate, the transaction that holds the lock in MaintainSeries.
+func (c *Client) maintainSeriesPartitions(ctx context.Context, db dbConn, def *SeriesDef) error {
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	for i := -1; i <= c.seriesAhead; i++ {
 		day := today.AddDate(0, 0, i)
 		part := seriesPartitionName(def.Table, day)
-		if _, err := c.db.Exec(ctx, fmt.Sprintf(
+		if _, err := db.Exec(ctx, fmt.Sprintf(
 			`CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')`,
 			part, def.Table, day.Format("2006-01-02"), day.AddDate(0, 0, 1).Format("2006-01-02"))); err != nil {
 			return fmt.Errorf("loom: partition %s: %w", part, err)
@@ -238,7 +242,7 @@ func (c *Client) maintainSeriesPartitions(ctx context.Context, def *SeriesDef) e
 		return nil
 	}
 	cutoff := today.AddDate(0, 0, -def.RetainDays)
-	rows, err := c.db.Query(ctx, `
+	rows, err := db.Query(ctx, `
 		SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
 		WHERE i.inhparent = $1::regclass AND c.relname LIKE $2`, def.Table, def.Table+"_p________")
 	if err != nil {
@@ -261,7 +265,7 @@ func (c *Client) maintainSeriesPartitions(ctx context.Context, def *SeriesDef) e
 		return err
 	}
 	for _, name := range expired {
-		if _, err := c.db.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, name)); err != nil {
+		if _, err := db.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, name)); err != nil {
 			return fmt.Errorf("loom: drop partition %s: %w", name, err)
 		}
 	}
@@ -305,7 +309,7 @@ func (c *Client) ensureSeriesPartitionsFor(ctx context.Context, ss *seriesSQL, r
 			days[day] = true
 		}
 	}
-	viaFunc, err := c.haveSeriesFuncs(ctx)
+	viaFunc, err := c.haveSeriesFuncs(ctx, c.db)
 	if err != nil {
 		return err
 	}

@@ -57,12 +57,12 @@ func (c *Client) seriesFuncName(kind string) string {
 // haveSeriesFuncs reports whether Migrate created the partition
 // functions this client's schema should use. Once seen they are assumed
 // to stay; until then every call looks again (one catalog lookup).
-func (c *Client) haveSeriesFuncs(ctx context.Context) (bool, error) {
+func (c *Client) haveSeriesFuncs(ctx context.Context, db querier) (bool, error) {
 	if c.seriesFuncs.Load() {
 		return true, nil
 	}
 	var ok bool
-	if err := c.db.QueryRow(ctx, `SELECT to_regprocedure($1) IS NOT NULL`,
+	if err := db.QueryRow(ctx, `SELECT to_regprocedure($1) IS NOT NULL`,
 		c.seriesFuncName("maintain")+"(integer)").Scan(&ok); err != nil {
 		return false, fmt.Errorf("loom: series functions: %w", err)
 	}

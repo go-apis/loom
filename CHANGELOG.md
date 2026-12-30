@@ -359,6 +359,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- `MaintainSeries` does all its work on the connection that holds its lock. On
+  a PostgreSQL pool of one connection it waited for a second one forever. A run
+  that fails now undoes its partition changes; the next one starts over.
 - An orphan whose stop hangs no longer keeps others from being stopped. The sweep
   tries the least recently tried orphan first, and does not take the time of its
   own stops for a gap in its watch.
