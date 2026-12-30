@@ -1274,6 +1274,10 @@ so Auth, Policy, `@role`, `@allow`, the depth limit and redaction apply
 exactly as to an HTTP caller. The Executor contract lives in
 `internal/gateway` so `graphql` can import `mcp` without a cycle;
 `graphql.Executor` and `graphql.Result` are aliases of it.
+The SDK refuses a public `Host` that arrives over loopback (DNS
+rebinding), and can only turn that off whole. `MCPOptions.TrustedHosts`
+therefore routes a listed `Host` to a second SDK handler without the
+protection, and every other request to the one that has it.
 
 The MCP server speaks MCP 2026-07-28 (go-sdk v1.8.0, stateless
 streamable HTTP): no `initialize`, no `Mcp-Session-Id`, `server/discover`,

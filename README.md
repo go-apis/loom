@@ -2129,6 +2129,19 @@ spec has a client make. loom only points: it issues no token, and the
 gateway's `Auth` hook still decides who a bearer is, including that the
 token was issued for this server.
 
+A request that reaches the MCP server over loopback must name a loopback
+`Host`, or it is answered 403: a web page could otherwise reach a local
+server through a name of its own (DNS rebinding). Behind a proxy on the
+same machine that keeps the public `Host`, list the names it serves:
+
+```go
+graphql.Config{MCP: graphql.MCPOptions{TrustedHosts: []string{"api.example.com"}}}
+```
+
+`mcp.Config` takes the same `TrustedHosts`. A host is trusted on any port
+and a `host:port` on that port alone. There are no wildcards,
+`X-Forwarded-Host` is not read, and every name not listed is still refused.
+
 `search` and `describe` show a caller only what it could run. Each
 operation is put to the gateway's own `Policy` as a probe — a
 `Decision` with `Probe` set, the operation's `@role` and `@allow`

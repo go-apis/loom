@@ -37,6 +37,12 @@ type MCPOptions struct {
 	// Scopes are the scopes a client should ask the Issuer for, if it
 	// uses them.
 	Scopes []string
+	// TrustedHosts are the public names a proxy on this machine may pass
+	// on as the request's Host: "api.example.com" on any port, or
+	// "api.example.com:8443" on that port alone. Over loopback any other
+	// Host but a loopback one is answered 403, as every one is without
+	// this list (see mcp.Config.TrustedHosts).
+	TrustedHosts []string
 }
 
 type agents struct {
@@ -54,7 +60,8 @@ func (h *handler) mountMCP(cfg Config) error {
 	if name == "" {
 		name = cfg.Services[0].Registry().Service
 	}
-	srv, err := mcp.New(mcp.Config{Gateway: h, Name: name, Version: cfg.MCP.Version, Unauthenticated: a.refuse})
+	srv, err := mcp.New(mcp.Config{Gateway: h, Name: name, Version: cfg.MCP.Version, Unauthenticated: a.refuse,
+		TrustedHosts: cfg.MCP.TrustedHosts})
 	if err != nil {
 		return err
 	}

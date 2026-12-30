@@ -601,7 +601,8 @@ with `Config.Issuer`, the OAuth protected-resource document naming the
 issuer, with no wiring of the service's own. A caller may do through MCP
 exactly what it may do through GraphQL: each tool call is one gateway
 operation under the same Auth, roles and `@allow` rules.
-`MCPOptions.Off` opts out.
+`MCPOptions.Off` opts out. Behind a proxy on the same machine,
+`MCPOptions.TrustedHosts` lists the public hosts it may pass on.
 
 Makes unnecessary: a hand-mounted `mcp.New`/`mcp.Mount` and a
 hand-written `SignIn` beside every gateway.

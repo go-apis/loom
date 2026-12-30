@@ -20,6 +20,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `graphql.MCPOptions.TrustedHosts` (and `mcp.Config.TrustedHosts`) lists the public hosts a proxy on
+  the same machine may pass on to `/mcp`. A request over loopback with any other public `Host` is still
+  answered 403 ([guide](README.md#agents-the-gateway-over-mcp)).
 - `loom.QueryRecords(ctx, …)` and `loom.QueryEntities(ctx, …)` list from inside a handler or reaction,
   as `loom.GetRecord` and `loom.Load` read one. In a command handler or policy they run on the dispatch's
   own transaction, so they need no second pooled connection and see what its earlier commands wrote. A

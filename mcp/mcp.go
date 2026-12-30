@@ -53,6 +53,14 @@ type Config struct {
 	// place of the 401 SignIn (or, without one, a bare Bearer challenge)
 	// gives.
 	Unauthenticated func(w http.ResponseWriter, r *http.Request)
+	// TrustedHosts are the public names a proxy on this machine may pass
+	// on as the request's Host. A request that arrives over loopback is
+	// otherwise answered 403 unless its Host is a loopback one, so that a
+	// web page cannot reach a local server through a name of its own (DNS
+	// rebinding). Each is a host, trusted on any port, or a host:port,
+	// trusted on that port alone; there are no wildcards. Only Host is
+	// read, never X-Forwarded-Host.
+	TrustedHosts []string
 }
 
 // New is the MCP endpoint for the gateway (streamable HTTP, stateless:
@@ -70,7 +78,11 @@ func New(cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{ex: ex, cat: cat, impl: &sdk.Implementation{Name: cfg.Name, Version: cfg.Version}, refuse: cfg.Unauthenticated}
+	hosts, err := newTrustedHosts(cfg.TrustedHosts)
+	if err != nil {
+		return nil, err
+	}
+	s := &server{ex: ex, cat: cat, hosts: hosts, impl: &sdk.Implementation{Name: cfg.Name, Version: cfg.Version}, refuse: cfg.Unauthenticated}
 	if s.impl.Name == "" {
 		s.impl.Name = "loom"
 	}
@@ -88,23 +100,32 @@ func New(cfg Config) (http.Handler, error) {
 	}
 	// a server per request, its tools closed over that request's
 	// context: the Access the gateway resolved rides it into every call
-	s.http = sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server { return s.serverFor(r.Context()) },
-		&sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	serverFor := func(r *http.Request) *sdk.Server { return s.serverFor(r.Context()) }
+	s.http = sdk.NewStreamableHTTPHandler(serverFor, &sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	// the SDK's localhost protection is all or nothing, so a trusted Host
+	// has a handler without it and every other Host keeps it
+	s.trusted = sdk.NewStreamableHTTPHandler(serverFor, &sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true, DisableLocalhostProtection: true})
 	return s, nil
 }
 
 type server struct {
-	ex     gateway.Executor
-	cat    *gateway.Catalogue
-	impl   *sdk.Implementation
-	refuse func(w http.ResponseWriter, r *http.Request)
-	http   http.Handler
+	ex      gateway.Executor
+	cat     *gateway.Catalogue
+	impl    *sdk.Implementation
+	refuse  func(w http.ResponseWriter, r *http.Request)
+	hosts   trustedHosts
+	http    http.Handler
+	trusted http.Handler // answers a Host in hosts
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	authed, err := s.ex.Authenticate(r)
 	if err != nil {
 		s.refuse(w, r)
+		return
+	}
+	if s.hosts.trusts(r.Host) {
+		s.trusted.ServeHTTP(w, authed)
 		return
 	}
 	s.http.ServeHTTP(w, authed)
