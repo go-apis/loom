@@ -257,7 +257,14 @@ func TestResourceSurfaceRedaction(t *testing.T) {
 			}
 			h.mu.Lock()
 			told, err := json.Marshal([]any{h.told, h.notes, refused, one, held})
-			safe(during+": a look or an inspection", fmt.Sprintf("%s %+v %+v", told, h.told, one))
+			// The look itself is told the Ref, on purpose. Its JSON, and all
+			// else that it is told, must not have it.
+			printed := h.told
+			printed.Resources = slices.Clone(h.told.Resources)
+			for i := range printed.Resources {
+				printed.Resources[i].Ref = nil
+			}
+			safe(during+": a look or an inspection", fmt.Sprintf("%s %+v %+v", told, printed, one))
 			h.mu.Unlock()
 			if err != nil {
 				t.Fatal(err)

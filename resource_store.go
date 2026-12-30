@@ -41,8 +41,8 @@ func resourcesKept(ctx context.Context, q querier) (kept bool, err error) {
 	return kept, err
 }
 
-// resourceAttempt is one loom_resources row. ref is the handle's private
-// backend identity: the rest of the handle is the attempt's own key.
+// resourceAttempt is one loom_resources row. ref is the handle's
+// backend identity, told to the look only: the rest of the handle is the attempt's own key.
 type resourceAttempt struct {
 	installation, incarnation uuid.UUID
 	instance                  loopInstance

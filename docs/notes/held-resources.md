@@ -67,6 +67,16 @@ successor included. `Looking.ResourceNotes` has what happened since the last
 `exited`, `gone`, `released` or `stop_failed`. A failed look sees its notes
 again, and neither its intents nor its commands take effect.
 
+A record has two identities. `Outside` is the name Loom gave the attempt. `Ref`
+is the `ResourceHandle.Ref` that the driver gave its instance, such as a container
+ID, and is what to address the backend by. `Ref` is nil until an instance is on
+record. From then on it is the same in every look, also after a restart of the
+runner. An attempt that replaces another gets its own. Compare it as JSON, not
+byte by byte: PostgreSQL does not keep its spacing or field order. Only the look
+gets it: `Client.Resources`, `list` and `GET /resources` do not show it, and the
+JSON of a record leaves it out. Printing a record with `%+v` does show it, so do
+not log one that way if the driver's references are sensitive.
+
 A spec is a JSON object of at most 64 KiB in the driver's own closed schema.
 Name a trusted template in it. A secret is only ever a reference
 (`loom.ResourceSecretRef`) whose alias is in `Config.ResourceSecretRefs`. Loom

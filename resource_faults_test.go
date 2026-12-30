@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -393,7 +394,7 @@ func (f *faultLife) lookAtLease(ctx context.Context) ([]Command, error) {
 	var errs []error
 	for _, r := range []ResourceRecord{egress, pod} {
 		name, template := "egress", "proxy"
-		if r == pod {
+		if reflect.DeepEqual(r, pod) {
 			name, template = "pod", "job"
 		}
 		queued := slices.ContainsFunc(told.Resources, func(o ResourceRecord) bool { return o.Name == name && o.Attempt > r.Attempt })

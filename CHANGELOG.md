@@ -20,6 +20,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `ResourceRecord.Ref`: a look reads the immutable backend reference that the
+  driver gave an attempt's instance, from `Looking.Resource(name)` and
+  `Looking.Resources`. It is the same after a restart of the runner. Operator
+  reads and JSON leave it out ([guide](docs/notes/held-resources.md#declare-and-hold)).
+  A `ResourceRecord` can no longer be compared with `==`.
 - `ResourceNotStarted.Detail`: a driver that refuses a start can say why in public
   words, kept with the attempt as `ResourceRecord.ErrorDetail`. The driver's error
   itself stays private, and the next try clears the detail. Run `Migrate` before

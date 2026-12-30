@@ -52,7 +52,7 @@ type ResourceKey struct {
 
 type ResourceHandle struct {
 	Key ResourceKey
-	Ref json.RawMessage // immutable backend instance identity, private to the runner
+	Ref json.RawMessage // immutable backend instance identity, told to no one but the look (ResourceRecord.Ref)
 }
 
 // ResourceWatcher optionally supplies hints to refresh an observation.
@@ -202,12 +202,17 @@ func resourceErrorDetail(err error) string {
 	return ""
 }
 
-// ResourceRecord is the public view of one attempt. Specs and backend
-// identities belong to private controller state.
+// ResourceRecord is the public view of one attempt. Specs belong to private
+// controller state, and backend identities to it and to the look.
 type ResourceRecord struct {
-	Name    string          `json:"name"`
-	Attempt int             `json:"attempt"`
-	Outside string          `json:"outside"`
+	Name    string `json:"name"`
+	Attempt int    `json:"attempt"`
+	Outside string `json:"outside"`
+	// Ref is the ResourceHandle.Ref the driver gave for this attempt's
+	// instance, and nil until one is on record. It never changes for the
+	// attempt. Compare it as JSON: a store may space and order it differently.
+	// Only a look is told it. Operator reads leave it nil, and JSON omits it.
+	Ref     json.RawMessage `json:"-"`
 	Queued  bool            `json:"queued"`
 	Blocked bool            `json:"blocked"`
 	Status  string          `json:"status"`

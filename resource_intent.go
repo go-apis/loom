@@ -266,7 +266,9 @@ func (c *Client) prepareLookResources(ctx context.Context, told *Looking, said *
 		if a.status == ResourceReleased && (held || slices.ContainsFunc(attempts[i+1:], func(b resourceAttempt) bool { return b.name == a.name })) {
 			continue
 		}
-		told.Resources = append(told.Resources, a.record(held && a.status == ResourceRequested, said.marks[a.name].barred))
+		record := a.record(held && a.status == ResourceRequested, said.marks[a.name].barred)
+		record.Ref = slices.Clone(a.ref)
+		told.Resources = append(told.Resources, record)
 	}
 	slices.SortStableFunc(told.ResourceNotes, func(a, b ResourceNote) int { return a.At.Compare(b.At) })
 	return nil
