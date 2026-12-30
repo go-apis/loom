@@ -122,10 +122,7 @@ func (c *Client) total(ctx context.Context, q querier, query TotalQuery) (t Ledg
 	if err != nil {
 		return t, err
 	}
-	l, d, err := c.declaredTotal(a.Ledger, query.Total)
-	if err == nil && a.Name != d.On {
-		err = fmt.Errorf("total %s of ledger %s is on %s, not on %s", d.Name, l.Name, d.On, a.Name)
-	}
+	l, d, err := c.totalOn(a, query.Total)
 	if err != nil {
 		return t, err
 	}
@@ -149,6 +146,15 @@ const totalSums = `CAST(SUM(counted) AS bigint) AS counted, CAST(SUM(taken_off) 
 
 func ledgerTotal(counted, takenOff int64) LedgerTotal {
 	return LedgerTotal{Counted: counted, TakenOff: takenOff, Net: counted - takenOff}
+}
+
+// totalOn is the total of that name that this build declares on the account.
+func (c *Client) totalOn(a LedgerAccount, total string) (*LedgerDef, *LedgerTotalDef, error) {
+	l, d, err := c.declaredTotal(a.Ledger, total)
+	if err == nil && a.Name != d.On {
+		err = fmt.Errorf("total %s of ledger %s is on %s, not on %s", d.Name, l.Name, d.On, a.Name)
+	}
+	return l, d, err
 }
 
 // declaredTotal is a total that this build declares.

@@ -104,6 +104,16 @@ var fixtureOmissions = []FixtureOmission{
 	{"loom_setting_changes", "", "the audit of settings: their current values are captured"},
 	{"loom_timer_files", "", "what tells the files beside a SQLite database from others, a fact of the store"},
 	{"loom_instances", "", "the processes that were running, not workflow instances"},
+	{"loom_ledgers", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_accounts", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_transfers", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_entries", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_balances", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_pending", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_batch_refusals", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_total_rules", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_total_steps", "", "a ledger is not part of a workflow instance"},
+	{"loom_ledger_totals", "", "a ledger is not part of a workflow instance"},
 }
 
 // fixtureTables are the tables a fixture may hold rows of, each with the
@@ -246,6 +256,9 @@ func (r *fixtureCapture) instances(ctx context.Context, named []ChildRef) error 
 	for _, in := range named {
 		switch {
 		case r.c.reg.aggregateDef(in.Aggregate) == nil:
+			if err := r.c.reg.notForLedgers("capture", in.Aggregate, staysInItsStore); err != nil {
+				return err
+			}
 			return fmt.Errorf("%s is not an aggregate of %s", in.Aggregate, r.c.reg.Service)
 		case r.c.tables[in.Aggregate] != nil:
 			return fmt.Errorf("%s is an @table aggregate, whose typed row a fixture cannot hold", in.Aggregate)

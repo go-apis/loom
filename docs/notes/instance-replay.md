@@ -79,7 +79,8 @@ Use an empty store made for it. `loomtest.ReplayFixture` does all four steps.
 
 **A store that is in use is refused before anything in it changes.** If `cfg` still names a live store,
 `OpenReplay` fails when it finds a row in any `loom_` table, of any service. It has only read by then: no table,
-column, index, row or SQLite side file is added. A store that was migrated and has no rows works. On
+column, index, row or SQLite side file is added. A store that was migrated and has no rows works,
+and what `Migrate` itself writes, such as what a ledger declares, does not count. On
 PostgreSQL, the tables of every schema on the connection's search path count. To replay in a schema beside a live
 one, name only that schema in the search path. A SQLite store that a crash left with a rollback journal cannot be
 read without a change, and is refused as well. `Client.LoadFixture` has no such check: it needs a store

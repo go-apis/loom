@@ -48,6 +48,9 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 	scope := "service=$1 AND namespace=$2 AND global_seq>$3 AND global_seq<=$4"
 	args := []any{c.reg.Service, r.Namespace, int64(0), r.Sequence}
 	if r.Aggregate != "" {
+		if err := c.reg.notForLedgers("history", r.Aggregate, hasNoState); err != nil {
+			return HistoricalState{}, err
+		}
 		a := c.reg.aggregateDef(r.Aggregate)
 		if a == nil || a.NewState == nil {
 			return HistoricalState{}, fmt.Errorf("loom: unknown aggregate %q", r.Aggregate)

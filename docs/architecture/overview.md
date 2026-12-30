@@ -78,6 +78,9 @@ limits separate from normal project loading. For schema branches see
 | Ledgers over HTTP, and which routes show nothing of one | [ledger API](../../api_ledger.go) | `showsNoLedger` |
 | Ledgers over GraphQL and MCP | [ledger queries](../../graphql/ledgers.go) | `ledgerMutation` |
 | Names of the reads of a ledger on every surface | [names](../../internal/ledgername/ledgername.go) | `Balance` |
+| What the rest of Loom does with a ledger: a reset that waits for its writers, and plain refusals | [lifecycle](../../ledger_lifecycle.go) | `fenceLedgers` |
+| Ledgers in memory, for `loomtest` | [memory](../../ledger_memory.go) | `memoryLedgers` |
+| Ledgers in a test without a database | [test ledgers](../../loomtest/ledger.go) | `LedgerScenario` |
 | Operator ledger command | [command](../../cli/ledger/run.go) | `Run` |
 | Calendar years of a time zone, from data that Loom carries | [zone](../../internal/zone/zone.go) | `Year` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
@@ -290,7 +293,8 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
   not the other way round. Keep vendor SDKs out of the core dependency tree.
 - `loomtest` opens clock-controlled workflow claimants through
   `internal/faultschedule`. The root runtime registers the fixture opener.
-  Only `loomtest` uses that opener.
+  Only `loomtest` uses that opener. It opens ledgers in memory through
+  `internal/ledgerbook` in the same way.
 
 ## Validation
 

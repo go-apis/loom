@@ -461,6 +461,12 @@ loomtest.Aggregate(t, reg, "Invoice").
 `ThenNothing` asserts a converging no-op, `ThenError` a guard. Effects,
 projections, timers and batches are end-to-end territory.
 
+`loomtest.Ledgers(t, reg)` holds the ledgers in memory: `Given`, `When`,
+`Then` and `ThenError` post and step transfers, and `Balance`,
+`Statement`, `Total` and `Transfer` read them. Set it as
+`loomtest.Reader.Ledgers` for a handler that calls `loom.Balance`. It
+runs no policies.
+
 - **A test that shells out to `go mod tidy` must not set `GOPROXY=off`.**
   `tidy` reads the `go.mod` of every version in the module graph, not
   just the ones a build already resolved, so it needs versions a prior

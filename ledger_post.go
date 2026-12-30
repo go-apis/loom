@@ -330,13 +330,8 @@ func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, me
 	if err := stalePlan(ctx, cmd, 0); err != nil {
 		return nil, err
 	}
-	if v, ok := cmd.(Validator); ok {
-		if err := v.Validate(); err != nil {
-			return nil, &ledgerAskError{err}
-		}
-	}
-	if err := p.problem(); err != nil {
-		return nil, &ledgerAskError{err}
+	if err := p.check(cmd); err != nil {
+		return nil, err
 	}
 	if err := c.refuseLostTransfer(ctx, tx, l, p.namespace, p.id); err != nil {
 		if try {
@@ -359,32 +354,17 @@ func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, me
 		return nil, fmt.Errorf("the accounts of transfer %s of ledger %s: %w", p.transfer.Name, l.Name, err)
 	}
 
-	at, recorded := c.stepDates(p.at)
-	event, step := l.Pending, TransferPending
-	if p.transfer.Instant {
-		event, step = l.Settle.Event, TransferSettled
-	}
-	payer, receiver := stepCounters(step, true, p.amount)
-	payload, err := c.ledgerEvent(event, p.content, at, at)
+	entry, changes, err := c.firstEvent(p, minimum, c.workflowNow(), meta)
 	if err != nil {
 		return nil, err
 	}
-	name, schemaVersion, err := c.eventNameOf(payload)
-	if err != nil {
-		return nil, err
-	}
-	evt := &Event{
-		Service: c.reg.Service, Namespace: p.namespace, AggregateType: l.Name, AggregateID: p.id, Version: 1,
-		Type: name, SchemaVersion: schemaVersion, At: recorded, Meta: meta, Data: payload, Command: cmd.LoomCommand(),
-	}
+	evt := entry.evt
 	if try {
 		evt.GlobalSeq = math.MaxInt64 // no entry has it
 	} else if err := c.appendEvents(ctx, tx, []*Event{evt}); err != nil {
 		return nil, err
 	}
 
-	changes := []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}
-	entry := ledgerEntry{evt: evt, transfer: p.transfer.Name, step: string(step), unit: p.unit, at: at, countsFrom: at}
 	err = c.writeLedgerStep(ctx, tx, entry, changes)
 	var refused refusedAccounts
 	if errors.As(err, &refused) {
@@ -406,6 +386,43 @@ func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, me
 		}
 	}
 	return evt, nil
+}
+
+// check refuses a transfer that cannot be posted, whatever the balances are.
+func (p *posting) check(cmd Command) error {
+	if v, ok := cmd.(Validator); ok {
+		if err := v.Validate(); err != nil {
+			return &ledgerAskError{err}
+		}
+	}
+	if err := p.problem(); err != nil {
+		return &ledgerAskError{err}
+	}
+	return nil
+}
+
+// firstEvent is the event of a new transfer, and what it changes.
+func (c *Client) firstEvent(p *posting, minimum *int64, now time.Time, meta Metadata) (entry ledgerEntry, changes []ledgerChange, err error) {
+	at, recorded := stepDates(p.at, now)
+	event, step := p.ledger.Pending, TransferPending
+	if p.transfer.Instant {
+		event, step = p.ledger.Settle.Event, TransferSettled
+	}
+	payload, err := c.ledgerEvent(event, p.content, at, at)
+	if err != nil {
+		return entry, nil, err
+	}
+	name, schemaVersion, err := c.eventNameOf(payload)
+	if err != nil {
+		return entry, nil, err
+	}
+	evt := &Event{
+		Service: c.reg.Service, Namespace: p.namespace, AggregateType: p.ledger.Name, AggregateID: p.id, Version: 1,
+		Type: name, SchemaVersion: schemaVersion, At: recorded, Meta: meta, Data: payload, Command: p.transfer.Command,
+	}
+	payer, receiver := stepCounters(step, true, p.amount)
+	entry = ledgerEntry{evt: evt, transfer: p.transfer.Name, step: string(step), unit: p.unit, at: at, countsFrom: at}
+	return entry, []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}, nil
 }
 
 // ledgerEvent makes the generated event of a step from its content, or refuses it if

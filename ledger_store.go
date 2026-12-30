@@ -115,21 +115,8 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 		for _, by := range ch.by.list() {
 			args = append(args, by)
 		}
-		for i, by := range ch.by.list() {
-			limit := int64(ledgerLimit)
-			if i >= 4 || e.reported { // MovedIn and MovedOut may always use them all
-				limit = math.MaxInt64
-			}
-			low, high := ledgerRoom(by, limit)
-			if i == 0 && ch.minimum != nil {
-				// by is below zero here, and a minimum is zero or more
-				if *ch.minimum > math.MaxInt64+by {
-					low, high = 0, -1 // no number is enough, and none is between these
-				} else {
-					low = max(low, *ch.minimum-by)
-				}
-			}
-			args = append(args, low, high)
+		for _, room := range ch.room(e.reported) {
+			args = append(args, room[0], room[1])
 		}
 		args = append(args, !ch.guarded())
 		tag, err := tx.Exec(ctx, addToBalanceSQL, args...)
@@ -149,6 +136,27 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 		}
 	}
 	return refused.orNil()
+}
+
+// room is between what each counter must be for the change to be made.
+func (ch ledgerChange) room(reported bool) (room [6][2]int64) {
+	for i, by := range ch.by.list() {
+		limit := int64(ledgerLimit)
+		if i >= 4 || reported { // MovedIn and MovedOut may always use them all
+			limit = math.MaxInt64
+		}
+		low, high := ledgerRoom(by, limit)
+		if i == 0 && ch.minimum != nil {
+			// by is below zero here, and a minimum is zero or more
+			if *ch.minimum > math.MaxInt64+by {
+				low, high = 0, -1 // no number is enough, and none is between these
+			} else {
+				low = max(low, *ch.minimum-by)
+			}
+		}
+		room[i] = [2]int64{low, high}
+	}
+	return room
 }
 
 // ledgerRoom is between what a counter must be for by to be added, so that the sum
@@ -178,11 +186,16 @@ func (c *Client) ledgerRefusal(ctx context.Context, tx Tx, key []any, e ledgerEn
 	if held && ch.guarded() {
 		return &AccountHeldError{Account: ch.account, Unit: e.unit}
 	}
+	return ch.refusal(e.unit, available)
+}
+
+// refusal says why a new transfer has no room in an account with so much available.
+func (ch ledgerChange) refusal(unit string, available int64) error {
 	// a minimum is zero or more, so what is above it is a number that fits
 	if ch.minimum != nil && (available < *ch.minimum || available-*ch.minimum < -ch.by.Available) {
-		return &InsufficientError{Account: ch.account, Unit: e.unit, Available: available, Asked: -ch.by.Available, Min: *ch.minimum}
+		return &InsufficientError{Account: ch.account, Unit: unit, Available: available, Asked: -ch.by.Available, Min: *ch.minimum}
 	}
-	return &LedgerRangeError{Account: ch.account, Unit: e.unit, Amount: max(ch.by.Balance, -ch.by.Balance)}
+	return &LedgerRangeError{Account: ch.account, Unit: unit, Amount: max(ch.by.Balance, -ch.by.Balance)}
 }
 
 // errNoLedger is a ledger that Migrate has not written to this store.

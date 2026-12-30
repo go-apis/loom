@@ -227,6 +227,9 @@ func (c *Client) Rebuild(ctx context.Context, projection string) error {
 		}
 	}
 	if def == nil {
+		if err := c.reg.notForLedgers("rebuild", projection, rebuildsItself); err != nil {
+			return err
+		}
 		return fmt.Errorf("loom: unknown projection %s", projection)
 	}
 	tx, err := c.db.Begin(ctx)

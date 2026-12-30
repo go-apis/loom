@@ -115,6 +115,9 @@ func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *Reb
 		}
 	}
 	if def == nil {
+		if err := c.reg.notForLedgers("rebuild", projection, rebuildsItself); err != nil {
+			return err
+		}
 		return fmt.Errorf("loom: unknown projection %s", projection)
 	}
 	var o RebuildOnlineOptions

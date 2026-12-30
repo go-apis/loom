@@ -229,6 +229,11 @@ func (c *Client) readTransfer(ctx context.Context, q querier, l *LedgerDef, name
 	if err != nil {
 		return nil, err
 	}
+	return l.soFar(id, events)
+}
+
+// soFar is the transfer that these events are.
+func (l *LedgerDef) soFar(id uuid.UUID, events []*Event) (*transferSoFar, error) {
 	was := &transferSoFar{steps: make([]transferStep, len(events))}
 	for i, evt := range events {
 		step := &was.steps[i]
@@ -273,62 +278,93 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	if err := stalePlan(ctx, cmd, len(was.steps)); err != nil {
 		return nil, err
 	}
+	amount, takes, err := s.decide(was)
+	if err != nil || !takes {
+		return nil, err
+	}
+	entry, changes, err := c.laterEvent(s, was, amount, c.workflowNow(), meta)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.appendStep(ctx, tx, entry.evt); err != nil {
+		return nil, err
+	}
+	err = c.writeLedgerStep(ctx, tx, entry, changes)
+	if err == nil {
+		err = c.countStep(ctx, tx, totals, l, was, s.to, entry, amount)
+	}
+	if err == nil && was.state == TransferPending {
+		err = c.endsWaiting(ctx, tx, l, &was.steps[0])
+	}
+	if err != nil {
+		return nil, err
+	}
+	return entry.evt, nil
+}
+
+// decide is the amount that the step moves, and whether there is anything to do, or why the transfer
+// cannot take it.
+func (s *laterStep) decide(was *transferSoFar) (amount int64, takes bool, err error) {
 	if s.ifPending && was.state != TransferPending {
-		return nil, nil
+		return 0, false, nil
 	}
 	// a repeat gets its first answer, whatever has happened since
 	if step := s.before(was); step != nil {
 		if differs := s.differsFrom(step); len(differs) > 0 {
-			return nil, &TransferMismatchError{Ledger: l.Name, TransferID: s.TransferID, Step: s.to, ReturnID: s.ReturnID, Fields: differs}
+			err = &TransferMismatchError{Ledger: s.ledger.Name, TransferID: s.TransferID, Step: s.to, ReturnID: s.ReturnID, Fields: differs}
 		}
-		return nil, nil
+		return 0, false, err
 	}
 	from := TransferPending
 	if s.to == TransferReturned {
 		from = TransferSettled
 	}
-	if was.state != from {
-		return nil, s.refusal(was)
+	switch {
+	case was.state != from:
+		return 0, false, s.refusal(was)
+	case s.to != TransferReturned:
+		return was.steps[0].Amount, true, nil
+	case s.Amount <= 0:
+		return 0, false, &ledgerAskError{fmt.Errorf("what comes back is above zero, not %d", s.Amount)}
+	case s.Amount > was.left():
+		return 0, false, s.refusal(was)
 	}
+	return s.Amount, true, nil
+}
 
-	first, last := was.steps[0], was.steps[len(was.steps)-1]
-	amount := first.Amount
-	if s.to == TransferReturned {
-		amount = s.Amount
-		if amount <= 0 {
-			return nil, &ledgerAskError{fmt.Errorf("what comes back is above zero, not %d", amount)}
-		}
-		if amount > was.left() {
-			return nil, s.refusal(was)
-		}
-	}
-
-	payer, receiver := stepCounters(s.to, false, amount)
-	at, recorded := c.stepDates(s.at)
+// laterEvent is the event of a step that moves this amount, and what it changes. A
+// field of the transfer that this build does not have is written all the same (goOn), so any
+// build can record what has happened, and nothing of the transfer is lost. Its policies
+// get the event as this build knows it.
+func (c *Client) laterEvent(s *laterStep, was *transferSoFar, amount int64, now time.Time, meta Metadata) (entry ledgerEntry, changes []ledgerChange, err error) {
+	l, first, last := s.ledger, &was.steps[0], &was.steps[len(was.steps)-1]
+	at, recorded := stepDates(s.at, now)
 	step := transferStep{Amount: amount, At: at, Reason: s.Reason, ReturnID: s.ReturnID}
-	more := was.goesOn(s.to, &step)
+	raw, err := goOn(first.evt.raw, was.goesOn(s.to, &step))
+	if err != nil {
+		return entry, nil, err
+	}
+	def := c.reg.eventDef(s.def.Event)
+	if def == nil {
+		return entry, nil, &UnknownEventError{Type: s.def.Event}
+	}
+	payload := def.New()
+	if err := json.Unmarshal(raw, payload); err != nil {
+		return entry, nil, fmt.Errorf("the event %s of this build cannot say what the transfer says: %w", s.def.Event, err)
+	}
 	evt := &Event{
 		Service: c.reg.Service, Namespace: s.Namespace, AggregateType: l.Name, AggregateID: s.TransferID, Version: last.evt.Version + 1,
-		At: recorded, Meta: meta, Command: s.def.Command,
+		At: recorded, Meta: meta, Command: s.def.Command, Data: payload, raw: raw,
 	}
-	if err := c.appendStep(ctx, tx, evt, s.def.Event, first.evt.raw, more); err != nil {
-		return nil, err
+	if evt.Type, evt.SchemaVersion, err = c.eventNameOf(payload); err != nil {
+		return entry, nil, err
 	}
-	entry := ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: step.CountsFrom, reported: true}
-	err = c.writeLedgerStep(ctx, tx, entry, []ledgerChange{
+	payer, receiver := stepCounters(s.to, false, amount)
+	entry = ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: step.CountsFrom, reported: true}
+	return entry, []ledgerChange{
 		{account: LedgerAccount{Ledger: l.Name, Name: first.From, ID: first.FromID}, by: payer},
 		{account: LedgerAccount{Ledger: l.Name, Name: first.To, ID: first.ToID}, by: receiver},
-	})
-	if err == nil {
-		err = c.countStep(ctx, tx, totals, l, was, s.to, entry, amount)
-	}
-	if err == nil && was.state == TransferPending {
-		err = c.endsWaiting(ctx, tx, l, &first)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return evt, nil
+	}, nil
 }
 
 // stepCounters is what a step adds to the two accounts of its transfer: the table of section 1 of
@@ -354,28 +390,12 @@ func stepCounters(step TransferState, first bool, amount int64) (payer, receiver
 	return payer, receiver
 }
 
-// appendStep appends the event of a later step (goOn). A
-// field of the transfer that this build does not have is written all the same, so any
-// build can record what has happened, and nothing of the transfer is lost. Its policies
-// get the event as this build knows it.
-func (c *Client) appendStep(ctx context.Context, tx Tx, evt *Event, event string, first json.RawMessage, more map[string]any) error {
-	raw, err := goOn(first, more)
-	if err != nil {
-		return err
-	}
-	def := c.reg.eventDef(event)
-	if def == nil {
-		return &UnknownEventError{Type: event}
-	}
-	payload := def.New()
-	if err := json.Unmarshal(raw, payload); err != nil {
-		return fmt.Errorf("the event %s of this build cannot say what the transfer says: %w", event, err)
-	}
-	if evt.Type, evt.SchemaVersion, err = c.eventNameOf(payload); err != nil {
-		return err
-	}
-	evt.Data = json.RawMessage(raw)
-	err = c.appendEvents(ctx, tx, []*Event{evt})
+// appendStep appends the event of a later step with all that it says, also what this build does not
+// know (laterEvent).
+func (c *Client) appendStep(ctx context.Context, tx Tx, evt *Event) error {
+	payload := evt.Data
+	evt.Data, evt.raw = json.RawMessage(evt.raw), nil
+	err := c.appendEvents(ctx, tx, []*Event{evt})
 	evt.Data = payload
 	return err
 }
@@ -384,8 +404,16 @@ func (c *Client) appendStep(ctx context.Context, tx Tx, evt *Event, event string
 // then be paid.
 func (c *Client) refuseReplaces(ctx context.Context, tx Tx, p *posting) error {
 	was, err := c.readTransfer(ctx, tx, p.ledger, p.namespace, p.replaces)
-	if err != nil || was.state == TransferFailed || was.state == TransferReturned {
+	if err != nil {
 		return err
+	}
+	return p.mayReplace(was)
+}
+
+// mayReplace refuses to post the transfer in place of was, unless that is over.
+func (p *posting) mayReplace(was *transferSoFar) error {
+	if was.state == TransferFailed || was.state == TransferReturned {
+		return nil
 	}
 	return fmt.Errorf("replaces must name a transfer that failed or came back in full: %w",
 		&TransferStateError{Ledger: p.ledger.Name, TransferID: p.replaces, State: was.state, Asked: "replaced"})
@@ -425,8 +453,8 @@ func givenDate(at time.Time) *time.Time {
 // stepDates are the date of a step and that of recording it. Only a date that Loom
 // filled in is the date of recording: that is how sameDate tells it from one that was
 // given.
-func (c *Client) stepDates(given *time.Time) (at, recorded time.Time) {
-	recorded = c.workflowNow().UTC().Truncate(time.Microsecond)
+func stepDates(given *time.Time, now time.Time) (at, recorded time.Time) {
+	recorded = now.UTC().Truncate(time.Microsecond)
 	if given == nil {
 		return recorded, recorded
 	}

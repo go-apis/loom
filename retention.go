@@ -81,6 +81,9 @@ func (c *Client) archiveEvents(ctx context.Context, aggregate string) (int, erro
 	if c.retentionDryRun {
 		return 0, fmt.Errorf("loom: retention is in dry-run mode")
 	}
+	if err := c.reg.notForLedgers("archive", aggregate, keepsSteps); err != nil {
+		return 0, err
+	}
 	a := c.reg.aggregateDef(aggregate)
 	if a == nil || c.archiveAge(a) == 0 {
 		return 0, fmt.Errorf("loom: no archive policy for %q", aggregate)
@@ -187,6 +190,9 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 // PreviewArchive reports inventory and eligibility for an exact aggregate and
 // namespace using its deployment policy. Like PreviewRetention, it only reads.
 func (c *Client) PreviewArchive(ctx context.Context, aggregate, namespace string, policy ArchivePolicy) (RetentionPreview, error) {
+	if err := c.reg.notForLedgers("archive", aggregate, keepsSteps); err != nil {
+		return RetentionPreview{}, err
+	}
 	now := nowUTC()
 	stats, err := c.retentionStats(ctx, now, " AND e.aggregate_type=$6 AND e.namespace=$7", []any{aggregate, namespace})
 	if err != nil {

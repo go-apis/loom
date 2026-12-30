@@ -138,11 +138,8 @@ func (c *Client) balance(ctx context.Context, q querier, namespace string, accou
 // It adds up the steps of the account, so it takes longer the more there are.
 func (c *Client) BalanceAt(ctx context.Context, query BalanceQuery) (LedgerBalance, error) {
 	a, unit, err := c.readsAccount(ctx, c.db, query.Namespace, query.Account, query.Unit, true)
-	if err == nil && query.At.IsZero() {
-		err = errors.New("the date is missing: Balance is what the account has now")
-	}
-	if err == nil && (query.At.UTC().Year() < 0 || query.At.UTC().Year() > 9999) {
-		err = errors.New("the date is not in the years 0 to 9999, which a step can have")
+	if err == nil {
+		err = query.problem()
 	}
 	if err != nil {
 		return LedgerBalance{}, fmt.Errorf("loom: balance at a date: %w", err)
@@ -175,6 +172,16 @@ func (c *Client) BalanceAt(ctx context.Context, query BalanceQuery) (LedgerBalan
 		at[i] = sum.Int64()
 	}
 	return LedgerBalance{Available: at[0], Balance: at[1], PendingIn: at[2], PendingOut: at[3]}, nil
+}
+
+func (query *BalanceQuery) problem() error {
+	if query.At.IsZero() {
+		return errors.New("the date is missing: Balance is what the account has now")
+	}
+	if year := query.At.UTC().Year(); year < 0 || year > 9999 {
+		return errors.New("the date is not in the years 0 to 9999, which a step can have")
+	}
+	return nil
 }
 
 // Steps that count from other dates may be left out, so a sum of entries may pass the 64
@@ -213,8 +220,8 @@ func ledgerSum(parts [ledgerParts]int64) *big.Int {
 // that is recorded meanwhile comes at the end, whatever its date is, so each is read once.
 func (c *Client) Statement(ctx context.Context, query StatementQuery) ([]StatementEntry, error) {
 	a, unit, err := c.readsAccount(ctx, c.db, query.Namespace, query.Account, query.Unit, false)
-	if err == nil && (query.Limit < 1 || query.Limit > 1000) {
-		err = errors.New("the limit is from 1 to 1000")
+	if err == nil {
+		err = query.problem()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("loom: statement: %w", err)
@@ -245,6 +252,13 @@ func (c *Client) Statement(ctx context.Context, query StatementQuery) ([]Stateme
 	return out, rows.Err()
 }
 
+func (query *StatementQuery) problem() error {
+	if query.Limit < 1 || query.Limit > 1000 {
+		return errors.New("the limit is from 1 to 1000")
+	}
+	return nil
+}
+
 // readsAccount is the account and unit that a caller asks for. It refuses what this build
 // does not declare and an account without its id: nothing would be found, and that would
 // look like an account that has nothing. Without needsUnit, an empty unit is every unit.
@@ -257,6 +271,12 @@ func (c *Client) readsAccount(ctx context.Context, q querier, namespace string, 
 	if err != nil {
 		return a, "", err
 	}
+	unit, err = l.asks(a, unit, needsUnit)
+	return a, unit, err
+}
+
+// asks is the unit that somebody asks for who reads this account (readsAccount).
+func (l *LedgerDef) asks(a LedgerAccount, unit string, needsUnit bool) (string, error) {
 	declared := false
 	for _, d := range l.Accounts {
 		if d.Name != a.Name {
@@ -265,24 +285,24 @@ func (c *Client) readsAccount(ctx context.Context, q querier, namespace string, 
 		declared = true
 		if d.HasID != (a.ID != uuid.Nil) {
 			if d.HasID {
-				return a, "", fmt.Errorf("the id of %s is missing", a)
+				return "", fmt.Errorf("the id of %s is missing", a)
 			}
-			return a, "", fmt.Errorf("%s has an id, and a namespace has one account of that name", a)
+			return "", fmt.Errorf("%s has an id, and a namespace has one account of that name", a)
 		}
 	}
 	switch {
 	case !declared:
-		return a, "", fmt.Errorf("ledger %s has no account %q in this build", a.Ledger, a.Name)
+		return "", fmt.Errorf("ledger %s has no account %q in this build", a.Ledger, a.Name)
 	case !l.UnitPerTransfer && unit == "":
 		unit = l.Unit
 	case !l.UnitPerTransfer && unit != l.Unit:
-		return a, "", fmt.Errorf("ledger %s counts in %s, not in %q", l.Name, l.Unit, unit)
+		return "", fmt.Errorf("ledger %s counts in %s, not in %q", l.Name, l.Unit, unit)
 	case unit == "" && needsUnit:
-		return a, "", fmt.Errorf("the unit is missing: ledger %s keeps a balance for each, such as USD", l.Name)
+		return "", fmt.Errorf("the unit is missing: ledger %s keeps a balance for each, such as USD", l.Name)
 	case unit != strings.TrimSpace(unit):
-		return a, "", fmt.Errorf("the unit %q has a space around it", unit)
+		return "", fmt.Errorf("the unit %q has a space around it", unit)
 	}
-	return a, unit, nil
+	return unit, nil
 }
 
 // readsLedger is a ledger that this build may read: one that the store has, and counts as
@@ -322,10 +342,15 @@ func (c *Client) transfer(ctx context.Context, q querier, ledger, namespace stri
 	if err != nil {
 		return nil, fmt.Errorf("loom: transfer: %w", err)
 	}
+	return c.transferView(l, namespace, id, was)
+}
+
+// transferView is a transfer as a reader gets it, nil if it has no steps.
+func (c *Client) transferView(l *LedgerDef, namespace string, id uuid.UUID, was *transferSoFar) (*LedgerTransfer, error) {
 	if len(was.steps) == 0 {
 		return nil, nil
 	}
-	first := was.steps[0]
+	ledger, first := l.Name, was.steps[0]
 	posted, err := c.decodeEvent(first.evt)
 	if err != nil {
 		return nil, fmt.Errorf("loom: transfer %s: %w", id, err)

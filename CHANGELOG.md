@@ -209,6 +209,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **The commands of a ledger are closed to callers from outside unless the schema opens them** with `@role` or `@allow` on the transfer, or with `settle @role(…)`,
   `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`, `ACCOUNT_HELD`,
   `TRANSFER_NOT_FOUND` or `TRANSFER_REFUSED`, also in the failures of a batch (`BatchFailure.Code`) and in the answer to `POST /batches`. Amounts and balances are strings of digits on every surface, and an amount that is sent as a number is refused.
+- **`loomtest.Ledgers` holds ledgers in memory**: it posts and steps transfers, and reads balances, statements, totals and transfers with no database, by the rules and with the errors of the
+  runtime. `loomtest.Reader` has a field `Ledgers` for handlers that read one.
+- **The rest of Loom knows ledgers.** `Reset` of a PostgreSQL store with a ledger waits until nobody writes, so that no transfer is left without its balances. If that does not come
+  within `Config.LogLockWait` it is a `loom.ErrResetBusy`, and nothing is changed. Archiving, restoring, forking, capturing, snapshots, history and a projection rebuild refuse the name of a ledger plainly. A replay of an
+  instance runs in a store with a ledger that was only migrated.
 - **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
   `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through
   what every account has. Each line has the `scale` that the store keeps, so the amounts of a ledger that the build does not declare are shown right too.

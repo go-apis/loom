@@ -81,6 +81,9 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		return nil, err
 	}
 	defer leave()
+	if err := c.reg.notForLedgers("fork", opts.Aggregate, staysInItsStore); err != nil {
+		return nil, err
+	}
 	agg := c.reg.aggregateDef(opts.Aggregate)
 	switch {
 	case agg == nil:

@@ -27,6 +27,11 @@ import (
 // barriers keep an outside name from being used twice, and the audit is
 // append-only.
 //
+// A store with a ledger is emptied in a moment in which nobody writes to it, so
+// that no transfer is left without its balances, nor a balance without its
+// transfer. Dispatches that come meanwhile wait. If no such moment comes within
+// Config.LogLockWait, the answer is ErrResetBusy and nothing is changed.
+//
 // Scope: the WHOLE schema, every service sharing it — the log is one
 // table, so there is no per-service reset. Sequences are NOT restarted:
 // a running fan-out reader holds its position in memory, and continuing
@@ -41,6 +46,12 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	defer leave()
+	return c.resetUntilFree(ctx)
+}
+
+// resetOnce is one attempt of Reset. Its error is errResetAgain if others were
+// in the way.
+func (c *Client) resetOnce(ctx context.Context) ([]string, error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -91,6 +102,13 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("no loom tables in the current schema")
 	}
 
+	ledgers := slices.Contains(tables, "loom_ledgers")
+	if ledgers && c.pool != nil {
+		if err := c.fenceLedgers(ctx, tx, tables); err != nil {
+			return nil, err
+		}
+	}
+
 	if slices.Contains(tables, "loom_resources") {
 		if err := c.resetResources(ctx, tx); err != nil {
 			return nil, err
@@ -105,9 +123,7 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 
 	// What a ledger counts in, its minimums and its totals are its schema, not
 	// data: a transfer after the reset still obeys them.
-	tables = slices.DeleteFunc(tables, func(t string) bool {
-		return t == "loom_ledgers" || t == "loom_ledger_accounts" || t == "loom_ledger_transfers" || t == "loom_ledger_total_rules"
-	})
+	tables = slices.DeleteFunc(tables, func(t string) bool { return slices.Contains(ledgerDeclarations, t) })
 
 	paging := slices.Contains(tables, "loom_page_scopes")
 	if paging && c.pool != nil {
@@ -118,6 +134,7 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 	// no loom table references another, so the order is free; a
 	// partitioned series parent's DELETE also empties its partitions
 	var resetRevisions bool
+	logLast := !ledgers && c.pool != nil && slices.Contains(tables, "loom_events")
 	for _, t := range tables {
 		// Row triggers can recreate projection revision records during this sweep.
 		if t == "loom_page_scopes" || t == "loom_page_keys" {
@@ -125,6 +142,9 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		}
 		if t == "loom_entity_revisions" {
 			resetRevisions = true
+			continue
+		}
+		if t == "loom_events" && logLast {
 			continue
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM `+pgx.Identifier{t}.Sanitize()); err != nil {
@@ -157,6 +177,11 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 	}
 	if resetRevisions {
 		if _, err := tx.Exec(ctx, `DELETE FROM loom_entity_revisions`); err != nil {
+			return nil, err
+		}
+	}
+	if logLast {
+		if err := emptyLogLast(ctx, tx); err != nil {
 			return nil, err
 		}
 	}

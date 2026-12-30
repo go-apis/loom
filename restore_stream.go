@@ -49,6 +49,9 @@ func (c *Client) RestoreStream(ctx context.Context, aggregate, namespace string,
 	if c.retentionDryRun {
 		return 0, errors.New("loom: retention is in dry-run mode")
 	}
+	if err := c.reg.notForLedgers("restore", aggregate, keepsSteps); err != nil {
+		return 0, err
+	}
 	scope := []any{c.reg.Service, aggregate, namespace, id}
 	expected, last, archived, err := c.restoreSnapshot(ctx, scope)
 	if err != nil || !archived {

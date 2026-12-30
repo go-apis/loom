@@ -667,7 +667,12 @@ several transfers in one dispatch are all posted or none, and a refused transfer
 - **`*loom.LedgerRangeError`**: a new transfer takes no balance further than 2^62-1 from zero, half of what 64 bits hold. All
   that came into an account, or went out of it, has to fit 64 bits too, less what failed or came back: 92 billion for each unit at 8 decimals. So a
   transfer that fails or comes back always has room.
-- **A transfer is never deleted.** `DeleteStream` refuses its id with `loom.ErrTransferStays`.
+- **A transfer is never deleted.** `DeleteStream` refuses its id with `loom.ErrTransferStays`. A transfer is not archived, forked or captured either, and has no snapshots: what works on aggregates
+  says that the name is a ledger ([the whole list](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md#the-rest-of-loom)).
+- **`Reset` empties a ledger as a whole**, and keeps what it declares. On PostgreSQL it waits for a moment in which nobody writes, for at most `Config.LogLockWait`. After that it is a
+  `loom.ErrResetBusy`, and nothing is changed: stop the callers, and reset again.
+- **A policy may go from a record to a ledger, or from a ledger to a record.** If both directions are busy on the same record at once, PostgreSQL may end one unit of work with a deadlock (`40P01`), as it may
+  without a ledger. Nothing of it is kept, and Loom does not repeat it: ask again with the same `TransferID`.
 - **The store keeps the declaration.** `Migrate` writes the unit, the scale and the minimums, and every build obeys what is stored,
   also one from before a new `min`. Until `Migrate` has run, a transfer is refused. If builds state a `Config.Release`, the `Migrate` of an
   older one leaves the minimums of a newer one alone. Without releases, the last `Migrate` decides, and logs a warning
@@ -1742,6 +1747,20 @@ loomtest.Reaction(t, reg, "raiseOnOrder").
 `Reading(...)` fakes `loom.Load` for reactions that read state. Effects,
 projections, timers and batches stay e2e territory — this harness tests
 domain decisions, not delivery.
+
+A [ledger](#ledgers-money-credits-and-stock) is held in memory: `Given` posts and steps transfers, `When` runs commands in one unit of work, and it
+answers the reads of a `loom.Client` with the errors of the runtime. As `Reader.Ledgers` it is also what a handler reads
+with `loom.Balance`, and what the timers of a scenario post to:
+
+```go
+books := loomtest.Ledgers(t, reg).
+    Given(&loomgen.PostPurchase{Namespace: "ns", TransferID: id, Customer: customer, Amount: 10})
+books.When(&loomgen.PostUnlock{Namespace: "ns", TransferID: other, Customer: customer, Amount: 11}).
+    ThenError("is too much")
+has, err := books.Balance(ctx, "ns", customer, "") // still 10
+```
+
+It runs no policies and does not check the room of a yearly total.
 
 For those, and for anything else that needs the store, `loomtest.Postgres(t)`
 gives the test a database of its own on a real server: it creates one on

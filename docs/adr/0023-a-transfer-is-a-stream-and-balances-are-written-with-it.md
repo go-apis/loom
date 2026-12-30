@@ -8,7 +8,7 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them, yearly totals, serving them, and proving and repairing them are built.
+in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them, yearly totals, serving them, proving and repairing them, and what the rest of Loom does with them are built.
 
 ## Context
 
@@ -241,6 +241,52 @@ A ledger's command takes the service's log lock before it reads anything that it
 then changes the balance rows in the order of their keys. So two transfers never spend the same money, and two that
 share accounts in opposite directions do not block each other. SQLite has one writer at a time.
 
+A record is locked when its command begins, before its handler runs, and its events are appended after that. So a unit of work may lock a record and then the log, or, if a transfer's policy
+changes a record, the log and then the record. A record's policies run in its unit of work as well. These are all the orders on PostgreSQL:
+
+| Two units of work at once | What happens | Subtest of `TestLedgerLifecycle` |
+| --- | --- | --- |
+| Transfers, in any order and with any accounts | Safe: the second waits for the log lock | `reset while transfers are posted`; `TestLedgerPostTogether` |
+| Both lock the record first, and post by a policy | Safe: the second waits for the record | `record and many callers` |
+| Both post first, and change the record by a policy | Safe: the second waits for the log lock | `record and many callers` |
+| One locks a record that exists and then the log, the other the log and then that record | **Refused as today.** They wait for each other until PostgreSQL ends one after its `deadlock_timeout` (1 s), with `40P01`. Nothing of that one is kept. Loom hands the error to the caller and does not repeat it, exactly as with an aggregate in the place of the ledger | `record in crossing order`, which does both |
+| The same, and the record is new | **Retried as today.** There is no row to lock. The one that adds it second gets a `ConflictError`, and `Dispatch` runs it again | `record that is new` |
+| Two records, locked in opposite orders, with a transfer in between | Refused as today, as in crossing order. It needs no ledger | |
+| A plan and a unit of work | A plan takes no log lock, and holds the rows that it has written until it is rolled back. A unit of work that needs the same rows waits for it. If the two need them in opposite orders, PostgreSQL ends one of them, as it does for a plan of a record | `plan without the log lock` |
+
+Whoever is ended as a deadlock can ask again: with the same `TransferID` nothing is posted twice. A service in which both directions are busy on the same records avoids the wait by always beginning at the
+same side. On SQLite none of this arises: a unit of work begins as the one writer. In either direction, what the ledger or the record refuses leaves nothing of the other (`record in both directions`).
+
+### The rest of Loom
+
+What else works on a store either does the right thing with a ledger or refuses, and then says that the name is a ledger and what to use instead.
+Each answer has a subtest of `TestLedgerLifecycle` (`internal/e2e`), which runs on PostgreSQL and SQLite unless the table says otherwise.
+
+| Operation | With a ledger | Subtest |
+| --- | --- | --- |
+| `DeleteStream`, `PreviewDeleteStream` | refuse an id that a transfer has with `ErrTransferStays`, also one that is posted at the same moment, and also if the build declares no ledger | `delete at the same moment` |
+| `Reset` | empties the steps, entries, balances, totals and what is pending together, and keeps the declarations; see below | `reset at each step`, `reset while transfers are posted`; on PostgreSQL also `reset beside a record`, `reset and a first ledger`, `reset gives up`, `reset without a ledger` |
+| `Rebuild`, `RebuildOnline` | rebuild a projection that folds the steps, and leave the ledger alone. For the name of a ledger they refuse, and point to `loom ledger rebuild` | `projections` |
+| `ArchiveEvents`, `PreviewArchive`, `RestoreStream` | refuse a ledger: its steps stay in the log | `retention` |
+| Retention in the background, `PreviewRetention` | pass over ledgers | `retention` |
+| Snapshots: as a stream grows, and `BackfillSnapshots` | a transfer has none. The backfill refuses a ledger by name, and passes over it when it does all | `snapshots` |
+| `Shred` | takes nothing from a step, which holds ids and nothing that a key has sealed. The transfer goes on | `shred` |
+| `ExportEvents` | has every step, with amounts that lose no digit. All balances can be added up from the export | `export` |
+| `ReplayProcess` | runs the reaction again. What it posts has the same `TransferID`, so it is posted once | `replay of a process` |
+| `InspectHistory` | refuses a ledger. `BalanceAt` with `RecordedBy` says what was known at a position | `history` |
+| `ForkStream` | refuses a ledger. A fork of an aggregate moves no money: it runs no policy, and what the copy posts later is in its own namespace | `fork` |
+| `CaptureFixture` | refuses a ledger. A capture of an aggregate has nothing of a ledger, and `FixtureOmissions` names its tables | `capture` |
+| Replay of an instance | begins with a ledger that has nothing, also in a store that was migrated already. A store with a transfer is not empty, and is refused | `replay of an instance` |
+| `Plan` | leaves no step, entry, balance, total, timer or waiting transfer. Its policies see the balances that it worked out. It takes no log lock on PostgreSQL | `plan`, and on PostgreSQL `plan without the log lock` |
+| `loomtest` | `loomtest.Ledgers` posts, steps and reads in memory. Given the same commands, it has the same errors and reads as a store | `loomtest` |
+
+A step is in several tables, and a reset empties one after the other. So **`Reset` first finds a moment in which nobody writes**. On PostgreSQL it takes the log locks of
+all services that have a ledger there, in their queue, and then locks all tables. Whoever has the log lock writes to its end first, and whoever waits for it has written nothing of a ledger.
+Such a one may have locked other rows already, those of a record for example, and would then wait for the reset while the reset waits for it. So each of the two waits ends
+after 300 ms. The reset then lets go of everything, the others get their turn, and it is made again. Both waits together are shorter than the second
+after which PostgreSQL looks for a deadlock, so with that setting as it comes no dispatch is ended because of a reset. After `Config.LogLockWait` it gives up with `ErrResetBusy` and has changed nothing. If a first ledger is migrated while a reset is under
+way, the reset sees that in its last statement, and is made again. A store without a ledger gets no more statements than before. On SQLite a reset is the one writer.
+
 ### Yearly totals
 
 A `total` ([section 9 of the specification](../../specs/loom-ledger.md)) is one more part of a ledger's block, and one more row changed by adding, in the
@@ -321,6 +367,7 @@ flag, which follows from the rules: nothing else says what the declaration was.
   the limit: transfers of one service are written one after another.
 - Entries and balances are copies of what the log says. They can be compared with it, and written again. That happens only on request.
 - A stream that holds a transfer can never be deleted, archived or thinned out.
+- `Reset` of a store with a ledger waits for its writers, and may end with `ErrResetBusy` if they never pause.
 - A build that does not know a ledger cannot read its events. The release floor stops such a build from starting once a
   transfer is posted.
 - A ledger's unit and scale are fixed from the first transfer: another scale would give the old numbers
@@ -332,6 +379,9 @@ flag, which follows from the rules: nothing else says what the declaration was.
 - **Stopping all transfers during a repair, or none.** The first stops a service for one bad row, and with the second an account spends what it does not have.
 - **Verifying under the log lock.** It would need no snapshot, and hold up every transfer for as long as it reads.
 - **The leader looks for transfers whose time is up.** It would need its own claims, retries, dead letters and share of the pool, all of which timers have.
+- **A reset that locks the tables first and then the log.** Whoever is next in the queue for the log then holds it and waits for the tables, so under steady traffic the reset never came through.
+- **`loomtest` with a SQLite file of its own.** It would need a file, and `Migrate`, for each test. In memory only the
+  storage is another one: what a step says, changes and may do is decided by the same code.
 - **Balances as a projection.** It runs after the commit, so a minimum could only be checked against an old
   number, and two transfers could spend the same money.
 - **A stream for each account.** One transfer would append to two streams, and every transfer of a busy account would
