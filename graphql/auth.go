@@ -160,7 +160,8 @@ type Decision struct {
 	// Fields lists the operation's requested selection paths, dotted
 	// through nested selections and joins ("id", "secretHash",
 	// "orders.status") — the whole tree the query can reach, fragments
-	// resolved. Empty on file/stream mounts. A policy that forbids a
+	// resolved. Empty on file/stream mounts, and when the instance behind
+	// an approval is decided (Config.ApprovalVisible). A policy that forbids a
 	// field denies the operation outright: the caller re-shapes the
 	// query, partial results never happen.
 	Fields []string

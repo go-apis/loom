@@ -377,9 +377,28 @@ func (c *Client) approval(ctx context.Context, q querier, aggregate, namespace s
 }
 
 // Approval reads one approval of an instance; nil when it has none of
-// that name.
+// that name. It checks no caller: VisibleApproval does.
 func (c *Client) Approval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) (*ApprovalRecord, error) {
 	return c.approval(ctx, c.db, aggregate, namespace, id, name, false)
+}
+
+// ApprovalVisibility reports whether the caller on ctx may see an approval.
+// An error stops the read.
+type ApprovalVisibility func(ctx context.Context, r ApprovalRecord) (bool, error)
+
+// VisibleApproval is Approval for a caller who may not see them all: nil when
+// there is none of that name, and when visible says no, so the caller cannot
+// tell the two apart. Give Approvals the same visible (ApprovalQuery.Visible)
+// and both show the same approvals. A nil visible shows any.
+func (c *Client) VisibleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, visible ApprovalVisibility) (*ApprovalRecord, error) {
+	rec, err := c.Approval(ctx, aggregate, namespace, id, name)
+	if err != nil || rec == nil || visible == nil {
+		return rec, err
+	}
+	if ok, err := visible(ctx, *rec); err != nil || !ok {
+		return nil, err
+	}
+	return rec, nil
 }
 
 // ApprovalQuery says which approvals to list.
@@ -393,8 +412,20 @@ type ApprovalQuery struct {
 	// Aggregate and ID keep one aggregate type's, or one instance's.
 	Aggregate string
 	ID        uuid.UUID
-	Limit     int
+	// Visible keeps the approvals it says yes to; nil keeps all. Limit
+	// counts only those, so a page never tells of an approval left out.
+	// It is asked of each approval in turn until the page is full: when few
+	// are visible, that can be every approval the other fields keep.
+	Visible ApprovalVisibility
+	Limit   int
+	// After reads the page past an approval: the last of the previous page
+	// of this same query. Nil reads the first page.
+	After *ApprovalRecord
 }
+
+// approvalScan is how many approvals a list reads at a time once its first
+// read has not filled the page.
+const approvalScan = 1000
 
 // Approvals lists approvals, those whose deadline is nearest first: what
 // is waiting on whom.
@@ -408,14 +439,50 @@ func (c *Client) Approvals(ctx context.Context, q ApprovalQuery) ([]ApprovalReco
 	if q.Limit <= 0 || q.Limit > 1000 {
 		q.Limit = 100
 	}
+	if q.Visible == nil {
+		return c.approvalPage(ctx, q)
+	}
+	out, limit := []ApprovalRecord{}, q.Limit
+	for {
+		recs, err := c.approvalPage(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range recs {
+			ok, err := q.Visible(ctx, r)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			if out = append(out, r); len(out) == limit {
+				return out, nil
+			}
+		}
+		if len(recs) < q.Limit {
+			return out, nil
+		}
+		q.After, q.Limit = &recs[len(recs)-1], approvalScan
+	}
+}
+
+// approvalPage reads one page of a query with its defaults set, whoever may
+// see it. The rows are closed when it returns, so Visible may read the store.
+func (c *Client) approvalPage(ctx context.Context, q ApprovalQuery) ([]ApprovalRecord, error) {
+	args := []any{c.reg.Service, q.Namespace, q.Status, q.Role, q.Aggregate, nullUUID(q.ID), q.Limit}
+	after := ""
+	if q.After != nil {
+		after = ` AND (deadline, aggregate_id, name, aggregate_type) > ($8, $9, $10, $11)`
+		args = append(args, q.After.Deadline, q.After.ID, q.After.Name, q.After.Aggregate)
+	}
 	rows, err := c.db.Query(ctx, `
 		SELECT `+approvalColumns+` FROM loom_approvals
 		WHERE service=$1 AND namespace=$2 AND status=$3
 		  AND ($4 = '' OR role = $4) AND ($5 = '' OR aggregate_type = $5)
-		  AND ($6::uuid IS NULL OR aggregate_id = $6)
-		ORDER BY deadline, aggregate_id, name
-		LIMIT $7`,
-		c.reg.Service, q.Namespace, q.Status, q.Role, q.Aggregate, nullUUID(q.ID), q.Limit)
+		  AND ($6::uuid IS NULL OR aggregate_id = $6)`+after+`
+		ORDER BY deadline, aggregate_id, name, aggregate_type
+		LIMIT $7`, args...)
 	if err != nil {
 		return nil, err
 	}

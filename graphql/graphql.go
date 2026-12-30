@@ -96,6 +96,12 @@ type Config struct {
 	// operation resolves to a Decision and this hook answers it (see
 	// auth.go). Delegate to DefaultPolicy for the stock rules.
 	Policy Policy
+	// ApprovalVisible says which approvals a caller is shown by the
+	// `approval` and `approvals` queries, once the namespace is allowed. It
+	// replaces the default, by which whoever may read the instance that asks
+	// (its aggregate's @role and @allow, under Policy) sees its approvals.
+	// The caller is AccessFrom(ctx). It does not decide who may answer.
+	ApprovalVisible loom.ApprovalVisibility
 	// Status adds the `serviceStatus` query: what each composed
 	// service's background work is doing (loom.Client.Status). It names
 	// no tenant, so under DefaultPolicy only All access reads it; a
@@ -196,7 +202,7 @@ func New(cfg Config) (http.Handler, error) {
 	if err := b.settingsFields(); err != nil {
 		return nil, err
 	}
-	if err := b.approvalFields(); err != nil {
+	if err := b.approvalFields(cfg.ApprovalVisible); err != nil {
 		return nil, err
 	}
 	if cfg.Status {

@@ -569,8 +569,11 @@ generated switches, folds from generated assignments.
   runner gives an open approval its declared action, by `deadline`,
   before the look that is told the wait has expired. The look reads how
   it came out with `LookingAt(ctx).Approval(name)`. The gateway serves
-  `approvals` and `answerApproval`, and checks the caller's role in the
-  namespace (`approval.go`, `graphql/approvals.go`). `WithdrawApproval`, in
+  `approval`, `approvals` and `answerApproval`. An answer needs the
+  approval's role in the namespace. A read shows the approvals of the
+  instances the caller may read, or those `Config.ApprovalVisible` allows,
+  chosen before the page is cut (`approval.go`, `graphql/approvals.go`).
+  `WithdrawApproval`, in
   a look or on the client, settles an open approval as `withdrawn`, with a
   reason, and ends its wait in the same transaction. An answer, a deadline
   and a withdrawal each settle only an open approval, so one of them stands.

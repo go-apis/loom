@@ -1278,7 +1278,26 @@ if refund, ok := told.Approval("refund"); ok && refund.Status == loom.ApprovalAp
 
 Through the gateway, `approvals` and `answerApproval` are served for
 any service with a `@loop` aggregate, and the caller must hold the
-approval's role in the namespace.
+approval's role in the namespace to answer.
+
+A caller of `approval` and `approvals` sees the approvals of the
+instances it may read: each is decided by the `@role` and `@allow` of the
+aggregate that asks, and by your `Policy`, as a get of that instance would
+be. The others are left out before `limit` is counted, and `approval`
+answers null for them. An approver who may not read the aggregate needs
+`Config.ApprovalVisible`, a predicate that replaces those rules:
+
+```go
+ApprovalVisible: func(ctx context.Context, r loom.ApprovalRecord) (bool, error) {
+    a, _ := loomgraphql.AccessFrom(ctx)
+    return a.Roles[r.Namespace] == r.Role, nil
+},
+```
+
+In Go, `Client.Approval` and `Client.Approvals` check no caller. Give the
+same predicate to `Client.VisibleApproval` and `ApprovalQuery.Visible`,
+and page with `ApprovalQuery.After`. A list asks it of each approval until
+the page is full, so narrow the query when few are visible.
 
 When the question no longer stands, withdraw it:
 `loom.WithdrawApproval(ctx, "refund", "the order was cancelled")` in a

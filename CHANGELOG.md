@@ -20,6 +20,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- The gateway's `approvals` shows a caller only the approvals of instances it may read, by
+  the asking aggregate's `@role` and `@allow` and your `Policy`, which is asked about each
+  instance under the aggregate's own get field. Before, namespace access showed them all. The
+  rest are left out before `limit` is counted. A new `approval` query reads one by the same
+  rules, and is null for one the caller may not see. If approvers may not read the
+  aggregate, set `Config.ApprovalVisible`, which replaces those rules. A gateway with a
+  hand-written `approval` query must rename it. In Go, `Client.VisibleApproval` and
+  `ApprovalQuery.Visible` take the same predicate, and `ApprovalQuery.After` reads the next
+  page ([guide](README.md#loops-waits-and-approvals)).
 - `loom.WithdrawApproval` in a look, and `Client.WithdrawApproval` outside one, withdraw an
   open approval before its deadline, with a reason. Its status becomes `withdrawn`
   (`ApprovalWithdrawn`) and its wait ends in the same transaction. A later answer is

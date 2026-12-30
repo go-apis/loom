@@ -1,6 +1,7 @@
 package graphql
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 // and one more besides: the caller must hold the approval's role in the
 // namespace (Access.Roles), or have every namespace with no role model
 // at all. The caller's actor is recorded as who answered.
+//
+// `approval` and `approvals` show a caller the approvals of the instances it
+// may read (approvalReads), or those Config.ApprovalVisible says.
 
 var approvalObject = gql.NewObject(gql.ObjectConfig{
 	Name:        "Approval",
@@ -57,9 +61,61 @@ func approvalDoc(service string, r loom.ApprovalRecord) map[string]any {
 	return doc
 }
 
+// approvalReads is which of a service's approvals one request is shown: what
+// the explicit visibility (Config.ApprovalVisible) says, or else the decision
+// the asking aggregate's own get would come to, on its @role and @allow and
+// under the gateway's Policy. The aggregate is the service's own: another
+// service's of the same name says nothing. Each instance is decided once.
+func approvalReads(cli *loom.Client, explicit loom.ApprovalVisibility) loom.ApprovalVisibility {
+	if explicit != nil {
+		return explicit
+	}
+	aggs := map[string]*loom.AggregateDef{}
+	for _, a := range cli.Registry().Aggregates {
+		aggs[a.Name] = a
+	}
+	type instance struct {
+		aggregate, namespace string
+		id                   uuid.UUID
+	}
+	decided := map[instance]bool{}
+	return func(ctx context.Context, r loom.ApprovalRecord) (bool, error) {
+		key := instance{r.Aggregate, r.Namespace, r.ID}
+		if ok, seen := decided[key]; seen {
+			return ok, nil
+		}
+		agg, ok := aggs[r.Aggregate]
+		if !ok {
+			return false, nil // left the schema, and its read rules with it
+		}
+		var failed error // a target that could not be read is no refusal
+		d := Decision{Kind: "query", Field: lowerFirst(r.Aggregate), Namespace: r.Namespace,
+			Args: map[string]any{"namespace": r.Namespace, "id": r.ID.String()}, Roles: agg.ReadRoles, Rules: agg.ReadAllow}
+		if len(d.Rules) > 0 {
+			d.Target = func() (map[string]any, error) {
+				var target map[string]any
+				target, failed = aggregateState(cli, r.Aggregate)(ctx, r.Namespace, r.ID)
+				return target, failed
+			}
+		}
+		err := decide(ctx, d)
+		if failed != nil {
+			return false, failed
+		}
+		if expired := accessExpired(ctx); expired != nil {
+			return false, expired
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		decided[key] = err == nil
+		return err == nil, nil
+	}
+}
+
 // approvalFields adds the approval fields once any composed service has
 // a @loop aggregate.
-func (b *builder) approvalFields() error {
+func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 	looping := map[string]*loom.Client{} // aggregate → its service
 	var with []*loom.Client
 	for _, cli := range b.services {
@@ -76,9 +132,45 @@ func (b *builder) approvalFields() error {
 	if len(with) == 0 {
 		return nil
 	}
-	b.gated("query", gate{}, true, "approvals")
+	b.gated("query", gate{}, true, "approval", "approvals")
+	if err := b.addQuery("approval", &gql.Field{
+		Description: "One approval, or null when there is none of that name or it is not yours to see.",
+		Type:        approvalObject,
+		Args: gql.FieldConfigArgument{
+			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
+			"aggregate": {Type: gql.NewNonNull(gql.String), Description: "The aggregate whose instance asks."},
+			"id":        {Type: gql.NewNonNull(scalarUUID), Description: "The instance that asks."},
+			"name":      {Type: gql.NewNonNull(gql.String)},
+		},
+		Resolve: func(p gql.ResolveParams) (any, error) {
+			ns, _ := p.Args["namespace"].(string)
+			if err := decide(p.Context, Decision{Kind: "query", Field: "approval", Namespace: ns, Args: p.Args}); err != nil {
+				return nil, err
+			}
+			aggregate, _ := p.Args["aggregate"].(string)
+			name, _ := p.Args["name"].(string)
+			id, err := uuid.Parse(fmt.Sprint(p.Args["id"]))
+			if err != nil {
+				return nil, fmt.Errorf("bad id %q", p.Args["id"])
+			}
+			// look where the list does: a service keeps the approvals of an
+			// aggregate that has left its schema
+			for _, cli := range with {
+				rec, err := cli.VisibleApproval(p.Context, aggregate, ns, id, name, approvalReads(cli, explicit))
+				if err != nil {
+					return nil, err
+				}
+				if rec != nil {
+					return approvalDoc(cli.Registry().Service, *rec), nil
+				}
+			}
+			return nil, nil
+		},
+	}); err != nil {
+		return err
+	}
 	if err := b.addQuery("approvals", &gql.Field{
-		Description: "Approvals in a namespace, those whose deadline is nearest first: what is waiting on whom. Open ones unless a status is given.",
+		Description: "Approvals in a namespace, those whose deadline is nearest first: what is waiting on whom, of those you may see. Open ones unless a status is given.",
 		Type:        gql.NewNonNull(gql.NewList(gql.NewNonNull(approvalObject))),
 		Args: gql.FieldConfigArgument{
 			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
@@ -97,6 +189,7 @@ func (b *builder) approvalFields() error {
 			q.Limit, _ = p.Args["limit"].(int)
 			out := []any{}
 			for _, cli := range with {
+				q.Visible = approvalReads(cli, explicit)
 				recs, err := cli.Approvals(p.Context, q)
 				if err != nil {
 					return nil, err
