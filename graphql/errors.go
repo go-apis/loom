@@ -1,0 +1,83 @@
+package graphql
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/graphql-go/graphql/gqlerrors"
+)
+
+// The gateway's own `extensions.code` values, beside FieldHidden.
+const (
+	// AccessExpired refuses a grant past its Access.ExpiresAt, and ends the
+	// subscriptions opened under it.
+	AccessExpired = "ACCESS_EXPIRED"
+	// NotAcceptable refuses an operation the request's Accept header leaves
+	// no transport for.
+	NotAcceptable = "NOT_ACCEPTABLE"
+	// SubscriptionUnsupported refuses a subscription that cannot be streamed.
+	SubscriptionUnsupported = "SUBSCRIPTION_UNSUPPORTED"
+	// RateLimited is a ThrottledError's code; `retryAfter` beside it is in
+	// seconds.
+	RateLimited = "RATE_LIMITED"
+)
+
+// codedError is an error a client can tell from others by its code.
+type codedError struct{ code, msg string }
+
+func (e *codedError) Error() string              { return e.msg }
+func (e *codedError) Extensions() map[string]any { return map[string]any{"code": e.code} }
+
+// errorExtensions is what err, or an error it wraps, puts on the GraphQL
+// error (gqlerrors.ExtendedError). graphql-go looks at the outermost error
+// alone, and loses what a wrapped one says.
+func errorExtensions(err error) map[string]any {
+	for err != nil {
+		var extended gqlerrors.ExtendedError
+		if errors.As(err, &extended) {
+			return extended.Extensions()
+		}
+		var formatted gqlerrors.FormattedError
+		var located *gqlerrors.Error
+		switch {
+		case errors.As(err, &formatted):
+			if formatted.Extensions != nil {
+				return formatted.Extensions
+			}
+			err = formatted.OriginalError()
+		case errors.As(err, &located):
+			err = located.OriginalError
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// publicErrors is the one formatter of the errors a caller is sent, as JSON
+// or over a stream: message, locations and path as graphql-go gave them,
+// with the extensions of the error behind each.
+func publicErrors(errs []gqlerrors.FormattedError) []gqlerrors.FormattedError {
+	for i := range errs {
+		if errs[i].Extensions == nil {
+			errs[i].Extensions = errorExtensions(errs[i].OriginalError())
+		}
+	}
+	return errs
+}
+
+func publicError(err error) []gqlerrors.FormattedError {
+	return publicErrors(gqlerrors.FormatErrors(err))
+}
+
+// writeError answers a request refused before execution.
+func writeError(w http.ResponseWriter, status int, msg string, extensions map[string]any) {
+	e := map[string]any{"message": msg}
+	if len(extensions) > 0 {
+		e["extensions"] = extensions
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []any{e}})
+}

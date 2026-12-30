@@ -55,6 +55,9 @@ type Query struct {
 	// versioned selects each row's stream version after its document:
 	// set for an aggregate mirror, the only rows that have one.
 	versioned bool
+	// ids, when set, keeps only the rows with these ids: @table reads only
+	// (QueryAdded).
+	ids []string
 }
 
 // Row is one query hit: the entity/record id plus its state document.
@@ -385,6 +388,22 @@ func documentSelectionSQL(fields []string, sqlite bool) (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+// idsSQL appends the predicate that keeps only the rows with these ids.
+func idsSQL(b *strings.Builder, args *[]any, ids []string) {
+	for i, id := range ids {
+		*args = append(*args, id)
+		if i == 0 {
+			b.WriteString(" AND id IN (")
+		} else {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "$%d", len(*args))
+	}
+	if len(ids) > 0 {
+		b.WriteByte(')')
+	}
 }
 
 // buildObjectSQL renders jsonb_build_object over "'key', value" pairs,

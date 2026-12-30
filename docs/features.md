@@ -487,6 +487,22 @@ written before it did.
 Makes unnecessary: a revision counter kept in the state, and a second read
 to learn which version a list row was.
 
+### Resumable and finite subscriptions
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`{x}Changed` sends `null` while its object does not exist. `{x}sAdded` on a
+`@table` aggregate delivers each row once, in pages, and resumes from a
+row's `cursor`. `Config.Final` says when what a subscription follows is
+finished: the last page is delivered, then `complete`. `Access.ExpiresAt`
+ends a subscription with its grant. An error keeps its `extensions` and is
+never followed by `complete`. `Field` takes `On: "Subscription"`, and
+`Config.Operations` serves and streams the operations of a `@loop`.
+
+Makes unnecessary: a hand-written SSE endpoint, polling for new rows with
+client-side deduplication, a timer that closes streams when a token
+expires, and a status row kept only to show an operation's progress.
+
 ### Every gateway serves MCP
 
 **Since** the release after v0.127.0 · **adopt rule** none yet

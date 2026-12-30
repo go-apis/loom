@@ -5,12 +5,14 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	gql "github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/gqlerrors"
 
 	"github.com/go-apis/loom"
 )
@@ -86,9 +88,7 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	// context Access set by the deployment's own middleware wins
 	r, err := h.Authenticate(r)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"errors":[{"message":"unauthenticated"}]}`))
+		writeError(w, http.StatusUnauthorized, "unauthenticated", errorExtensions(err))
 		return
 	}
 	if h.policy != nil {
@@ -110,9 +110,14 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		Context: context.WithValue(r.Context(), originKey{}, r.Header.Get("Origin")),
 	}
 	// subscriptions ride SSE on this same endpoint (graphql-sse shape:
-	// `next` events carrying execution results, `complete` at the end) —
-	// browser-native EventSource, no websocket stack
-	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+	// `next` events carrying execution results, `complete` once there will
+	// be no more) — browser-native EventSource, no websocket stack
+	stream, status, refused := streams(r, req.Query, req.OperationName)
+	if refused != nil {
+		writeError(w, status, refused.msg, refused.Extensions())
+		return
+	}
+	if stream {
 		// every open stream holds a tenant's subscription slot until it ends
 		release, e := h.openSubscription(r.Context())
 		if e != nil {
@@ -129,25 +134,48 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	// a memo would serve stale rows across ticks.
 	params.Context = withLoader(params.Context)
 	result := gql.Do(params)
+	result.Errors = publicErrors(result.Errors)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)
 }
 
+// serveSSE runs one subscription. `complete` says that everything was
+// delivered and there will be no more, so a stream that ends for any other
+// reason ends without it: the last `next` then carries the error alone.
+// Errors beside data, as of a field refused to the caller, are part of a
+// result: the stream goes on, but has not succeeded when it finishes, and
+// the errors of the last such result take the place of `complete`.
 func (h *handler) serveSSE(w http.ResponseWriter, r *http.Request, params gql.Params) {
-	ctx, cancel := context.WithCancel(params.Context)
-	defer cancel()
-	params.Context = ctx
 	_, ok := w.(http.Flusher)
 	if !ok {
-		http.Error(w, `{"errors":[{"message":"streaming unsupported"}]}`, http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "streaming unsupported", map[string]any{"code": SubscriptionUnsupported})
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
+	end := &streamEnd{}
+	ctx, cancel := untilExpiry(context.WithValue(params.Context, streamEndKey{}, end))
+	defer cancel()
+	params.Context = ctx
+	w.Header().Set("Content-Type", mediaStream)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	if err := http.NewResponseController(w).Flush(); err != nil {
 		return
+	}
+	lw, done := leased(ctx, w)
+	defer done()
+	// Encoding or writing can outlast the grant: lw is what stops them.
+	next := func(w io.Writer, res *gql.Result) bool {
+		raw, err := json.Marshal(res)
+		if err != nil {
+			raw, res = []byte(`{"data":null,"errors":[{"message":"unencodable result"}]}`), &gql.Result{Errors: publicError(err)}
+		}
+		_, err = fmt.Fprintf(w, "event: next\ndata: %s\n\n", raw)
+		return err == nil && (res.Data != nil || len(res.Errors) == 0)
+	}
+	fail := func(err error) {
+		next(w, &gql.Result{Errors: publicError(err)})
+		_ = http.NewResponseController(w).Flush()
 	}
 
 	results := gql.Subscribe(params)
@@ -163,37 +191,54 @@ func (h *handler) serveSSE(w http.ResponseWriter, r *http.Request, params gql.Pa
 			}
 		}()
 	}()
+	var partial []gqlerrors.FormattedError
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-heartbeat.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
-				return
+		case <-ctx.Done():
+			if err := accessExpired(ctx); err != nil {
+				fail(err)
 			}
-			if err := http.NewResponseController(w).Flush(); err != nil {
+			return
+		case <-heartbeat.C:
+			if _, err := io.WriteString(lw, ": ping\n\n"); err != nil && accessExpired(ctx) == nil {
 				return
 			}
 		case res, more := <-results:
-			if !more {
-				if _, err := fmt.Fprint(w, "event: complete\ndata:\n\n"); err != nil {
+			// a result can be ready at the moment the grant runs out
+			if err := accessExpired(ctx); err != nil {
+				fail(err)
+				return
+			}
+			if more {
+				res.Errors = publicErrors(res.Errors)
+				if !next(lw, res) {
+					if err := accessExpired(ctx); err != nil {
+						fail(err)
+					}
 					return
 				}
-				_ = http.NewResponseController(w).Flush()
+				if len(res.Errors) > 0 {
+					partial = res.Errors
+				}
+				continue
+			}
+			if err := end.err(); err != nil {
+				fail(err)
+			} else if ctx.Err() != nil {
 				return
+			} else if partial != nil {
+				next(lw, &gql.Result{Errors: partial})
+				if err := accessExpired(ctx); err != nil {
+					fail(err)
+				}
+			} else if _, err := io.WriteString(lw, "event: complete\ndata:\n\n"); err == errAccessExpired {
+				fail(err)
 			}
-			raw, err := json.Marshal(res)
-			if err != nil {
-				raw = []byte(`{"errors":[{"message":"unencodable result"}]}`)
-			}
-			if _, err := fmt.Fprintf(w, "event: next\ndata: %s\n\n", raw); err != nil {
-				return
-			}
-			if err := http.NewResponseController(w).Flush(); err != nil {
-				return
-			}
+			return
 		}
 	}
 }

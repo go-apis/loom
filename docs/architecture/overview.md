@@ -45,7 +45,9 @@ limits separate from normal project loading. For schema branches see
 | Series | [series](../../api_series.go) | `apiAppendSeries` |
 | Query decoding and JSON responses | [codec](../../api_codec.go) | `queryFromURL` |
 | GraphQL field selection | [resolvers](../../graphql/resolvers.go) | `listFields` |
-| List cursors | [lists](../../graphql/lists.go) | `queryFromArgs` |
+| List cursors | [lists](../../graphql/lists.go) | `pageQuery` |
+| Subscriptions | [subscriptions](../../graphql/subscriptions.go) | `streamed` |
+| Transport by operation | [transport](../../graphql/transport.go) | `streams` |
 
 Trace a write from Dispatch through the transaction and the command handler.
 Aggregate commands reconstruct state, produce events and may write snapshots.

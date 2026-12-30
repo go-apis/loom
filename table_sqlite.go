@@ -342,6 +342,7 @@ func sqliteTableListSQL(def *TableDef, service string, q Query) (string, []any, 
 		fmt.Fprintf(&b, `SELECT * FROM %s WHERE service=$1 AND namespace=$2`, quoteIdent(def.Name))
 	}
 
+	idsSQL(&b, &args, q.ids)
 	for _, f := range q.Filters {
 		typ, ok := colType[f.Field]
 		if !ok {

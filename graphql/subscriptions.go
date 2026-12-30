@@ -3,12 +3,17 @@ package graphql
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"slices"
+	"strconv"
+	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
@@ -22,19 +27,147 @@ func (b *builder) addSub(name string, f *gql.Field) error {
 	return nil
 }
 
-// docChanged is the {x}Changed subscription: the current doc immediately
-// (once it exists), then a fresh copy on every change — the same
-// semantics as the services' SSE doc streams, driven by the same log
-// wake-ups. graphql-go re-executes the selection per emitted payload.
+// Following is what a Final hook is asked about: a subscription and, for
+// one that follows a single object, that object.
+type Following struct {
+	// Field is the subscription's name as the schema has it: "orderChanged",
+	// "ordersAdded".
+	Field     string
+	Namespace string // AllNamespaces for a list over all of them
+	Args      map[string]any
+	// Doc is the object as last read, by its json field names, and nil while
+	// it does not exist. Always nil for a list.
+	Doc map[string]any
+}
+
+// Final says whether what a subscription follows is finished: nothing it
+// would deliver is still to be written. It is asked before each read, so
+// what was committed before it said so is read after, and delivered: every
+// page that is left, then `complete`. It is asked again on each change to
+// the log and every two seconds, so it should be cheap. An error ends the
+// stream without `complete`.
+type Final func(ctx context.Context, f Following) (bool, error)
+
+func (b *builder) isFinal(p gql.ResolveParams, doc map[string]any) (bool, error) {
+	if b.final == nil {
+		return false, nil
+	}
+	ns, _ := p.Args["namespace"].(string)
+	return b.final(p.Context, Following{Field: p.Info.FieldName, Namespace: ns, Args: p.Args, Doc: doc})
+}
+
+// streamEnd carries the error a subscription ended with to serveSSE:
+// graphql-go only sees its channel close, as for one that finished.
+type streamEnd struct {
+	mu    sync.Mutex
+	cause error
+}
+
+type streamEndKey struct{}
+
+func (e *streamEnd) err() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cause
+}
+
+// streamed runs a subscription. What run emits is delivered in order; its
+// nil return completes the stream, and an error ends it with that error.
+func streamed(ctx context.Context, run func(emit func(any) error) error) chan any {
+	out := make(chan any)
+	go func() {
+		defer close(out)
+		err := unpanicked(func() error {
+			return run(func(payload any) error {
+				if payload == nil {
+					payload = nothing{}
+				}
+				select {
+				case out <- payload:
+					return nil
+				case <-ctx.Done():
+					return context.Cause(ctx)
+				}
+			})
+		})
+		if end, ok := ctx.Value(streamEndKey{}).(*streamEnd); ok && err != nil {
+			end.mu.Lock()
+			end.cause = err
+			end.mu.Unlock()
+		}
+	}()
+	return out
+}
+
+// unpanicked is run, with a panic as an error: on a subscription's own
+// goroutine it would take the process down, not just the request.
+func unpanicked(run func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("graphql: subscription panicked", "panic", r, "stack", string(debug.Stack()))
+			err = errors.New("internal error")
+		}
+	}()
+	return run()
+}
+
+// watched calls step now and after every change to the log, until it is
+// done. The poll is the fallback of the services' own stream loops.
+func watched(ctx context.Context, cli *loom.Client, step func() (done bool, err error)) error {
+	wake, cancel := cli.Watch()
+	defer cancel()
+	poll := time.NewTicker(2 * time.Second)
+	defer poll.Stop()
+	for {
+		if done, err := step(); done || err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-wake:
+		case <-poll.C:
+		}
+	}
+}
+
+// changes is emit for payloads that repeat: one equal to the last is not
+// sent again. The first always is, so a stream opens with what there is.
+func changes(emit func(any) error) func(any) error {
+	var last []byte
+	return func(payload any) error {
+		raw, err := json.Marshal(payload)
+		if err != nil || bytes.Equal(raw, last) {
+			return err
+		}
+		last = raw
+		return emit(payload)
+	}
+}
+
+// nothing is an emitted nil on its way through graphql-go, which executes a
+// nil payload as an empty object.
+type nothing struct{}
+
+func payloadSource(p gql.ResolveParams) (any, error) {
+	if p.Source == any(nothing{}) {
+		return nil, nil
+	}
+	return p.Source, nil
+}
+
+// docChanged is the {x}Changed subscription: the doc as it is now, null
+// while it does not exist, then a fresh copy on every change — driven by
+// the same log wake-ups as the services' SSE doc streams. graphql-go
+// re-executes the selection per emitted payload.
 // version names an aggregate's version field: an event that moves only the
 // version is a change to a caller that selected it, and to no other.
-func docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, load func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error)) *gql.Field {
+func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, load stateLoader) *gql.Field {
 	return &gql.Field{
-		Type: gql.NewNonNull(obj),
-		Args: nsIDArgs(),
-		Resolve: func(p gql.ResolveParams) (any, error) {
-			return p.Source, nil // the payload docSubscribe emitted
-		},
+		Type:        obj,
+		Description: "The object as it is now, null while it does not exist, then again on every change.",
+		Args:        nsIDArgs(),
+		Resolve:     payloadSource,
 		Subscribe: func(p gql.ResolveParams) (any, error) {
 			ns, id, err := parseNsID(p, g, load)
 			if err != nil {
@@ -42,51 +175,31 @@ func docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, load 
 			}
 			asksVersion := version != "" && slices.Contains(selectedFields(p), version)
 			ctx := p.Context
-			out := make(chan any)
-			go func() {
-				defer close(out)
-				wake, cancel := cli.Watch()
-				defer cancel()
-				// poll fallback, mirroring the services' stream loops
-				poll := time.NewTicker(2 * time.Second)
-				defer poll.Stop()
-				var last []byte
-				step := func() bool {
+			return streamed(ctx, func(emit func(any) error) error {
+				send := changes(emit)
+				return watched(ctx, cli, func() (bool, error) {
 					doc, err := load(ctx, ns, id)
-					if err != nil || doc == nil {
-						return err == nil // absent row: keep waiting; error: end
+					if err != nil {
+						return false, err
+					}
+					done, err := b.isFinal(p, doc)
+					if err != nil {
+						return false, err
+					}
+					if done { // it may have changed since it was read
+						if doc, err = load(ctx, ns, id); err != nil {
+							return false, err
+						}
+					}
+					if doc == nil {
+						return done, send(nil)
 					}
 					if !asksVersion {
 						delete(doc, versionKey)
 					}
-					raw, err := json.Marshal(doc)
-					if err != nil || bytes.Equal(raw, last) {
-						return err == nil
-					}
-					last = raw
-					select {
-					case out <- any(doc):
-						return true
-					case <-ctx.Done():
-						return false
-					}
-				}
-				if !step() {
-					return
-				}
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-wake:
-					case <-poll.C:
-					}
-					if !step() {
-						return
-					}
-				}
-			}()
-			return out, nil
+					return done, send(doc)
+				})
+			}), nil
 		},
 	}
 }
@@ -95,63 +208,123 @@ func docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, load 
 // stands, then the whole fresh list on every change — a live query.
 // Requery-and-diff per log wake-up; no delta bookkeeping, so rows
 // entering and leaving the filter just work. Sized for UI tables, not
-// unbounded feeds — use where/limit.
-func listChanged(cli *loom.Client, obj *gql.Object, g gate, query func(ctx context.Context, q loom.Query) ([]loom.Row, error), narrow func([]string) []string) *gql.Field {
+// unbounded feeds — use where/limit, or {x}sAdded.
+func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query func(ctx context.Context, q loom.Query) ([]loom.Row, error), narrow func([]string) []string) *gql.Field {
 	return &gql.Field{
-		Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
-		Args: listArgs(),
-		Resolve: func(p gql.ResolveParams) (any, error) {
-			return p.Source, nil
-		},
+		Type:    gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
+		Args:    listArgs(),
+		Resolve: payloadSource,
 		Subscribe: func(p gql.ResolveParams) (any, error) {
-			q, err := queryFromArgs(p, g)
+			q, err := pageQuery(p, g)
 			if err != nil {
 				return nil, err
 			}
 			q.Fields = withOrderField(narrow(listFields(p)), q.OrderBy)
 			ctx := p.Context
-			out := make(chan any)
-			go func() {
-				defer close(out)
-				wake, cancel := cli.Watch()
-				defer cancel()
-				poll := time.NewTicker(2 * time.Second)
-				defer poll.Stop()
-				var last []byte
-				step := func() bool {
+			return streamed(ctx, func(emit func(any) error) error {
+				send := changes(emit)
+				return watched(ctx, cli, func() (bool, error) {
+					done, err := b.isFinal(p, nil)
+					if err != nil {
+						return false, err
+					}
 					rows, err := query(ctx, q)
 					if err != nil {
-						return false
+						return false, err
 					}
-					docs := rowDocs(rows, q.OrderBy)
-					raw, err := json.Marshal(docs)
-					if err != nil || bytes.Equal(raw, last) {
-						return err == nil
-					}
-					last = raw
-					select {
-					case out <- any(docs):
-						return true
-					case <-ctx.Done():
-						return false
-					}
-				}
-				if !step() {
-					return
-				}
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-wake:
-					case <-poll.C:
-					}
-					if !step() {
-						return
-					}
-				}
-			}()
-			return out, nil
+					return done, send(rowDocs(rows, q.OrderBy))
+				})
+			}), nil
 		},
 	}
+}
+
+// listAdded is the {x}sAdded subscription of a @table aggregate: each row
+// once, a page at a time, in the order the aggregates were created. A row's
+// cursor is its place in the log (loom.Client.QueryAdded), so a stream
+// opened again with the last one received goes on where that one stopped.
+func (b *builder) listAdded(cli *loom.Client, name string, obj *gql.Object, g gate, narrow func([]string) []string) *gql.Field {
+	args := listArgs()
+	delete(args, "order")
+	args["limit"] = &gql.ArgumentConfig{Type: gql.Int, Description: "The most rows in one page. One the filter leaves out counts, so a page can have fewer with more to come."}
+	args["after"] = &gql.ArgumentConfig{Type: gql.String, Description: "Resume past a row: the `cursor` of the last row received from this subscription."}
+	return &gql.Field{
+		Type:        gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
+		Description: "Every " + name + " matching a filter, oldest first and each one once, in pages: those there are, then those added. The first page can be empty. The filter is tested once, when a row is reached.",
+		Args:        args,
+		Resolve:     payloadSource,
+		Subscribe: func(p gql.ResolveParams) (any, error) {
+			q, err := queryFromArgs(p, g)
+			if err != nil {
+				return nil, err
+			}
+			var after int64
+			if s, ok := p.Args["after"].(string); ok && s != "" {
+				if after, err = decodeAddedCursor(name, s); err != nil {
+					return nil, err
+				}
+			}
+			q.Fields = narrow(listFields(p))
+			ctx := p.Context
+			return streamed(ctx, func(emit func(any) error) error {
+				opened := false
+				return watched(ctx, cli, func() (bool, error) {
+					done, err := b.isFinal(p, nil)
+					if err != nil {
+						return false, err
+					}
+					for {
+						page, err := cli.QueryAdded(ctx, name, q, after)
+						if err != nil {
+							return false, err
+						}
+						// say at once that there is nothing yet
+						if len(page.Rows) > 0 || (!opened && !page.More) {
+							if err := emit(addedDocs(name, page.Rows)); err != nil {
+								return false, err
+							}
+							opened = true
+						}
+						after = page.Next
+						if !page.More {
+							return done, nil
+						}
+					}
+				})
+			}), nil
+		},
+	}
+}
+
+func addedDocs(name string, added []loom.AddedRow) []map[string]any {
+	rows := make([]loom.Row, len(added))
+	for i, r := range added {
+		rows[i] = r.Row
+	}
+	docs := rowDocs(rows, "")
+	for i, r := range added {
+		docs[i]["cursor"] = encodeAddedCursor(name, r.Seq)
+	}
+	return docs
+}
+
+// An added cursor names its list, and has two parts to a page cursor's
+// three: neither is taken for the other.
+func encodeAddedCursor(name string, seq int64) string {
+	raw, _ := json.Marshal([]string{name, strconv.FormatInt(seq, 10)})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeAddedCursor(name, s string) (int64, error) {
+	var parts []string
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err == nil {
+		err = json.Unmarshal(raw, &parts)
+	}
+	if err == nil && len(parts) == 2 && parts[0] == name {
+		if seq, err := strconv.ParseInt(parts[1], 10, 64); err == nil && seq > 0 {
+			return seq, nil
+		}
+	}
+	return 0, errors.New("after: not a cursor of this subscription — pass a row's `cursor` as it was received")
 }

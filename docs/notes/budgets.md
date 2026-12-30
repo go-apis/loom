@@ -42,8 +42,8 @@ fields and cost. Coverage:
   the throttle.
 - SSE subscriptions: the same checks. Each open stream also holds one of
   the tenant's `MaxSubscriptions` slots until it ends, and a stream past
-  the limit gets `429`. Every `text/event-stream` request holds a slot,
-  whatever the operation.
+  the limit gets `429`. Queries and mutations hold none, whatever their
+  `Accept` header: only subscriptions stream.
 - `Executor.Exec`, which MCP uses: the same checks, reported as result
   errors.
 

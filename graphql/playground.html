@@ -81,7 +81,7 @@ async function run() {
   $("out").className = ""; $("out").textContent = "…";
   try {
     const r = await fetch(endpoint, {method:"POST",
-      headers: {"Content-Type":"application/json"},
+      headers: {"Content-Type":"application/json", "Accept":"application/json"}, // a subscription is refused, not streamed
       body: JSON.stringify({query: $("q").value, variables: vars})});
     const body = await r.json();
     $("out").className = body.errors ? "err" : "";

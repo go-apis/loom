@@ -451,6 +451,7 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 			doc, def.Name)
 	}
 
+	idsSQL(&b, &args, q.ids)
 	for _, f := range q.Filters {
 		typ, ok := colType[f.Field]
 		if !ok {

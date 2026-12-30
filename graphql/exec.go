@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	gql "github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/language/ast"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/gateway"
@@ -38,6 +39,9 @@ func (h *handler) Authenticate(r *http.Request) (*http.Request, error) {
 			return nil, err
 		}
 		ctx = WithAccess(ctx, access)
+	}
+	if access.expired() {
+		return nil, errAccessExpired
 	}
 	// a caller that may send a request twice names it once; an open
 	// mount's callers too
@@ -96,6 +100,13 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 	}
 	if e := h.admit(ctx, query, variables, ""); e != nil {
 		return Result{Errors: []string{e.msg}}
+	}
+	if doc := parseQuery(query); doc != nil {
+		for _, op := range operations(doc, "") {
+			if op.Operation == ast.OperationTypeSubscription {
+				return Result{Errors: []string{"a subscription needs a stream: open it on the HTTP endpoint"}}
+			}
+		}
 	}
 	return result(gql.Do(gql.Params{
 		Schema:         h.schema,

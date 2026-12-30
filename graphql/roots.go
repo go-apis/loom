@@ -40,7 +40,7 @@ func scalarByName(name string) (*gql.Scalar, bool) {
 	return nil, false
 }
 
-// rootField mounts one hand-written root query or mutation, wrapped in
+// rootField mounts one hand-written root field, wrapped in
 // the same decide() gate as every generated field.
 func (b *builder) rootField(f Field) error {
 	var out gql.Output
@@ -71,8 +71,13 @@ func (b *builder) rootField(f Field) error {
 	case "Query":
 	case "Mutation":
 		kind = "mutation"
+	case "Subscription":
+		return b.subscriptionField(f, out, args)
 	default:
-		return fmt.Errorf("graphql: field %s: On must be Query or Mutation, got %q", f.Name, f.On)
+		return fmt.Errorf("graphql: field %s: On must be Query, Mutation or Subscription, got %q", f.Name, f.On)
+	}
+	if f.Subscribe != nil {
+		return fmt.Errorf("graphql: field %s: Subscribe is for a Subscription, not a %s", f.Name, f.On)
 	}
 	name, resolve, roles := f.Name, f.Resolve, f.Roles
 	if resolve == nil {
@@ -99,4 +104,26 @@ func (b *builder) rootField(f Field) error {
 		return nil
 	}
 	return b.addQuery(name, field)
+}
+
+// subscriptionField mounts one hand-written subscription.
+func (b *builder) subscriptionField(f Field, out gql.Output, args gql.FieldConfigArgument) error {
+	if f.Subscribe == nil || f.Resolve != nil {
+		return fmt.Errorf("graphql: field %s: a Subscription needs Subscribe, and takes no Resolve", f.Name)
+	}
+	name, subscribe, roles := f.Name, f.Subscribe, f.Roles
+	return b.addSub(name, &gql.Field{
+		Type:    out,
+		Args:    args,
+		Resolve: payloadSource,
+		Subscribe: func(p gql.ResolveParams) (any, error) {
+			ns, _ := p.Args["namespace"].(string)
+			if err := decide(p.Context, Decision{Kind: "subscription", Field: name, Namespace: ns, Args: p.Args, Fields: selectedFields(p), Roles: roles}); err != nil {
+				return nil, err
+			}
+			return streamed(p.Context, func(emit func(any) error) error {
+				return subscribe(p.Context, p.Args, emit)
+			}), nil
+		},
+	})
 }

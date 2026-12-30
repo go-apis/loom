@@ -51,6 +51,17 @@ func decodeCursor(s string) (*loom.Cursor, error) {
 	return &loom.Cursor{Value: value, Null: null, ID: id}, nil
 }
 
+// pageQuery is a list's query: queryFromArgs, from its page boundary on.
+func pageQuery(p gql.ResolveParams, g gate) (loom.Query, error) {
+	q, err := queryFromArgs(p, g)
+	if after, ok := p.Args["after"].(string); err == nil && ok && after != "" {
+		q.After, err = decodeCursor(after)
+	}
+	return q, err
+}
+
+// queryFromArgs authorizes a read of many rows and is the query its
+// arguments ask for. `after` is the caller's: what it means differs.
 func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 	args := p.Args
 	ns := fmt.Sprint(args["namespace"])
@@ -71,13 +82,6 @@ func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 	}
 	if limit, ok := args["limit"].(int); ok {
 		q.Limit = limit
-	}
-	if after, ok := args["after"].(string); ok && after != "" {
-		c, err := decodeCursor(after)
-		if err != nil {
-			return loom.Query{}, err
-		}
-		q.After = c
 	}
 	if where, ok := args["where"].([]any); ok {
 		for _, w := range where {
@@ -143,7 +147,7 @@ func docList(obj *gql.Object, g gate, query func(ctx context.Context, q loom.Que
 		Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
 		Args: listArgs(),
 		Resolve: func(p gql.ResolveParams) (any, error) {
-			q, err := queryFromArgs(p, g)
+			q, err := pageQuery(p, g)
 			if err != nil {
 				return nil, err
 			}

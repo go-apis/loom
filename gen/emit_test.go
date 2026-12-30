@@ -72,7 +72,7 @@ func TestGraphQL(t *testing.T) {
 		"aggregateId: UUID!",
 		"placeOrder(input: PlaceOrderInput!): DispatchResult!",
 		"orderSummarys(namespace: Namespace!, where: [FilterInput!]",
-		"orderSummaryChanged(namespace: Namespace!, id: UUID!): OrderSummary!",
+		"orderSummaryChanged(namespace: Namespace!, id: UUID!): OrderSummary\n", // null while it does not exist
 		"orderSummarysChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [OrderSummary!]!",
 		"items: [OrderItemInput!]!",
 		"customerId: UUID!",

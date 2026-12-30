@@ -63,6 +63,11 @@ func (e *ThrottledError) Error() string {
 	return fmt.Sprintf("rate limit exceeded: retry in %s", e.RetryAfter.Round(time.Millisecond))
 }
 
+// Extensions puts the code and the wait, in seconds, on the GraphQL error.
+func (e *ThrottledError) Extensions() map[string]any {
+	return map[string]any{"code": RateLimited, "retryAfter": math.Ceil(e.RetryAfter.Seconds())}
+}
+
 // DefaultTenant charges a request to its caller: Access.Actor, else its
 // namespaces (or "*" for All access), else — on an open gateway — the
 // client address the HTTP request came from.
@@ -157,6 +162,8 @@ type budgetError struct {
 	status int
 	msg    string
 	retry  time.Duration
+	// extensions are those of the error behind the refusal, if it had any
+	extensions map[string]any
 }
 
 func (e *budgetError) Error() string { return e.msg }
@@ -173,7 +180,7 @@ func (h *handler) tenant(ctx context.Context) string {
 func (h *handler) admit(ctx context.Context, query string, vars map[string]any, opName string) *budgetError {
 	if h.limits.Throttle != nil {
 		if err := h.limits.Throttle(ctx, h.tenant(ctx)); err != nil {
-			be := &budgetError{status: http.StatusTooManyRequests, msg: err.Error()}
+			be := &budgetError{status: http.StatusTooManyRequests, msg: err.Error(), extensions: errorExtensions(err)}
 			var te *ThrottledError
 			if errors.As(err, &te) {
 				be.retry = te.RetryAfter
@@ -235,12 +242,10 @@ func (h *handler) openSubscription(ctx context.Context) (func(), *budgetError) {
 }
 
 func writeBudgetError(w http.ResponseWriter, e *budgetError) {
-	w.Header().Set("Content-Type", "application/json")
 	if e.retry > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(e.retry.Seconds()))))
 	}
-	w.WriteHeader(e.status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": e.msg}}})
+	writeError(w, e.status, e.msg, e.extensions)
 }
 
 // operations is the operation opName names, or every operation when

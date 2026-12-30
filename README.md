@@ -1487,13 +1487,52 @@ traversal or a list sharing one foreign key reads each row once —
 `Client.Entities` (the batched `Entity`) is there when a hot path wants
 one round-trip for many rows. Subscriptions skip the memo: their
 context outlives a single execution.
-Subscriptions are served on the same endpoint over SSE — send
-`Accept: text/event-stream` (GET with `?query=&variables=` works with
-the browser's native EventSource) and each change arrives as an
-`event: next` execution result. `{x}Changed(namespace, id)` watches one
-doc; `{x}sChanged(namespace, where, order, limit)` is a live filtered
-list — the whole fresh list on every change, which is how a masspayout
-screen watches its payments settle. Raw
+
+Subscriptions are served on the same endpoint over SSE (GET with
+`?query=&variables=` works with the browser's native EventSource), and
+each change arrives as an `event: next` execution result. The operation
+picks the transport: a subscription streams, a query or mutation is
+answered as JSON, and one whose `Accept` header leaves its transport out
+gets `406` with `extensions.code` `NOT_ACCEPTABLE`. Both are UTF-8, so a range
+asking for another `charset` leaves them out. A subscription selects one root field; more than one is `400` `SUBSCRIPTION_UNSUPPORTED`.
+
+- `{x}Changed(namespace, id)` watches one doc. While it does not exist the
+  payload is `null`, sent at once.
+- `{x}sChanged(namespace, where, order, limit)` is a live filtered list: the
+  whole fresh list on every change, which is how a masspayout screen
+  watches its payments settle.
+- `{x}sAdded(namespace, where, limit, after)`, for a `@table` aggregate, is
+  the incremental one: each row once, oldest first, in pages. The first
+  payload is always sent, and is empty when there is nothing yet. Select
+  `cursor` and pass the last one received as `after` to resume. The filter
+  is tested once, when a row is reached: a row that comes to match later is
+  not delivered, and a later update to a row does not repeat it.
+- `{x}OperationChanged(namespace, id, operationId)`, with
+  `Config.Operations`, follows an operation run by a `@loop` aggregate:
+  `null` before it starts, `complete` once it has joined. `{x}Operation` is
+  the query for the same view.
+- A `Field` with `On: "Subscription"` and a `Subscribe` function is a
+  hand-written one, for instance an incremental list of an entity, whose
+  rows have no place in the log to resume from.
+
+`event: complete` means that everything was delivered, without an error, and
+there will be no more. Set `Config.Final` to say when what a subscription follows is
+finished: it is asked before each read, so everything committed by then is
+delivered, the last page included, and `complete` follows. A stream that
+ends for any other reason ends without `complete`, after a `next` that
+carries only `errors`, with the `extensions` of the error behind them. A
+result can also have `errors` beside its `data`, as when `@allow` hides a
+field from the caller. The stream goes on after it, and when it finishes the
+last such errors are sent again in the place of `complete`.
+
+```go
+Final: func(ctx context.Context, f loomgraphql.Following) (bool, error) {
+    if f.Field != "orderChanged" || f.Doc == nil { return false, nil }
+    return f.Doc["status"] == "delivered", nil
+},
+```
+
+Raw
 resumable watches also pass through via `loomgraphql.Streams`. Together
 with `Files`, the gateway is the whole public surface: keep the
 services' own HTTP handlers on the private network. Schema `int` fields
@@ -1514,12 +1553,20 @@ gateway, _ := loomgraphql.New(loomgraphql.Config{
         if claims.Admin {
             return loomgraphql.Access{All: true, Mutate: true}, nil // god mode
         }
-        return loomgraphql.Access{Namespaces: claims.Orgs, Mutate: true}, nil
+        return loomgraphql.Access{
+            Namespaces: claims.Orgs, Mutate: true,
+            ExpiresAt: claims.Expiry, // ends open subscriptions too
+        }, nil
     },
 })
 mux.Handle("/files", loomgraphql.Protect(auth, loomgraphql.Files(...)))
 mux.Handle("/streams/", http.StripPrefix("/streams", loomgraphql.Protect(auth, loomgraphql.Streams(...))))
 ```
+
+Past `Access.ExpiresAt` a request is `401` with `extensions.code`
+`ACCESS_EXPIRED`, and a subscription opened before ends with that error and
+nothing after it. A result the client is still receiving at that moment is cut
+off with the connection, without the error. Authenticate again and resume from the last `cursor`.
 
 The gateway also ships a generated admin UI — a self-contained page
 that introspects the schema at load time and builds itself from it, so

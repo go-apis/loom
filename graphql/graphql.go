@@ -30,7 +30,7 @@ type Join struct {
 	Resolve func(ctx context.Context, source map[string]any) (any, error)
 }
 
-// Field adds a hand-written ROOT query or mutation — the gateway's
+// Field adds a hand-written ROOT query, mutation or subscription — the gateway's
 // escape hatch for what no generator can guess: derived views ("my
 // orgs"), row-scoped lists a policy can't filter, composite operations
 // (invite = ensure + grant + email). Resolve runs AFTER the same
@@ -44,7 +44,7 @@ type Join struct {
 // fields are composed at the deployment, so the `loom graphql` SDL
 // artifact does not carry them.
 type Field struct {
-	On   string // "Query" or "Mutation"
+	On   string // "Query", "Mutation" or "Subscription"
 	Name string // the root field name, e.g. "myOrgs"
 	// Returns names a composed type (aggregate, record, entity, named
 	// payload type) or a scalar — "Map" serves free-form JSON shapes.
@@ -57,6 +57,14 @@ type Field struct {
 	// Resolve returns doc maps for object types (json field names — the
 	// shape Docs produces) or plain values for scalars.
 	Resolve func(ctx context.Context, args map[string]any) (any, error)
+	// Subscribe is a Subscription's, in the place of Resolve. Each emit
+	// delivers one payload, in the shape Resolve would return. It returns an
+	// error once the caller has gone or its grant has run out: return then.
+	// Returning nil completes the subscription, after everything emitted has
+	// been delivered. Returning an error ends it with that error, its
+	// extensions kept, and without `complete`. Emit nil to say that there is
+	// nothing yet.
+	Subscribe func(ctx context.Context, args map[string]any, emit func(payload any) error) error
 	// Roles (@role-equivalent for hand-written fields) rides the
 	// Decision like a generated read's @role gate: the caller must hold
 	// one of these roles in the target namespace, per DefaultPolicy —
@@ -81,7 +89,8 @@ type Config struct {
 	// gateway: every namespace, all mutations — mount behind trusted
 	// middleware or keep it off the public edge.
 	Auth Auth
-	// Fields adds hand-written root queries and mutations (see Field).
+	// Fields adds hand-written root queries, mutations and subscriptions
+	// (see Field).
 	Fields []Field
 	// Policy, when set, replaces the built-in authorization: every
 	// operation resolves to a Decision and this hook answers it (see
@@ -92,6 +101,16 @@ type Config struct {
 	// no tenant, so under DefaultPolicy only All access reads it; a
 	// Policy lets operators in by its Field name.
 	Status bool
+	// Operations adds, for every aggregate with a @loop, the query
+	// `{x}Operation(namespace, id, operationId)` and the subscription
+	// `{x}OperationChanged` of the same arguments: the grouped progress of
+	// an operation the aggregate runs (loom.Client.OperationView). They
+	// answer to the aggregate's own @role and @allow. The subscription
+	// completes once the operation has joined.
+	Operations bool
+	// Final ends subscriptions that follow something finite (see Final).
+	// Nil leaves them open until the caller goes or its grant runs out.
+	Final Final
 	// Fork adds the `forkStream` mutation and the `compareFork` query
 	// (loom.Client.ForkStream, CompareFork): re-run an instance from a
 	// step in another namespace, and read the re-run against its source.
@@ -133,7 +152,7 @@ func New(cfg Config) (http.Handler, error) {
 
 		joinFields: map[[2]string]bool{},
 	}
-	b.services = cfg.Services
+	b.services, b.final = cfg.Services, cfg.Final
 	for _, cli := range cfg.Services {
 		for _, jd := range cli.Registry().Joins {
 			b.joinFields[[2]string{jd.OnEntity, jd.Field}] = true
@@ -182,6 +201,11 @@ func New(cfg Config) (http.Handler, error) {
 	}
 	if cfg.Status {
 		if err := b.statusQuery(cfg.Services); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Operations {
+		if err := b.operationFields(cfg.Services); err != nil {
 			return nil, err
 		}
 	}

@@ -40,8 +40,16 @@ func Streams(services ...*loom.Client) http.Handler {
 			http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
 			return
 		}
-		r2 := r.Clone(r.Context())
+		// the watch ends with the grant it was opened under
+		ctx, cancel := untilExpiry(r.Context())
+		defer cancel()
+		r2 := r.Clone(ctx)
 		r2.URL.Path = rest
+		if _, ok := w.(http.Flusher); ok {
+			lw, done := leased(ctx, w)
+			defer done()
+			w = lw
+		}
 		h.ServeHTTP(w, r2)
 	})
 }

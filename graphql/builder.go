@@ -50,6 +50,7 @@ type builder struct {
 	// joinFields is every join's {type, field}, known before the types are
 	// built: the names versionField leaves to them.
 	joinFields map[[2]string]bool
+	final      Final // Config.Final
 }
 
 // gated records root fields' gates for probes.
@@ -168,7 +169,7 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		name, secrets := agg.Name, agg.StateSecret
-		if err := b.addSub(lowerFirst(agg.Name)+"Changed", docChanged(cli, obj, aggGate, version, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+		if err := b.addSub(lowerFirst(agg.Name)+"Changed", b.docChanged(cli, obj, aggGate, version, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
 			state, version, err := cli.Load(ctx, name, ns, id)
 			if err != nil || version == 0 {
 				return nil, err
@@ -195,7 +196,10 @@ func (b *builder) service(cli *loom.Client) error {
 			if err := b.addQuery(lowerFirst(name)+"s", b.described(docList(obj, aggGate, aggQuery, narrow), "Every "+name+" matching a filter.", name)); err != nil {
 				return err
 			}
-			if err := b.addSub(lowerFirst(name)+"sChanged", listChanged(cli, obj, aggGate, aggQuery, narrow)); err != nil {
+			if err := b.addSub(lowerFirst(name)+"sChanged", b.listChanged(cli, obj, aggGate, aggQuery, narrow)); err != nil {
+				return err
+			}
+			if err := b.addSub(lowerFirst(name)+"sAdded", b.listAdded(cli, name, obj, aggGate, narrow)); err != nil {
 				return err
 			}
 		}
@@ -227,7 +231,7 @@ func (b *builder) service(cli *loom.Client) error {
 		if err := b.addQuery(lowerFirst(rec.Name)+"s", b.described(docList(obj, recGate, recQuery, recNarrow), "Every "+rec.Name+" matching a filter.", rec.Name)); err != nil {
 			return err
 		}
-		if err := b.addSub(lowerFirst(rec.Name)+"sChanged", listChanged(cli, obj, recGate, recQuery, recNarrow)); err != nil {
+		if err := b.addSub(lowerFirst(rec.Name)+"sChanged", b.listChanged(cli, obj, recGate, recQuery, recNarrow)); err != nil {
 			return err
 		}
 		for _, def := range rec.Commands {
@@ -276,10 +280,10 @@ func (b *builder) service(cli *loom.Client) error {
 		if err := b.addQuery(lowerFirst(entity)+"s", b.described(docList(obj, entGate, entityQuery, entityNarrow), "Every "+entity+" matching a filter.", entity)); err != nil {
 			return err
 		}
-		if err := b.addSub(lowerFirst(entity)+"sChanged", listChanged(cli, obj, entGate, entityQuery, entityNarrow)); err != nil {
+		if err := b.addSub(lowerFirst(entity)+"sChanged", b.listChanged(cli, obj, entGate, entityQuery, entityNarrow)); err != nil {
 			return err
 		}
-		if err := b.addSub(lowerFirst(entity)+"Changed", docChanged(cli, obj, entGate, "", func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+		if err := b.addSub(lowerFirst(entity)+"Changed", b.docChanged(cli, obj, entGate, "", func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
 			state, err := cli.Entity(ctx, entity, ns, id)
 			if err != nil || state == nil {
 				return nil, err

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // The gateway's authorization model. Authentication stays the
@@ -72,6 +73,33 @@ type Access struct {
 	// JWT claims, API-key record, session — carried untouched to the
 	// Policy hook's Decision. The built-in checks never read it.
 	Claims any
+	// ExpiresAt is when this grant runs out — a token's exp. From then on
+	// the gateway refuses it, under any Policy, and ends the subscriptions
+	// and raw watches opened under it, without `complete`: the client
+	// authenticates again and resumes. Zero never expires.
+	ExpiresAt time.Time
+}
+
+func (a Access) expired() bool {
+	return !a.ExpiresAt.IsZero() && !time.Now().Before(a.ExpiresAt)
+}
+
+var errAccessExpired = &codedError{AccessExpired, "access expired"}
+
+// untilExpiry is ctx for as long as its Access holds.
+func untilExpiry(ctx context.Context) (context.Context, context.CancelFunc) {
+	if a, ok := AccessFrom(ctx); ok && !a.ExpiresAt.IsZero() {
+		return context.WithDeadlineCause(ctx, a.ExpiresAt, errAccessExpired)
+	}
+	return context.WithCancel(ctx)
+}
+
+// accessExpired is the error of a ctx whose Access has run out, or nil.
+func accessExpired(ctx context.Context) error {
+	if a, _ := AccessFrom(ctx); a.expired() || context.Cause(ctx) == error(errAccessExpired) {
+		return errAccessExpired
+	}
+	return nil
 }
 
 // Auth resolves a request to its Access. Returning an error means
@@ -184,9 +212,10 @@ const (
 // operation — reads, lists, subscriptions, mutations, uploads, file
 // downloads, raw watches — resolves to one Decision and the policy
 // answers it. Return nil to allow; the error message becomes the
-// GraphQL error (or the mount's 403). DefaultPolicy is the built-in
-// rule set, exported so a policy handles its special cases and
-// delegates the rest:
+// GraphQL error (or the mount's 403), and what an Extensions()
+// map[string]any method of it, or of an error it wraps, returns becomes
+// the GraphQL error's extensions. DefaultPolicy is the built-in rule set,
+// exported so a policy handles its special cases and delegates the rest:
 //
 //	Policy: func(ctx context.Context, d loomgraphql.Decision) error {
 //	    if c, ok := d.Access.Claims.(*Claims); ok && c.Staff != "" {
@@ -298,6 +327,9 @@ func policyFrom(ctx context.Context) Policy {
 // decide completes a Decision with the context's Access and asks the
 // context's Policy — or DefaultPolicy when none is mounted.
 func decide(ctx context.Context, d Decision) error {
+	if err := accessExpired(ctx); err != nil {
+		return err
+	}
 	d.Access, d.HasAccess = AccessFrom(ctx)
 	if p := policyFrom(ctx); p != nil {
 		return p(ctx, d)
@@ -324,6 +356,10 @@ func ProtectWith(auth Auth, policy Policy, h http.Handler) http.Handler {
 			access, err := auth(r)
 			if err != nil {
 				http.Error(w, `{"error":"unauthenticated"}`, http.StatusUnauthorized)
+				return
+			}
+			if access.expired() {
+				http.Error(w, `{"error":"access expired"}`, http.StatusUnauthorized)
 				return
 			}
 			ctx = WithAccess(ctx, access)

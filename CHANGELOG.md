@@ -20,6 +20,19 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Subscriptions that resume and finish. `{x}sAdded(namespace, where, limit,
+  after)` on every `@table` aggregate delivers each row once, in pages, and
+  resumes from a row's `cursor` (`Client.QueryAdded` is the read under it).
+  `graphql.Config.Final` says when what a subscription follows is finished:
+  the last page is delivered, then `complete`.
+- `graphql.Field` takes `On: "Subscription"` with a `Subscribe` function, and
+  `graphql.Config.Operations` adds `{x}Operation` and `{x}OperationChanged`
+  for the operations of a `@loop` aggregate.
+- `graphql.Access.ExpiresAt`: past it the gateway answers `401`, and ends
+  open subscriptions and raw watches without `complete`.
+- GraphQL errors carry the `extensions` of an error that a policy, resolver
+  or subscription wrapped. The gateway's own codes are `ACCESS_EXPIRED`,
+  `NOT_ACCEPTABLE`, `SUBSCRIPTION_UNSUPPORTED` and `RATE_LIMITED`.
 - Storage for held resources ([spec](specs/loom-held-resources.md)):
   `Client.Migrate` adds `loom_resources` and seven `loom_resource_*` tables on
   PostgreSQL and SQLite. A service that declares resources must call
@@ -302,6 +315,22 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- The operation picks the gateway's transport, not the `Accept` header. A
+  query that accepts `text/event-stream` beside JSON is answered as JSON. A
+  query whose `Accept` leaves out `application/json`, and a subscription whose
+  `Accept` leaves out `text/event-stream`, get `406`. A client that accepts only
+  `application/graphql-response+json` must add `application/json`. Both are
+  UTF-8: a media range with another `charset`, or any other parameter but `q`,
+  does not match. A subscription with no `Accept` header streams. One with
+  more than one root field gets `400`: only one of them was ever followed.
+- `{x}Changed` is nullable in the schema, and its first payload is `null`
+  while the object does not exist; before, nothing was sent. Regenerate typed
+  clients.
+- A subscription that ends with an error sends no `complete` after it. A
+  read that fails while a stream is open now sends its error; before, the
+  stream ended with `complete`, as if it had finished. A stream whose results
+  had errors beside their data, such as a hidden field, delivers them all and
+  then ends with those errors instead of `complete`.
 - Returning an `AgentRecord.Result` decoding error from a look now parks it
   immediately. Previous releases applied ordinary backoff to these errors.
   Classified failures still park with a negative `Config.LoopFailureLimit`.

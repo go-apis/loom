@@ -176,11 +176,12 @@ type SeriesRetractResult {
 	for _, a := range s.Aggregates {
 		gate := rolesDirective(a.ReadRoles)
 		queries = append(queries, fmt.Sprintf("  %s(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(a.Name), a.Name, gate))
-		subscriptions = append(subscriptions, fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s!%s", lowerFirst(a.Name), a.Name, gate))
+		subscriptions = append(subscriptions, fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(a.Name), a.Name, gate))
 		if a.Table {
 			// @table: the state mirror serves entity-style list reads
 			queries = append(queries, fmt.Sprintf("  %ss(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
 			subscriptions = append(subscriptions, fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
+			subscriptions = append(subscriptions, fmt.Sprintf("  %ssAdded(namespace: Namespace!, where: [FilterInput!], limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
 		}
 	}
 	for _, r := range s.Records {
@@ -197,7 +198,7 @@ type SeriesRetractResult {
 			fmt.Sprintf("  %s(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(e.Name), e.Name, gate),
 			fmt.Sprintf("  %ss(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(e.Name), e.Name, gate))
 		subscriptions = append(subscriptions,
-			fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s!%s", lowerFirst(e.Name), e.Name, gate),
+			fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(e.Name), e.Name, gate),
 			fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(e.Name), e.Name, gate))
 	}
 

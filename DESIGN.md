@@ -1116,13 +1116,20 @@ re-send the whole list. No delta bookkeeping, so rows entering and
 leaving the filter just work; size it with where/limit (tables, not
 unbounded feeds).
 
+A feed is `{x}sAdded`, for `@table` aggregates: each row once, resumable.
+Its cursor is the log position of the aggregate's first event, not a value
+of the row. Positions commit in order, so nothing can appear behind a
+cursor already handed out; a creation time or an id gives no such promise.
+Entities and records have no such position and get no `{x}sAdded`.
+
 ## The gateway is the public surface
 
 Services stay on the private network; the gateway serves everything a
 UI needs, federating at the client level (it holds `*loom.Client`s, not
 HTTP proxies): `/graphql` for queries, mutations, and `{x}Changed`
-subscriptions — served over SSE on the same endpoint (`Accept:
-text/event-stream`, graphql-sse-shaped `next`/`complete` events,
+subscriptions — served over SSE on the same endpoint (the operation picks
+the transport, `Accept` can only refuse it; graphql-sse-shaped
+`next`/`complete` events, `complete` only after everything was delivered;
 EventSource-compatible GET) via graphql-go's native `Subscribe` and the
 exported `Client.Watch` wake-ups — plus `graphql.Files` for downloads
 and `graphql.Streams` for raw resumable entity/aggregate watches. Only
