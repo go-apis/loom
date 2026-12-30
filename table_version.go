@@ -31,6 +31,8 @@ func (ts *tableSQL) mirror(agg *AggregateDef) {
 	def.Columns = append(slices.Clone(def.Columns), TableColumn{Name: mirrorVersionColumn, Type: "bigint"})
 	ts.agg = agg
 	ts.mirrorUpsert = tableUpsert(&def)
+	into, conflict := tableUpsertParts(&def)
+	ts.mirrorRows = rowInsert{into: into, row: "(" + strings.Repeat("?, ", 3+len(def.Columns)) + "now())", tail: conflict}
 	// a backfill never overwrites what a concurrent command mirrored
 	ts.mirrorFill = ts.mirrorUpsert + fmt.Sprintf(" WHERE %[1]s.%[2]s IS NULL OR %[1]s.%[2]s < EXCLUDED.%[2]s", def.Name, mirrorVersionColumn)
 	var sets []string

@@ -517,7 +517,42 @@ parcels, err := cli.Entities(ctx, "Parcel", ns, ids) // map[uuid.UUID]loom.Entit
 Each value is the aggregate's generated state, without its `@pii` fields,
 which the table does not hold (`Load` has them). An id with no row in the
 namespace is absent from the map, as for an entity. `Entity` reads one, and
-answers `nil` for it.
+answers `nil` for it. `LoadMany` folds many aggregates from their events in
+the same way, and `Records` reads many records.
+
+#### Many commands in your own transaction
+
+`Begin` opens a transaction that you end. An import can commit its progress
+with the commands it covers, so a restart neither repeats nor skips any:
+
+```go
+tx, err := cli.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx) // does nothing after a Commit
+if err := tx.Dispatch(ctx, cmds...); err != nil {
+	return err
+}
+if _, err := tx.Exec(ctx, `UPDATE import_progress SET done_to=$2 WHERE id=$1`, id, last); err != nil {
+	return err
+}
+return tx.Commit(ctx)
+```
+
+`Dispatch` here loads and writes up to 256 aggregate and record commands at a
+time, so the number of statements grows with the batches and not with the
+streams. Commands take effect in the order given, also several to one stream.
+A policy reacts once the batch its event is in has been written. `tx.LoadMany`
+and `tx.Records` see what the transaction wrote.
+
+- A failed `Dispatch` undoes that call alone. A `*loom.ConflictError` is
+  returned, not retried: call `Dispatch` again, or roll back.
+- Log followers, the relay and the batch runner are woken after `Commit`, and
+  never after `Rollback`.
+- From its first event the transaction holds the service's log lock, and on
+  SQLite it is the only writer from `Begin`. Other dispatches wait for it, so
+  keep it short and make no outside calls from it.
 
 A list read that always filters and sorts the same way declares its index
 in the entity block, columns in the order written:

@@ -112,6 +112,9 @@ func (c *Client) projectionPage(ctx context.Context, r ProjectionPageRequest, tr
 		if tr.c != c {
 			return ProjectionPage{}, errors.New("loom: transaction belongs to another client")
 		}
+		if err := tr.settle(ctx); err != nil {
+			return ProjectionPage{}, err
+		}
 		q = tr.q
 	}
 	for {

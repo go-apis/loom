@@ -35,6 +35,8 @@ limits separate from normal project loading. For schema branches see
 | Construction | [client](../../client.go) | `New` |
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
+| Commands in the caller's transaction | [transaction](../../transaction.go) | `Transaction` |
+| Batched loads and writes of a unit | [dispatch group](../../dispatch_group.go) | `group` |
 | Setting changes in a unit | [settings](../../settings.go) | `handleSettingCommand` |
 | Series rows in a unit | [series dispatch](../../series_dispatch.go) | `handleSeriesAppend` |
 | Importing a setting's earlier values | [setting seed](../../setting_seed.go) | `SeedSetting` |
@@ -42,6 +44,7 @@ limits separate from normal project loading. For schema branches see
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
 | Aggregate reads | [reads](../../client_read.go) | `Load` |
 | Reads inside a handler or reaction | [handler reads](../../reader.go) | `QueryRecords` |
+| Batched aggregate and record reads | [batched reads](../../load_many.go) | `LoadMany` |
 | Batched entity reads | [reads](../../client_read.go) | `Entities` |
 | HTTP routes | [API](../../api.go) | `HTTPHandler` |
 | Operator routes alone | [API](../../api.go) | `OperatorHandler` |

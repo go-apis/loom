@@ -98,21 +98,16 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		return nil, 0, err
 	}
 	defer rows.Close()
-	type stored struct {
-		v, sv int
-		typ   string
-		data  []byte
-	}
 	type archive struct {
 		index  int
 		seq    int64
 		packed []byte
 	}
-	var evts []stored
+	var evts []streamEvent
 	var archives []archive
 	var hasSnapshot bool
 	for rows.Next() {
-		var e stored
+		var e streamEvent
 		var seq int64
 		var packed []byte
 		var isSnapshot bool
@@ -158,6 +153,22 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 			return nil, 0, err
 		}
 	}
+	if version, err = c.foldStored(ctx, q, agg, namespace, id, state, version, evts, source); err != nil {
+		return nil, 0, err
+	}
+	return state, version, nil
+}
+
+// streamEvent is one event of a stream as the log holds it.
+type streamEvent struct {
+	v, sv int
+	typ   string
+	data  []byte
+}
+
+// foldStored folds a stream's events into state, which is at version, and
+// returns the version it leaves it at.
+func (c *Client) foldStored(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, state AggregateState, version int, evts []streamEvent, source *foldSource) (int, error) {
 	p := c.perf()
 	var start time.Time
 	if p != nil && len(evts) > 0 {
@@ -166,26 +177,26 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	for _, e := range evts {
 		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data)
 		if err != nil {
-			return nil, 0, err
+			return 0, err
 		}
 		payload, err := c.decode(e.typ, e.sv, data)
 		if err != nil {
-			return nil, 0, err
+			return 0, err
 		}
 		if err := state.Fold(e.typ, payload); err != nil {
-			return nil, 0, fmt.Errorf("fold %s at version %d: %w", e.typ, e.v, err)
+			return 0, fmt.Errorf("fold %s at version %d: %w", e.typ, e.v, err)
 		}
 		version = e.v
 		if source != nil && source.each != nil {
 			if err := source.each(state, version); err != nil {
-				return nil, 0, err
+				return 0, err
 			}
 		}
 	}
 	if !start.IsZero() {
 		p.workload(agg.Name, PerfWorkload{Replays: 1, Events: int64(len(evts)), ReplayMS: float64(time.Since(start)) / float64(time.Millisecond)})
 	}
-	return state, version, nil
+	return version, nil
 }
 
 // sealSnapshot seals state's StatePII fields for agg's snapshot. Like

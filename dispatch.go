@@ -36,40 +36,18 @@ func (c *Client) Dispatch(ctx context.Context, cmds ...Command) error {
 
 // A supervised turn can commit its handoff together with its commands.
 func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Context, Tx) error, cmds ...Command) (err error) {
-	// a handler or reaction a plan is running returns its commands; one
-	// that dispatched them itself would do what the plan only works out
-	if Planning(ctx) {
-		return errors.New("loom: Dispatch while planning: a plan runs nothing — return the commands from the reaction")
+	ctx, names, end, err := c.startDispatch(ctx, cmds)
+	if err != nil {
+		return err
 	}
-	names := make([]string, len(cmds))
-	for i, cmd := range cmds {
-		names[i] = cmd.LoomCommand()
-		if v, ok := cmd.(Validator); ok {
-			if err := v.Validate(); err != nil {
-				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
-			}
-		}
-	}
-	attrs := append(metaAttrs(MetaFrom(ctx)), attribute.StringSlice("loom.commands", names))
-	ctx, end := c.tel.span(ctx, "loom.dispatch", attrs...)
-	start := time.Now()
-	defer func() {
-		end(err)
-		c.tel.dispatchDur.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(c.tel.service))
-		c.tel.count(ctx, c.tel.dispatches, 1)
-	}()
+	defer func() { end(err) }()
 
 	for attempt := 0; attempt <= c.retries; attempt++ {
 		var deadlocked bool
 		deadlocked, err = c.dispatchOnce(ctx, cmds, prepare, settle)
-		var stuck *LogLockError
-		if errors.As(err, &stuck) {
-			// the unit's transaction is rolled back and its connection
-			// returned: name the holder now, loudly
-			stuck.Holder = c.logLockHolder()
-			c.log.ErrorContext(ctx, "loom: log lock wait exceeded", "commands", names, "waited", stuck.Waited.String(),
-				"holder_pid", stuck.Holder.PID, "holder_state", stuck.Holder.State,
-				"holder_since", stuck.Holder.Since, "holder_query", stuck.Holder.Query)
+		// the unit's transaction is rolled back and its connection
+		// returned: name the holder now, loudly
+		if c.nameLogLockHolder(ctx, err, names) {
 			return err
 		}
 		var conflict *ConflictError
@@ -87,6 +65,47 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 		}
 	}
 	return err
+}
+
+// startDispatch checks the commands of a dispatch and opens its span, which
+// end closes with the dispatch's outcome.
+func (c *Client) startDispatch(ctx context.Context, cmds []Command) (dctx context.Context, names []string, end func(error), err error) {
+	// a handler or reaction a plan is running returns its commands; one
+	// that dispatched them itself would do what the plan only works out
+	if Planning(ctx) {
+		return nil, nil, nil, errors.New("loom: Dispatch while planning: a plan runs nothing — return the commands from the reaction")
+	}
+	names = make([]string, len(cmds))
+	for i, cmd := range cmds {
+		names[i] = cmd.LoomCommand()
+		if v, ok := cmd.(Validator); ok {
+			if err := v.Validate(); err != nil {
+				return nil, nil, nil, fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
+			}
+		}
+	}
+	attrs := append(metaAttrs(MetaFrom(ctx)), attribute.StringSlice("loom.commands", names))
+	ctx, endSpan := c.tel.span(ctx, "loom.dispatch", attrs...)
+	start := time.Now()
+	return ctx, names, func(err error) {
+		endSpan(err)
+		c.tel.dispatchDur.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(c.tel.service))
+		c.tel.count(ctx, c.tel.dispatches, 1)
+	}, nil
+}
+
+// nameLogLockHolder reports whether err is a *LogLockError, and if so fills
+// in and logs who holds the lock.
+func (c *Client) nameLogLockHolder(ctx context.Context, err error, names []string) bool {
+	var stuck *LogLockError
+	if !errors.As(err, &stuck) {
+		return false
+	}
+	stuck.Holder = c.logLockHolder()
+	c.log.ErrorContext(ctx, "loom: log lock wait exceeded", "commands", names, "waited", stuck.Waited.String(),
+		"holder_pid", stuck.Holder.PID, "holder_state", stuck.Holder.State,
+		"holder_since", stuck.Holder.Since, "holder_query", stuck.Holder.Query)
+	return true
 }
 
 // dispatchOnce makes one attempt. deadlocked reports that PostgreSQL aborted
@@ -143,6 +162,13 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if err := tx.Commit(ctx); err != nil {
 		return commitDeadlocked(err), err
 	}
+	c.announce(published, batched)
+	return false, nil
+}
+
+// announce wakes whoever follows the log once a unit of work has committed,
+// and the relay and the batch runner if it left them something.
+func (c *Client) announce(published, batched bool) {
 	c.broadcastLog() // local fast path
 	c.notifyLog()    // other instances, via LISTEN
 	if published {
@@ -151,7 +177,6 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if batched {
 		c.nudgeBatches()
 	}
-	return false, nil
 }
 
 // deadlockCode is the SQLSTATE of a transaction PostgreSQL aborted to break
@@ -190,86 +215,137 @@ func commitDeadlocked(err error) bool {
 // to maxPolicyDepth. Dispatch commits what it wrote; a plan (plans.go)
 // passes the scope it records under and rolls it back.
 func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metadata, plan *planScope) (published, batched bool, err error) {
-	type queued struct {
-		cmd   Command
-		cause string
-		// by is the policy whose answer this command is; empty for the
-		// unit's own commands
-		by string
+	u := &unit{c: c, tx: tx, meta: meta, plan: plan}
+	if err := u.run(ctx, cmds); err != nil {
+		return false, false, err
 	}
-	queue := make([]queued, 0, len(cmds))
+	return u.published, u.batched, nil
+}
+
+// unit is one run of runUnit.
+type unit struct {
+	c    *Client
+	tx   Tx
+	meta Metadata
+	plan *planScope
+	// grouped handles commands to different streams together
+	// (dispatch_group.go)
+	grouped bool
+
+	queue              []queuedCommand
+	published, batched bool
+}
+
+type queuedCommand struct {
+	cmd   Command
+	cause string
+	// by is the policy whose answer this command is; empty for the
+	// unit's own commands
+	by string
+}
+
+func (u *unit) run(ctx context.Context, cmds []Command) error {
 	for _, cmd := range cmds {
-		queue = append(queue, queued{cmd: cmd, cause: meta.CausationID})
+		u.queue = append(u.queue, queuedCommand{cmd: cmd, cause: u.meta.CausationID})
 	}
-
-	for depth := 0; len(queue) > 0; depth++ {
+	for depth := 0; len(u.queue) > 0; depth++ {
 		if depth > maxPolicyDepth {
-			return false, false, fmt.Errorf("loom: policy chain exceeded depth %d — schema cycle?", maxPolicyDepth)
+			return fmt.Errorf("loom: policy chain exceeded depth %d — schema cycle?", maxPolicyDepth)
 		}
-		batch := queue
-		queue = nil
+		batch := u.queue
+		u.queue = nil
 
-		for _, q := range batch {
-			cmdMeta := Metadata{
-				CorrelationID: meta.CorrelationID,
-				CausationID:   q.cause,
-				Actor:         meta.Actor,
-			}
-			// timer and batch wrappers join the transaction instead of
-			// executing
-			switch w := q.cmd.(type) {
-			case *scheduledCommand:
-				if err := c.writeTimer(ctx, tx, w, cmdMeta); err != nil {
-					return false, false, err
-				}
-				continue
-			case *cancelTimer:
-				if err := c.deleteTimer(ctx, tx, w); err != nil {
-					return false, false, err
-				}
-				continue
-			case *asBatch:
-				ns, _ := w.CommandTarget()
-				id := w.id
-				if id == uuid.Nil {
-					id = uuid.New()
-				}
-				if err := c.enqueueBatchTx(ctx, tx, id, ns, w.cmds); err != nil {
-					return false, false, err
-				}
-				batched = true
-				continue
-			}
-			newEvents, err := c.handleCommand(ctx, tx, q.cmd, cmdMeta)
-			if err != nil {
-				return false, false, err
-			}
-			for _, evt := range newEvents {
-				def := c.reg.eventDef(evt.Type)
-				if def != nil && def.Publish {
-					if err := c.enqueueOutbox(ctx, tx, evt); err != nil {
-						return false, false, err
+		for len(batch) > 0 {
+			if u.grouped {
+				if g := u.group(batch); len(g.items) > 1 {
+					if err := g.run(ctx); err != nil {
+						return err
 					}
-					published = true
-				}
-				planned := plan.emitted(evt, q.cmd, q.by)
-				for _, p := range c.reg.Policies {
-					if !contains(p.Events, evt.Type) {
-						continue
-					}
-					followups, err := p.React(ctx, evt)
-					if err != nil {
-						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
-					}
-					planned.decided("policy", p.Name, followups)
-					for _, f := range followups {
-						queue = append(queue, queued{cmd: f, cause: fmt.Sprintf("evt:%d", evt.GlobalSeq), by: "policy " + p.Name})
-					}
+					batch = batch[len(g.items):]
+					continue
 				}
 			}
+			if err := u.handle(ctx, batch[0]); err != nil {
+				return err
+			}
+			batch = batch[1:]
 		}
 	}
-	return published, batched, nil
+	return nil
+}
+
+// metaOf is the metadata of the events q's command emits.
+func (u *unit) metaOf(q queuedCommand) Metadata {
+	return Metadata{
+		CorrelationID: u.meta.CorrelationID,
+		CausationID:   q.cause,
+		Actor:         u.meta.Actor,
+	}
+}
+
+func (u *unit) handle(ctx context.Context, q queuedCommand) error {
+	c, tx := u.c, u.tx
+	// timer and batch wrappers join the transaction instead of
+	// executing
+	switch w := q.cmd.(type) {
+	case *scheduledCommand:
+		return c.writeTimer(ctx, tx, w, u.metaOf(q))
+	case *cancelTimer:
+		return c.deleteTimer(ctx, tx, w)
+	case *asBatch:
+		ns, _ := w.CommandTarget()
+		id := w.id
+		if id == uuid.Nil {
+			id = uuid.New()
+		}
+		if err := c.enqueueBatchTx(ctx, tx, id, ns, w.cmds); err != nil {
+			return err
+		}
+		u.batched = true
+		return nil
+	}
+	newEvents, err := c.handleCommand(ctx, tx, q.cmd, u.metaOf(q))
+	if err != nil {
+		return err
+	}
+	for _, evt := range newEvents {
+		if c.publishes(evt) {
+			if err := c.enqueueOutbox(ctx, tx, evt); err != nil {
+				return err
+			}
+			u.published = true
+		}
+		if err := u.react(ctx, q, evt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// publishes reports whether evt goes to the bus.
+func (c *Client) publishes(evt *Event) bool {
+	def := c.reg.eventDef(evt.Type)
+	return def != nil && def.Publish
+}
+
+// react runs the policies subscribed to evt, which q's command emitted, and
+// queues the commands they answer with.
+func (u *unit) react(ctx context.Context, q queuedCommand, evt *Event) error {
+	planned := u.plan.emitted(evt, q.cmd, q.by)
+	for _, p := range u.c.reg.Policies {
+		if !contains(p.Events, evt.Type) {
+			continue
+		}
+		followups, err := p.React(ctx, evt)
+		if err != nil {
+			return fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
+		}
+		planned.decided("policy", p.Name, followups)
+		for _, f := range followups {
+			u.queue = append(u.queue, queuedCommand{cmd: f, cause: fmt.Sprintf("evt:%d", evt.GlobalSeq), by: "policy " + p.Name})
+		}
+	}
+	return nil
 }
 
 func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Metadata) ([]*Event, error) {
@@ -299,62 +375,25 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	if err != nil {
 		return nil, err
 	}
-	if err := stalePlan(ctx, cmd, version); err != nil {
-		return nil, err
-	}
-
-	payloads, err := def.Handle(ctx, state, cmd)
+	events, err := c.runAggregate(ctx, agg, def, cmd, meta, state, version)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", cmdName, err)
-	}
-
-	events := make([]*Event, 0, len(payloads))
-	for _, payload := range payloads {
-		name, sv, err := c.eventNameOf(payload)
-		if err != nil {
-			return nil, err
-		}
-		if !contains(def.Emits, name) {
-			return nil, &ContractError{Command: cmdName, Emitted: name}
-		}
-		version++
-		evt := &Event{
-			Service:       c.reg.Service,
-			Namespace:     namespace,
-			AggregateType: agg.Name,
-			AggregateID:   id,
-			Version:       version,
-			Type:          name,
-			SchemaVersion: sv,
-			At:            c.workflowNow(),
-			Meta:          meta,
-			Data:          payload,
-			Command:       cmdName,
-		}
-		if err := state.Fold(name, payload); err != nil {
-			return nil, err
-		}
-		events = append(events, evt)
+		return nil, err
 	}
 	if len(events) == 0 {
 		return nil, nil
 	}
+	version = events[len(events)-1].Version
 
 	// a snapshot due this dispatch is sealed before appendEvents takes the
 	// log lock, same as every event's own @pii fields: sealSnapshot's
 	// encryptFields call can mint or unwrap the stream's data key through
 	// KeyWrapper, a KMS round trip that must never run while that lock is
 	// held (see appendEvents, sealSnapshot).
-	needSnapshot := false
+	needSnapshot := snapshotDue(agg, events)
 	var sealedSnapshot []byte
-	if agg.SnapshotEvery > 0 {
-		first := events[0].Version - 1
-		if version/agg.SnapshotEvery > first/agg.SnapshotEvery {
-			needSnapshot = true
-			var err error
-			if sealedSnapshot, err = c.sealSnapshot(ctx, tx, agg, namespace, id, state); err != nil {
-				return nil, err
-			}
+	if needSnapshot {
+		if sealedSnapshot, err = c.sealSnapshot(ctx, tx, agg, namespace, id, state); err != nil {
+			return nil, err
 		}
 	}
 
@@ -380,6 +419,68 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		}
 	}
 	return events, nil
+}
+
+// runAggregate handles cmd on state and folds what it emits into it.
+func (c *Client) runAggregate(ctx context.Context, agg *AggregateDef, def *CommandDef, cmd Command, meta Metadata, state AggregateState, version int) ([]*Event, error) {
+	if err := stalePlan(ctx, cmd, version); err != nil {
+		return nil, err
+	}
+	payloads, err := def.Handle(ctx, state, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", def.Name, err)
+	}
+	events, err := c.newEvents(agg.Name, def.Name, def.Emits, cmd, meta, version, payloads)
+	if err != nil {
+		return nil, err
+	}
+	for _, evt := range events {
+		if err := state.Fold(evt.Type, evt.Data); err != nil {
+			return nil, err
+		}
+	}
+	return events, nil
+}
+
+// newEvents is a command's payloads as the events that follow version on its
+// stream, each checked against the command's emit contract.
+func (c *Client) newEvents(streamType, command string, emits []string, cmd Command, meta Metadata, version int, payloads []any) ([]*Event, error) {
+	namespace, id := cmd.CommandTarget()
+	events := make([]*Event, 0, len(payloads))
+	for _, payload := range payloads {
+		name, sv, err := c.eventNameOf(payload)
+		if err != nil {
+			return nil, err
+		}
+		if !contains(emits, name) {
+			return nil, &ContractError{Command: command, Emitted: name}
+		}
+		version++
+		events = append(events, &Event{
+			Service:       c.reg.Service,
+			Namespace:     namespace,
+			AggregateType: streamType,
+			AggregateID:   id,
+			Version:       version,
+			Type:          name,
+			SchemaVersion: sv,
+			At:            c.workflowNow(),
+			Meta:          meta,
+			Data:          payload,
+			Command:       command,
+		})
+	}
+	return events, nil
+}
+
+// snapshotDue reports whether events took their stream over a multiple of
+// SnapshotEvery.
+func snapshotDue(agg *AggregateDef, events []*Event) bool {
+	if agg.SnapshotEvery <= 0 || len(events) == 0 {
+		return false
+	}
+	first, last := events[0].Version-1, events[len(events)-1].Version
+	return last/agg.SnapshotEvery > first/agg.SnapshotEvery
 }
 
 // handleRecordCommand runs a command against a state-of-record object: the
@@ -413,40 +514,11 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
 	}
-	if err := stalePlan(ctx, cmd, version); err != nil {
+	events, err := c.runRecord(ctx, rec, def, cmd, meta, state, version)
+	if err != nil {
 		return nil, err
 	}
-
-	payloads, err := def.Handle(ctx, state, cmd)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", def.Name, err)
-	}
-
-	events := make([]*Event, 0, len(payloads))
-	v := version
-	for _, payload := range payloads {
-		name, sv, err := c.eventNameOf(payload)
-		if err != nil {
-			return nil, err
-		}
-		if !contains(def.Emits, name) {
-			return nil, &ContractError{Command: def.Name, Emitted: name}
-		}
-		v++
-		events = append(events, &Event{
-			Service:       c.reg.Service,
-			Namespace:     namespace,
-			AggregateType: rec.Name,
-			AggregateID:   id,
-			Version:       v,
-			Type:          name,
-			SchemaVersion: sv,
-			At:            c.workflowNow(),
-			Meta:          meta,
-			Data:          payload,
-			Command:       def.Name,
-		})
-	}
+	v := version + len(events)
 	if len(events) > 0 {
 		if err := c.appendEvents(ctx, tx, events); err != nil {
 			return nil, err
@@ -481,6 +553,18 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 		return nil, err
 	}
 	return events, nil
+}
+
+// runRecord handles cmd on a record's state, which the handler changes.
+func (c *Client) runRecord(ctx context.Context, rec *RecordDef, def *RecordCommandDef, cmd Command, meta Metadata, state any, version int) ([]*Event, error) {
+	if err := stalePlan(ctx, cmd, version); err != nil {
+		return nil, err
+	}
+	payloads, err := def.Handle(ctx, state, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", def.Name, err)
+	}
+	return c.newEvents(rec.Name, def.Name, def.Emits, cmd, meta, version, payloads)
 }
 
 func (c *Client) eventNameOf(payload any) (string, int, error) {

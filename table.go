@@ -27,9 +27,10 @@ type tableSQL struct {
 	// agg is set on an aggregate's mirror, whose rows carry the stream
 	// version of their state; the SQL below writes both (table_version.go).
 	agg          *AggregateDef
-	mirrorUpsert string // the command's write
-	mirrorFill   string // a new mirror's backfill: insert, or replace an older row
-	mirrorStamp  string // version a row that has none
+	mirrorUpsert string    // the command's write
+	mirrorRows   rowInsert // the writes of several commands, one statement
+	mirrorFill   string    // a new mirror's backfill: insert, or replace an older row
+	mirrorStamp  string    // version a row that has none
 }
 
 func buildTables(reg *Registry, sqlite bool) map[string]*tableSQL {
@@ -104,18 +105,26 @@ func tableUpsertBatch(def *TableDef) string {
 }
 
 func tableUpsert(def *TableDef) string {
-	var cols, params, sets []string
-	for i, col := range def.Columns {
-		cols = append(cols, quoteIdent(col.Name))
+	params := []string{"$1", "$2", "$3"}
+	for i := range def.Columns {
 		params = append(params, fmt.Sprintf("$%d", i+4))
+	}
+	into, conflict := tableUpsertParts(def)
+	return fmt.Sprintf(`%s VALUES (%s, now()) %s`, into, strings.Join(params, ", "), conflict)
+}
+
+// tableUpsertParts is what comes before and after an upsert's rows, each of
+// them service, namespace, id, the columns and updated_at.
+func tableUpsertParts(def *TableDef) (into, conflict string) {
+	var cols, sets []string
+	for _, col := range def.Columns {
+		cols = append(cols, quoteIdent(col.Name))
 		sets = append(sets, fmt.Sprintf("%s = EXCLUDED.%s", quoteIdent(col.Name), quoteIdent(col.Name)))
 	}
 	sets = append(sets, "updated_at = now()")
 	insertCols := append([]string{"service", "namespace", "id"}, cols...)
-	insertParams := append([]string{"$1", "$2", "$3"}, params...)
-	return fmt.Sprintf(
-		`INSERT INTO %s (%s, updated_at) VALUES (%s, now()) ON CONFLICT (service, namespace, id) DO UPDATE SET %s`,
-		def.Name, strings.Join(insertCols, ", "), strings.Join(insertParams, ", "), strings.Join(sets, ", "))
+	return fmt.Sprintf(`INSERT INTO %s (%s, updated_at)`, def.Name, strings.Join(insertCols, ", ")),
+		`ON CONFLICT (service, namespace, id) DO UPDATE SET ` + strings.Join(sets, ", ")
 }
 
 func quoteIdent(name string) string {

@@ -94,11 +94,11 @@ func open(key, sealed []byte) ([]byte, error) {
 
 // SQLite has no xmin. Conservatively treat all key reads as uncommitted
 // there, so a rolled-back key or alias can never escape into the cache.
-func (c *Client) keyUncommittedSQL() string {
+func (c *Client) keyUncommittedSQL(table string) string {
 	if c.pool == nil {
 		return "TRUE"
 	}
-	return `(xmin::text::bigint = txid_current_if_assigned() % 4294967296) IS TRUE`
+	return `(` + table + `.xmin::text::bigint = txid_current_if_assigned() % 4294967296) IS TRUE`
 }
 
 // dek returns the stream's data key, minting one when create is set. A nil
@@ -127,6 +127,12 @@ func (c *Client) keyUncommittedSQL() string {
 // key of the stream it was forked from (keyHome), so the key is cached,
 // minted and shredded at that home.
 func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.UUID, create bool) ([]byte, error) {
+	// read with the keys of other streams (pii_batch.go)
+	if ring, ok := ctx.Value(keyRing{}).(map[streamRef][]byte); ok {
+		if k, ok := ring[streamRef{namespace, id}]; ok && (k != nil || !create) {
+			return k, nil
+		}
+	}
 	namespace, err := c.keyHome(ctx, q, namespace, id)
 	if err != nil {
 		return nil, err
@@ -143,7 +149,7 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 	var wrapped []byte
 	var uncommitted bool // inserted by q's own still-open transaction
 	err = q.QueryRow(ctx, `
-		SELECT wrapped_dek, `+c.keyUncommittedSQL()+`
+		SELECT wrapped_dek, `+c.keyUncommittedSQL("loom_keys")+`
 		FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
 		c.reg.Service, namespace, id).Scan(&wrapped, &uncommitted)
 	switch {
@@ -185,9 +191,14 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 	if err != nil {
 		return nil, fmt.Errorf("loom: unwrap data key for %s/%s: %w", namespace, id, err)
 	}
-	if uncommitted {
-		return dek, nil
+	if !uncommitted && !inTransaction(ctx) {
+		c.cacheDEK(cacheKey, dek, epoch)
 	}
+	return dek, nil
+}
+
+// cacheDEK keeps a committed key, unless one was dropped since epoch.
+func (c *Client) cacheDEK(cacheKey string, dek []byte, epoch uint64) {
 	c.dekMu.Lock()
 	if len(c.deks) > 16384 { // crude cap; keys re-fetch cheaply
 		c.deks = map[string][]byte{}
@@ -196,7 +207,6 @@ func (c *Client) dek(ctx context.Context, q querier, namespace string, id uuid.U
 		c.deks[cacheKey] = dek
 	}
 	c.dekMu.Unlock()
-	return dek, nil
 }
 
 func (c *Client) dropDEK(namespace, id string) {
@@ -231,15 +241,20 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 	home = namespace
 	var uncommitted bool
 	err := q.QueryRow(ctx, `
-		SELECT of_namespace, `+c.keyUncommittedSQL()+`
+		SELECT of_namespace, `+c.keyUncommittedSQL("loom_key_aliases")+`
 		FROM loom_key_aliases WHERE service=$1 AND namespace=$2 AND stream_id=$3`,
 		c.reg.Service, namespace, id).Scan(&home, &uncommitted)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	if uncommitted {
-		return home, nil
+	if !uncommitted && !inTransaction(ctx) {
+		c.cacheKeyHome(cacheKey, home, epoch)
 	}
+	return home, nil
+}
+
+// cacheKeyHome keeps a committed home, unless a key was dropped since epoch.
+func (c *Client) cacheKeyHome(cacheKey, home string, epoch uint64) {
 	c.dekMu.Lock()
 	if len(c.keyHomes) > 16384 {
 		c.keyHomes = map[string]string{}
@@ -248,7 +263,6 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 		c.keyHomes[cacheKey] = home
 	}
 	c.dekMu.Unlock()
-	return home, nil
 }
 
 // encryptFields seals the named top-level fields of a JSON document under

@@ -65,6 +65,10 @@ This does not replace idempotent effects for simultaneous process deliveries.
   by namespace and works on document and typed projections, and on `@table`
   aggregates without a projection. See also
   [projection waits](waits.md), [typed tables](typed.md) and [series](series.md).
+- `Client.LoadMany`, `Client.Records` and a transaction's `Dispatch` batch in
+  groups of at most 256 on both stores. A transaction from `Client.Begin` is the
+  store's one writer from the start; see
+  [your own transaction](../../README.md#many-commands-in-your-own-transaction).
 - Set `loom.Config{SQLitePath: path, SQLiteListIndexes: true, Registry: reg}`
   before `Migrate` to create `loom_entities_newest` and `loom_records_newest`.
   These indexes speed up newest-first document lists at a write cost. False

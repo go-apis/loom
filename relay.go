@@ -16,9 +16,21 @@ import (
 // claims with SKIP LOCKED, drained in insert order.
 
 func (c *Client) enqueueOutbox(ctx context.Context, tx Tx, evt *Event) error {
-	data, err := json.Marshal(evt.Data)
+	row, err := outboxRow(ctx, evt)
 	if err != nil {
 		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO loom_outbox (service, ordering_key, envelope)
+		VALUES ($1, $2, $3)`, row...)
+	return err
+}
+
+// outboxRow is evt's service, ordering key and envelope.
+func outboxRow(ctx context.Context, evt *Event) ([]any, error) {
+	data, err := json.Marshal(evt.Data)
+	if err != nil {
+		return nil, err
 	}
 	env := &Envelope{
 		Service:       evt.Service,
@@ -38,13 +50,9 @@ func (c *Client) enqueueOutbox(ctx context.Context, tx Tx, evt *Event) error {
 	injectTrace(ctx, env)
 	raw, err := json.Marshal(env)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO loom_outbox (service, ordering_key, envelope)
-		VALUES ($1, $2, $3)`,
-		evt.Service, env.OrderingKey(), raw)
-	return err
+	return []any{evt.Service, env.OrderingKey(), raw}, nil
 }
 
 func (c *Client) nudgeRelay() {

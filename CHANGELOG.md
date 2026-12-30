@@ -20,6 +20,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.Begin` opens a transaction of the caller's own. Its `Dispatch` runs commands in it, beside the caller's
+  SQL, and loads and writes aggregates and records up to 256 commands at a time. Command order, conflict checks,
+  policies and idempotency keys are those of `Client.Dispatch`, but a conflict is returned and not retried. A
+  rollback leaves nothing behind, and log followers and the relay are woken only after the commit.
+  `Client.LoadMany` folds many aggregates by id in batches, and `Client.Records` reads many records
+  ([guide](README.md#many-commands-in-your-own-transaction)).
 - `Client.Entities` reads the rows of a `@table` aggregate by id in one batch, with no projection, and
   `Client.Entity` and `loom.GetEntity` read one. An id with no row in the namespace is absent from the
   batch, as for an entity ([guide](README.md#execution-semantics-there-are-exactly-three)).

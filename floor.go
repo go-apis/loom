@@ -130,7 +130,8 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		// no row written: one is committed already, and this client need
 		// not ask again. A row written here is not committed yet — the
 		// unit may still roll back — so the next append asks once more.
-		if tag.RowsAffected() == 0 {
+		// In a caller's transaction the row may be one of its own.
+		if tag.RowsAffected() == 0 && !inTransaction(ctx) {
 			c.floors.mu.Lock()
 			if c.floors.seen == nil {
 				c.floors.seen = map[string]bool{}

@@ -70,8 +70,10 @@ func (c *Client) appendEvents(ctx context.Context, tx Tx, evts []*Event) error {
 	return c.noteLoopEvents(ctx, tx, evts)
 }
 
-const insertEventSQL = `
-	INSERT INTO loom_events (service, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data, command)
+const insertEventInto = `
+	INSERT INTO loom_events (service, namespace, aggregate_type, aggregate_id, version, type, schema_version, at, correlation_id, causation_id, actor, data, command)`
+
+const insertEventSQL = insertEventInto + `
 	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 	RETURNING global_seq`
 

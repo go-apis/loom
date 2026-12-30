@@ -67,25 +67,50 @@ func withTxReader(ctx context.Context, c *Client, q dbConn) context.Context {
 type txReader struct {
 	c *Client
 	q dbConn
+	// pending writes what the unit's earlier commands have left to write
+	// (dispatch_group.go); nil when each writes before the next is handled.
+	pending func(context.Context) error
+}
+
+func (r txReader) settle(ctx context.Context) error {
+	if r.pending == nil {
+		return nil
+	}
+	return r.pending(ctx)
 }
 
 func (r txReader) Load(ctx context.Context, aggregate, namespace string, id uuid.UUID) (AggregateState, int, error) {
+	if err := r.settle(ctx); err != nil {
+		return nil, 0, err
+	}
 	return r.c.load(ctx, r.q, aggregate, namespace, id)
 }
 
 func (r txReader) Record(ctx context.Context, record, namespace string, id uuid.UUID) (any, error) {
+	if err := r.settle(ctx); err != nil {
+		return nil, err
+	}
 	return r.c.record(ctx, r.q, record, namespace, id)
 }
 
 func (r txReader) Entity(ctx context.Context, entity, namespace string, id uuid.UUID) (EntityState, error) {
+	if err := r.settle(ctx); err != nil {
+		return nil, err
+	}
 	return r.c.entity(ctx, r.q, entity, namespace, id)
 }
 
 func (r txReader) QueryRecords(ctx context.Context, record string, q Query) ([]Row, error) {
+	if err := r.settle(ctx); err != nil {
+		return nil, err
+	}
 	return r.c.queryRecords(ctx, r.q, record, q)
 }
 
 func (r txReader) QueryEntities(ctx context.Context, entity string, q Query) ([]Row, error) {
+	if err := r.settle(ctx); err != nil {
+		return nil, err
+	}
 	return r.c.queryEntities(ctx, r.q, entity, q)
 }
 
