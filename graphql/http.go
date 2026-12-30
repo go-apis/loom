@@ -94,6 +94,7 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	if h.policy != nil {
 		r = r.WithContext(withPolicy(r.Context(), h.policy))
 	}
+	r = r.WithContext(loom.WithTransport(r.Context(), loom.TransportGraphQL))
 	// throttle, depth, field and cost budgets: all before any resolver
 	r = r.WithContext(context.WithValue(r.Context(), remoteAddrKey{}, r.RemoteAddr))
 	if e := h.admit(r.Context(), req.Query, req.Variables, req.OperationName); e != nil {

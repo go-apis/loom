@@ -98,6 +98,11 @@ func (h *handler) Exec(ctx context.Context, query string, variables map[string]a
 	if h.policy != nil {
 		ctx = withPolicy(ctx, h.policy)
 	}
+	transport := loom.TransportGraphQL
+	if gateway.MCP(ctx) {
+		transport = loom.TransportMCP
+	}
+	ctx = loom.WithTransport(ctx, transport)
 	if e := h.admit(ctx, query, variables, ""); e != nil {
 		return Result{Errors: []string{e.msg}}
 	}

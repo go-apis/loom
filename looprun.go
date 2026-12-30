@@ -557,6 +557,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	turn := StartLook(l.state, l.fired, def.Deadlines, agg, start)
 	// what AskAgent needs to know, beside whatever the deadlines said
 	turn.Mesh(def.Agents, c.mesh != nil, c.meshTenant)
+	turn.Aggregate(def)
 	told := &turn.Told
 	told.Aggregate, told.Namespace, told.ID = l.aggregate, l.namespace, l.id
 	told.Event = l.eventInput.pending

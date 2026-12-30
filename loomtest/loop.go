@@ -260,12 +260,17 @@ func (s *LoopScenario) Approval(name string) (loom.ApprovalRecord, bool) {
 }
 
 // Answer answers an open approval at the clock's now, as
-// Client.AnswerApproval does: actor must hold its role, and it must be
-// open and before its deadline. An answer is news for the loop: its
+// Client.AnswerApproval does: actor must hold its role and satisfy its
+// command's rules, over a transport it takes, and it must be open and before
+// its deadline. An answer is news for the loop: its
 // wait ends and the instance is looked at at once.
 func (s *LoopScenario) Answer(name, actor string, answer loom.ApprovalAnswer) (loom.ApprovalRecord, error) {
 	return s.settleApproval(name, func(rec loom.ApprovalRecord, at time.Time) (loom.ApprovalRecord, error) {
-		return rec.Answer(actor, answer, at)
+		var state loom.AggregateState
+		if s.def != nil {
+			state = s.reader.Aggregates[key(s.def.Name, s.ns, s.id)]
+		}
+		return rec.AnswerOn(s.def, state, actor, answer, at)
 	})
 }
 
@@ -413,6 +418,7 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 		agentDefs = s.def.Agents
 	}
 	turn.Mesh(agentDefs, true, cmpOr(s.tenant, "loomtest"))
+	turn.Aggregate(s.def)
 	if s.def != nil {
 		if err := turn.Resources(s.def.Resources, s.drivers, s.secretRefs...); err != nil {
 			s.t.Fatalf("loomtest: %v", err)

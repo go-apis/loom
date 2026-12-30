@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,13 +13,13 @@ import (
 
 // An approval is a wait on a person's yes or no. It belongs to one
 // instance of a @loop aggregate and says four things: what is asked,
-// the role that may answer, the deadline, and what happens at the
+// who may answer (approval_answer.go), the deadline, and what happens at the
 // deadline if nobody has answered. It is kept as a record
 // (loom_approvals), so a product can list what is waiting on whom, and
 // as a wait on its instance, so the loop is called when it is settled:
 //
-//   - answered in time (Client.AnswerApproval), by someone holding the
-//     role: the record says who, yes or no, and why, and the instance is
+//   - answered in time (Client.AnswerApproval), by someone who
+//     may: the record says who, yes or no, and why, and the instance is
 //     looked at at once;
 //   - not answered by the deadline: the record takes its declared
 //     deadline action — approved, rejected or expired, by "deadline" —
@@ -37,13 +38,28 @@ type Approval struct {
 	Name string `json:"name"`
 	// What says what is being approved, for whoever is asked.
 	What string `json:"what"`
-	// Role is the role that may answer.
+	// Role is the role that may answer. It may be left out when Command is
+	// set; when both are, the answerer must satisfy both.
 	Role string `json:"role"`
 	// Deadline is when the approval stops waiting for an answer.
 	Deadline time.Time `json:"deadline"`
 	// AtDeadline is what an unanswered approval becomes: one of the
 	// AtDeadline constants.
 	AtDeadline string `json:"at_deadline"`
+	// Command names a command of the asking aggregate whose @role and
+	// @allow say who may answer: the answerer must hold one of its roles,
+	// and one of its rules must hold for them, its Own pairs compared with
+	// the asking instance's stored state. They are read when the answer
+	// comes, and a grant is always needed: access to every namespace, or an
+	// open gateway mount, is not one.
+	Command string `json:"command,omitempty"`
+	// Transports keeps answers to those that come over one of these: the
+	// Transport constants, or names of your own (WithTransport). Empty
+	// takes any.
+	Transports []string `json:"transports,omitempty"`
+	// NoGateway refuses answers that come through a gateway, by GraphQL or
+	// MCP.
+	NoGateway bool `json:"no_gateway,omitempty"`
 }
 
 // What an approval nobody answered becomes at its deadline
@@ -91,8 +107,8 @@ type ApprovalRecord struct {
 func (r ApprovalRecord) Settled() bool { return r.Status != ApprovalOpen }
 
 // ErrNotYourApproval is an answer from someone who does not hold the
-// approval's role.
-var ErrNotYourApproval = errors.New("loom: this approval is not yours to answer: it asks for a role you do not hold")
+// approval's role, or does not satisfy its command's rules.
+var ErrNotYourApproval = errors.New("loom: this approval is not yours to answer")
 
 func (a Approval) check() error {
 	switch {
@@ -100,10 +116,13 @@ func (a Approval) check() error {
 		return errors.New("loom: an approval needs a name")
 	case a.What == "":
 		return fmt.Errorf("loom: approval %q does not say what is asked", a.Name)
-	case a.Role == "":
-		return fmt.Errorf("loom: approval %q names no role: say who may answer", a.Name)
+	case a.Role == "" && a.Command == "":
+		return fmt.Errorf("loom: approval %q names no role or command: say who may answer", a.Name)
 	case a.Deadline.IsZero():
 		return fmt.Errorf("loom: approval %q has no deadline", a.Name)
+	}
+	if err := a.checkTransports(); err != nil {
+		return err
 	}
 	switch a.AtDeadline {
 	case AtDeadlineApprove, AtDeadlineReject, AtDeadlineExpire:
@@ -116,14 +135,18 @@ func (a Approval) check() error {
 func approvalWait(name string) string { return "approval:" + name }
 
 func (a Approval) wait() Wait {
-	return Wait{Name: approvalWait(a.Name), Owner: "role:" + a.Role, Deadline: a.Deadline.UTC()}
+	owner := "role:" + a.Role
+	if a.Role == "" {
+		owner = "command:" + a.Command
+	}
+	return Wait{Name: approvalWait(a.Name), Owner: owner, Deadline: a.Deadline.UTC()}
 }
 
 // AskApproval asks for an approval for the instance being looked at. An
 // approval of the same name that is still open is replaced; one already
 // settled is asked afresh. It is an error outside a look the runtime is
 // making, and for an approval that leaves out what, who, when or what
-// happens at the deadline.
+// happens at the deadline, or whose Command declares no @role or @allow.
 func AskApproval(ctx context.Context, a Approval) error {
 	s, ok := ctx.Value(lookSaidKey{}).(*lookSaid)
 	if !ok {
@@ -132,7 +155,10 @@ func AskApproval(ctx context.Context, a Approval) error {
 	if err := a.check(); err != nil {
 		return err
 	}
-	a.Deadline = a.Deadline.UTC()
+	if _, err := a.command(s.aggregate); err != nil {
+		return err
+	}
+	a.Deadline, a.Transports = a.Deadline.UTC(), slices.Clone(a.Transports)
 	s.withdrawn = slices.DeleteFunc(s.withdrawn, func(r ApprovalRecord) bool { return r.Name == a.Name })
 	s.approvals = append(s.approvals, a)
 	s.waits = append(s.waits, a.wait())
@@ -191,6 +217,9 @@ func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, i
 	if c.looping(aggregate) == nil {
 		return fmt.Errorf("loom: %s declares no @loop: an approval belongs to a loop", aggregate)
 	}
+	if _, err := a.command(c.reg.aggregateDef(aggregate)); err != nil {
+		return err
+	}
 	a.Deadline = a.Deadline.UTC()
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -214,13 +243,15 @@ func (c *Client) writeApproval(ctx context.Context, q dbConn, aggregate, namespa
 		prior, _ = told.Approval(a.Name)
 	}
 	tag, err := q.Exec(ctx, `
-		INSERT INTO loom_approvals (service, aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		INSERT INTO loom_approvals (service, aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline, command, transports, no_gateway)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$13,$14,$15)
 		ON CONFLICT (service, aggregate_type, namespace, aggregate_id, name) DO UPDATE
 		SET what = EXCLUDED.what, role = EXCLUDED.role, deadline = EXCLUDED.deadline, at_deadline = EXCLUDED.at_deadline,
+		    command = EXCLUDED.command, transports = EXCLUDED.transports, no_gateway = EXCLUDED.no_gateway,
 		    status = 'open', answered_by = '', reason = '', asked_at = now(), answered_at = NULL
 		WHERE $10 OR (loom_approvals.status=$11 AND loom_approvals.asked_at=$12)`,
-		c.reg.Service, aggregate, namespace, id, a.Name, a.What, a.Role, a.Deadline, a.AtDeadline, told == nil, prior.Status, prior.AskedAt)
+		c.reg.Service, aggregate, namespace, id, a.Name, a.What, a.Role, a.Deadline, a.AtDeadline, told == nil, prior.Status, prior.AskedAt,
+		a.Command, strings.Join(a.Transports, ","), a.NoGateway)
 	if err != nil {
 		return false, err
 	}
@@ -247,18 +278,44 @@ type ApprovalAnswer struct {
 	// Reason says why; optional for a yes, and worth giving for a no.
 	Reason string
 	// Roles is the roles the answerer holds. The approval's role must
-	// be among them.
+	// be among them, and one of its command's.
 	Roles []string
+	// Attrs is what the answerer is, as the @allow rules of the approval's
+	// command compare it.
+	Attrs map[string]string
+	// Transport is what the answer came over; empty is TransportClient.
+	// Client.AnswerApproval takes its context's instead when that has one
+	// (WithTransport), as every request to a gateway does.
+	Transport string
+	// AskedAt, when set, is the ApprovalRecord.AskedAt of the request
+	// answered: if it has been asked afresh since, the answer is refused.
+	AskedAt time.Time
 }
 
 // AnswerApproval answers an open approval. The answerer (the context's
-// Metadata.Actor) must hold the approval's role (ErrNotYourApproval). An
+// Metadata.Actor) must hold the approval's role and satisfy its command's
+// rules (ErrNotYourApproval), by the Roles and Attrs given, and the answer
+// must come over a transport it takes (ErrApprovalTransport). An
 // approval that is not there, already settled, or past its deadline is
 // refused: the deadline's action stands. On an answer the approval's
 // wait ends and its instance is looked at at once.
 func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer) (*ApprovalRecord, error) {
-	return c.settleApproval(ctx, aggregate, namespace, id, name, func(rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
-		return rec.Answer(MetaFrom(ctx).Actor, answer, at)
+	if t := transportFrom(ctx); t != "" {
+		answer.Transport = t
+	}
+	agg := c.reg.aggregateDef(aggregate)
+	return c.settleApproval(ctx, aggregate, namespace, id, name, func(tx Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
+		var state AggregateState
+		if def, err := rec.command(agg); err == nil && def != nil && slices.ContainsFunc(def.Allow, func(r Rule) bool { return len(r.Own) > 0 }) {
+			stored, version, err := c.loadState(ctx, tx, agg, namespace, id)
+			if err != nil {
+				return rec, err
+			}
+			if version > 0 {
+				state = stored
+			}
+		}
+		return rec.AnswerOn(agg, state, MetaFrom(ctx).Actor, answer, at)
 	})
 }
 
@@ -270,14 +327,14 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 // deadline is refused, so of an answer and a withdrawal one succeeds. No
 // role is checked: callers authorize who may withdraw.
 func (c *Client) WithdrawApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name, reason string) (*ApprovalRecord, error) {
-	return c.settleApproval(ctx, aggregate, namespace, id, name, func(rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
+	return c.settleApproval(ctx, aggregate, namespace, id, name, func(_ Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
 		return rec.Withdraw(MetaFrom(ctx).Actor, reason, at)
 	})
 }
 
 // settleApproval settles an open approval from outside a look, as settle
 // says, under its row's lock, and tells its loop.
-func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, settle func(ApprovalRecord, time.Time) (ApprovalRecord, error)) (*ApprovalRecord, error) {
+func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, settle func(Tx, ApprovalRecord, time.Time) (ApprovalRecord, error)) (*ApprovalRecord, error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -299,7 +356,7 @@ func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string
 	} else if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return nil, err
 	}
-	settled, err := settle(*rec, now)
+	settled, err := settle(tx, *rec, now)
 	if err != nil {
 		return nil, err
 	}
@@ -353,16 +410,20 @@ func (c *Client) settleAtDeadline(ctx context.Context, aggregate, namespace stri
 	return nil
 }
 
-const approvalColumns = `aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline, status, answered_by, reason, asked_at, answered_at`
+const approvalColumns = `aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline, status, answered_by, reason, asked_at, answered_at, command, transports, no_gateway`
 
 func scanApproval(row ScanRow) (*ApprovalRecord, error) {
 	var r ApprovalRecord
-	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.What, &r.Role, &r.Deadline, &r.AtDeadline, &r.Status, &r.AnsweredBy, &r.Reason, &r.AskedAt, &r.AnsweredAt)
+	var transports string
+	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.What, &r.Role, &r.Deadline, &r.AtDeadline, &r.Status, &r.AnsweredBy, &r.Reason, &r.AskedAt, &r.AnsweredAt, &r.Command, &transports, &r.NoGateway)
 	if errors.Is(err, ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if transports != "" {
+		r.Transports = strings.Split(transports, ",")
 	}
 	return &r, nil
 }

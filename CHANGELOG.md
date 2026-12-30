@@ -20,6 +20,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- An approval can say more about who answers it, and how. `Approval.Command` names a command
+  of the asking aggregate whose `@role` and `@allow` the answerer must satisfy, in place of
+  `Role` or beside it. Access to every namespace, or an open gateway, does not satisfy them:
+  the caller needs the role or attributes themselves. `Approval.Transports` limits what an
+  answer may come over (`graphql`, `mcp`, `client`, or a name you give with
+  `loom.WithTransport`), and `Approval.NoGateway` refuses answers through the gateway. An
+  approval with only a `Role` is answered as before. The gateway also asks your `Policy`
+  about the command, at the new stage `StageAnswer`. In Go, pass `ApprovalAnswer.Attrs` for
+  `@allow` rules. Run `Migrate` before this build, which adds three columns to
+  `loom_approvals`. Upgrade every replica and gateway before you ask for a restricted
+  approval: an older build does not see the restriction.
 - The gateway's `approvals` shows a caller only the approvals of instances it may read, by
   the asking aggregate's `@role` and `@allow` and your `Policy`, which is asked about each
   instance under the aggregate's own get field. Before, namespace access showed them all. The

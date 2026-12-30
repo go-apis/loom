@@ -177,6 +177,10 @@ func (t *LookTurn) Mesh(defs []AgentDef, on bool, tenant string) {
 	t.said.agentDefs, t.said.meshOn, t.said.meshTenant = defs, on, tenant
 }
 
+// Aggregate tells the look the definition of its aggregate, whose commands an
+// approval may name (Approval.Command).
+func (t *LookTurn) Aggregate(def *AggregateDef) { t.said.aggregate = def }
+
 // Agents is the agents the look asked (AskAgent), once it ended; none
 // when it failed.
 func (t *LookTurn) Agents() []AgentAsked {
@@ -387,25 +391,6 @@ func (r ApprovalRecord) PastDeadline(at time.Time) (out ApprovalRecord, changed 
 	}
 	r.AnsweredBy, r.Reason, r.AnsweredAt = ApprovalByDeadline, "", &at
 	return r, true
-}
-
-// Answer is the approval once actor answers it at at. An approval
-// already settled, or past its deadline, is refused: the deadline's
-// action stands; so is an answerer who does not hold its role
-// (ErrNotYourApproval).
-func (r ApprovalRecord) Answer(actor string, answer ApprovalAnswer, at time.Time) (ApprovalRecord, error) {
-	if err := r.unsettled(at); err != nil {
-		return r, err
-	}
-	if !contains(answer.Roles, r.Role) {
-		return r, fmt.Errorf("%w (%s)", ErrNotYourApproval, r.Role)
-	}
-	r.Status = ApprovalRejected
-	if answer.Approve {
-		r.Status = ApprovalApproved
-	}
-	r.AnsweredBy, r.Reason, r.AnsweredAt = actor, strings.TrimSpace(answer.Reason), &at
-	return r, nil
 }
 
 // Withdraw is the approval once actor withdraws it at at, for the reason

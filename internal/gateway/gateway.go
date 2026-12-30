@@ -49,6 +49,19 @@ type Executor interface {
 	Introspect() (map[string]any, error)
 }
 
+type mcpKey struct{}
+
+// WithMCP says that an Exec under ctx runs for the MCP server.
+func WithMCP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mcpKey{}, true)
+}
+
+// MCP reports whether WithMCP marked ctx.
+func MCP(ctx context.Context) bool {
+	marked, _ := ctx.Value(mcpKey{}).(bool)
+	return marked
+}
+
 type idempotencyKey struct{}
 
 // WithIdempotencyKey puts a caller's idempotency key on ctx for the

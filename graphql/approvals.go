@@ -17,7 +17,11 @@ import (
 // `answerApproval` is a mutation like any other to the gateway's rules,
 // and one more besides: the caller must hold the approval's role in the
 // namespace (Access.Roles), or have every namespace with no role model
-// at all. The caller's actor is recorded as who answered.
+// at all. An approval that names a command (loom.Approval.Command) asks
+// more: the caller must be allowed that command (StageAnswer), and must hold
+// what its @role and @allow ask for, whatever namespaces they have. One
+// that does not take answers over this transport is refused by the runtime.
+// The caller's actor is recorded as who answered.
 //
 // `approval` and `approvals` show a caller the approvals of the instances it
 // may read (approvalReads), or those Config.ApprovalVisible says.
@@ -32,7 +36,10 @@ var approvalObject = gql.NewObject(gql.ObjectConfig{
 		"id":         {Type: gql.NewNonNull(scalarUUID), Description: "The instance that asks."},
 		"name":       {Type: gql.NewNonNull(gql.String)},
 		"what":       {Type: gql.NewNonNull(gql.String), Description: "What is being approved."},
-		"role":       {Type: gql.NewNonNull(gql.String), Description: "The role that may answer."},
+		"role":       {Type: gql.NewNonNull(gql.String), Description: "The role that may answer; empty when only the command's rules say who may."},
+		"command":    {Type: gql.String, Description: "The command whose authorization rules an answerer must satisfy."},
+		"transports": {Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(gql.String))), Description: "What an answer may come over, such as graphql or mcp. Empty is anything."},
+		"noGateway":  {Type: gql.NewNonNull(gql.Boolean), Description: "It cannot be answered through a gateway: not by answerApproval, nor over MCP."},
 		"deadline":   {Type: gql.NewNonNull(scalarTime)},
 		"atDeadline": {Type: gql.NewNonNull(gql.String), Description: "What it becomes if nobody answers in time: approve, reject or expire."},
 		"status":     {Type: gql.NewNonNull(gql.String), Description: "open, approved, rejected, expired or withdrawn."},
@@ -48,6 +55,10 @@ func approvalDoc(service string, r loom.ApprovalRecord) map[string]any {
 		"service": service, "aggregate": r.Aggregate, "namespace": r.Namespace, "id": r.ID.String(), "name": r.Name,
 		"what": r.What, "role": r.Role, "deadline": r.Deadline.UTC().Format(time.RFC3339Nano), "atDeadline": r.AtDeadline,
 		"status": r.Status, "askedAt": r.AskedAt.UTC().Format(time.RFC3339Nano),
+		"transports": orEmpty(r.Transports), "noGateway": r.NoGateway,
+	}
+	if r.Command != "" {
+		doc["command"] = r.Command
 	}
 	if r.Settled() {
 		doc["answeredBy"] = r.AnsweredBy
@@ -207,7 +218,7 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 	const field = "answerApproval"
 	b.gated("mutation", gate{}, true, field)
 	b.muts[field] = &gql.Field{
-		Description: "Answer an open approval, yes or no. You must hold the role it asks for in the namespace. The answer is recorded as yours, and the instance that asked is told at once.",
+		Description: "Answer an open approval, yes or no. You must hold the role it asks for in the namespace, and satisfy the rules of the command it names. The answer is recorded as yours, and the instance that asked is told at once.",
 		Type:        gql.NewNonNull(approvalObject),
 		Args: gql.FieldConfigArgument{
 			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
@@ -235,21 +246,29 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 			answer := loom.ApprovalAnswer{}
 			answer.Approve, _ = p.Args["approve"].(bool)
 			answer.Reason, _ = p.Args["reason"].(string)
-			// the caller's roles in this namespace; every-namespace access
-			// with no role model answers as whatever is asked for
-			if access, ok := AccessFrom(p.Context); ok {
-				for _, key := range []string{ns, "*"} {
-					if role := access.Roles[key]; role != "" {
-						answer.Roles = append(answer.Roles, role)
-					}
+			asked, err := cli.Approval(p.Context, aggregate, ns, id, name)
+			if err != nil {
+				return nil, err
+			}
+			if asked != nil {
+				answer.AskedAt = asked.AskedAt // what is decided here is this request
+				if err := decideAnswer(p, cli, *asked); err != nil {
+					return nil, err
 				}
-				if access.All && len(access.Roles) == 0 {
-					if rec, err := cli.Approval(p.Context, aggregate, ns, id, name); err == nil && rec != nil {
-						answer.Roles = []string{rec.Role}
-					}
-				}
-			} else if rec, err := cli.Approval(p.Context, aggregate, ns, id, name); err == nil && rec != nil {
-				answer.Roles = []string{rec.Role} // an open mount: no caller to hold a role
+			}
+			// a command's rules take the caller's one role in this namespace,
+			// as they do when it is run, and a grant is always needed. A role
+			// alone takes the wildcard role as well, and every-namespace
+			// access with no role model answers as whatever is asked for.
+			access, scoped := AccessFrom(p.Context)
+			answer.Attrs = access.Attrs
+			switch {
+			case asked != nil && asked.Command != "":
+				answer.Roles = []string{access.roleFor(ns)}
+			case asked != nil && (!scoped || access.All && len(access.Roles) == 0):
+				answer.Roles = []string{asked.Role}
+			default:
+				answer.Roles = []string{access.Roles[ns], access.Roles["*"]}
 			}
 			rec, err := cli.AnswerApproval(p.Context, aggregate, ns, id, name, answer)
 			if err != nil {
@@ -259,4 +278,27 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 		},
 	}
 	return nil
+}
+
+// decideAnswer asks the Policy about the command an approval names, if it
+// names one: whoever may not run it may not answer. The runtime then holds
+// the caller to the command's rules itself.
+func decideAnswer(p gql.ResolveParams, cli *loom.Client, r loom.ApprovalRecord) error {
+	if r.Command == "" {
+		return nil
+	}
+	for _, agg := range cli.Registry().Aggregates {
+		if agg.Name != r.Aggregate {
+			continue
+		}
+		for _, def := range agg.Commands {
+			if def.Name != r.Command {
+				continue
+			}
+			return decide(p.Context, Decision{Kind: "mutation", Field: lowerFirst(def.Name), Namespace: r.Namespace, Args: p.Args,
+				Roles: def.Roles, Rules: def.Allow, Stage: StageAnswer,
+				Target: docTarget(p.Context, r.Namespace, r.ID, aggregateState(cli, agg.Name))})
+		}
+	}
+	return nil // the runtime refuses a command that has left the schema
 }

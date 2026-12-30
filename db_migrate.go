@@ -80,6 +80,9 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_checkpoints", "step_seq", sqlitedialect.CheckpointStepSeqDDL},
 			{"loom_effects", "trace", sqlitedialect.EffectTraceDDL},
 			{"loom_dead_letters", "trace", sqlitedialect.DeadLetterTraceDDL},
+			{"loom_approvals", "command", sqlitedialect.ApprovalCommandDDL},
+			{"loom_approvals", "transports", sqlitedialect.ApprovalTransportsDDL},
+			{"loom_approvals", "no_gateway", sqlitedialect.ApprovalNoGatewayDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err

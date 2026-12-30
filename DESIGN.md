@@ -570,7 +570,12 @@ generated switches, folds from generated assignments.
   before the look that is told the wait has expired. The look reads how
   it came out with `LookingAt(ctx).Approval(name)`. The gateway serves
   `approval`, `approvals` and `answerApproval`. An answer needs the
-  approval's role in the namespace. A read shows the approvals of the
+  approval's role in the namespace. An approval may instead, or also, name
+  a command of its aggregate, whose `@role` and `@allow` the answerer must
+  satisfy, and may limit the transports it is answered over or refuse
+  gateways. The runtime checks all of these under the approval's row lock,
+  so a gateway's `Policy` cannot widen them, and all-namespace access or an
+  open mount does not satisfy a command's rules (`approval_answer.go`). A read shows the approvals of the
   instances the caller may read, or those `Config.ApprovalVisible` allows,
   chosen before the page is cut (`approval.go`, `graphql/approvals.go`).
   `WithdrawApproval`, in

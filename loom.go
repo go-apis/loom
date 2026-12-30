@@ -178,9 +178,10 @@ type Registry struct {
 // operation at the gateway. Caller pairs a caller attribute with the
 // value it must have; Own pairs a field of the thing operated on (snake
 // case) with the caller attribute it must equal. Every pair must hold;
-// an operation with several rules is allowed when any one holds. The
-// runtime never reads rules — in-process Dispatch is not gated — and the
-// gateway enforces them (graphql.DefaultPolicy).
+// an operation with several rules is allowed when any one holds. In-process
+// Dispatch is not gated: the gateway enforces them (graphql.DefaultPolicy),
+// and the runtime reads a command's only for an answer to an approval that
+// names it (Approval.Command).
 type Rule struct {
 	Caller map[string]string
 	Own    map[string]string
@@ -437,7 +438,9 @@ type CommandDef struct {
 	PII []string
 	// Roles (@role) gates the command at the GraphQL gateway: the caller
 	// must hold one of these roles in the target namespace. In-process
-	// Dispatch and the service's own HTTP API are not gated.
+	// Dispatch and the service's own HTTP API are not gated. With Allow, it
+	// also says who may answer an approval that names the command
+	// (Approval.Command), however they answer.
 	Roles []string
 	// Allow (@allow) gates the command at the gateway by rule; beside
 	// Roles, both must pass.

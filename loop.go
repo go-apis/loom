@@ -358,8 +358,10 @@ type lookSaid struct {
 	// waits the look started, and the names of those it ended (wait.go)
 	waits   []Wait
 	stopped []string
-	// approvals the look asked for (approval.go)
+	// approvals the look asked for (approval.go), and the definition of its
+	// aggregate, whose commands they may name
 	approvals []Approval
+	aggregate *AggregateDef
 	// withdrawn is the approvals the look withdrew, as that leaves them
 	withdrawn []ApprovalRecord
 	// children the look restarted (supervise.go)

@@ -250,7 +250,7 @@ func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool
 	if err != nil {
 		return refused(err.Error())
 	}
-	res := s.ex.Exec(ctx, doc, in.Args)
+	res := s.ex.Exec(gateway.WithMCP(ctx), doc, in.Args)
 	if len(res.Errors) > 0 {
 		return refused(strings.Join(res.Errors, "\n"))
 	}

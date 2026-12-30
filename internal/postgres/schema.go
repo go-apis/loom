@@ -320,6 +320,10 @@ CREATE TABLE IF NOT EXISTS loom_approvals (
 	answered_at    timestamptz,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, name)
 );
+-- who may answer, and over what (approval_answer.go)
+ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS command text NOT NULL DEFAULT '';
+ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS transports text NOT NULL DEFAULT '';
+ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS no_gateway boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS loom_approvals_waiting ON loom_approvals (service, namespace, status, deadline);
 
 CREATE TABLE IF NOT EXISTS loom_agents (

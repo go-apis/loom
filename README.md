@@ -1278,7 +1278,35 @@ if refund, ok := told.Approval("refund"); ok && refund.Status == loom.ApprovalAp
 
 Through the gateway, `approvals` and `answerApproval` are served for
 any service with a `@loop` aggregate, and the caller must hold the
-approval's role in the namespace to answer.
+approval's role in the namespace to answer. A caller with access to every
+namespace and no roles (`Access{All: true}`), or any caller of a gateway
+with no `Auth`, answers for whatever role is asked. To need a grant from
+them too, name a command:
+
+```go
+loom.AskApproval(ctx, loom.Approval{
+    Name: "refund", What: "Refund order " + id + " in full",
+    Command:    "RefundOrder",                      // its @role and @allow say who may answer
+    Transports: []string{loom.TransportGraphQL},    // not over MCP, nor from Go
+    Deadline:   told.At.Add(4 * time.Hour), AtDeadline: loom.AtDeadlineReject,
+})
+```
+
+`Command` is one of the asking aggregate's own, and must declare a `@role`
+or an `@allow`. The answerer must hold one of its roles and meet one of its
+rules (through the gateway, by the role they have in the namespace, or
+their `"*"` role when they have none there), compared with the asking instance's state; with a `Role` as well,
+they must hold that too. The rules are read when the answer comes. Your
+`Policy` is asked about the command as well, with `Decision.Stage` set to
+`StageAnswer`, and can refuse but not excuse a caller. A caller whose
+`Access.Mutations` leaves the command out is refused by the default policy.
+
+`Transports` lists what an answer may come over, and `NoGateway` refuses
+the gateway altogether, GraphQL and MCP. Your own mutations (`Fields`) that
+call `AnswerApproval` with their context count as the gateway. A call from
+Go is `loom.TransportClient`, unless your code names its own transport with
+`loom.WithTransport(ctx, "rest")`. `Client.AnswerApproval` trusts the
+`Roles` and `Attrs` it is given, so take them from the caller's session.
 
 A caller of `approval` and `approvals` sees the approvals of the
 instances it may read: each is decided by the `@role` and `@allow` of the
@@ -1728,7 +1756,8 @@ access with no `Attrs` map keeps god-mode semantics. A custom `Policy`
 sees the rules as `Decision.Rules` (with `List` and a lazy `Target`)
 and inherits the checks by delegating to `DefaultPolicy`. Like `@role`,
 `@allow` gates only the gateway — and so the MCP tools — never
-in-process `Dispatch`.
+in-process `Dispatch`. The one exception is an approval that names a
+command: whoever answers it must satisfy both.
 
 `loom access` prints all of this as one document — every command and
 generated read under the name the gateway serves, with its roles, its

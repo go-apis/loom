@@ -619,6 +619,13 @@ const (
 	EffectSubmitWorkerUntilDDL = `ALTER TABLE loom_effects ADD COLUMN submit_worker_until timestamp;`
 )
 
+// Who may answer an approval, and over what (approval_answer.go).
+const (
+	ApprovalCommandDDL    = `ALTER TABLE loom_approvals ADD COLUMN command text NOT NULL DEFAULT '';`
+	ApprovalTransportsDDL = `ALTER TABLE loom_approvals ADD COLUMN transports text NOT NULL DEFAULT '';`
+	ApprovalNoGatewayDDL  = `ALTER TABLE loom_approvals ADD COLUMN no_gateway boolean NOT NULL DEFAULT false;`
+)
+
 // The trace context of the work a hook is told about (hooks.go).
 const (
 	CheckpointStepTraceDDL = `ALTER TABLE loom_checkpoints ADD COLUMN step_trace text;`

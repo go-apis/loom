@@ -188,6 +188,12 @@ type Decision struct {
 	// own Field, Roles and Rules, so a Policy that tells them apart can
 	// let one caller plan what only another may run. At StageRun, Args
 	// is the held command by its snake-case field names.
+	//
+	// StageAnswer is for a command, @plan or not, whose rules say who may answer
+	// an approval (loom.Approval.Command): the caller is answering, and the
+	// command does not run. Args are answerApproval's, and Target the
+	// instance that asks. Allowing it does not excuse the caller from the
+	// command's Roles and Rules, by their Access.Roles and Access.Attrs.
 	Stage string
 	// Probe marks a question, not an operation: could this caller ever
 	// run Field in Namespace? It carries no Args and no Target, and
@@ -203,10 +209,11 @@ type Decision struct {
 	HasAccess bool
 }
 
-// The stages of a @plan command (Decision.Stage).
+// The stages of a command (Decision.Stage).
 const (
-	StagePlan = "plan"
-	StageRun  = "run"
+	StagePlan   = "plan"
+	StageRun    = "run"
+	StageAnswer = "answer"
 )
 
 // Policy replaces the built-in authorization when set on Config: every
