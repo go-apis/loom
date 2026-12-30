@@ -148,7 +148,7 @@ func (c *Client) noReaction(process string, version int, raw []byte) *WorkflowFa
 // envelopeType is the type of the event in the envelope of a dead letter or a retry, or "".
 func envelopeType(raw []byte) string {
 	var evt letterEvent
-	_ = json.Unmarshal(raw, &evt)
+	_ = readHead(raw, &evt)
 	return evt.Type
 }
 
@@ -275,8 +275,8 @@ func (c *Client) holdDelivery(ctx context.Context, tx Tx, d delivery, version in
 	}
 	var parked bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_dead_letters
-		WHERE service=$1 AND runner=$2 AND envelope->>'service'=$3 AND (envelope->>'global_seq')::bigint=$4)`,
-		c.reg.Service, "process:"+d.process, d.service, d.seq).Scan(&parked); err != nil || parked {
+		WHERE service=$1 AND runner=$2 AND `+c.letterIs(3)+`)`,
+		c.reg.Service, "process:"+d.process, d.key()).Scan(&parked); err != nil || parked {
 		return err
 	}
 	failure := c.noReaction(d.process, version, raw)
@@ -357,7 +357,7 @@ func envelopeInstance(raw []byte) ChildRef {
 		Namespace string    `json:"namespace"`
 		ID        uuid.UUID `json:"aggregate_id"`
 	}
-	_ = json.Unmarshal(raw, &of)
+	_ = readHead(raw, &of)
 	return ChildRef{of.Aggregate, of.Namespace, of.ID}
 }
 
@@ -793,13 +793,15 @@ func (c *Client) adoptDeliveries(ctx context.Context) (adopted []delivery, err e
 				coalesce((SELECT max(f.definition_version) FROM loom_effects f
 					WHERE f.service=$1 AND f.scope='process:' || $2::text || '/' || e.service || ':' || e.global_seq),
 					CASE WHEN NOT EXISTS (SELECT 1 FROM loom_effects f WHERE f.service=$1 AND f.scope='process:' || $2::text || '/' || e.service || ':' || e.global_seq)
-					THEN (SELECT (l.envelope->>'delivery_version')::int FROM loom_dead_letters l WHERE l.service=$1 AND l.runner='process:' || $2::text
-						AND l.envelope->>'service'=$1 AND (l.envelope->>'global_seq')::bigint=e.global_seq ORDER BY l.id DESC LIMIT 1) END, 1), $3::timestamptz
+					THEN (SELECT `+c.versionIn(`envelope`, `delivery_version`)+` FROM loom_dead_letters l WHERE l.service=$1 AND l.runner='process:' || $2::text
+						AND `+c.letterKey()+`=e.service || ':' || e.global_seq ORDER BY l.id DESC LIMIT 1) END, 1), $3::timestamptz
 			FROM loom_events e
 			WHERE e.service=$1 AND e.global_seq > coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner='process:' || $2::text FOR SHARE), 0) AND (
 				EXISTS (SELECT 1 FROM loom_effects f WHERE f.service=$1 AND f.scope='process:' || $2::text || '/' || e.service || ':' || e.global_seq)
-				OR e.global_seq IN (SELECT (l.envelope->>'global_seq')::bigint FROM loom_dead_letters l
-					WHERE l.service=$1 AND l.runner='process:' || $2::text AND l.envelope->>'service'=$1))
+				OR e.service || ':' || e.global_seq IN (SELECT `+c.letterKey()+` FROM loom_dead_letters l
+					WHERE l.service=$1 AND l.runner='process:' || $2::text)
+				OR '`+retryTimerType+`:process:' || $2::text || '/' || e.service || ':' || e.global_seq IN (SELECT `+c.letterRetryKey()+` FROM loom_dead_letters l
+					WHERE l.service=$1 AND l.runner='retry'))
 			ON CONFLICT DO NOTHING RETURNING process, event_key`, c.reg.Service, p.Name, c.workflowNow())
 		if err != nil {
 			return nil, err
@@ -816,8 +818,8 @@ func (c *Client) adoptDeliveries(ctx context.Context) (adopted []delivery, err e
 // parkedDeliveries are those of the open deliveries that a dead letter has.
 func (c *Client) parkedDeliveries(ctx context.Context, open map[string]bool) (map[string]bool, error) {
 	rows, err := c.db.Query(ctx, `
-		SELECT runner, coalesce(retry_key, ''), coalesce(envelope->>'service', ''), coalesce((envelope->>'global_seq')::bigint, 0),
-			coalesce(envelope->>'type', ''), coalesce(envelope->>'aggregate_id', ''), coalesce(envelope->>'at', '')
+		SELECT runner, coalesce(CASE WHEN runner='retry' THEN `+c.letterRetryKey()+` END, ''), coalesce(`+c.letterKey()+`, ''), coalesce(`+c.member(`envelope`, `type`)+`, ''),
+			coalesce(`+c.member(`envelope`, `aggregate_id`)+`, ''), coalesce(`+c.member(`envelope`, `at`)+`, '')
 		FROM loom_dead_letters WHERE service=$1 AND (runner LIKE 'process:%' OR runner='retry')`, c.reg.Service)
 	if err != nil {
 		return nil, err
@@ -828,9 +830,9 @@ func (c *Client) parkedDeliveries(ctx context.Context, open map[string]bool) (ma
 	}
 	var letters []letter
 	if _, err = collectRows(rows, func(row ScanRow) (struct{}, error) {
-		var runner, retryKey string
+		var runner, retryKey, key string
 		var l letter
-		if err := row.Scan(&runner, &retryKey, &l.service, &l.seq, &l.evt.Type, &l.evt.AggregateID, &l.evt.At); err != nil {
+		if err := row.Scan(&runner, &retryKey, &key, &l.evt.Type, &l.evt.AggregateID, &l.evt.At); err != nil {
 			return struct{}{}, err
 		}
 		l.process = strings.TrimPrefix(runner, "process:")
@@ -839,12 +841,13 @@ func (c *Client) parkedDeliveries(ctx context.Context, open map[string]bool) (ma
 			if of == nil {
 				return struct{}{}, nil
 			}
-			l.delivery = *of
+			l.delivery, key = *of, of.key()
 		}
-		if open[l.process+"/"+l.key()] {
-			letters = append(letters, l)
+		if !open[l.process+"/"+key] { // so also if a letter names what is no event
+			return struct{}{}, nil
 		}
-		return struct{}{}, nil
+		letters = append(letters, l)
+		return struct{}{}, letters[len(letters)-1].readKey(key)
 	}); err != nil {
 		return nil, err
 	}
@@ -878,15 +881,16 @@ func (c *Client) unrecordedDeliveriesSQL() string {
 	SELECT process, event_key, version FROM (
 		SELECT substr(scope, 9, strpos(scope, '/') - 9) AS process, substr(scope, strpos(scope, '/') + 1) AS event_key, max(version) AS version
 		FROM (
-			SELECT runner || '/' || (envelope->>'service') || ':' || coalesce(envelope->>'global_seq', '0') AS scope,
-				coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=l.runner || '/' || (l.envelope->>'service') || ':' || coalesce(l.envelope->>'global_seq', '0')), (envelope->>'delivery_version')::int, 1) AS version
-			FROM loom_dead_letters l
-			WHERE service=$1 AND runner LIKE 'process:%' AND runner NOT LIKE '% (replay)' AND envelope->>'service' IS NOT NULL
+			SELECT runner || '/' || event_key AS scope,
+				coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=l.runner || '/' || l.event_key), said, 1) AS version
+			FROM (SELECT runner, ` + c.letterKey() + ` AS event_key, ` + c.versionIn(`envelope`, `delivery_version`) + ` AS said FROM loom_dead_letters
+				WHERE service=$1 AND runner LIKE 'process:%' AND runner NOT LIKE '% (replay)') l
+			WHERE event_key IS NOT NULL
 			UNION ALL
-			SELECT substr(retry_key, 12), 1 FROM loom_dead_letters
-			WHERE service=$1 AND runner='retry' AND retry_key LIKE '` + retryTimerType + `:process:%/%'
+			SELECT substr(retry_key, 12), 1 FROM (SELECT ` + c.letterRetryKey() + ` AS retry_key FROM loom_dead_letters WHERE service=$1 AND runner='retry') l
+			WHERE retry_key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
-			SELECT substr(key, 12), coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=substr(t.key, 12)), (CASE WHEN ` + c.timerSQL().readable + ` THEN command->>'version' END)::int, 1) FROM loom_timers t
+			SELECT substr(key, 12), coalesce((SELECT max(definition_version) FROM loom_effects f WHERE f.service=$1 AND f.scope=substr(t.key, 12)), ` + c.versionIn(`command`, `version`) + `, 1) FROM loom_timers t
 			WHERE service=$1 AND command_type='` + retryTimerType + `' AND key LIKE '` + retryTimerType + `:process:%/%'
 			UNION ALL
 			SELECT scope, version FROM (
@@ -949,10 +953,10 @@ func (c *Client) readForeign(ctx context.Context, p *ReactorDef, d delivery, lef
 	args := []any{c.reg.Service, d.process, d.key(), source, block, mask, retryTimerType + ":" + scope}
 	traced := `false`
 	if p.Version > 1 {
-		args = append(args, scope, "process:"+d.process, d.service, d.seq)
+		args = append(args, scope)
 		traced = `(EXISTS (SELECT 1 FROM loom_effects WHERE service=$1 AND scope=$8)
 			OR EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$7)
-			OR EXISTS (SELECT 1 FROM loom_dead_letters WHERE service=$1 AND runner=$9 AND envelope->>'service'=$10 AND (envelope->>'global_seq')::bigint=$11))`
+			OR ` + c.letterNamesSQL() + `)`
 	}
 	err = c.db.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$2 AND event_key=$3)
@@ -1122,10 +1126,10 @@ func (c *Client) closeLogged(ctx context.Context, tx Tx, a *attempt) error {
 			// A redrive or a retry may write its row at version 1 just now: it is settled too.
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at)
-				SELECT $1::text, $2::text, $3::text, -1, $6::timestamptz WHERE `+letterNamesSQL+`
+				SELECT $1::text, $2::text, $3::text, -1, $4::timestamptz WHERE `+c.letterNamesSQL()+`
 					OR EXISTS (SELECT 1 FROM loom_timers WHERE service=$1::text AND key='`+retryTimerType+`:process:' || $2::text || '/' || $3::text)
 				ON CONFLICT (service, process, event_key) DO UPDATE SET version=EXCLUDED.version WHERE loom_delivery_versions.version=1`,
-				c.reg.Service, a.process, a.key(), a.service, a.seq, c.workflowNow()); err != nil {
+				c.reg.Service, a.process, a.key(), c.workflowNow()); err != nil {
 				return err
 			}
 		}

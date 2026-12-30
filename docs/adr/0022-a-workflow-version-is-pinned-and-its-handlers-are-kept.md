@@ -706,9 +706,18 @@ of the second list are to be closed before one does.
 - **The look after a hold may not be told of an event.** The instances of a loop that a build no longer has are held also without versions, and that build notes no event on them. The release looks for such an event, and can
   miss one in the cases that the second list names: it was appended after the release, it was made before an answer and committed after it, a clock was behind, a fork brought it with its old time, or a look came between and `v0.223.0` had made the row for a wait. The look still comes and reads the state with the event in it, but `Looking.Event` is false.
   `v0.223.0` notes none of these events either.
-- **An old letter can lack the name of its delivery.** `v0.223.0` parked a retry that it could not read, or whose process it did not have, without its key. Of an event that
+- **An old letter can lack the name of its delivery.** `v0.223.0` parked a retry that it could not read, or whose process it did not have, without its key. (If the
+  retry had no event at all, the key is in the letter, and Loom reads it there.) Of an event that
   could not be written as JSON, as one from the bus with a time zone of 24 hours, its letter has only the type. Dismissing such a
   letter marks no delivery as handled, ends no attempt that is running, and names none of its calls. A letter that this release parks has the name. If the bus brings the event again to a build that has the process, or that has yet to pass it in the log, it runs, as with `v0.223.0`.
+- **A letter with more levels than Go reads can only be dismissed.** Go reads 10,000 levels of lists and objects, and an event whose data has as many has one more in its letter. Loom knows on both stores which
+  delivery that letter names, and a dismissal by its ID ends the delivery. A redrive answers `exceeded max depth` and the letter stays, as in `v0.223.0`. `Client.DeadLetters` and `Client.DismissedDeadLetters` list it, but
+  the same lists over HTTP, and so in the console, answer nothing for a page that has it. In `v0.223.0` `GET /dead_letters` fails for such a page too. What else a letter can hold, and what `v0.223.0` does with it, is
+  [listed here](../measurements/release-candidate/results/letter-shapes-v0.223.0.txt).
+- **On PostgreSQL, a letter whose publisher has a very long name can be neither redriven nor dismissed.** An entry of an index holds about 2,700 bytes there, and the name of the publisher is in the keys of `loom_dedup` and
+  `loom_delivery_versions`. So Loom cannot write down that such a delivery began or is over, if the name is longer than that after compression. The letter stops nothing else. A redrive and a dismissal both answer `index row size ... exceeds`, and the
+  letter stays until somebody deletes its row by hand. In `v0.223.0` the redrive fails too, but only after the reaction, which so runs again with each redrive; here it does not start. If no letter is there, the bus is given the error after each reaction and
+  brings the event again, as with `v0.223.0`. SQLite has no such limit (`TestALetterOfAPublisherWithALongName`).
 - **An event from the bus that names the receiving service itself as its source shares two names with the event of the log that has the same number**: that of its
   retry and those of its effects, as in `v0.223.0`. It takes a publisher that fills in the wrong name, or two services that share one. If a process reacts to both events, and one of the two waits for
   its retry as the other comes, that other one is passed by without a reaction. And if both make a call under the same name in `loom.Once`, the second gets the result of the first.

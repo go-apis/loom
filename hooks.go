@@ -243,7 +243,7 @@ func (c *Client) notifyDeadLetters(ctx context.Context) error {
 	letters, err := collectRows(rows, func(r ScanRow) (DeadLetter, error) {
 		var d DeadLetter
 		var failure []byte
-		err := r.Scan(&d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure)
+		err := r.Scan(&d.ID, &d.Runner, stored(&d.Envelope), &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure)
 		if err == nil && len(failure) > 0 {
 			err = json.Unmarshal(failure, &d.Failure)
 		}

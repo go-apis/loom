@@ -101,16 +101,19 @@ type delivery struct {
 func (c *Client) foreign(d delivery) bool { return d.itself || d.service != c.reg.Service }
 
 // letterDelivery finds which delivery a letter parked; nil for a timer's
-// command, a projection's event, and what an older release parked as "retry"
-// without its key. It does not know delivery.itself: see openLetterDelivery.
+// command, a projection's event, and an event that an older release parked as "retry",
+// without the key. It does not know delivery.itself: see openLetterDelivery.
 func (c *Client) letterDelivery(runner, retryKey string, envelope []byte) *delivery {
 	var evt struct {
 		Service   *string `json:"service"` // empty if the publisher named none: a delivery all the same
 		GlobalSeq int64   `json:"global_seq"`
 		Version   int     `json:"delivery_version"`
 	}
-	unreadable := json.Unmarshal(envelope, &evt)
+	unreadable := readHead(envelope, &evt)
 	if runner == "retry" {
+		if retryKey == "" { // as v0.223.0 left it: see letterRetryKey
+			retryKey, _ = storedMember(envelope, "retry_key").(string)
+		}
 		if process, service, seq, ok := parseEffectScope(strings.TrimPrefix(retryKey, retryTimerType+":")); ok {
 			return &delivery{process: process, service: service, seq: seq}
 		}
@@ -134,7 +137,7 @@ func (c *Client) openLetterDelivery(ctx context.Context, q querier, runner, retr
 		return d, nil
 	}
 	var evt letterEvent
-	_ = json.Unmarshal(envelope, &evt) // a retry that could not be read may name nothing
+	_ = readHead(envelope, &evt) // a retry that could not be read may name nothing
 	return d, c.askLog(ctx, q, d, evt)
 }
 
@@ -232,7 +235,7 @@ func (c *Client) letter(ctx context.Context, q querier, id int64, lock string) (
 		SELECT id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure,
 		       COALESCE(retry_key, ''), COALESCE(redriving_until > now(), false)
 		FROM loom_dead_letters WHERE service=$1 AND id=$2 `+lock, c.reg.Service, id).
-		Scan(&l.ID, &l.Runner, &l.Envelope, &l.Error, &l.Attempts, &l.Redrives, &l.ParkedAt, &failure, &l.retryKey, &redriving)
+		Scan(&l.ID, &l.Runner, stored(&l.Envelope), &l.Error, &l.Attempts, &l.Redrives, &l.ParkedAt, &failure, &l.retryKey, &redriving)
 	if err == nil && len(failure) > 0 {
 		err = json.Unmarshal(failure, &l.Failure)
 	}
@@ -534,7 +537,7 @@ func (c *Client) dismissedRows(ctx context.Context, q querier, where string, arg
 	}
 	return collectRows(rows, func(r ScanRow) (d dismissedRow, err error) {
 		var failure []byte
-		err = r.Scan(&d.seq, &d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure,
+		err = r.Scan(&d.seq, &d.ID, &d.Runner, stored(&d.Envelope), &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure,
 			&d.retryKey, &d.Handled, &d.DismissedBy, &d.Reason, &d.DismissedAt)
 		if err == nil && len(failure) > 0 {
 			err = json.Unmarshal(failure, &d.Failure)
