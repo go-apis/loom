@@ -1102,7 +1102,7 @@ converge.
 the registry — no per-service handler code:
 
 ```
-POST /commands/PlaceOrder                      dispatch (JSON body; 409 on conflict)
+POST /commands/PlaceOrder                      dispatch (JSON body; 400 on an unknown field, 409 on conflict)
 GET  /entities/OrderSummary?namespace=demo&status=shipped&total_cents.gte=1000
 GET  /entities/OrderSummary/{id}               one row
 GET  /records/LedgerEntry/{id}                 state-of-record reads

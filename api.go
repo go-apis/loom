@@ -12,7 +12,7 @@ import (
 //
 // Routes:
 //
-//	POST /commands/{Command}            dispatch (body = command JSON)
+//	POST /commands/{Command}            dispatch (body = command JSON; 400 names any field the command does not declare)
 //	GET  /entities/{Entity}?namespace=  filtered list (field=v, field.gte=v, order, limit, offset)
 //	GET  /entities/{Entity}/{id}        one read-model row
 //	GET  /records/{Record}/{id}         one state-of-record row

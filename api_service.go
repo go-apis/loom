@@ -13,18 +13,31 @@ import (
 	"github.com/google/uuid"
 )
 
+// newCommand is an empty command of the type named, nil for one the service
+// does not declare.
+func (c *Client) newCommand(name string) Command {
+	if _, def := c.reg.aggregateForCommand(name); def != nil {
+		return def.New()
+	}
+	if _, def := c.reg.recordForCommand(name); def != nil {
+		return def.New()
+	}
+	return nil
+}
+
 func (c *Client) apiDispatch(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	var cmd Command
-	if _, def := c.reg.aggregateForCommand(name); def != nil {
-		cmd = def.New()
-	} else if _, rdef := c.reg.recordForCommand(name); rdef != nil {
-		cmd = rdef.New()
-	} else {
+	cmd := c.newCommand(name)
+	if cmd == nil {
 		apiError(w, http.StatusNotFound, fmt.Sprintf("unknown command %s", name))
 		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(cmd); err != nil {
+	var raw json.RawMessage
+	err := json.NewDecoder(r.Body).Decode(&raw)
+	if err == nil {
+		err = decodeCommandBody(raw, cmd)
+	}
+	if err != nil {
 		apiError(w, http.StatusBadRequest, "bad command body: "+err.Error())
 		return
 	}
@@ -37,7 +50,7 @@ func (c *Client) apiDispatch(w http.ResponseWriter, r *http.Request) {
 		CorrelationID: r.Header.Get("X-Correlation-Id"),
 		Actor:         r.Header.Get("X-Actor"),
 	})
-	err := c.Dispatch(ctx, cmd)
+	err = c.Dispatch(ctx, cmd)
 	var conflict *ConflictError
 	switch {
 	case err == nil:

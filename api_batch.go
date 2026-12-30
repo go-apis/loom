@@ -28,8 +28,12 @@ func (c *Client) apiEnqueueBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	cmds := make([]Command, 0, len(body.Commands))
 	for i, item := range body.Commands {
-		cmd, err := c.decodeCommand(item.Command, item.Body)
-		if err != nil {
+		cmd := c.newCommand(item.Command)
+		if cmd == nil {
+			apiError(w, http.StatusBadRequest, fmt.Sprintf("item %d: unknown command %s", i, item.Command))
+			return
+		}
+		if err := decodeCommandBody(item.Body, cmd); err != nil {
 			apiError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
 			return
 		}

@@ -1105,7 +1105,9 @@ generated switches, folds from generated assignments.
 - **HTTP API** (`api.go` / `query.go`): the registry drives a complete
   mounted surface — command dispatch, filtered entity/record queries
   (validated field names, parameterized values, typed numeric/bool
-  comparisons), log browsing, ops stats. This surface is ops-private;
+  comparisons), log browsing, ops stats. A command body is held to the
+  command's generated type (`api_fields.go`): an undeclared property is a
+  400 with its path, before dispatch. This surface is ops-private;
   the deployment guards it. The GATEWAY is the public edge and carries
   the authorization model: `graphql.Access{Namespaces, All, Mutate,
   Mutations}` resolved per request by a `Config.Auth` hook (or the

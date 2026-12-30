@@ -492,6 +492,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- `POST /commands/{Command}` and `POST /batches` hold a command body to the command's
+  generated type. A property it does not declare, at any depth, is a 400 that names the
+  path of each one (`unknown field "items[1].colour"`), and nothing is dispatched or
+  stored. It was dropped in silence before, so **a client that sends extra properties must
+  stop**. What is inside a `map` or `any` field is not checked. Commands already stored in
+  timers, batches and plans run as before. The OpenAPI document lists the 400.
 - A `Dispatch` whose transaction PostgreSQL aborts to break a deadlock (SQLSTATE `40P01`)
   runs again, whole, within `Config.ConflictRetries`, the budget it shares with optimistic
   conflicts, and commits once. It failed with the database's error before. A commit whose

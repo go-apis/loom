@@ -97,6 +97,7 @@ func OpenAPI(s *schema.Schema) ([]byte, error) {
 				"requestBody": map[string]any{"required": true, "content": jsonContent(ref(c.Name + "Command"))},
 				"responses": map[string]any{
 					"202": responseOf("accepted", ref("DispatchResult")),
+					"400": responseOf("bad body, or a property the command does not declare", ref("Error")),
 					"409": responseOf("version conflict", ref("Error")),
 					"422": responseOf("rejected by the domain", ref("Error")),
 				},
