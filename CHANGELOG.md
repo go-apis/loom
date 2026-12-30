@@ -39,6 +39,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   itself stays private, and the next try clears the detail. Run `Migrate` before
   this build serves: it adds `error_detail` to `loom_resources` and
   `loom_resource_archive` ([guide](docs/notes/held-resources.md#operations)).
+- `LogQuery.Types`, and a repeated `type` on `GET /events` and `GET /events/stream`:
+  log pages of several event types under one sequence cursor. The limit counts
+  only matching events. `LogQuery.Type` still filters by one type; with both set,
+  an event of any of them matches. A `LogQuery` can no longer be compared with `==`.
 - `LogQuery.BeforeSeq`, and `before_seq` on `GET /events`: an exclusive upper
   bound on the global sequence, to page the log newest first without losing or
   repeating events of one timestamp.

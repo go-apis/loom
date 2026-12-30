@@ -2021,6 +2021,8 @@ compiled to parameterized jsonb SQL; `order` and `limit` shape a page,
 and `after_id` with `after_value` (or `after_null=1`) reads the page
 past a row. `/events` pages newest first: `before_seq` with the last
 `global_seq` of a page reads the next one (`LogQuery.BeforeSeq` in Go).
+Repeat `type` on `/events` and `/events/stream` to read events of any of
+those types (`LogQuery.Types` in Go).
 These per-service surfaces are ops-private by design — keep them off the
 public edge (the gateway carries the public authorization model).
 

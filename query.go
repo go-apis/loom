@@ -488,6 +488,7 @@ func filterSQL(f Filter) (frag string, arg any, err error) {
 type LogQuery struct {
 	Namespace     string
 	Type          string
+	Types         []string // any of these, and Type if it is set too; empty is no filter
 	AggregateType string
 	AggregateID   string
 	CorrelationID string
@@ -519,6 +520,8 @@ type LogEntry struct {
 // QueryLog browses the event log. Time-range scans ride the BRIN index —
 // the log is the timeseries. To page newest first, set BeforeSeq to the last
 // GlobalSeq of each page: events of one timestamp are neither lost nor repeated.
+// To page oldest first, set Ascending and do the same with AfterSeq. The limit
+// counts only events that match the filters, so one cursor pages several Types.
 func (c *Client) QueryLog(ctx context.Context, q LogQuery) ([]LogEntry, error) {
 	return c.queryLog(ctx, q, true)
 }
@@ -541,7 +544,15 @@ func (c *Client) queryLog(ctx context.Context, q LogQuery, presize bool) ([]LogE
 	if q.Namespace != "" {
 		and("namespace=", q.Namespace)
 	}
-	if q.Type != "" {
+	if len(q.Types) > 0 {
+		types := q.Types
+		if q.Type != "" {
+			types = append([]string{q.Type}, types...)
+		}
+		in, arg := c.typeIn("type", len(args)+1, types)
+		args = append(args, arg)
+		b.WriteString(" AND " + in)
+	} else if q.Type != "" {
 		and("type=", q.Type)
 	}
 	if q.AggregateType != "" {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -139,11 +140,22 @@ func (c *Client) apiGetAggregate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"version": version, "state": out})
 }
 
+// apiEventTypes reads each ?type of a log request; a blank one filters nothing.
+func apiEventTypes(p url.Values) []string {
+	var types []string
+	for _, t := range p["type"] {
+		if t != "" {
+			types = append(types, t)
+		}
+	}
+	return types
+}
+
 func (c *Client) apiEvents(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query()
 	q := LogQuery{
 		Namespace:     p.Get("namespace"),
-		Type:          p.Get("type"),
+		Types:         apiEventTypes(p),
 		AggregateType: p.Get("aggregate_type"),
 		AggregateID:   p.Get("aggregate_id"),
 		CorrelationID: p.Get("correlation_id"),

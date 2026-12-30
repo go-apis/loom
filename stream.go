@@ -311,7 +311,7 @@ func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query()
 	q := LogQuery{
 		Namespace:     p.Get("namespace"),
-		Type:          p.Get("type"),
+		Types:         apiEventTypes(p),
 		AggregateType: p.Get("aggregate_type"),
 		AggregateID:   p.Get("aggregate_id"),
 		CorrelationID: p.Get("correlation_id"),
