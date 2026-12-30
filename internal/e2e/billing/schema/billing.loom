@@ -100,30 +100,43 @@ projection payeeDirectory -> PayeeDirectory {
   on PayeeRegistered
 }
 
-// the ledger is state-of-record, not event-sourced: a bookkeeping row
-// posted in the same transaction as the payment
-record LedgerEntry {
+// how long a customer has to pay. That is one value which somebody sets, and
+// nothing moves: a record
+record PaymentTerms {
   state {
-    customer_id: uuid
-    amount_cents: int
-    currency: string
-    posted_at: timestamp
+    days: int
   }
 
-  command PostLedgerEntry {
-    customer_id: uuid!
-    amount_cents: int!
-    currency: string!
-  } -> LedgerEntryPosted
+  command SetPaymentTerms {
+    days: int!
+  } -> PaymentTermsSet
 
-  event LedgerEntryPosted {
-    amount_cents: int!
-    currency: string!
+  event PaymentTermsSet {
+    days: int!
   }
 }
 
+// what customers paid: money that moves is a ledger. A payment is posted in the
+// transaction of InvoicePaid and waits as pending. What the bank reports then
+// settles it, fails it, or brings it back days later
+ledger Payments {
+  unit currency { scale: 2 }
+
+  account customer(id: uuid)
+  account revenue
+
+  transfer Payment {
+    from customer, to revenue
+    fields { invoice_id: uuid! }
+  }
+
+  settle @role(finance)
+  fail @role(finance)
+  return @role(finance)
+}
+
 policy postLedger {
-  on InvoicePaid -> PostLedgerEntry
+  on InvoicePaid -> PostPayment
 }
 
 // every placed order gets an invoice; the invoice reuses the order's

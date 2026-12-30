@@ -281,9 +281,9 @@ type Event struct {
 	Payload *Payload `yaml:"payload,omitempty" json:"payload,omitempty"`
 }
 
-// Record is state-of-record persistence without event sourcing (ledgers,
-// balances): commands mutate state directly; emitted events are
-// announcements into the log, never a rebuild source.
+// Record is state-of-record persistence without event sourcing, for one value
+// that is set (an amount that moves is a Ledger): commands mutate state directly;
+// emitted events are announcements into the log, never a rebuild source.
 type Record struct {
 	Name string `yaml:"name" json:"name"`
 	// Doc is the `///` doc comment written directly above the

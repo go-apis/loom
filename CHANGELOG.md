@@ -224,6 +224,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   stops it, with an error that names the event of the ledger. All events of a ledger share the floor of the first one, so a rollback to an earlier release that has the ledger works, also after a later one
   took the first return ([ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md)). What a ledger costs next to an aggregate that keeps a balance, and
   how its laws were tested, is in the [measurements](docs/measurements/ledger.md).
+- **A [guide to ledgers](docs/notes/ledgers.md)** says when to use a ledger, a record or an aggregate, how to bring in balances that a service keeps today, with their dates, what to do with an overdrawn account or a
+  transfer that waits, and what a ledger does not do. Its examples run on both stores: billing, whose payments wait, settle and come back and which keeps no `LedgerEntry` record any more, a credits service that moves to a ledger, and
+  payouts through providers.
 - **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
   `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through
   what every account has. Each line has the `scale` that the store keeps, so the amounts of a ledger that the build does not declare are shown right too.

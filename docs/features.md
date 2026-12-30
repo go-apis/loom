@@ -545,6 +545,24 @@ one: without them, its command is closed to callers from outside. Amounts travel
 account is right nothing new is taken from it if it has a `min`. If a step in the log is not what Loom would have written, it leaves that ledger alone ([more](../README.md#proving-the-balances)).
 The console, `loom ledger balances`, `pending` and `overdrawn` show an operator what the accounts have, what waits and what is below its minimum.
 
+**When to use it.** A `ledger` is for an amount that goes from one place to another: payments, credits, stock. An `aggregate` is for something that goes through steps with
+rules, such as an invoice. A `record` is for one value that somebody sets and of which only the newest counts, such as how long a customer has to pay. They work together: the
+aggregate decides, and a policy posts the transfer in the same transaction ([more](notes/ledgers.md#a-ledger-a-record-or-an-aggregate)).
+
+**Old balances come in with their dates.** Declare the ledger without a `min`, and let a policy post the amount of each event that changes the old balance, with a `TransferID` that comes from the event and the event's date as
+`At`. Then post the old events through the same function: they may overlap with the policy, and the import may stop and begin again. Compare both balances of every account until they agree, and only then declare the `min`
+([how](notes/ledgers.md#move-a-balance-that-you-keep-today)). If the history is gone, post one transfer for each account with the date on which its balance was right
+([how](notes/ledgers.md#old-balances-without-their-history)).
+
+**An overdrawn account** has less than its `min` because something came back after it was spent, or because the `min` is newer. Nothing new goes out of it until it has enough. Wait for what comes in, or post a transfer that
+covers it. Never correct a balance by hand ([more](notes/ledgers.md#an-overdrawn-account)).
+
+**A transfer that stays pending** needs an answer from outside: ask the bank or the provider, and settle or fail it with what they say. Do not fail it because it is old, since the money may still arrive. To pay again, post a new
+transfer that `Replaces` it once it failed or came back ([more](notes/ledgers.md#a-transfer-that-waits)).
+
+**Limits.** A ledger does not settle a part of a transfer, exchange units, close a month, move an amount between more than two accounts in one transfer, or transfer between namespaces. It has no totals for a month or for a year that does not
+start in January, and does not spread the balance of one account over several rows ([more](notes/ledgers.md#limits)).
+
 Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
 changes the other side of a transfer; a list of the transfers that were counted already; a job that looks for
 payments that got stuck; a resolver that turns a balance into text; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service; a script that adds up the entries at night and compares them with the balances.

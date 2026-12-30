@@ -418,6 +418,9 @@ return loom.Issue(&loomgen.PostPay{
   operator's decision. Until then a transfer out of such an account may be a `*loom.AccountHeldError` (`ACCOUNT_HELD`): try it again later.
   If one step in the log is not as Loom wrote it, a rebuild writes nothing in that ledger until the log is restored.
 - Run `Migrate` before a build that adds or changes a transfer or its `fields` posts: it keeps how each was declared, and verify judges the steps by that. The values of its enums are kept with it.
+- A service that keeps a balance already gets the ledger beside it: a policy and an import post each event through one function, with a `TransferID` from the
+  event and its date as `At`. Declare the `min` last, once every balance agrees ([guide](https://github.com/go-apis/loom/blob/main/docs/notes/ledgers.md)).
+- Do not fail a pending transfer because it is old, and do not correct an overdrawn account by hand: post what has happened.
 - Do not change a ledger's unit or scale: the old numbers would mean
   other amounts. Declare another ledger.
 

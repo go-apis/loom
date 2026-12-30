@@ -93,9 +93,28 @@ func TestRoadmapMigrationCatalog(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Those are its one table and, since it has a ledger and orders has none, the
+			// tables and indexes of a ledger without totals: each once, and nothing else.
 			want(b, "loom_t_billing_payee", "create_table")
-			if len(b.Changes) != 1 {
-				t.Fatalf("billing saw unrelated changes: %+v", b)
+			var got []string
+			for _, change := range b.Changes {
+				got = append(got, change.Action+" "+change.Object)
+			}
+			if own := []string{
+				"create_table loom_ledger_accounts",
+				"create_table loom_ledger_balances",
+				"create_table loom_ledger_batch_refusals",
+				"create_table loom_ledger_entries",
+				"create_table loom_ledger_pending",
+				"create_table loom_ledger_transfers",
+				"create_table loom_ledgers",
+				"create_table loom_t_billing_payee",
+				"create_index loom_ledger_balances_held",
+				"create_index loom_ledger_entries_replaces",
+				"create_index loom_ledger_entries_transfer",
+				"create_index loom_ledger_pending_seq",
+			}; !reflect.DeepEqual(got, own) {
+				t.Fatalf("billing's changes are %q\nwant %q", got, own)
 			}
 			if err := billingClient.Migrate(ctx); err != nil {
 				t.Fatal(err)

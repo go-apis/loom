@@ -200,7 +200,7 @@ The layout shown above remains the default. Already in a conflict?
 with `loom merge --check` and `loom merge --resolve-generated`.
 
 Each aggregate and record has its own `loomgen/<snake name>_gen.go`
-(`LedgerEntry` → `ledger_entry_gen.go`). It holds the aggregate's commands,
+(`PaymentTerms` → `payment_terms_gen.go`). It holds the aggregate's commands,
 the events only it emits, its state and fold, its `Handlers` interface, and
 its binding method on `Impl`. It registers itself with `NewRegistry`.
 Each policy, process and `@fold` projection has its own file the same way
@@ -495,10 +495,12 @@ Projections are unaffected either way; folding from the origin is what a
 read model is, and `Rebuild()` is how you replay one.
 
 Plus three persistence shapes: `aggregate` (event-sourced: handlers return
-events, state folds), `record` (state-of-record: ledgers, balances —
-handlers mutate state directly; emitted events are announcements into the
-log, never a rebuild source), and `series` (append-only time-series
-observations — see below).
+events, state folds), `record` (state-of-record: one value that somebody
+sets, such as payment terms or an address — handlers mutate state directly;
+emitted events are announcements into the log, never a rebuild source), and
+`series` (append-only time-series observations — see below). Money, credits
+and stock are none of these: declare a
+[ledger](#ledgers-money-credits-and-stock).
 
 Projections handle parent–child (1-\*) shapes without the parent
 aggregate folding its children: `key(field)` routes an event onto the
@@ -607,7 +609,8 @@ ledger Payouts {
 ```
 
 A `ledger` declares accounts and the transfers between them
-([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)). The [guide](docs/notes/ledgers.md) says when to use one and not a `record` or an
+aggregate, how to bring in balances that you keep today, what to do with an overdrawn account or a transfer that waits, and what a ledger does not do.
 
 - `unit credit` is one fixed unit. With `unit currency` each transfer gives its own, such as `USD`. `scale`
   is the number of decimals, 0 to 8 and 0 if unset. An amount is a whole number of the smallest part: 1250 at scale 2 is 12.50.
@@ -1483,7 +1486,7 @@ the registry — no per-service handler code:
 POST /commands/PlaceOrder                      dispatch (JSON body; 409 on conflict)
 GET  /entities/OrderSummary?namespace=demo&status=shipped&total_cents.gte=1000
 GET  /entities/OrderSummary/{id}               one row
-GET  /records/LedgerEntry/{id}                 state-of-record reads
+GET  /records/PaymentTerms/{id}                state-of-record reads
 GET  /aggregates/Order/{id}                    folded state + version
 POST /series/PricePoint                        bulk append observations (idempotent on identity)
 GET  /series/PricePoint?namespace=...&since=   time-range read, filters on real columns

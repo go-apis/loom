@@ -110,6 +110,7 @@ func TestLedgerSchema(t *testing.T) {
 	}
 
 	// The fixtures' files are from the generator as it was before ledgers.
+	// Of billing, which has one now, that holds for the files of its other declarations.
 	t.Run("the same bytes as before", func(t *testing.T) {
 		for _, name := range []string{"billing", "clock", "orders", "solo"} {
 			dir := filepath.Join("..", "internal", "e2e", name)

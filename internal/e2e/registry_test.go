@@ -29,10 +29,10 @@ func TestRegistryOwnersInNameOrder(t *testing.T) {
 	if got := strings.Join(aggs, " "); got != "Contact Invoice Payee" {
 		t.Fatalf("aggregates %s", got)
 	}
-	if got := strings.Join(recs, " "); got != "LedgerEntry" {
+	if got := strings.Join(recs, " "); got != "PaymentTerms" {
 		t.Fatalf("records %s", got)
 	}
-	if got := strings.Join(events, " "); got != "ContactRecorded InvoicePaid InvoiceRaised LedgerEntryPosted OrderPlaced PayeeRegistered" {
+	if got := strings.Join(events, " "); got != "ContactRecorded InvoicePaid InvoiceRaised OrderPlaced PayeeRegistered PaymentTermsSet PaymentsFailed PaymentsPending PaymentsReturned PaymentsSettled" {
 		t.Fatalf("events %s", got)
 	}
 	if len(reg.Tables) != 1 || reg.Tables[0].Entity != "Payee" {
@@ -51,7 +51,7 @@ func TestRegistryOwnersInNameOrder(t *testing.T) {
 	impl.CaptureOnPaid(&billing.CaptureOnPaid{})
 	impl.Invoice(&billing.Invoice{})
 	impl.Contact(&billing.Contact{})
-	impl.LedgerEntry(&billing.LedgerEntry{})
+	impl.PaymentTerms(&billing.PaymentTerms{})
 	billinggen.NewRegistry(impl)
 }
 
@@ -65,7 +65,7 @@ func TestBindingsChainAndAreReadBack(t *testing.T) {
 	if bound.Invoice() != billinggen.InvoiceHandlers(invoice) || bound.Payee() != billinggen.PayeeHandlers(payee) {
 		t.Fatalf("what was bound is not what is read back: %v %v", bound.Invoice(), bound.Payee())
 	}
-	if bound.LedgerEntry() != nil || bound.PostLedger() != nil || bound.RaiseOnOrder() != nil {
+	if bound.PaymentTerms() != nil || bound.PostLedger() != nil || bound.RaiseOnOrder() != nil {
 		t.Fatal("a declaration nothing bound reads back something")
 	}
 

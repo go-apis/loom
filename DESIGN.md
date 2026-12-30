@@ -986,8 +986,10 @@ generated switches, folds from generated assignments.
   fields `Fields` leaves out. The GraphQL list resolvers (`{x}s`,
   `{x}sChanged`) opt in automatically from the list field's own selection
   ([ADR 0009](docs/adr/0009-a-list-read-selects-only-asked-fields.md)).
-- **Records** (`loom_records`): state-of-record persistence for the
-  ledger/balance class. Row-locked writes, version per write; emitted
+- **Records** (`loom_records`): state-of-record persistence for one value
+  that is set, such as payment terms. A balance is not one: an amount that
+  moves is a [ledger](docs/notes/ledgers.md#a-ledger-a-record-or-an-aggregate).
+  Row-locked writes, version per write; emitted
   events enter the log with the record's stream identity (projections and
   processes see them) but never rebuild the record. Deliberately a separate
   table from `loom_entities`: projection Rebuild empties entities and

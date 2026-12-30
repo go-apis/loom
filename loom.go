@@ -482,7 +482,7 @@ type CommandDef struct {
 }
 
 // RecordDef backs state-of-record objects that are NOT event-sourced
-// (ledgers, balances, accumulators): commands mutate state directly and the
+// (one value that is set; an amount that moves is a LedgerDef): commands mutate state directly and the
 // state row is the source of truth. Handlers may still emit events — they
 // land in the log as announcements (projections, processes, outbox all see
 // them) but never rebuild the record.

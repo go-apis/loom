@@ -41,7 +41,7 @@ func init() {
 				Name:   "postLedger",
 				Events: []string{"InvoicePaid"},
 				Subs: []loom.SubscriptionDef{
-					{Event: "InvoicePaid", Dispatches: []string{"PostLedgerEntry"}},
+					{Event: "InvoicePaid", Dispatches: []string{"PostPayment"}},
 				},
 				React: func(ctx context.Context, evt *loom.Event) (loom.Commands, error) {
 					switch data := evt.Data.(type) {
@@ -50,7 +50,7 @@ func init() {
 						if err != nil {
 							return nil, err
 						}
-						return cmds, checkDispatches("postLedger", "InvoicePaid", []string{"PostLedgerEntry"}, cmds)
+						return cmds, checkDispatches("postLedger", "InvoicePaid", []string{"PostPayment"}, cmds)
 					}
 					return nil, fmt.Errorf("unroutable event %s", evt.Type)
 				},
