@@ -147,7 +147,7 @@ This is what each client needs. The last two columns count only if `TimerConcurr
 | The client | Kept | Least that `Start` accepts | No [limit](#limits-of-a-small-pool) from | Room for 2 timers from | Room for 8 timers from |
 | --- | --- | --- | --- | --- | --- |
 | has no local process, hook or resource runner | 1 | 3 | 3 | 6 | 18 |
-| has hooks, and no local process | 2 | 4 | 4 | 7 | 19 |
+| has hooks (`RedriveLadder`, `OnDeadLetter`, `OnRunnerLag`, `OnEffectInDoubt`), and no local process | 2 | 4 | 4 | 7 | 19 |
 | has one local process | 2 | 4 | 5 | 9 | 21 |
 | has two local processes | 2 | 4 | 6 | 11 | 23 |
 | has three local processes | 2 | 4 | 7 | 13 | 25 |
@@ -156,14 +156,20 @@ This is what each client needs. The last two columns count only if `TimerConcurr
 
 With many processes a lower `StepConcurrency` leaves room for two timers on a smaller pool: with 2 from 11 on.
 
-A client that can also take the lease for held resources keeps one more, and `Start` accepts 5 at least.
+A client without a local process or hook counts as one with hooks if an earlier build left an unfinished delivery of one of the service's own events, as when the process was
+taken out of the build: it then takes the process lease to see to it. `Start` looks for that in the store, so the least can be 4 on one start and 3 on another.
+
+A client that can also take the lease for held resources keeps one more, so the least that `Start` accepts is one higher.
+
+**To set a size without counting: 5 is always enough for `Start`, or 5 + `StepConcurrency` if that is set.** That is three kept connections, one for a timer, and one to work with
+or for a reaction, and one for each further reaction.
 
 A `TimerConcurrency` that does not fit is lowered to what does, and never takes a place from the processes: a reaction may wait for a timer that waits for
 another reaction. `Start` then logs one warning with the number that was asked for, the one that fires, and the `MaxConns` that has room
 (`enough_for_asked`). With `MaxConns: 8`, `TimerConcurrency: 2` and eight processes, four processes react and one timer fires at a time, and 23 would do for two.
 
-`Start` refuses a pool that is below the least in the table, or too small for a `StepConcurrency` above 1, and names the smallest one that
-works. For the second that is kept + process steps + 1 for the timer + 1, as each counts as one connection beside a single timer. These are the least at which nothing hangs,
+`Start` refuses a pool that is below the least in the table, or too small for a `StepConcurrency` above 1 in a client with two or more processes, and names the smallest one that
+works. With one process it is the least in the table, whatever `StepConcurrency` says. With two or more it is kept + process steps + 1 for the timer + 1, as each counts as one connection beside a single timer. These are the least at which nothing hangs,
 not recommended sizes.
 
 ### Limits of a small pool

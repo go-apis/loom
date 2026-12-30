@@ -1178,7 +1178,7 @@ A snapshot (`@snapshot(100)`) is loaded only if it was saved with the state's
 present fields and types. After you add, remove, rename or retype a state field,
 or put `@pii` on it, each stream folds from its events again, so the new field is
 filled from its whole history, until its next due snapshot. Snapshots saved by
-v0.223.0 or earlier are not loaded either.
+v0.223.0 or earlier are not loaded either, but for [one case](docs/notes/snapshot-shape.md#snapshots-from-before-this-change).
 
 **A fold that changes while the fields stay the same is not detected**, such as a
 corrected upcast. The [guide](docs/notes/snapshot-shape.md) says which

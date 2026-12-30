@@ -1,6 +1,7 @@
 package loom
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,17 @@ type moodyError struct {
 	from   int // the call of that method from which it panics, 0 as 1
 	calls  int
 	itself bool // it panics with itself: then fmt, which catches one panic and prints what it held, panics too
+}
+
+func (e moodyError) name() string {
+	name := cmp.Or(e.panics, "answers")
+	if e.itself {
+		name += " with itself"
+	}
+	if e.from > 0 {
+		name += fmt.Sprint(" from call ", e.from)
+	}
+	return name
 }
 
 // unguarded is no method: each of them panics where nothing would catch it.
@@ -216,104 +229,108 @@ func allEntrances() map[string]entrance {
 
 // testEntrances takes each entrance with each of the errors. The failure is recorded all the same, and so is that of the
 // automatic redrive. An error that answers is still found in what a dispatch returns.
+//
+// Loom tries a stored command three times, with a pause of 0.3 s in all, and here it does so for the timer and for the
+// redrive. So the errors of an entrance go side by side, each in a service of its own on the store of the entrance.
 func testEntrances(t *testing.T, entrances map[string]entrance, moods ...moodyError) {
 	t.Helper()
 	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		for name, at := range entrances {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				s := replacedClient(t, store.Own(t), 100)
-				s.ladder = []time.Duration{time.Hour, time.Hour}
-				ctx := t.Context()
-				event, aggregate, record, process := *s.reg.Events[0], *s.reg.Aggregates[0], *s.reg.Records[0], *s.reg.Processes[0]
-				tell, card := *aggregate.Commands[0], *record.Commands[0]
-				for _, mood := range moods {
-					err, method := &mood, mood.panics
-					answers := method == "" || method == unguarded
-					t.Log("panics:", method, mood.from)
-					base := tinCmd{CommandBase{AggregateID: uuid.New(), Namespace: "default"}, "123-45-6789", "Ada"}
-					var cmd Command = &base
-					if at.card {
-						cmd = &cardCmd{base}
-					}
-					recorded := func(what, text string) {
-						t.Helper()
-						says := at.says
-						if says == "" {
-							says = "refused by the service"
-						}
-						if text == "" || method != "Error" && !strings.Contains(text, says) {
-							t.Errorf("%s: %s says %q", method, what, text)
-						}
-					}
-
-					letter := func() (text string) {
-						t.Helper()
-						s.ok(s.db.QueryRow(ctx, `SELECT error FROM loom_dead_letters`).Scan(&text))
-						return text
-					}
-
-					var batch uuid.UUID
-					if at.letter {
-						s.ok(s.park(ctx, "process:react", s.told(base.AggregateID, base.Tin), errors.New("x")))
-					} else {
-						if at.snap {
-							s.reg.Aggregates[0].SnapshotEvery, s.reg.Aggregates[0].StateShape = 1, "as it was"
-						}
-						s.ok(s.Dispatch(ctx, cmd)) // the past
-						s.ok(s.Schedule(ctx, At(cmd, nowUTC().Add(-time.Hour))))
-						if !at.panics {
-							id, err := s.EnqueueBatch(ctx, "default", []Command{cmd})
-							s.ok(err)
-							batch = id
-						}
-					}
-					at.refuse(s, err)
-					s.fresh()
-
-					if at.direct {
-						got := s.Dispatch(ctx, cmd)
-						if got == nil || got.Error() == "" || mood.from == 0 && errors.Is(got, errOfTheService) != answers {
-							t.Errorf("%s: the dispatch answers %v", method, got)
-						}
-						if moody := (*moodyError)(nil); mood.from == 0 && errors.As(got, &moody) != answers {
-							t.Errorf("%s: the dispatch leads to %v", method, moody)
-						}
-					}
-					if batch != uuid.Nil {
-						if n, err := s.batchStep(ctx); err != nil || n != 1 {
-							t.Fatal(n, err)
-						}
-						failed, err := s.BatchFailures(ctx, batch)
-						if err != nil || len(failed) != 1 {
-							t.Fatalf("%s: the batch failed with %+v, %v", method, failed, err)
-						}
-						recorded("the batch", failed[0].Error)
-					}
-					if !at.letter {
-						if n, err := (&replayRun{c: s.Client}).fireTimer(ctx); err != nil || n != 1 {
-							t.Fatal(n, err)
-						}
-						recorded("the letter", letter())
-					}
-					if n := s.count(`SELECT count(*) FROM loom_dead_letters WHERE redrive_at IS NOT NULL`); n != 1 {
-						t.Fatalf("%s: the ladder takes %d letters", method, n)
-					}
-					pagingExec(t, s.db, `UPDATE loom_dead_letters SET error='', redrive_at=$1`, nowUTC().Add(-time.Second))
-					s.ok(s.redriveDue(ctx))
-					if n := s.count(`SELECT count(*) FROM loom_dead_letters WHERE redrives=1 AND redrive_at > $1`, nowUTC()); n != 1 {
-						t.Errorf("%s: %d letters have taken a step of the ladder", method, n)
-					}
-					recorded("the redrive", letter())
-
-					pagingExec(t, s.db, `DELETE FROM loom_dead_letters`)
-					*s.reg.Events[0], *s.reg.Aggregates[0], *s.reg.Records[0], *s.reg.Processes[0] = event, aggregate, record, process
-					*aggregate.Commands[0], *record.Commands[0], s.keys.down = tell, card, nil
-					s.reg.Policies = nil
+				own := store.Own(t)
+				replacedClient(t, own, 100) // which migrates it
+				var all sync.WaitGroup
+				defer all.Wait()
+				for i, mood := range moods {
+					all.Go(func() {
+						t.Run(mood.name(), func(t *testing.T) { testEntrance(t, replacedService(t, own, 100, fmt.Sprint("moody", i)), at, mood) })
+					})
 				}
 			})
 		}
 	})
+}
+
+func testEntrance(t *testing.T, s replacedStore, at entrance, mood moodyError) {
+	s.ladder = []time.Duration{time.Hour, time.Hour}
+	ctx, service := t.Context(), s.reg.Service
+	err, method := &mood, mood.panics
+	answers := method == "" || method == unguarded
+	base := tinCmd{CommandBase{AggregateID: uuid.New(), Namespace: "default"}, "123-45-6789", "Ada"}
+	var cmd Command = &base
+	if at.card {
+		cmd = &cardCmd{base}
+	}
+	recorded := func(what, text string) {
+		t.Helper()
+		says := at.says
+		if says == "" {
+			says = "refused by the service"
+		}
+		if text == "" || method != "Error" && !strings.Contains(text, says) {
+			t.Errorf("%s: %s says %q", method, what, text)
+		}
+	}
+
+	letter := func() (text string) {
+		t.Helper()
+		s.ok(s.db.QueryRow(ctx, `SELECT error FROM loom_dead_letters WHERE service=$1`, service).Scan(&text))
+		return text
+	}
+
+	var batch uuid.UUID
+	if at.letter {
+		s.ok(s.park(ctx, "process:react", s.told(base.AggregateID, base.Tin), errors.New("x")))
+	} else {
+		if at.snap {
+			s.reg.Aggregates[0].SnapshotEvery, s.reg.Aggregates[0].StateShape = 1, "as it was"
+		}
+		s.ok(s.Dispatch(ctx, cmd)) // the past
+		s.ok(s.Schedule(ctx, At(cmd, nowUTC().Add(-time.Hour))))
+		if !at.panics {
+			id, err := s.EnqueueBatch(ctx, "default", []Command{cmd})
+			s.ok(err)
+			batch = id
+		}
+	}
+	at.refuse(s, err)
+	s.fresh()
+
+	if at.direct {
+		got := s.Dispatch(ctx, cmd)
+		if got == nil || got.Error() == "" || mood.from == 0 && errors.Is(got, errOfTheService) != answers {
+			t.Errorf("%s: the dispatch answers %v", method, got)
+		}
+		if moody := (*moodyError)(nil); mood.from == 0 && errors.As(got, &moody) != answers {
+			t.Errorf("%s: the dispatch leads to %v", method, moody)
+		}
+	}
+	if batch != uuid.Nil {
+		if n, err := s.batchStep(ctx); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		failed, err := s.BatchFailures(ctx, batch)
+		if err != nil || len(failed) != 1 {
+			t.Fatalf("%s: the batch failed with %+v, %v", method, failed, err)
+		}
+		recorded("the batch", failed[0].Error)
+	}
+	if !at.letter {
+		if n, err := (&replayRun{c: s.Client}).fireTimer(ctx); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		recorded("the letter", letter())
+	}
+	if n := s.count(`SELECT count(*) FROM loom_dead_letters WHERE service=$1 AND redrive_at IS NOT NULL`, service); n != 1 {
+		t.Fatalf("%s: the ladder takes %d letters", method, n)
+	}
+	pagingExec(t, s.db, `UPDATE loom_dead_letters SET error='', redrive_at=$1 WHERE service=$2`, nowUTC().Add(-time.Second), service)
+	s.ok(s.redriveDue(ctx))
+	if n := s.count(`SELECT count(*) FROM loom_dead_letters WHERE service=$2 AND redrives=1 AND redrive_at > $1`, nowUTC(), service); n != 1 {
+		t.Errorf("%s: %d letters have taken a step of the ladder", method, n)
+	}
+	recorded("the redrive", letter())
 }
 
 // What an error is besides, Loom still knows after a method of it has panicked: whether and when to try again hangs on it.

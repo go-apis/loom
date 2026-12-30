@@ -70,6 +70,14 @@ type replacedStore struct {
 
 func replacedClient(t *testing.T, store e2e.ResourceStore, every int) replacedStore {
 	t.Helper()
+	s := replacedService(t, store, every, "replaced")
+	s.ok(s.Migrate(t.Context()))
+	return s
+}
+
+// replacedService is a client of one more service on the store, which is not migrated here.
+func replacedService(t *testing.T, store e2e.ResourceStore, every int, service string) replacedStore {
+	t.Helper()
 	keys, err := LocalKeys(bytes.Repeat([]byte("k"), 32))
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +86,7 @@ func replacedClient(t *testing.T, store e2e.ResourceStore, every int) replacedSt
 	s := replacedStore{t: t, keys: &failingKeys{KeyWrapper: keys}, seen: seen}
 	fields := []string{"tin"}
 	reg := &Registry{
-		Service: "replaced",
+		Service: service,
 		Events:  []*EventDef{{Name: "Told", SchemaVersion: 1, PII: fields, New: func() any { return new(tinTold) }}},
 		Aggregates: []*AggregateDef{{
 			Name: "Person", SnapshotEvery: every, VerifyReplay: true, StatePII: []string{"tins"}, NewState: func() AggregateState { return new(tinState) },
@@ -114,9 +122,6 @@ func replacedClient(t *testing.T, store e2e.ResourceStore, every int) replacedSt
 	}
 	if lite, ok := s.db.(*sqliteStorage); ok {
 		t.Cleanup(func() { lite.db.Close() })
-	}
-	if err := s.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
 	}
 	return s
 }
@@ -528,6 +533,171 @@ func TestShreddedStreamFromV0223Loads(t *testing.T) {
 				s.everyRead(id)
 				old("")
 			})
+		}
+	})
+}
+
+// toldState holds nothing of a person, so v0.223.0 can read its snapshot
+// under any key.
+type toldState struct {
+	N int `json:"n"`
+}
+
+func (s *toldState) Fold(string, any) error { s.N++; return nil }
+
+// TestAnOldSnapshotOutlivesAReplacedKey: v0.223.0 made a new key within moments
+// of a shredded event, so nothing says that the event is older than the key, and
+// it does not open. v0.223.0 never asks: it loads the snapshot from after it.
+func TestAnOldSnapshotOutlivesAReplacedKey(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		ctx := t.Context()
+		var given int // the state that the last command was given
+		client := func() replacedStore {
+			s := replacedClient(t, store, 1)
+			agg := s.reg.Aggregates[0]
+			agg.StatePII, agg.NewState = nil, func() AggregateState { return new(toldState) }
+			agg.Commands[0].Handle = func(_ context.Context, state AggregateState, cmd Command) ([]any, error) {
+				given = state.(*toldState).N
+				return []any{&tinTold{Tin: cmd.(*tinCmd).Tin}}, nil
+			}
+			s.cacheAggregates = map[string]bool{"Person": true}
+			s.stateCache.init(1<<20, 0)
+			return s
+		}
+		older, newer := client(), client()
+		older.db = olderBuild{older.db}
+		id := uuid.New()
+		loads := func(s replacedStore, n int) {
+			t.Helper()
+			s.fresh()
+			for _, read := range []string{"first", "again, past the cache"} {
+				if state, v, err := s.Load(ctx, "Person", "default", id); err != nil || v != n || state.(*toldState).N != n {
+					t.Fatalf("%s: loaded %+v at version %d (%v), want %d", read, state, v, err, n)
+				}
+			}
+			tx, err := s.db.Begin(ctx)
+			s.ok(err)
+			defer tx.Rollback(ctx)
+			for _, q := range []querier{tx, serialAppendTx{tx}} {
+				if state, v, err := s.loadState(ctx, q, s.reg.Aggregates[0], "default", id); err != nil || v != n || state.(*toldState).N != n {
+					t.Fatalf("in a transaction: loaded %+v at version %d (%v), want %d", state, v, err, n)
+				}
+			}
+		}
+		fails := func(what string) {
+			t.Helper()
+			if state, v, err := newer.fresh().Load(ctx, "Person", "default", id); err == nil || !strings.Contains(err.Error(), "message authentication failed") {
+				t.Fatalf("%s: loaded %+v at version %d, %v", what, state, v, err)
+			}
+		}
+
+		older.tell(id, "a")
+		older.ok(older.Shred(ctx, "default", id))
+		older.mintAsV0223(id)
+		if older.pool != nil {
+			// PostgreSQL knows which transaction wrote the event. There it takes an
+			// application whose clock is ahead.
+			pagingExec(t, older.db, `UPDATE loom_events SET at=$1 WHERE aggregate_id=$2`, nowUTC().Add(time.Minute), id)
+		}
+		older.fresh().tell(id, "b")
+		old := snapshotRow(t, newer.Client, id)
+		if old.version != 2 || old.shape != "" || old.shapeVersion != 0 {
+			t.Fatalf("v0.223.0 saved %+v", old)
+		}
+
+		loads(newer, 2)
+		newer.tell(id, "c")
+		if given != 2 {
+			t.Fatalf("the handler was given a state of %d events", given)
+		}
+		if row := snapshotRow(t, newer.Client, id); row != old {
+			t.Fatalf("what came from the old snapshot was saved: %+v", row)
+		}
+		loads(newer, 3)
+		if n := newer.CacheStats().Aggregates.Bytes; n != 0 {
+			t.Fatalf("what came from the old snapshot is in the cache, in %d bytes", n)
+		}
+		r, err := newer.BackfillSnapshots(ctx, SnapshotBackfillOptions{Apply: true})
+		if err != nil || r.Aggregates[0].Failed != 1 || r.Aggregates[0].Saved != 0 || r.Failures[0].Reason != SnapshotUnreadable {
+			t.Fatalf("backfill: %+v, %v", r, err)
+		}
+		if row := snapshotRow(t, newer.Client, id); row != old {
+			t.Fatalf("the backfill changed the old snapshot: %+v", row)
+		}
+
+		// an event after the old snapshot has to open, as in v0.223.0
+		repair := newer.damage("loom_events", "data", "aggregate_id=$1 AND version=3", id)
+		fails("with a later event damaged")
+		repair()
+
+		// a rollback, and the upgrade once more
+		loads(older, 3)
+		older.tell(id, "d")
+		loads(newer, 4)
+
+		// without the snapshot nobody can read it, and shredding it again is the way out
+		saved := snapshotRow(t, newer.Client, id)
+		pagingExec(t, newer.db, `UPDATE loom_snapshots SET shape='another', shape_version=version`)
+		fails("with a snapshot that is known to have another shape")
+		pagingExec(t, newer.db, `DELETE FROM loom_snapshots`)
+		fails("without a snapshot")
+		pagingExec(t, newer.db, `INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state) VALUES ($1,'default','Person',$2,$3,$4)`,
+			newer.reg.Service, id, saved.version, saved.state)
+		newer.ok(newer.Shred(ctx, "default", id))
+		newer.fresh().tell(id, "e")
+		if row := snapshotRow(t, newer.Client, id); row.version != 5 || row.shapeVersion != 5 || row.shape == "" {
+			t.Fatalf("shredded again, it saved %+v", row)
+		}
+		pagingExec(t, newer.db, `DELETE FROM loom_snapshots`)
+		loads(newer, 5)
+	})
+}
+
+// TestAnOldSnapshotOutlivesADamagedKey: a wrapped key that does not open stops the fold of the
+// events. v0.223.0 needs it only for a snapshot that has a sealed field.
+func TestAnOldSnapshotOutlivesADamagedKey(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		ctx := t.Context()
+		s := replacedClient(t, store, 2)
+		sealed := s.reg.Aggregates[0]
+		person := *sealed
+		person.Name, person.StatePII, person.NewState = "Plain", nil, func() AggregateState { return new(toldState) }
+		s.reg.Aggregates = append(s.reg.Aggregates, &person)
+		id := uuid.New()
+		s.tell(id, "a")
+		s.tell(id, "b")
+		// the same stream, of an aggregate whose state has no sealed field
+		pagingExec(t, s.db, `UPDATE loom_snapshots SET shape=NULL, shape_version=NULL`)
+		pagingExec(t, s.db, `INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state) VALUES ($1,'default','Plain',$2,2,'{"n":2}')`, s.reg.Service, id)
+		copied := `INSERT INTO loom_events (service, namespace, aggregate_type, aggregate_id, version, type, at, data)
+			SELECT service, namespace, 'Plain', aggregate_id, version, type, at, data FROM loom_events WHERE aggregate_type='Person' AND version=$1`
+		pagingExec(t, s.db, copied, 1)
+		pagingExec(t, s.db, copied, 2)
+
+		key := []byte(s.keyRow(id))
+		bad := bytes.Clone(key)
+		bad[len(bad)-1] ^= 1
+		pagingExec(t, s.db, `UPDATE loom_keys SET wrapped_dek=$1 WHERE stream_id=$2`, bad, id)
+		tx, err := s.db.Begin(ctx)
+		s.ok(err)
+		defer tx.Rollback(ctx)
+		for _, q := range []querier{tx, serialAppendTx{tx}} {
+			var source foldSource
+			state, v, err := s.fresh().foldState(ctx, q, &person, "default", id, &source)
+			if err != nil || v != 2 || state.(*toldState).N != 2 || !source.old {
+				t.Errorf("an unsealed snapshot: %+v at version %d (old %t), %v", state, v, source.old, err)
+			}
+			if state, _, err := s.loadState(ctx, q, sealed, "default", id); err == nil || !strings.Contains(err.Error(), "unwrap data key") {
+				t.Errorf("a sealed snapshot: %+v, %v", state, err)
+			}
+		}
+		s.ok(tx.Rollback(ctx))
+
+		// once the key is right again, the events count and not the old snapshot
+		pagingExec(t, s.db, `UPDATE loom_keys SET wrapped_dek=$1 WHERE stream_id=$2`, key, id)
+		var source foldSource
+		if _, v, err := s.fresh().foldState(ctx, s.db, &person, "default", id, &source); err != nil || v != 2 || source.old {
+			t.Errorf("with the key repaired: version %d (old %t), %v", v, source.old, err)
 		}
 	})
 }

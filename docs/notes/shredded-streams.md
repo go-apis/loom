@@ -2,7 +2,7 @@
 
 `Shred` deletes a stream's data key, and what was sealed with it reads as the zero value. The stream itself goes on. The next `@pii` value that is written for it makes a new key: what is newer than the key opens, and what is older stays erased. This holds for every read of the stream: loads, commands, projections, records, rebuilds, snapshot backfills, replay verification, comparisons, the recovery check, and commands that were stored to run later.
 
-A sealed value does not say which key it was sealed with. One of the erased key fails to open just as a damaged one does. Loom gives the zero value only if the value is known to be older than the key. Anything else that does not open is an error, also in a shredded stream, and so is a key that cannot be read or unwrapped. An error changes nothing.
+A sealed value does not say which key it was sealed with. One of the erased key fails to open just as a damaged one does. Loom gives the zero value only if the value is known to be older than the key. Anything else that does not open is an error, also in a shredded stream, and so is a key that cannot be read or unwrapped. [One kind of snapshot](snapshot-shape.md#snapshots-from-before-this-change) can hide such an error from a load. An error changes nothing.
 
 ## How Loom knows
 
@@ -18,6 +18,24 @@ A sealed value does not say which key it was sealed with. One of the erased key 
 A fork [shares the key of its source](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md). A copy can be later in the log than the key and still hold an erased value, so what counts is the position of the event that it was copied from. If that event is deleted, the time decides, which a copy keeps from its original. After `Shred` of a fork alone the fork gets a key of its own, and the source keeps its data.
 
 A dead letter says when its values were sealed (`sealed_at`) if they had rested elsewhere before, as a timer's command does. Letters of a timer or a retry that v0.223.0 parked do not. If such a letter does not open, a redrive fails. It can be dismissed if the stream's key is known to have replaced one: the record keeps the ciphertext, and the error is withheld.
+
+## Going back to v0.223.0
+
+v0.223.0 does not read `minted_after`. It loads a stream that was shredded and then got new `@pii` data only from a snapshot that is newer than the erased values, and is sealed with the new key or has no sealed field. Without one, loads and commands of the stream fail there with `message authentication failed`. So does a read of its read models and records that were sealed before the shred. A projection or a process that has yet to pass an erased event stops there. So does a rebuild, once it has emptied the read model: do not start one there.
+
+Once the last instance of the service's newer build has stopped, this lists its streams that can be affected, here for the service `orders`. It also lists many that are not, since a key that v0.223.0 made, also beside the newer build, does not say what is older. A record that has stored no event is not in it:
+
+```sql
+SELECT DISTINCT aggregate_type, namespace, aggregate_id FROM loom_events
+WHERE service = 'orders' AND aggregate_id IN (
+  SELECT k.stream_id FROM loom_keys k JOIN loom_events e ON e.service = k.service AND e.aggregate_id = k.stream_id
+  WHERE k.service = 'orders' AND (k.minted_after IS NULL OR e.global_seq <= k.minted_after));
+```
+
+Read each with the service's build on v0.223.0: an aggregate with `Client.Load`, a record with `Client.Record`. If one fails with `message authentication failed`:
+
+1. If its aggregate has `@snapshot`, run `backfill-snapshots --aggregate NAME --rebuild --apply` of the service's newer build, on SQLite while the service is stopped, and read it again.
+2. If it still fails, leave it until you upgrade again, or `Shred` it again. **That also erases the new data**, and it may help only until the stream gets `@pii` data once more.
 
 ## A shred while data is in use
 
@@ -78,6 +96,8 @@ These values **fail to open**, although they were sealed with the erased key:
 - Under a key of v0.223.0: an event of an application whose clock is ahead of the database's by more than the time between the event and the key. On SQLite, also one that is the stream's last event before the key and less than 5 seconds older.
 
 **An event that does not open stops every projection and process of the service**, for all streams, because they read one log. The `log reader failed` error names the event and its stream, and `Client.Status` shows the lag.
+
+**A load does not fail if v0.223.0 saved a snapshot after such an event, and that snapshot and every event after it open.** It takes these, as v0.223.0 does ([the exception](snapshot-shape.md#snapshots-from-before-this-change)). A projection, a process, a rebuild and a backfill read the event itself, and still fail.
 
 **Shred the stream again** to make it readable. This also erases what came after the first shred. The next key is then made after all of it, with its position.
 

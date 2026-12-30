@@ -76,6 +76,17 @@ type unopenedError struct {
 func (e *unopenedError) Error() string { return fmt.Sprintf("loom: field %s: %v", e.field, e.err) }
 func (e *unopenedError) Unwrap() error { return e.err }
 
+// unwrapError is a stream's key that the KeyWrapper does not unwrap.
+type unwrapError struct {
+	stream string
+	err    error
+}
+
+func (e *unwrapError) Error() string {
+	return fmt.Sprintf("loom: unwrap data key for %s: %v", e.stream, e.err)
+}
+func (e *unwrapError) Unwrap() error { return e.err }
+
 // openPIIFields opens fields of doc in place, and drops those that are erased.
 // It answers how many it dropped.
 func (c *Client) openPIIFields(ctx context.Context, q querier, namespace string, id uuid.UUID, doc map[string]json.RawMessage, fields []string, key *dataKey, when sealedWhen) (erased int64, err error) {

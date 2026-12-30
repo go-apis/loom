@@ -230,7 +230,7 @@ func (c *Client) currentDEK(ctx context.Context, q querier, namespace string, id
 
 	key.dek, err = shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Unwrap(ctx, wrapped) })
 	if err != nil {
-		return nil, fmt.Errorf("loom: unwrap data key for %s/%s: %w", namespace, id, asked(err))
+		return nil, &unwrapError{fmt.Sprintf("%s/%s", namespace, id), asked(err)}
 	}
 	if uncommitted {
 		return key, nil

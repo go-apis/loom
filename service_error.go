@@ -160,7 +160,7 @@ var plainErrors = func() map[reflect.Type]bool {
 	types := map[reflect.Type]bool{}
 	x := errors.New("x")
 	for _, err := range []error{x, fmt.Errorf("%w", x), fmt.Errorf("%w%w", x, x), errors.Join(x), context.DeadlineExceeded, &pgconn.PgError{},
-		&askedError{}, &hiddenError{}, &persistentError{}, &notYetError{}, &lostDelivery{}, &undecodedError{}, &unopenedError{}, &UpcastError{},
+		&askedError{}, &hiddenError{}, &persistentError{}, &notYetError{}, &lostDelivery{}, &undecodedError{}, &unopenedError{}, &unwrapError{}, &UpcastError{},
 		&WorkflowFailure{}, &ConflictError{}, &LogLockError{}, &UnknownEventError{}, &ContractError{}, &FloorError{}, &StalePlanError{},
 		&LiveCallRefusedError{}} {
 		types[reflect.TypeOf(err)] = true

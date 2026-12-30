@@ -309,7 +309,8 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, fmt.Errorf("loom: command %s has no namespace", cmdName)
 	}
 
-	state, version, err := c.loadState(ctx, tx, agg, namespace, id)
+	source := foldSource{protected: true} // so that no event is looked up for it
+	state, version, err := c.foldState(ctx, tx, agg, namespace, id, &source)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +365,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	// held (see appendEvents, sealSnapshot).
 	needSnapshot := false
 	var sealedSnapshot []byte
-	if agg.SnapshotEvery > 0 {
+	if agg.SnapshotEvery > 0 && !source.old {
 		first := events[0].Version - 1
 		if version/agg.SnapshotEvery > first/agg.SnapshotEvery {
 			needSnapshot = true
