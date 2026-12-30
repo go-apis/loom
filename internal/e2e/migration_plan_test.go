@@ -1,14 +1,21 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-apis/loom"
+	migratecli "github.com/go-apis/loom/cli/migrate"
+	"github.com/go-apis/loom/internal/e2e"
 	"github.com/go-apis/loom/internal/e2e/billing"
 	"github.com/go-apis/loom/internal/e2e/orders"
+	"github.com/go-apis/loom/internal/e2e/replayfixture"
 	"github.com/go-apis/loom/loomtest"
 )
 
@@ -133,4 +140,53 @@ func TestRoadmapMigrationCatalog(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMigrateApplyUpgradesV0223: the deployment command takes the store that v0.223.0 left to this release. Whatever this one adds is
+// planned as an addition, since apply refuses all else, and a receipt of the old build keeps what it says.
+func TestMigrateApplyUpgradesV0223(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := madeByV0223(t, store)
+		c := replayClient(t, s, replayfixture.NewOutside(time.Now()))
+		raw := openRaw(t, s) // after the client, which gives SQLite the now() of the defaults
+		raw.exec(t, `INSERT INTO loom_dedup (service, process, event_key) VALUES ('release', 'announce', 'billing:7')`)
+		run := func(args ...string) (plan loom.MigrationPlan) {
+			t.Helper()
+			var out bytes.Buffer
+			err := migratecli.Run(t.Context(), c, args, &out)
+			if e := json.Unmarshal(out.Bytes(), &plan); e != nil {
+				t.Fatalf("%v: %v, %v", args, err, e)
+			}
+			for _, change := range plan.Changes {
+				if change.Action == "review" {
+					t.Errorf("%v: %+v", args, change)
+				}
+			}
+			if err != nil {
+				t.Fatalf("%v: %v", args, err)
+			}
+			return plan
+		}
+		plan := run("plan")
+		for _, added := range []string{"loom_dedup.event", "loom_dedup.dismissed"} {
+			if !slices.ContainsFunc(plan.Changes, func(c loom.MigrationChange) bool { return c.Object == added && c.Action == "add_column" }) {
+				t.Errorf("the plan does not add %s", added)
+			}
+		}
+		for range 2 {
+			run("apply", "--confirm")
+			if plan := run("verify"); plan.Status != "current" || len(plan.Changes) != 0 {
+				t.Fatalf("after apply: %+v", plan)
+			}
+		}
+		before := state(t, s)
+		run("apply", "--confirm")
+		if diff := changed(before, state(t, s)); len(diff) != 0 {
+			t.Errorf("another apply changed the store: %v", diff)
+		}
+		raw.exec(t, `INSERT INTO loom_dedup (service, process, event_key) VALUES ('release', 'announce', 'billing:8')`) // as v0.223.0 beside this release
+		if got := raw.strings(t, `SELECT event_key FROM loom_dedup WHERE event_key LIKE 'billing:%' AND event IS NULL AND NOT dismissed ORDER BY event_key`); !slices.Equal(got, []string{"billing:7", "billing:8"}) {
+			t.Errorf("the receipts of v0.223.0 that say neither an event nor a dismissal are %v", got)
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/go-apis/loom/internal/retry"
@@ -89,7 +90,7 @@ func (r *RetryPolicy) allowed() int {
 // process as the delivery's version has it (reactionAt).
 //
 // An attempt that lost its delivery meanwhile does neither, and answers
-// ErrDeliveryLost. If an ordinary timer has the key of the retry, that stays, and the event is parked.
+// ErrDeliveryLost. If an ordinary timer has the key of the retry, or a retry that is not of this event and process, that stays, and the event is parked.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
 	said := asked(cause)
 	if errors.Is(said, ErrDeliveryLost) || errors.Is(said, errProcessGone) {
@@ -161,21 +162,28 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 			return err // and what holds wrote goes too
 		}
 		var has string
-		err = tx.QueryRow(ctx, `SELECT command_type FROM loom_timers WHERE service=$1 AND key=$2`, c.reg.Service, key).Scan(&has)
+		var armed []byte
+		err = tx.QueryRow(ctx, `SELECT command_type, command FROM loom_timers WHERE service=$1 AND key=$2`, c.reg.Service, key).Scan(&has, &armed)
 		switch {
 		case errors.Is(err, ErrNoRows): // it has just gone
 		case err != nil:
 			return err
-		case has == retryTimerType:
+		case has == retryTimerType && c.retryIsOf(armed, p, evt):
 			return tx.Commit(ctx)
 		default:
 			if err := tx.Rollback(ctx); err != nil {
 				return err
 			}
+			if has == retryTimerType {
+				return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since that of another event or another process has its key %q: %w", key, cause), attempts, p.Version)
+			}
 			return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since a timer of %s has its key %q (WithKey): %w", has, key, cause), attempts, p.Version)
 		}
 	}
-	return fmt.Errorf("loom: timers with the key %q come and go, so no retry could be armed", key)
+	if err := tx.Rollback(ctx); err != nil {
+		return err
+	}
+	return c.parkNow(ctx, runner, evt, fmt.Errorf("no retry could be armed, since timers with its key %q come and go: %w", key, cause), attempts, p.Version)
 }
 
 // retryPending reports whether a durable retry already owns evt for p.
@@ -193,13 +201,46 @@ func (p *ReactorDef) armsRetries() bool {
 
 // retryArmed is retryPending for a delivery that another build may have begun.
 func (c *Client) retryArmed(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
-	var one int
-	err := c.db.QueryRow(ctx, `SELECT 1 FROM loom_timers WHERE service=$1 AND key=$2 AND `+isRetry,
-		c.reg.Service, retryKey(p.Name, evt)).Scan(&one)
+	var armed []byte
+	err := c.db.QueryRow(ctx, `SELECT command FROM loom_timers WHERE service=$1 AND key=$2 AND `+isRetry,
+		c.reg.Service, retryKey(p.Name, evt)).Scan(&armed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil && c.leavesToRetry(p, armed, evt), err
+}
+
+// leavesToRetry says whether an event of p is passed by since a retry waits under its number, whose record is armed. The number
+// alone does not say that the retry is of this event. v0.223.0 goes by it only if the process has a policy or effects, and so does
+// this. Else the retry has to be the event's own, as one that an earlier build has armed.
+func (c *Client) leavesToRetry(p *ReactorDef, armed []byte, evt *Event) bool {
+	return p.Retry != nil || len(p.Effects) > 0 || c.retryIsOf(armed, p, evt)
+}
+
+// retryIsOf says whether a retry runs that very event for p as it fires. It then goes by its record, so that has to name the delivery (storedRetryDelivery), and
+// to have this event of those with the number, and all of it: one that lacks something is not run (openEnvelope).
+func (c *Client) retryIsOf(record []byte, p *ReactorDef, evt *Event) bool {
+	_, of, _ := decodeRetry(record)
+	if storedRetryDelivery(retryKey(p.Name, evt), record) == nil || of.Unkept != "" {
+		return false
+	}
+	has, _ := of.letter().id()
+	is, _ := eventID(evt)
+	return is != "" && has == is
+}
+
+// decodeRetry is the one way to read the record of a retry, and its event as decodeEnvelope does. It refuses a member that comes twice, since the
+// record then says two things. If the event alone cannot be read, rec has it as it is, and else it has none.
+func decodeRetry(record []byte) (rec retryRecord, evt parkedEvent, err error) {
+	if err := json.Unmarshal(record, &rec); err != nil {
+		return retryRecord{}, evt, fmt.Errorf("unreadable retry record: %w", err)
+	}
+	_, once := memberNames(record)
+	if _, onceToo := memberNames(rec.Event); !once || !onceToo {
+		return retryRecord{}, evt, errors.New("unreadable retry record: it has no event, or one of its members twice")
+	}
+	evt, err = decodeEnvelope(rec.Event)
+	return rec, evt, err
 }
 
 // fireRetry delivers the retry row the timer runner leased and committed.
@@ -219,18 +260,24 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) error {
 	if panicked == nil {
 		return err
 	}
-	var rec retryRecord
-	if json.Unmarshal(d.cmd, &rec) != nil || len(rec.Event) == 0 {
-		rec.Event = d.cmd
+	return c.parkRetryRaw(recording(ctx), d, d.event(), panicked.Error())
+}
+
+// event is the event in the record of a retry for its letter, or the record if none can be found in it.
+func (d dueTimer) event() []byte {
+	if rec, _, _ := decodeRetry(d.cmd); rec.Event != nil {
+		return namedAsWritten(rec.Event)
 	}
-	return c.parkRetryRaw(recording(ctx), d, rec.Event, panicked.Error())
+	return d.cmd
 }
 
 func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
-	var rec retryRecord
-	if err := json.Unmarshal(d.cmd, &rec); err != nil {
-		return c.parkRetryRaw(ctx, d, d.cmd, "unreadable retry record: "+err.Error())
+	rec, parked, err := decodeRetry(d.cmd)
+	if err != nil {
+		return c.parkRetryRaw(ctx, d, d.event(), err.Error())
 	}
+	rec.Event = namedAsWritten(rec.Event)
+	rec.Version = versionSaidIn(strconv.Itoa(rec.Version))
 	runner := "process:" + rec.Process
 	p := c.process(rec.Process)
 	of, err := c.openLetterDelivery(ctx, c.db, runner, "", rec.Event)
@@ -242,11 +289,8 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	if of == nil {
 		// the event names no source service
-		var evt Event
-		if err := json.Unmarshal(rec.Event, &evt); err != nil {
-			return c.parkRetryRaw(ctx, d, rec.Event, err.Error())
-		}
-		of = ptr(c.eventDelivery(runner, &evt))
+		of = ptr(c.eventDelivery(runner, &parked.Event))
+		of.parked = true
 	}
 	// Before the store is asked about the delivery, since it can take long, and another
 	// attempt can settle the delivery meanwhile. That it fails counts only if there is a reaction to run.
@@ -262,6 +306,10 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	if err != nil {
 		return err
+	}
+	if at == nil && storedRetryDelivery(d.key, d.cmd) == nil {
+		// Its letter would name the delivery in the record, for which Loom did not write it.
+		return c.parkRetryRaw(ctx, d, rec.Event, c.noReaction(of.process, a.version, rec.Event).Remedy)
 	}
 	if at == nil {
 		return c.holdRetry(ctx, d, rec, *of, a.version)
@@ -299,17 +347,20 @@ func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 		switch {
 		case !errors.As(err, &lost):
 			return err
-		case lost.settled:
+		case lost.settled && !(lost.gone && c.foreign(*of)):
 			return c.dropRetry(ctx, d, lost)
 		}
 		// Moved while it ran. The retry goes on at the new version, and this
-		// attempt does not count.
+		// attempt does not count. Or its row went without a receipt of its event: it was canceled, and then the
+		// timer has gone too.
 		c.log.InfoContext(ctx, "a delivery was moved while its retry ran", "error", err)
 		at := c.workflowNow()
 		if p.Retry != nil {
 			at = at.Add(c.retryBackoff(p, rec.Attempts+1))
 		}
-		rec.Version = lost.now
+		if lost.now > 0 {
+			rec.Version = lost.now
+		}
 		// The texts of the attempt before are written again.
 		kept, err := c.protectLetter(ctx, DeadLetter{Runner: "retry", Envelope: rec.Event, Error: rec.LastError, Failure: rec.Failure},
 			envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
@@ -365,7 +416,7 @@ func (c *Client) settleRetry(ctx context.Context, d dueTimer, a *attempt, rec re
 				return err
 			}
 		} else if c.foreign(a.delivery) {
-			if err := c.markProcessedOn(ctx, tx, a.process, a.key()); err != nil {
+			if _, err := writeReceipt(ctx, tx, a.delivery, "true", c.reg.Service, a.process, a.key()); err != nil {
 				return err
 			}
 		}
@@ -465,6 +516,10 @@ func (c *Client) rearmRetry(ctx context.Context, tx Tx, d dueTimer, rec retryRec
 // parkRetryRaw parks a retry row that cannot be re-fired at all, so it is
 // loud in dead letters rather than failing the timer batch forever.
 func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, cause string) error {
+	var named *string // the delivery that a dismissal of the letter ends, if any
+	if storedRetryDelivery(d.key, d.cmd) != nil {
+		named = &d.key
+	}
 	if !json.Valid(envelope) {
 		envelope, _ = json.Marshal(map[string]string{"retry_key": d.key})
 	}
@@ -475,7 +530,7 @@ func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, 
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := c.writeLetter(ctx, tx, nil, newLetter{runner: "retry", envelope: envelope, text: storableText(cause), retryKey: &d.key}); err != nil {
+	if _, err := c.writeLetter(ctx, tx, nil, newLetter{runner: "retry", envelope: envelope, text: storableText(cause), retryKey: named}); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {

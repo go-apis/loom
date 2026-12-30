@@ -2,6 +2,8 @@ package loom
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,7 +64,8 @@ type DismissedDeadLetter struct {
 	DismissedAt time.Time `json:"dismissed_at"`
 	Reason      string    `json:"reason"`
 	// Handled says that the delivery came from another service, and was marked
-	// as handled: if the bus delivers it again, the process does not run.
+	// as handled: if the bus delivers it again, the process does not run. It does if the
+	// letter is one of v0.223.0 that does not say all of its event, or of a retry that could not be read (DismissDeadLetter).
 	Handled bool `json:"handled"`
 }
 
@@ -101,57 +104,114 @@ type delivery struct {
 	// so it has no row: loom_delivery_versions has one name for both. Its receipt, which the
 	// log does not ask for, says that it is over, as in v0.223.0.
 	itself bool
+	// event is which event it is, for one from the bus: see receivedSQL. Empty if that is not known.
+	event string
+	// parked is for the event of a dead letter or a retry: see receivedSQL.
+	parked bool
+	// unsure: another event can have the same delivery.event, since this one does not say all that tells them apart
+	unsure bool
 }
 
 // foreign says whether the bus brought the event of a delivery, and not the service's log.
 func (c *Client) foreign(d delivery) bool { return d.itself || d.service != c.reg.Service }
 
-// letterDelivery finds which delivery a letter parked; nil for a timer's
+// retryDelivery is the delivery that the key of a retry names, or nil. v0.223.0 takes a timer for a retry by its command type, whatever its
+// key is. So only a key as Loom writes it names one. In a statement Client.retryNamed says the same.
+func retryDelivery(key string) *delivery {
+	process, service, seq, _ := parseEffectScope(strings.TrimPrefix(key, retryTimerType+":"))
+	if d := (delivery{process: process, service: service, seq: seq}); key == retryTimerType+":"+d.scope() {
+		return &d
+	}
+	return nil
+}
+
+// storedRetryDelivery is retryDelivery for a timer whose record is known too: the key names a delivery only if the retry can be decoded as it is when it
+// fires (decodeRetry), so no member comes twice, and it says the process, the service and the number of the key. The one other shape that Loom has written is
+// that of v0.223.0 for an event that is no JSON: its type and nothing else. Any other record names none, whatever keeps it from saying the same, and what is
+// done with its letter or its timer then ends no delivery.
+func storedRetryDelivery(key string, record []byte) *delivery {
+	d := retryDelivery(key)
+	rec, _, err := decodeRetry(record)
+	if d == nil || err != nil {
+		return nil
+	}
+	var says struct { // nil is what is not there, or null
+		Process *string `json:"process"`
+		Event   struct {
+			Service   *string `json:"service"`
+			GlobalSeq *int64  `json:"global_seq"`
+		} `json:"event"`
+	}
+	if json.Unmarshal(record, &says) != nil || says.Process == nil || *says.Process != d.process {
+		return nil
+	}
+	if names, _ := memberNames(rec.Event); len(names) == 1 && storedMember(rec.Event, "type") != nil { // as v0.223.0 writes it, letter for letter
+		return d
+	}
+	if service, seq := says.Event.Service, says.Event.GlobalSeq; service == nil || *service != d.service || seq == nil || *seq != d.seq {
+		return nil
+	}
+	return d
+}
+
+// letterDelivery finds which delivery a letter parked, and is the one place that says so. In a statement letterKey and letterRetryKey
+// say the same. It is nil for a timer's
 // command, a projection's event, and an event that an older release parked as "retry",
 // without the key. It does not know delivery.itself: see openLetterDelivery.
 func (c *Client) letterDelivery(runner, retryKey string, envelope []byte) *delivery {
-	var evt struct {
-		Service   *string `json:"service"` // empty if the publisher named none: a delivery all the same
-		GlobalSeq int64   `json:"global_seq"`
-		Version   int     `json:"delivery_version"`
-	}
-	unreadable := readHead(envelope, &evt)
 	if runner == "retry" {
-		if retryKey == "" { // as v0.223.0 left it: see letterRetryKey
-			retryKey, _ = storedMember(envelope, "retry_key").(string)
-		}
-		if process, service, seq, ok := parseEffectScope(strings.TrimPrefix(retryKey, retryTimerType+":")); ok {
-			return &delivery{process: process, service: service, seq: seq}
-		}
-		return nil
+		return retryDelivery(retryKey)
 	}
 	process, ok := strings.CutPrefix(runner, "process:")
 	if !ok {
 		return nil
 	}
-	if unreadable != nil || evt.Service == nil {
+	key, _ := storedLetterKey(envelope).(string)
+	version, _ := storedMember(envelope, "delivery_version").(string)
+	process, replay := strings.CutSuffix(process, " (replay)")
+	d := &delivery{process: process, replay: replay, parkedAt: versionSaidIn(version)}
+	if key == "" || d.readKey(key) != nil {
 		return nil
 	}
-	process, replay := strings.CutSuffix(process, " (replay)")
-	return &delivery{process: process, service: *evt.Service, seq: evt.GlobalSeq, replay: replay, parkedAt: evt.Version}
+	return d
 }
 
-// openLetterDelivery is letterDelivery for a letter or a retry that is acted on.
+// openLetterDelivery is letterDelivery for a letter or a retry that is acted on. It is nil too if its event cannot be
+// decoded as a redrive does it, since a letter without a type counts as that of the log's event (askLog).
 func (c *Client) openLetterDelivery(ctx context.Context, q querier, runner, retryKey string, envelope []byte) (*delivery, error) {
 	d := c.letterDelivery(runner, retryKey, envelope)
 	if d == nil || d.replay {
 		return d, nil
 	}
-	var evt letterEvent
-	_ = readHead(envelope, &evt) // a retry that could not be read may name nothing
-	return d, c.askLog(ctx, q, d, evt)
+	evt, err := decodeHead(envelope)
+	if err != nil {
+		return nil, nil
+	}
+	return d, c.askLog(ctx, q, d, evt.letter())
+}
+
+// eventMembers are all members of an envelope that say which event it has, besides its service and number, which the event shares with
+// the one that it is compared with. What else an envelope has (TestEveryMemberTellsTwoEventsApart) can differ between two envelopes of one event, or says nothing of which it is.
+type eventMembers struct {
+	Type          string `json:"type"`
+	Namespace     string `json:"namespace"`
+	AggregateType string `json:"aggregate_type"`
+	AggregateID   string `json:"aggregate_id"`
+	Version       int    `json:"version"`
+	At            string `json:"at"`
 }
 
 // letterEvent is what tells the event of a letter from another one with the same number.
 type letterEvent struct {
-	Type        string `json:"type"`
-	AggregateID string `json:"aggregate_id"`
-	At          string `json:"at"`
+	eventMembers
+	Unkept string
+	Is     string // the id of the event as it came, if the members do not say it (envelopeID, sealedEnvelope)
+}
+
+// whole says whether the members are all that they were as the event came. If not, what is left of them can be all that another event says.
+func (e letterEvent) whole() bool {
+	id, _ := letterEvent{eventMembers: e.eventMembers}.id()
+	return e.Is == "" || e.Is == id
 }
 
 // askLog sets delivery.itself of a letter or a retry whose envelope names this service. Whether the
@@ -159,13 +219,15 @@ type letterEvent struct {
 // since another build may declare it otherwise. If the event with that number is not the letter's, or
 // there is none, the bus brought it. A letter that names no type cannot be compared, and has the number alone.
 func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterEvent) error {
-	if d.service != c.reg.Service {
+	d.event, d.unsure = evt.id()
+	if d.parked = true; d.service != c.reg.Service {
 		return nil
 	}
-	var typ string
+	var logged eventMembers
 	var id uuid.UUID
 	var at time.Time
-	err := q.QueryRow(ctx, `SELECT type, aggregate_id, at FROM loom_events WHERE service=$1 AND global_seq=$2`, c.reg.Service, d.seq).Scan(&typ, &id, &at)
+	err := q.QueryRow(ctx, `SELECT type, namespace, aggregate_type, aggregate_id, version, at FROM loom_events WHERE service=$1 AND global_seq=$2`, c.reg.Service, d.seq).
+		Scan(&logged.Type, &logged.Namespace, &logged.AggregateType, &id, &logged.Version, &at)
 	if errors.Is(err, ErrNoRows) {
 		d.itself = true
 		return nil
@@ -173,11 +235,59 @@ func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterE
 	if err != nil {
 		return err
 	}
-	said, unreadable := time.Parse(time.RFC3339Nano, evt.At)
-	same := evt.Type == typ && strings.EqualFold(evt.AggregateID, id.String()) &&
-		unreadable == nil && said.Truncate(time.Microsecond).Equal(at.Truncate(time.Microsecond))
-	d.itself = evt.Type != "" && !same
+	logged.AggregateID, logged.At = id.String(), at.Format(time.RFC3339Nano)
+	d.itself = evt.Type != "" && !(evt.whole() && evt.is(logged, time.Microsecond))
 	return nil
+}
+
+// is says whether two events with the same service and number are one. Their times are compared to the unit: two envelopes of
+// an event from the bus say the same nanosecond, and the log keeps microseconds.
+func (m eventMembers) is(o eventMembers, unit time.Duration) bool { return m.to(unit) == o.to(unit) }
+
+// to is how the members are compared: each event has one form, with its time to the unit. An ID of zeros is none, and so is a time that cannot be
+// read, or the year 1: a letter has that if its event's time could not be written as JSON (sealedEnvelope).
+func (m eventMembers) to(unit time.Duration) eventMembers {
+	if m.AggregateID = strings.ToLower(m.AggregateID); m.AggregateID == uuid.Nil.String() {
+		m.AggregateID = ""
+	}
+	if at, err := time.Parse(time.RFC3339Nano, m.At); err != nil || at.IsZero() {
+		m.At = ""
+	} else {
+		m.At = at.UTC().Truncate(unit).Format(time.RFC3339Nano)
+	}
+	return m
+}
+
+// id is what a receipt says of the event: its members. If it has no type, aggregate ID or time, as one that v0.223.0 could not decode or one of a publisher that
+// leaves them out, then the others do not tell it from another one for certain, and it is unsure. Its envelope can (envelopeID), and a letter or a retry of this release has that id.
+func (e letterEvent) id() (id string, unsure bool) {
+	m := e.to(time.Nanosecond) // it is only asked for an event from the bus
+	unsure = m.Type == "" || m.AggregateID == "" || m.At == ""
+	if e.Is != "" || unsure {
+		return e.Is, unsure
+	}
+	return hashOf(m), false
+}
+
+func eventID(evt *Event) (id string, unsure bool) {
+	return parkedEvent{Event: *evt, Is: evt.is}.letter().id()
+}
+
+// letter is what the envelope says of which event it has.
+func (e parkedEvent) letter() letterEvent {
+	return letterEvent{eventMembers: eventMembers{Type: e.Type, Namespace: e.Namespace, AggregateType: e.AggregateType, AggregateID: e.AggregateID.String(),
+		Version: e.Version, At: e.At.Format(time.RFC3339Nano)}, Unkept: e.Unkept, Is: e.Is}
+}
+
+// envelopeID is the id of an event from the bus whose envelope has no aggregate ID or no time that an Event can hold. It says all that the envelope does, as it came, but for the trace.
+func envelopeID(env *Envelope) string {
+	return hashOf(env.Type, env.Namespace, env.AggregateType, env.AggregateID, env.Version, env.At, env.SchemaVersion, env.Meta, []byte(env.Data))
+}
+
+func hashOf(said ...any) string {
+	raw, _ := json.Marshal(said) // which are texts and numbers
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
 }
 
 // DismissDeadLetter takes a dead letter that nobody will redrive off the list
@@ -190,10 +300,14 @@ func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterE
 // the first record, unchanged.
 //
 // A delivery from another service is marked as handled, so that a redelivery
-// does not run it. One of the service's own that its process has not passed yet
+// does not run it, but not if the letter is one of v0.223.0 that says no time or no aggregate ID, or one of
+// a retry that could not be read: then the bus's next delivery of the event runs, as in v0.223.0 (ADR 0022, known limits). A letter of this release knows such an event by its
+// whole envelope, so it is passed by if the bus brings the same envelope. If it cannot be decoded, it can be parked again. One of the service's own that its process has not passed yet
 // is marked until it has, so that no later build runs it either. Nothing starts the
-// reaction again. An attempt that is running already gets ErrDeliveryLost from its
-// next call or dispatch. An effect in doubt is not settled: the answer names it. Like
+// reaction again, but for another letter or a retry of an event from the bus if that, or
+// this letter, says no time or no aggregate ID, as a letter of v0.223.0 can (ADR 0022, known limits). An attempt that is running already gets ErrDeliveryLost from its
+// next call or dispatch, but not one from the bus if the letter is such a one. An effect in doubt is not settled: the answer names it,
+// but not if the letter is of a retry that could not be read, which ends no delivery. Like
 // RedriveDeadLetter it is for operators and authorizes nobody. The reason is
 // kept as it is given, so name nobody in it.
 func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string) (*Dismissal, error) {
@@ -239,7 +353,7 @@ func (c *Client) letter(ctx context.Context, q querier, id int64, lock string) (
 	var failure []byte
 	err = q.QueryRow(ctx, `
 		SELECT id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure,
-		       COALESCE(retry_key, ''), COALESCE(redriving_until > now(), false)
+		       COALESCE(`+c.letterRetryKey()+`, ''), COALESCE(redriving_until > now(), false)
 		FROM loom_dead_letters WHERE service=$1 AND id=$2 `+lock, c.reg.Service, id).
 		Scan(&l.ID, &l.Runner, stored(&l.Envelope), &l.Error, &l.Attempts, &l.Redrives, &l.ParkedAt, &failure, &l.retryKey, &redriving)
 	if err == nil && len(failure) > 0 {
@@ -310,7 +424,10 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 	}
 	out.DismissedDeadLetter = rows[0].DismissedDeadLetter
 	if out.AlreadyDismissed {
-		from := c.letterDelivery(out.Runner, rows[0].retryKey, out.Envelope)
+		from, err := c.openLetterDelivery(ctx, tx, out.Runner, rows[0].retryKey, out.Envelope)
+		if err != nil {
+			return nil, false, err
+		}
 		if out.EffectsInDoubt, err = c.effectsInDoubt(ctx, tx, from); err != nil {
 			return nil, false, err
 		}

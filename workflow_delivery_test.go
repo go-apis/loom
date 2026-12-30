@@ -222,10 +222,12 @@ func (r *deliveryRig) deliver(seq int64, typ string) error {
 	return r.deliverFrom("billing", seq, typ)
 }
 
-// deliverFrom is deliver from a service, or from a publisher that names none.
+// deliverFrom is deliver from a service, or from a publisher that names none. The same event comes with the same
+// envelope each time, as a bus brings it again.
 func (r *deliveryRig) deliverFrom(service string, seq int64, typ string) error {
-	return r.bus.handler(r.t.Context(), &Envelope{Service: service, Namespace: "ns", AggregateType: "Bill", AggregateID: uuid.NewString(),
-		Version: 1, GlobalSeq: seq, Type: typ, SchemaVersion: 1, At: deliveryNow().Format(time.RFC3339Nano), Data: json.RawMessage(`{"n":7}`)})
+	id := uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s:%d %s", service, seq, typ))
+	return r.bus.handler(r.t.Context(), &Envelope{Service: service, Namespace: "ns", AggregateType: "Bill", AggregateID: id.String(),
+		Version: 1, GlobalSeq: seq, Type: typ, SchemaVersion: 1, At: "2026-12-01T10:00:00.123456789Z", Data: json.RawMessage(`{"n":7}`)})
 }
 
 // open checks which deliveries the store has a version of.

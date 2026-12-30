@@ -111,6 +111,8 @@ type Event struct {
 	key *dataKey
 	// unkept is what a dead letter of the event cannot hold, and why (parkUndecoded).
 	unkept string
+	// is says which event it is (eventID), if its members do not (envelopeID), or not once a dead letter has left some out.
+	is string
 }
 
 // ConflictError is returned when an append loses an optimistic-concurrency

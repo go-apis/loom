@@ -79,6 +79,8 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_loop_due", "workflow_failure", sqlitedialect.LoopFailureColumnDDL},
 			{"loom_loop_due", "workflow_retry_at", sqlitedialect.LoopRetryAtColumnDDL},
 			{"loom_loop_due", "handoff_contention", sqlitedialect.LoopContentionColumnDDL},
+			{"loom_dedup", "event", sqlitedialect.DedupEventColumnDDL},
+			{"loom_dedup", "dismissed", sqlitedialect.DedupDismissedColumnDDL},
 			{"loom_dead_letters", "workflow_failure", sqlitedialect.DeadLetterFailureColumnDDL},
 			{"loom_dead_letters", "redrive_claim", sqlitedialect.DeadLetterClaimColumnDDL},
 			{"loom_dead_letters", "redriving_until", sqlitedialect.DeadLetterRedrivingColumnDDL},

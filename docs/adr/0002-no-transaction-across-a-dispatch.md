@@ -329,7 +329,7 @@ leased `fire_at` and `command`:
 
 A row is a retry by its `command_type`, never by its key alone: `WithKey` can give an ordinary timer the key
 of a retry, `loom:retry:process:<name>/<service>:<global_seq>`. Such a timer settles no delivery. If a retry then
-has to be armed under that key, the timer stays and the event is parked, as a dead letter that names the timer's command and the key.
+has to be armed under that key, the timer stays and the event is parked, as a dead letter that names the timer's command and the key. The same goes for a key that a retry has whose record is not of this event and process, as that of another event with the same source and number.
 v0.223.0 armed nothing there and passed the event, and a process with `@retry` or effects did not even react to it.
 
 Known limit: a command that is armed with the key of a retry that waits already replaces it, as any timer replaces the one
