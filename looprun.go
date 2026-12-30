@@ -909,6 +909,9 @@ func (c *Client) settleLookTx(ctx context.Context, tx Tx, l dueLook, start time.
 		if err := notify(true, false, "", nil); err != nil {
 			return after, err
 		}
+		if err := c.noteLoopEnded(ctx, tx, loopInstance{l.aggregate, l.namespace, l.id}); err != nil {
+			return after, err
+		}
 		tag, err := tx.Exec(ctx, `DELETE FROM loom_loop_due
 			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 			AND leased_until >= clock_timestamp()`,

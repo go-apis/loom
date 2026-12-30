@@ -264,6 +264,11 @@ deadline calls the look, told which wait expired
 (`told.ExpiredWait(name)`). An approval is a wait with a record of who
 may answer it, and what happens at the deadline.
 
+When you mark an aggregate `@loop` that already has instances, idle ones get
+no look until their next event. Once the new build is out, call
+`client.AdoptLoop(ctx, "Item")`: it gives each its first look, and is safe to
+run again.
+
 `go tool loom adopt` finds the hand-written versions of this: a
 `policy <name>Timer` block listing every event that arms or cancels a
 timer (rule `timer-policy`) and a tick that re-arms itself with

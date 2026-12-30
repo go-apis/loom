@@ -890,6 +890,39 @@ if your product needs to interpret out-of-order messages. Replay is read-only.
 The inbox has no automatic retention. Keep payloads small and use references
 for large or sensitive results.
 
+## Marking an existing aggregate `@loop`
+
+An instance gets its looks from its first event. Instances with events from
+before the aggregate was marked `@loop` have none, and one that stays idle is
+never looked at. `Migrate` does not change that. Give them their first look
+with one call for the aggregate:
+
+```go
+adopted, err := client.AdoptLoop(ctx, "Order") // how many were made due
+```
+
+1. Run `Migrate`, then roll out the build with the `@loop`.
+2. When no older build is running, call `AdoptLoop`, from a deploy job or an
+   operator command. An older build notes no look for the instances it creates,
+   so a pass made while one still runs can miss some. Run it again then.
+
+The loop runner makes the looks, in every namespace of the service. The look
+is told of pending input (`told.Event`), as for a new instance. The pass
+commits one instance at a time, so after an error or a restart run it again.
+A rerun leaves alone every instance that has its looks: its waits, its next
+look and a parked loop's hold stay as they are. A wait that `Client.Wait`
+started before the pass is kept too.
+
+A loop that said `LookDone` is not started again, unless an older build
+appended to its stream afterwards. Loom records ended loops in
+`loom_loop_ended` since this release. Loops that ended before it look the same
+as idle streams, so on an aggregate that was already `@loop` the first pass
+gives each of those one more look.
+
+The runner makes looks in the order they are due. After the adoption of very
+many instances, other loops of the service can be looked at later than usual
+until the backlog is done.
+
 ## Listing overdue waits
 
 `client.ListWaits(aggregate)` reads the waits that instances of a `@loop`

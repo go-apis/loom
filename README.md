@@ -1236,6 +1236,10 @@ it again changes nothing: it is level-triggered, like a controller. The
 commands it returns run as one unit of work. `loom.LookAgain(ctx, d)`
 asks for the next look sooner than the minute.
 
+Instances from before the aggregate was marked `@loop` get their first look
+at their next event. `client.AdoptLoop(ctx, "Order")`, run once the new build
+is out, [gives it to all of them](docs/notes/workflow-recovery.md#marking-an-existing-aggregate-loop).
+
 **A wait** says the loop is waiting on someone: a name, an owner and a
 deadline, none of them optional.
 

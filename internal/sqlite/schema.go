@@ -171,6 +171,17 @@ CREATE INDEX IF NOT EXISTS loom_loop_due_next ON loom_loop_due (service, next_lo
 CREATE INDEX IF NOT EXISTS loom_loop_due_namespace_next ON loom_loop_due (service, namespace, next_look);
 CREATE INDEX IF NOT EXISTS loom_loop_due_parent ON loom_loop_due (service, parent_type, parent_id) WHERE parent_id IS NOT NULL;
 
+-- loops that said LookDone, and the version their stream had then: their
+-- loom_loop_due row is gone, and AdoptLoop must not start them again
+CREATE TABLE IF NOT EXISTS loom_loop_ended (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	version        integer NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
+);
+
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,

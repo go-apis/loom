@@ -161,8 +161,14 @@ func (c *Client) deleteStreamResources(ctx context.Context, tx Tx, namespace str
 // deleteStreamLoops removes the loop rows of a deleted stream that could hold
 // resources. Left behind, the loop would be looked at without its history and
 // could hold them again. Without its row, a look under way cannot settle.
+// The record of an ended loop goes for every aggregate (AdoptLoop).
 func (c *Client) deleteStreamLoops(ctx context.Context, tx Tx, namespace string, id uuid.UUID) error {
 	for _, a := range c.reg.Aggregates {
+		// a stream made again under this id starts at version 1
+		if _, err := tx.Exec(ctx, `DELETE FROM loom_loop_ended WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`,
+			c.reg.Service, a.Name, namespace, id); err != nil {
+			return err
+		}
 		if len(a.Resources) == 0 {
 			continue
 		}

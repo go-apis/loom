@@ -407,6 +407,9 @@ func (c *Client) finishResourceEnding(ctx context.Context, tx Tx, in loopInstanc
 			return false, false, err
 		}
 	}
+	if err := c.noteLoopEnded(ctx, tx, in); err != nil {
+		return false, false, err
+	}
 	_, err = tx.Exec(ctx, `DELETE FROM loom_loop_due`+loopIs, loop...)
 	return true, true, err
 }

@@ -433,6 +433,10 @@ generated switches, folds from generated assignments.
   and finds nothing to do. `LookDone(ctx)` ends an instance's looks until
   an event arrives for it; `LookAgain(ctx, d)` asks for the next sooner
   than the minute. Failure scheduling follows the rules above (ADR 0012).
+  A stream from before its aggregate was marked `@loop` has no row until
+  `Client.AdoptLoop` writes it as a first event would, one stream a
+  transaction (`loop_adopt.go`). `LookDone` leaves the stream's version in
+  `loom_loop_ended`, so the pass can tell an ended loop from an idle stream.
   A supervised turn commits its commands with any parent or child handoff.
   On PostgreSQL,
   after three contended turns Loom probes the blocked row every 30 seconds

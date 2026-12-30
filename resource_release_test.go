@@ -351,6 +351,9 @@ func (h *releases) ended() {
 	if h.live() {
 		h.t.Fatal("the loop is still live")
 	}
+	if n := countRows(h.t, h.t.Context(), h.Client, "loom_loop_ended", "aggregate_id=$1", h.in.id); n != 1 {
+		h.t.Fatalf("%d records of the ended loop, want 1", n)
+	}
 	h.advance(LoopSoon)
 	h.look()
 	h.advance(LoopEvery)

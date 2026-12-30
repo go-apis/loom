@@ -202,6 +202,17 @@ ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS handoff_contention jsonb;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS lease_worker text;
 ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS lease_worker_until timestamptz;
 
+-- loops that said LookDone, and the version their stream had then: their
+-- loom_loop_due row is gone, and AdoptLoop must not start them again
+CREATE TABLE IF NOT EXISTS loom_loop_ended (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	version        int NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
+);
+
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
