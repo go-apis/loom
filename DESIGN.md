@@ -1088,6 +1088,8 @@ generated switches, folds from generated assignments.
   refusal goes on to the next wrapper, and a failure that passes
   (`ErrKeysUnavailable`, the end of a context) is returned at once, or an
   outage of the right one would read like damaged data (`multi_keys.go`).
+  A rewrap of the stored keys is safe beside running services only as one
+  step of a sequence ([runbook](docs/notes/key-move.md)).
   Sealing happens at every rest boundary — log, snapshots, read models,
   records, parked dead letters — and opening happens on folds and typed
   reads (`Load`/`Entity`/`Record` and their GET endpoints). Raw list

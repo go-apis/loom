@@ -19,7 +19,7 @@ var ErrKeysUnavailable = errors.New("loom: the key service cannot answer now, tr
 
 // MultiKeys opens data keys that any of several wrappers has wrapped, and wraps with primary only. The
 // wrappers can be of any kind, such as LocalKeys and gkms.Keys together. With it a running service
-// can go from one master key to another.
+// can go from one master key to another, in the steps that Rewrap has: first with the old one as primary, then with the new one.
 //
 // Unwrap asks primary, then each older one in the order given, and answers the first success. Each is given the
 // bytes as they were stored, in a slice of its own.

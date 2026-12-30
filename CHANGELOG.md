@@ -129,7 +129,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **When `Rewrap` answers without an error, no key needs the old master, as of its last look.** A stream that was shredded and written again
   while it ran could keep a key under the old one, and retiring that made the new data unreadable. It now looks again
   until it has wrapped every key itself, 30 times at most. Then it answers an error. Several at once take turns, and one that has waited a minute for its turn answers an error too: run it again. An instance that still wraps with the old master can make
-  a key right after, so the README says [when it is safe to retire it](README.md#pii-encrypted-at-rest-shreddable-forever).
+  a key right after, so the README says [when it is safe to retire it](README.md#move-to-another-master).
 - **Loom replaces the `@pii` values that it recognises in the error of a dead letter**, of a failed batch item and of a halted projection, in the reason of a retry
   and in the texts of a `WorkflowFailure`, by `[protected]`, before it stores the text. A `Shred` cannot reach a text. Loom looks for
   [the usual forms](docs/notes/shredded-streams.md#which-forms-loom-looks-for) of the event's or the command's values, also in a list and as the key of a map. A search cannot recognise every form, so
@@ -201,6 +201,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   meanwhile may be left for the next run, and [a dry run tells when the old master can go](README.md#what-a-rewrap-does). The
   command no longer uses `loom.Rewrap`, which works as below. It now refuses an argument that is not a flag, and its errors repeat no value that it was given.
   Nor do they repeat the text of a `KeyWrapper`, which can have a key: they say the step that failed, and the status of Cloud KMS.
+- **A [runbook](docs/notes/key-move.md) says how to go to another key-encryption key without downtime**: five steps, how to go back from each, and what the calls to KMS
+  cost. A rewrap alone is not safe while services run, and the README, `loom rewrap --help` and the comment on `Rewrap` now say so and give the same steps.
+  A test walks through them on both stores, there and back, with instances of two steps at the same time.
 - **Moving events or instances between workflow versions is not ready for production.** That is `@v`, `migrate`,
   `Client.MigrateWorkflow` and `Client.RedriveDeadLetterAs` below. Do not declare a version in a service yet: the
   [known limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) are to be closed first. A service without `@v` is

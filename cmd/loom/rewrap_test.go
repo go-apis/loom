@@ -132,6 +132,11 @@ func TestRewrapCommandRefuses(t *testing.T) {
 	if err := runRewrap(context.Background(), []string{"--help"}, &out); err != nil || !strings.Contains(out.String(), "--dry-run") {
 		t.Errorf("help: %q, %v", out.String(), err)
 	}
+	for _, says := range []string{"not safe while services run", "loom.MultiKeys(old, new)", "  5. Deploy with the new key alone", "To go back", "  from 5 ", "Calls to KMS"} {
+		if !strings.Contains(out.String(), says) {
+			t.Errorf("the help does not say %q", says)
+		}
+	}
 }
 
 // kmsSays is a Cloud KMS that repeats what it was given in each answer.

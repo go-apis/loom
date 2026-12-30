@@ -46,6 +46,9 @@ const rewrapPage = 500
 // RewrapKeys moves the stored data keys of all services in a store from one KeyWrapper to another, on PostgreSQL and
 // SQLite. Only the wrapping changes, as with Rewrap.
 //
+// It is not safe on its own while services run. It is step 4 of the sequence at Rewrap: every instance, of each service in the
+// store, has to open the keys of both masters first, and wrap with the new one.
+//
 // It asks From first. What that opens is wrapped with To. What it refuses and To opens as its own is
 // passed over and not written, so a second run changes only what came since the first. A failure that passes
 // (ErrKeysUnavailable, the end of a context) is no refusal, and ends the run. So each key costs a call to From, and

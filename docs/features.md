@@ -516,6 +516,7 @@ A field marked `@pii` is encrypted at rest under a key per stream;
 shredding the stream's key makes the sealed data unreadable everywhere, the log
 included, and every instance drops its cached key. A text, such as an error, is not
 sealed ([what a shred does not reach](notes/shredded-streams.md#what-a-shred-does-not-reach)).
+A service can go to another key-encryption key while it runs, in five steps ([runbook](notes/key-move.md)).
 
 Makes unnecessary: a key-encryption package of the service's own; erasing
 personal data by rewriting events.

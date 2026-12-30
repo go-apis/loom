@@ -11,12 +11,12 @@
 //	loom.New(loom.Config{ ..., Keys: keys })
 //
 // To move from one KMS key to another, NewMulti opens what any of several has
-// wrapped. Together with keys of another kind, use loom.MultiKeys.
+// wrapped. Together with keys of another kind, such as LocalKeys, use loom.MultiKeys. `loom rewrap`
+// then wraps the stored DEKs again in place, and sealed fields are untouched. That alone is
+// not safe while services run: loom.Rewrap has the steps, and docs/notes/key-move.md the runbook.
 //
-// Loom caches unwrapped DEKs, so KMS sees roughly one Decrypt per stream
-// per process lifetime, and with several keys one for each that refuses before it. Migrating existing data from LocalKeys is
-// `loom rewrap` (see the CLI) — DEKs are re-wrapped in place; sealed
-// fields themselves are untouched.
+// On PostgreSQL Loom caches unwrapped DEKs, so KMS sees roughly one Decrypt per stream
+// per process lifetime, and with several keys one for each that refuses before it. On SQLite it sees one for each use.
 package gkms
 
 import (

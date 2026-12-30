@@ -58,8 +58,8 @@ type KeyWrapper interface {
 }
 
 // LocalKeys wraps data keys with a local AES-256-GCM master key (32 bytes).
-// Ship the master key from your secret manager; rotate by re-wrapping
-// loom_keys rows, with MultiKeys in the services meanwhile. It calls nothing, so each of its errors is a refusal.
+// Ship the master key from your secret manager. To rotate it, follow the steps at Rewrap: a rewrap
+// alone is not safe while services run. It calls nothing, so each of its errors is a refusal.
 func LocalKeys(masterKey []byte) (KeyWrapper, error) {
 	if len(masterKey) != 32 {
 		return nil, fmt.Errorf("loom: LocalKeys wants a 32-byte master key, got %d", len(masterKey))
@@ -601,9 +601,30 @@ const rewrapLooks = 30
 
 // Rewrap re-wraps every stored data key under a new KeyWrapper — master-key
 // rotation, or moving LocalKeys → KMS. Only the wrapping changes: streams
-// keep their DEKs and sealed fields are untouched. Services can go on
-// meanwhile if their wrapper opens keys of both masters: one that has only the
-// old one fails at each key that is done and that it has not cached. It can run
+// keep their DEKs and sealed fields are untouched.
+//
+// It is not safe on its own while services run: an instance that has only the old master
+// fails at each key that is done and that it has not cached. So it is step 4 of a sequence in which no instance
+// meets a key that it cannot open:
+//
+//  1. Make the new key, and give the service the right to encrypt and decrypt with it.
+//  2. Deploy with MultiKeys(old, new). New data keys still go under the old one, and every instance opens both.
+//  3. When no instance of before step 2 is left: deploy with MultiKeys(new, old).
+//  4. When no instance of before step 3 is left, of any service in the database: Rewrap, or RewrapKeys
+//     with DryRun before and after. The last dry run must find none UnderOld.
+//  5. Deploy with the new key alone. After some time disable the old one, and do not destroy it yet: backups need it.
+//
+// Without step 2 an instance that has the old key alone could not open what its neighbour just made, nor could any
+// after a rollback. To go back, deploy what the step before had, one step at a time: from step 2 the old key alone,
+// from step 3 MultiKeys(old, new). Step 4 has nothing to undo, as each instance opens both. From step 5 go to
+// MultiKeys(new, old). After step 3 the old key alone is safe again only once a rewrap from new to old has
+// moved the keys back.
+//
+// With a KMS each call of a wrapper is a request. Rewrap makes at least 2 for each key, one to unwrap and one to wrap, each
+// time that it runs. RewrapKeys makes 2 for each key too, and its dry run 1 for a key under the old one and 2 for one that is done. From step 3 until
+// a key is moved, each instance that opens it makes 2 instead of 1. docs/notes/key-move.md is the runbook, with all of this in detail.
+//
+// It can run
 // again after one that stopped halfway, or beside another: they take turns. One that has waited for a
 // minute and does not have its turn ends with an error: another Rewrap runs, keys may still need the old
 // master, and it has to run again. So does one that a wrapper starts inside a Rewrap, whose turn cannot end before it, and one

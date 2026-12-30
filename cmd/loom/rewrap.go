@@ -37,13 +37,38 @@ It reports how many data keys it has rewrapped, how many were on the new key alr
 or replaced), and whether one failed. It stops at the first failure and keeps what is done. A second run changes only what
 came since. A data key that is made during a run may be found only by the next one.
 
-It is safe to retire the old key once the last instance that wraps with it has stopped, and a --dry-run after that finds none
-under it. A service that has the old key alone cannot read what is done: give it both first, with loom.MultiKeys.
+A rewrap alone is not safe while services run: an instance that has only the old key cannot open what is moved. Either stop all
+that uses the store, or go in this order, in which no instance meets a data key that it cannot open:
+
+  1. Make the new key, and give the service the right to encrypt and decrypt with it.
+  2. Deploy with the old key first and the new one second: loom.MultiKeys(old, new), or gkms.NewMulti. New data keys still go
+     under the old one, and every instance opens both. Without this step an instance that has the old key alone could not
+     open what its neighbour just made, nor could any after a rollback.
+  3. When no instance of before step 2 is left: deploy with the new key first and the old one second.
+  4. When no instance of before step 3 is left, of any service in the store: loom rewrap, with --dry-run first. Then --dry-run
+     once more: it must find nothing under the old key.
+  5. Deploy with the new key alone. After some time disable the old key, and do not destroy it yet: backups need it.
+
+To go back, deploy what the step before had, one step at a time, and wait until no instance of the later one is left:
+
+  from 1  nothing uses the new key yet
+  from 2  the old key alone, if no instance of step 3 has run
+  from 3  the old key first and the new one second, and not the old key alone
+  from 4  nothing to undo, as every instance opens both. After a deploy of step 2, do steps 3 and 4 again
+  from 5  enable the old key, then both keys again, the new one first
+
+After step 3 the old key alone is safe again only once a rewrap from the new key to the old one has moved the data keys back.
+
+Calls to KMS: for each data key a rewrap makes 2. A --dry-run makes 1 for one under the old key, and 2 for one that is on the new
+key. So step 4 takes about 5 for each. From step 3 until a data key is moved, each instance that opens it makes 2 instead of 1.
+
+The runbook is docs/notes/key-move.md in https://github.com/go-apis/loom.
 `
 
 // runRewrap re-wraps loom_keys rows from one KeyWrapper to another —
 // master-key rotation, or moving LocalKeys → Cloud KMS. Sealed data is
-// untouched; only the DEK wrapping changes. No error of its own has a value that it was given, which may be a key.
+// untouched; only the DEK wrapping changes. It is one step of the move that rewrapHelp
+// describes, and not safe on its own while services run. No error of its own has a value that it was given, which may be a key.
 func runRewrap(ctx context.Context, args []string, out io.Writer) (err error) {
 	fs := flag.NewFlagSet("rewrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // flag errors can include a supplied value
@@ -113,7 +138,7 @@ func runRewrap(ctx context.Context, args []string, out io.Writer) (err error) {
 	if *dry && report.UnderOld == 0 {
 		fmt.Fprintln(out, "No data key was under the old key. That lasts only if every instance that wraps with it had stopped before this run: if not, run it again then, before you retire the old key.")
 	} else {
-		fmt.Fprintln(out, "Keep the old key: a data key that was made or replaced meanwhile may still need it. Once the last instance that wraps with it has stopped, run this again, and then with --dry-run until that finds none under it.")
+		fmt.Fprintln(out, "Keep the old key: a data key that was made or replaced meanwhile may still need it. Once the last instance that wraps with it has stopped, run this again, and then with --dry-run until that finds none under it. See loom rewrap --help for the order that is safe while services run.")
 	}
 	return nil
 }
