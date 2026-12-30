@@ -57,7 +57,7 @@ func newTelemetry(service string) *telemetry {
 	// instrument constructors only fail on invalid names; the returned
 	// instruments are usable no-ops either way
 	t.dispatches, _ = m.Int64Counter("loom.dispatch.count", metric.WithDescription("units of work dispatched"))
-	t.conflicts, _ = m.Int64Counter("loom.dispatch.conflicts", metric.WithDescription("optimistic-concurrency retries"))
+	t.conflicts, _ = m.Int64Counter("loom.dispatch.conflicts", metric.WithDescription("dispatch attempts lost to optimistic concurrency or a deadlock"))
 	t.appended, _ = m.Int64Counter("loom.events.appended", metric.WithDescription("events written to the log"))
 	t.published, _ = m.Int64Counter("loom.outbox.published", metric.WithDescription("envelopes relayed to the bus"))
 	t.dedupHits, _ = m.Int64Counter("loom.consume.dedup_hits", metric.WithDescription("foreign deliveries skipped as already processed"))

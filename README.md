@@ -2192,10 +2192,12 @@ default is still `slog.Default()`.
 Postgres via pgx, hand-written SQL, no ORM, is the default store. Events
 carry a global sequence (the backbone for catch-up readers),
 correlation/causation ids, and a schema version. Optimistic concurrency is
-a typed `ConflictError` with automatic dispatch retry. Published events go
-through a transactional outbox (advisory-lock relay, SKIP LOCKED, ordering
-keys) to a pluggable `Bus`: in-memory for tests and single binaries,
-Google Cloud Pub/Sub for production:
+a typed `ConflictError` with automatic dispatch retry. A dispatch PostgreSQL
+aborts to break a deadlock (`40P01`) is retried whole within the same budget
+(`Config.ConflictRetries`); a commit whose outcome is unknown is not.
+Published events go through a transactional outbox (advisory-lock relay,
+SKIP LOCKED, ordering keys) to a pluggable `Bus`: in-memory for tests and
+single binaries, Google Cloud Pub/Sub for production:
 
 ```go
 bus, _ := pubsub.New(ctx, pubsub.Config{ProjectID: "my-project"})

@@ -472,6 +472,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A `Dispatch` whose transaction PostgreSQL aborts to break a deadlock (SQLSTATE `40P01`)
+  runs again, whole, within `Config.ConflictRetries`, the budget it shares with optimistic
+  conflicts, and commits once. It failed with the database's error before. A commit whose
+  outcome is unknown, such as a lost connection, is still returned and never retried.
+  `loom.dispatch.conflicts` counts these attempts too.
 - `Client.Status`, `OutboxDepth` and the instance list work on SQLite. `Status` asked
   PostgreSQL's `pg_locks` for the lease, and times that SQLite computes could not be read.
 - Batches complete on SQLite. How an item ended was never recorded there, and its claim

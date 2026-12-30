@@ -312,7 +312,9 @@ generated switches, folds from generated assignments.
 - **Unit of work** (`Dispatch`): load (snapshot + fold in version order),
   handle, enforce the emit contract, append with the stream's UNIQUE
   constraint as the optimistic-concurrency guard (typed `ConflictError`,
-  automatic retry against fresh state), run subscribed policies in the same
+  automatic retry against fresh state, as for a transaction PostgreSQL aborts
+  with `40P01`; a commit whose outcome is unknown is never retried), run
+  subscribed policies in the same
   transaction (depth-capped), write outbox rows for published events,
   snapshot every N.
 - **Lazy decode**: the local log read (`readLog`) decrypts every row but

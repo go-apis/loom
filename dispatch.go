@@ -21,7 +21,8 @@ const maxPolicyDepth = 10
 // Dispatch runs commands in one unit of work: load state, handle, append
 // events (checked against each command's emit contract), run subscribed
 // policies in the same transaction, write outbox rows for published events,
-// snapshot, commit. Conflicts retry the whole unit against fresh state.
+// snapshot, commit. Conflicts, and PostgreSQL aborting the transaction to
+// break a deadlock, retry the whole unit against fresh state.
 // Validator lets generated commands reject bad payloads (enum values
 // outside their set) before any handler runs. loom generate emits it on
 // commands that need it; hand-written commands may implement it too.
@@ -59,7 +60,8 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	}()
 
 	for attempt := 0; attempt <= c.retries; attempt++ {
-		err = c.dispatchOnce(ctx, cmds, prepare, settle)
+		var deadlocked bool
+		deadlocked, err = c.dispatchOnce(ctx, cmds, prepare, settle)
 		var stuck *LogLockError
 		if errors.As(err, &stuck) {
 			// the unit's transaction is rolled back and its connection
@@ -71,16 +73,25 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 			return err
 		}
 		var conflict *ConflictError
-		if !errors.As(err, &conflict) {
+		if !deadlocked && !errors.As(err, &conflict) {
 			return err
 		}
 		c.tel.count(ctx, c.tel.conflicts, 1)
 		c.log.WarnContext(ctx, "dispatch conflict, retrying", "attempt", attempt+1, "error", err)
+		if deadlocked && attempt < c.retries {
+			// done or not, the next attempt's Begin answers for ctx
+			select {
+			case <-time.After(deadlockPause):
+			case <-ctx.Done():
+			}
+		}
 	}
 	return err
 }
 
-func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, settle func(context.Context, Tx) error) error {
+// dispatchOnce makes one attempt. deadlocked reports that PostgreSQL aborted
+// its transaction to break a deadlock, so that nothing of it was committed.
+func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, settle func(context.Context, Tx) error) (deadlocked bool, err error) {
 	meta := MetaFrom(ctx)
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
@@ -88,7 +99,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
 	// handlers and policies read on this transaction: it holds the log
@@ -101,12 +112,12 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	// key does nothing (idempotency.go)
 	run, err := c.claimIdempotency(ctx, tx, cmds)
 	if err != nil || (!run && settle == nil) {
-		return err
+		return deadlockAborted(tx, err), err
 	}
 
 	if prepare != nil {
 		if err := prepare(ctx, tx); err != nil {
-			return err
+			return deadlockAborted(tx, err), err
 		}
 	}
 
@@ -114,12 +125,12 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if run {
 		published, batched, err = c.runUnit(ctx, tx, cmds, meta, nil)
 		if err != nil {
-			return err
+			return deadlockAborted(tx, err), err
 		}
 	}
 	if settle != nil {
 		if err := settle(ctx, tx); err != nil {
-			return err
+			return deadlockAborted(tx, err), err
 		}
 	}
 
@@ -130,7 +141,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	// (notifyLog); a crash between commit and that notify leaves them to
 	// their poll, as for any lost wake.
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return commitDeadlocked(err), err
 	}
 	c.broadcastLog() // local fast path
 	c.notifyLog()    // other instances, via LISTEN
@@ -140,7 +151,37 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if batched {
 		c.nudgeBatches()
 	}
-	return nil
+	return false, nil
+}
+
+// deadlockCode is the SQLSTATE of a transaction PostgreSQL aborted to break
+// a deadlock.
+const deadlockCode = "40P01"
+
+// deadlockPause comes before a deadlock's retry. The transaction it was
+// aborted for has yet to wake and take the lock it gave up: a retry that
+// took that lock first would deadlock with it again.
+const deadlockPause = 20 * time.Millisecond
+
+// deadlockAborted reports whether err, from before the commit, is a deadlock
+// that aborted tx itself: a handler can return one from a database of its
+// own. Called before tx is rolled back, while its status can be read.
+func deadlockAborted(tx Tx, err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != deadlockCode {
+		return false
+	}
+	pg := nativePGTx(tx)
+	return pg != nil && pg.tx.Conn().PgConn().TxStatus() == 'E'
+}
+
+// commitDeadlocked reports whether err is PostgreSQL's own answer to a commit
+// that a deadlock aborted, as one in a deferred constraint does. Only the bare
+// answer says that nothing was committed. Any other failure, such as a lost
+// connection, may follow a commit that stood, whatever else it wraps.
+func commitDeadlocked(err error) bool {
+	pgErr, ok := err.(*pgconn.PgError)
+	return ok && pgErr.Code == deadlockCode
 }
 
 // runUnit is a unit of work's body on tx: each command handled, its

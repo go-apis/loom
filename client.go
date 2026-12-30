@@ -72,7 +72,8 @@ type Config struct {
 	Blobs BlobStore
 
 	// ConflictRetries re-runs a Dispatch that lost an optimistic-concurrency
-	// race, against fresh state. Default 3.
+	// race, or that PostgreSQL aborted to break a deadlock (SQLSTATE 40P01),
+	// against fresh state. Both draw on the one budget. Default 3.
 	ConflictRetries int
 
 	// LoopFailureLimit is how many looks in a row of a @loop instance
