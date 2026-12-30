@@ -61,6 +61,8 @@ projection that can lag the log.
 | Change | Source | Symbol |
 | --- | --- | --- |
 | Startup | [runners](../../runner.go) | `Start` |
+| Shutdown, and the workers it waits for | [shutdown](../../shutdown.go) | `Close` |
+| Claims, their owners and their release | [claims](../../claims.go) | `releaseClaims` |
 | The least pool that `Start` accepts | [pool](../../pool.go) | `refuseSmallPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |

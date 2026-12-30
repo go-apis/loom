@@ -372,6 +372,15 @@ ALTER TABLE loom_timers ADD COLUMN IF NOT EXISTS command_version int NOT NULL DE
 ALTER TABLE loom_batch_items ADD COLUMN IF NOT EXISTS command_version int NOT NULL DEFAULT 1;
 ALTER TABLE loom_plans ADD COLUMN IF NOT EXISTS command_version int NOT NULL DEFAULT 1;
 
+-- which client claimed the row (claims.go). An older build claims without
+-- saying so: the owner counts only while the claim it was written with stands,
+-- claimed_until = fire_at and claimed_by_at = claimed_at
+ALTER TABLE loom_timers ADD COLUMN IF NOT EXISTS claimed_by text;
+ALTER TABLE loom_timers ADD COLUMN IF NOT EXISTS claimed_until timestamptz;
+ALTER TABLE loom_timers ADD COLUMN IF NOT EXISTS claimed_due timestamptz;
+ALTER TABLE loom_batch_items ADD COLUMN IF NOT EXISTS claimed_by text;
+ALTER TABLE loom_batch_items ADD COLUMN IF NOT EXISTS claimed_by_at timestamptz;
+
 CREATE TABLE IF NOT EXISTS loom_keys (
 	service     text NOT NULL,
 	namespace   text NOT NULL,
@@ -411,6 +420,9 @@ ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS doubt_notified_at timestamptz;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS provider_key text;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS intent text;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_until timestamptz;
+-- the client that submits; it counts only while submit_worker_until = submit_until
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_worker text;
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_worker_until timestamptz;
 
 CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

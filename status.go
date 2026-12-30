@@ -41,6 +41,10 @@ type Status struct {
 	Behind  int `json:"behind"`
 	Stalled int `json:"stalled"`
 
+	// Claims is the work held under a lease now, and which client holds
+	// it. None is left of a client that Close has shut down.
+	Claims []ClaimStatus `json:"claims"`
+
 	Timers TimerStatus `json:"timers"`
 	// Schedules is the commands dispatched on an interval, and when
 	// each is next due.
@@ -303,23 +307,23 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 			st.Lease.Needed = true
 		}
 	}
-	var pid int32
-	var app string
-	switch err := c.db.QueryRow(ctx, leaseHolder, c.processLead().key(c.reg.Service)).Scan(&pid, &app); {
-	case errors.Is(err, pgx.ErrNoRows):
-	case err != nil:
-		return nil, err
-	default:
-		st.Lease.Held = true
-		if g, yielding, ok := parseLeaseName(app); ok {
-			st.Lease.Generation, st.Lease.Revision, st.Lease.Yielding = g.n, g.revision, yielding
+	if c.pool == nil {
+		// One process has the database, and no session of another could
+		// hold the lease.
+		if st.Lease.Held = st.Lease.Here; st.Lease.Held {
+			st.Lease.Generation, st.Lease.Revision = c.gen.n, c.gen.revision
 		}
+	} else if err := c.readLeaseHolder(ctx, &st.Lease); err != nil {
+		return nil, err
+	}
+	if st.Claims, err = c.Claims(ctx); err != nil {
+		return nil, err
 	}
 
 	if err := c.db.QueryRow(ctx, `
 		SELECT count(*), count(*) FILTER (WHERE fire_at <= now()), min(fire_at)
 		FROM loom_timers WHERE service=$1`, c.reg.Service).
-		Scan(&st.Timers.Pending, &st.Timers.Overdue, &st.Timers.OldestDue); err != nil {
+		Scan(&st.Timers.Pending, &st.Timers.Overdue, aggregateTime{&st.Timers.OldestDue}); err != nil {
 		return nil, err
 	}
 	if err := c.db.QueryRow(ctx, `
@@ -329,7 +333,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	}
 	if err := c.db.QueryRow(ctx, `
 		SELECT count(*), min(created_at) FROM loom_outbox
-		WHERE service=$1 AND published_at IS NULL`, c.reg.Service).Scan(&st.OutboxDepth, &st.OutboxOldest); err != nil {
+		WHERE service=$1 AND published_at IS NULL`, c.reg.Service).Scan(&st.OutboxDepth, aggregateTime{&st.OutboxOldest}); err != nil {
 		return nil, err
 	}
 	if err := c.db.QueryRow(ctx, `SELECT count(*) FROM loom_dead_letters WHERE service=$1`, c.reg.Service).Scan(&st.DeadLetters); err != nil {
@@ -339,6 +343,23 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 		return nil, err
 	}
 	return st, nil
+}
+
+// readLeaseHolder asks PostgreSQL whose session holds the process lease.
+func (c *Client) readLeaseHolder(ctx context.Context, lease *LeaseStatus) error {
+	var pid int32
+	var app string
+	switch err := c.db.QueryRow(ctx, leaseHolder, c.processLead().key(c.reg.Service)).Scan(&pid, &app); {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		return err
+	default:
+		lease.Held = true
+		if g, yielding, ok := parseLeaseName(app); ok {
+			lease.Generation, lease.Revision, lease.Yielding = g.n, g.revision, yielding
+		}
+	}
+	return nil
 }
 
 // runners is every projection and process against the log's head.

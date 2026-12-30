@@ -143,6 +143,13 @@ func extractTrace(ctx context.Context, env *Envelope) context.Context {
 
 // --- gauges: the /stats numbers, observed on the SDK's collection cycle ---
 
+// registerGauge has the SDK call observe until Close.
+func (c *Client) registerGauge(m metric.Meter, observe metric.Callback, gauges ...metric.Observable) {
+	if r, err := m.RegisterCallback(observe, gauges...); err == nil {
+		c.gauges = append(c.gauges, r)
+	}
+}
+
 func (c *Client) registerGauges() {
 	m := otel.Meter(otelScope)
 	depth, _ := m.Int64ObservableGauge("loom.outbox.depth", metric.WithDescription("unpublished outbox rows"))
@@ -154,7 +161,7 @@ func (c *Client) registerGauges() {
 	lag, _ := m.Int64ObservableGauge("loom.runner.lag", metric.WithDescription("events between a checkpointed runner and the log head, by runner"))
 
 	svc := metric.WithAttributes(c.tel.service)
-	_, _ = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+	c.registerGauge(m, func(ctx context.Context, o metric.Observer) error {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 

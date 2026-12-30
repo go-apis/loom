@@ -182,6 +182,10 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 				return ErrSuperseded
 			}
 		}
+		if !c.work.enter() {
+			return ErrSuperseded // closing: another instance takes it
+		}
+		defer c.work.leave()
 		// The transport owns the active delivery's context and bounded drain.
 		// Cancelling Start refuses new deliveries, not the bookkeeping of one
 		// already in flight (especially markProcessed after Dispatch commits).

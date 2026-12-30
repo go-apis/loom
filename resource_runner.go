@@ -72,7 +72,7 @@ func (c *Client) startResourceRunner(ctx context.Context) <-chan struct{} {
 		return nil
 	}
 	done := make(chan struct{})
-	c.clock.Go(ctx, func(ctx context.Context) {
+	c.goClockWorker(ctx, func(ctx context.Context) {
 		defer close(done)
 		select {
 		case <-ctx.Done():
@@ -179,7 +179,7 @@ func (c *Client) dispatchResources(ctx context.Context, busy []map[string]bool, 
 				continue
 			}
 			busy[lane][a.outside] = true
-			c.clock.Go(ctx, func(ctx context.Context) {
+			c.goClockWorker(ctx, func(ctx context.Context) {
 				worked <- resourceWorked{lane, a.outside, c.workDueResource(ctx, a, c.advanceResource)}
 			})
 		}

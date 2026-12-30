@@ -172,7 +172,7 @@ func (c *Client) registerResourceGauge() {
 	m := otel.Meter(otelScope)
 	held, _ := m.Int64ObservableGauge("loom.resource.held", metric.WithDescription("resource attempts not released, by driver and status"))
 	loopless, _ := m.Int64ObservableGauge("loom.resource.loopless", metric.WithDescription("held resource attempts that no loop will release, by driver: their loop has ended, or this build has none of that aggregate"))
-	_, _ = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+	c.registerGauge(m, func(ctx context.Context, o metric.Observer) error {
 		if !c.usesResources() {
 			return nil
 		}

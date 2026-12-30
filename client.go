@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/metric"
 )
 
 type Config struct {
@@ -354,9 +355,15 @@ type Client struct {
 	notifyMu        sync.Mutex    // guards the burst-scoped notifier
 	notifying       bool
 	notifyPending   bool
-	started         atomic.Bool                   // Start is called at most once successfully
-	loopFails       int                           // Config.LoopFailureLimit
-	loopWorker      string                        // identifies this client's workflow claims
+	started         atomic.Bool           // Start is called at most once successfully
+	loopFails       int                   // Config.LoopFailureLimit
+	loopWorker      string                // identifies this client in every claim it makes (claims.go)
+	work            workers               // what Close waits for (shutdown.go)
+	mayClaim        atomic.Bool           // this client may have claimed something, so the store has the tables
+	gauges          []metric.Registration // unregistered by Close
+	closeStore      func() error          // closes the SQLite database that New opened; nil with Config.DB
+	closeMu         sync.Mutex            // one Close at a time does what follows the wait; guards closed and gauges
+	closed          bool
 	clock           runnerClock                   // real time, except in this module's own tests (clock.go)
 	leader          leaderFlag                    // this instance holds the service's process lease (election.go)
 	gen             generation                    // Config.Generation, Config.Revision as the election orders them
@@ -541,6 +548,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	var db Storage
+	var closeStore func() error
 	if cfg.DB != nil {
 		db = &pgPool{pool: cfg.DB}
 	} else {
@@ -548,12 +556,13 @@ func New(cfg Config) (*Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("loom: open sqlite: %w", err)
 		}
-		db = &sqliteStorage{db: sdb}
+		db, closeStore = &sqliteStorage{db: sdb}, sdb.Close
 	}
 	c := &Client{
 		storageHealth:     storageHealthSampler{config: healthConfig},
 		archiveDisk:       disk,
 		db:                db,
+		closeStore:        closeStore,
 		pool:              cfg.DB,
 		bus:               cfg.Bus,
 		reg:               cfg.Registry,

@@ -33,6 +33,10 @@ func (c *Client) subscribeProjectionInbox(lifetime context.Context, ready <-chan
 		default:
 			return ErrSuperseded
 		}
+		if !c.work.enter() {
+			return ErrSuperseded // closing: another instance takes it
+		}
+		defer c.work.leave()
 		if !c.newest() {
 			return ErrSuperseded
 		}

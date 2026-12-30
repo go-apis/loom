@@ -248,9 +248,11 @@ func (c *Client) instances(ctx context.Context) ([]InstanceStatus, error) {
 	out := []InstanceStatus{}
 	for rows.Next() {
 		var s InstanceStatus
-		if err := rows.Scan(&s.Generation, &s.Revision, &s.Count, &s.SeenAt); err != nil {
+		var seen *time.Time
+		if err := rows.Scan(&s.Generation, &s.Revision, &s.Count, aggregateTime{&seen}); err != nil {
 			return nil, err
 		}
+		s.SeenAt = *seen // a group has a row, and no row is without it
 		s.Newest = len(out) == 0 || s.Generation == out[0].Generation
 		out = append(out, s)
 	}

@@ -1920,8 +1920,15 @@ whichever instance is asked:
   `Lag` in log positions, and `BehindSince` — when the oldest event it
   has not handled was written. Lag says how far behind; `BehindSince`
   says for how long.
+- **Claims:** the timers, batch items, loops, resources, cleanups and
+  effect submissions held under a lease now, each with its `Owner`, when
+  the lease ends, and whether the answering client holds it. The owner is
+  that client's `WorkerID()`. `Client.Claims(ctx)` reads these alone.
 - **What is waiting:** timers pending and overdue, effects running and
   failed, the outbox's depth and oldest row, dead letters, held plans.
+
+On SQLite the answer is the same, except that the lease is the answering
+client's own: another process's could not be seen.
 
 Set `graphql.Config.Status` and the gateway serves it as
 `serviceStatus`, one entry per composed service, with
@@ -1929,6 +1936,30 @@ Set `graphql.Config.Status` and the gateway serves it as
 tenant, so under `DefaultPolicy` only `All` access reads it; let your
 operators in from your `Policy` by its field name. Through `mcp.New` an
 agent finds it with `search` and reads it with `list`.
+
+### Shutting down
+
+Cancelling the context given to `Start` stops the background work, but
+does not wait for it. `Client.Close` does both:
+
+```go
+stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+defer cancel()
+if err := client.Close(stop); err != nil {
+	log.Printf("shutdown: %v", err)
+}
+```
+
+Close waits for the tick, reaction, look or driver call under way, whose
+context is cancelled. Then it hands back what the client still had
+claimed, so that another instance takes it up at once, and closes the
+SQLite database that `New` opened. A pool given as `Config.DB` stays
+open: close it yourself, after the client. If the time runs out while
+work is still running, Close returns the context's error and leaves the
+claims and the database alone; call it again to go on waiting. End the
+requests that the application serves with the client first, and do not
+call Close from a tick, a reaction or a handler. A closed client cannot
+be started again (`ErrClosed`).
 
 ## Audit: a signed export of the log
 

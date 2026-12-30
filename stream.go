@@ -75,13 +75,21 @@ func (c *Client) notifyLog() {
 		return // SQLite has no other instance to notify.
 	}
 	c.notifyMu.Lock()
-	defer c.notifyMu.Unlock()
 	if c.notifying {
 		c.notifyPending = true
+		c.notifyMu.Unlock()
 		return
 	}
 	c.notifying = true
-	go c.runNotifier()
+	c.notifyMu.Unlock()
+	if !c.work.join() {
+		c.runNotifier() // the client has closed: no goroutine may outlive its caller
+		return
+	}
+	go func() {
+		defer c.work.leave()
+		c.runNotifier()
+	}()
 }
 
 func (c *Client) runNotifier() {

@@ -107,7 +107,7 @@ func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error 
 // instance of the newest generation alive (every instance, with no
 // generations); SKIP LOCKED leases make concurrent runners safe.
 func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
-	go func() {
+	c.goWorker(func() {
 		select {
 		case <-ctx.Done():
 			return
@@ -144,7 +144,7 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
 			case <-t.C:
 			}
 		}
-	}()
+	})
 }
 
 // drainTimers fires batches of up to limit until nothing more is due. A
@@ -258,9 +258,10 @@ func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, err
 	if c.pool == nil {
 		return c.claimDueTimersSQLite(ctx, limit)
 	}
-	leave, args := c.leaveFlightRetries([]any{c.reg.Service, limit, timerLease.Seconds()})
+	leave, args := c.leaveFlightRetries([]any{c.reg.Service, limit, timerLease.Seconds(), c.loopWorker})
 	rows, err := c.db.Query(ctx, `
-		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3)
+		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3),
+			claimed_by = $4, claimed_until = now() + make_interval(secs => $3), claimed_due = due.fire_at
 		FROM (
 			SELECT service, key, fire_at FROM loom_timers
 			WHERE service = $1 AND fire_at <= now()`+leave+`
@@ -330,9 +331,9 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 	var batch []dueTimer
 	for _, s := range dues {
 		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at = $4
+			UPDATE loom_timers SET fire_at = $4, claimed_by = $5, claimed_until = $4, claimed_due = $3
 			WHERE service = $1 AND key = $2 AND fire_at = $3`,
-			s.service, s.key, s.fireAt, leaseTo)
+			s.service, s.key, s.fireAt, leaseTo, c.loopWorker)
 		if err != nil {
 			return nil, err
 		}

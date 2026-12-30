@@ -20,6 +20,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.Close` stops a client's background work, waits until none is running, hands
+  back the timers, batch items, loops, resources, cleanups and effect submissions that
+  it still had claimed, and closes the SQLite database that `New` opened. `Config.DB`
+  stays open. It can be called again if its context ends first; `Start` on a closed
+  client returns `ErrClosed` ([guide](README.md#shutting-down)).
+- `Client.Claims` and `Status.Claims` list the live claims with their owner, which
+  is the `Client.WorkerID` of the client that made them. Run `Migrate` before this build
+  serves: it adds owner columns to `loom_timers`, `loom_batch_items` and `loom_effects`.
 - Trust, failed inventories and sweep decisions of held resources go by driver. A driver
   that cannot list everything, or lists what the store does not account for, is reported
   and left out, and nothing is stopped on what it listed. Its peers are trusted and swept
@@ -410,6 +418,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- `Client.Status`, `OutboxDepth` and the instance list work on SQLite. `Status` asked
+  PostgreSQL's `pg_locks` for the lease, and times that SQLite computes could not be read.
+- Batches complete on SQLite. How an item ended was never recorded there, and its claim
+  counted as stale at once, so its command ran again and again.
+- A batch item that a shutdown interrupts is no longer recorded as failed.
 - On SQLite a schedule or `Client.Every` keeps the fraction of a second in its
   interval. 1.5 s came round every second, and an interval below a second was due
   again at once, so the runner fired it without a pause. On both stores an interval

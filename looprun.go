@@ -190,7 +190,7 @@ func (c *Client) startLoopRunner(ctx context.Context) <-chan struct{} {
 		return nil
 	}
 	done := make(chan struct{})
-	c.clock.Go(ctx, func(ctx context.Context) {
+	c.goClockWorker(ctx, func(ctx context.Context) {
 		defer close(done)
 		defer c.resourceRefreshes.Wait()
 		select {

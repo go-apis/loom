@@ -203,14 +203,14 @@ func (c *Client) observeResources(ctx context.Context, watchers *sync.WaitGroup)
 		c.resourceHints.add(name, "")
 		if w, ok := driver.(ResourceWatcher); ok {
 			watchers.Add(1)
-			c.clock.Go(ctx, func(ctx context.Context) {
+			c.goClockWorker(ctx, func(ctx context.Context) {
 				defer watchers.Done()
 				c.watchResources(ctx, name, w)
 			})
 		}
 	}
 	watchers.Add(1)
-	c.clock.Go(ctx, func(ctx context.Context) {
+	c.goClockWorker(ctx, func(ctx context.Context) {
 		defer watchers.Done()
 		c.sweepResources(ctx)
 	})
@@ -332,7 +332,7 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 		}
 		probes.Add(1)
 		c.resourceRefreshes.Add(1)
-		c.clock.Go(ctx, func(ctx context.Context) {
+		c.goClockWorker(ctx, func(ctx context.Context) {
 			defer c.resourceRefreshes.Done()
 			defer probes.Done()
 			defer release()
@@ -343,7 +343,7 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 		})
 	}
 	settled := make(chan struct{})
-	go func() { probes.Wait(); close(settled) }()
+	c.goWorker(func() { probes.Wait(); close(settled) })
 	select {
 	case <-settled:
 	case <-wait.Done():

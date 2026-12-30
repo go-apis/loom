@@ -223,10 +223,13 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 	identity, _ := json.Marshal([6]string{service, e.scope, e.key, intent.Namespace, intent.AggregateType, intent.AggregateID.String()})
 	digest := sha256.Sum256(identity)
 	providerKey := hex.EncodeToString(digest[:])
-	tag, err := e.c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until)
-		VALUES ($1,$2,$3,'running',$4,$5,now() + $6::bigint * interval '1 microsecond')
-		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds())
+	e.c.mayClaim.Store(true)
+	tag, err := e.c.db.Exec(ctx, claimClock+`
+		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, submit_worker, submit_worker_until)
+		SELECT $1,$2,$3,'running',$4,$5,at + $6::bigint * interval '1 microsecond',
+			$7,at + $6::bigint * interval '1 microsecond'
+		FROM claim_clock WHERE true
+		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.c.loopWorker)
 	if err != nil {
 		return row, err
 	}
@@ -262,12 +265,15 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 }
 
 func (e *effectSubmission) reclaim(ctx context.Context, from string) error {
-	tag, err := e.c.db.Exec(ctx, `
+	e.c.mayClaim.Store(true)
+	tag, err := e.c.db.Exec(ctx, claimClock+`
 		UPDATE loom_effects SET status='running', attempts=attempts+1, error='', started_at=now(),
 			settled_at=NULL, in_doubt_at=NULL, doubt_notified_at=NULL,
-			submit_until=now() + $6::bigint * interval '1 microsecond'
+			submit_until=claim_clock.at + $6::bigint * interval '1 microsecond',
+			submit_worker=$7, submit_worker_until=claim_clock.at + $6::bigint * interval '1 microsecond'
+		FROM claim_clock
 		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status=$5`,
-		e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds())
+		e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds(), e.c.loopWorker)
 	if err != nil {
 		return err
 	}

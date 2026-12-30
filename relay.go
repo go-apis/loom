@@ -54,13 +54,19 @@ func (c *Client) nudgeRelay() {
 	}
 }
 
-// StartRelay runs the outbox drain loop until ctx ends. Safe to run on
+// StartRelay runs the outbox drain loop until ctx ends or the client closes. Safe to run on
 // every instance: the advisory lock elects one active relay per service.
 func (c *Client) StartRelay(ctx context.Context, poll time.Duration) {
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}
+	if !c.work.enter() {
+		return
+	}
+	ctx, cancel := c.work.bind(ctx)
 	go func() {
+		defer c.work.leave()
+		defer cancel()
 		t := time.NewTicker(poll)
 		defer t.Stop()
 		for {
@@ -176,7 +182,7 @@ func (c *Client) OutboxDepth(ctx context.Context) (int64, time.Duration, error) 
 	err := c.db.QueryRow(ctx, `
 		SELECT count(*), min(created_at) FROM loom_outbox
 		WHERE service = $1 AND published_at IS NULL`,
-		c.reg.Service).Scan(&depth, &oldest)
+		c.reg.Service).Scan(&depth, aggregateTime{&oldest})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return 0, 0, err
 	}

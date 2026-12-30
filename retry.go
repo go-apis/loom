@@ -203,9 +203,9 @@ func (c *Client) fireOwnRetry(ctx context.Context, key string) (time.Time, error
 		// the timer runner's lease, for the same reason (claimDueTimers)
 		d.leasedAt = nowUTC().Add(timerLease)
 		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at=$5
+			UPDATE loom_timers SET fire_at=$5, claimed_by=$6, claimed_until=$5, claimed_due=$3
 			WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-			c.reg.Service, key, d.dueAt, d.cmd, d.leasedAt)
+			c.reg.Service, key, d.dueAt, d.cmd, d.leasedAt, c.loopWorker)
 		if err != nil {
 			return d.dueAt, err
 		}

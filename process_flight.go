@@ -486,7 +486,8 @@ func (f *processFlight) launch(ctx context.Context) {
 		// counted from here, so that a leader yielding the lease waits for
 		// it as it does for a step (election.go)
 		f.c.procSteps.Add(1)
-		go f.run(ctx, key, f.queues[key].items[0])
+		it := f.queues[key].items[0]
+		f.c.goWorker(func() { f.run(ctx, key, it) })
 	}
 }
 

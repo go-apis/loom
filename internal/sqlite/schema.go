@@ -581,3 +581,14 @@ const CheckpointAheadColumnDDL = `ALTER TABLE loom_checkpoints ADD COLUMN ahead 
 // ResourceTrustedDriversColumnDDL adds which drivers' inventories were
 // accounted for.
 const ResourceTrustedDriversColumnDDL = `ALTER TABLE loom_resource_bindings ADD COLUMN trusted_drivers text NOT NULL DEFAULT '';`
+
+// Which client claimed a row, and with which claim (claims.go).
+const (
+	TimerClaimedByDDL          = `ALTER TABLE loom_timers ADD COLUMN claimed_by text;`
+	TimerClaimedUntilDDL       = `ALTER TABLE loom_timers ADD COLUMN claimed_until timestamp;`
+	TimerClaimedDueDDL         = `ALTER TABLE loom_timers ADD COLUMN claimed_due timestamp;`
+	BatchClaimedByDDL          = `ALTER TABLE loom_batch_items ADD COLUMN claimed_by text;`
+	BatchClaimedByAtDDL        = `ALTER TABLE loom_batch_items ADD COLUMN claimed_by_at timestamp;`
+	EffectSubmitWorkerDDL      = `ALTER TABLE loom_effects ADD COLUMN submit_worker text;`
+	EffectSubmitWorkerUntilDDL = `ALTER TABLE loom_effects ADD COLUMN submit_worker_until timestamp;`
+)

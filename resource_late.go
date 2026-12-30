@@ -74,8 +74,9 @@ func (q *resourceQuestion) ask(ctx context.Context) {
 func (c *Client) startResourcesOnce(ctx context.Context, poll time.Duration, stands bool) {
 	// Whoever finds the binding may be in a transaction, so it only starts this.
 	start := func() {
-		if ctx.Err() == nil {
-			c.clock.Go(ctx, func(ctx context.Context) { c.learnResources(ctx, poll, stands) })
+		if ctx.Err() == nil && c.work.enter() {
+			defer c.work.leave()
+			c.goClockWorker(ctx, func(ctx context.Context) { c.learnResources(ctx, poll, stands) })
 		}
 	}
 	c.startResourcesLate.Store(&start)
