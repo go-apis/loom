@@ -26,7 +26,7 @@ import (
 //	GET  /events/stats?since=           counts by event type
 //	GET  /effects?status=               effect journal (running = in doubt if sustained, superseded = a failure made obsolete)
 //	POST /effects/resolve               settle an in-doubt effect (body: scope, key, result?)
-//	GET  /dead_letters                  parked deliveries
+//	GET  /dead_letters                  parked deliveries, by id (runner, after_id, limit)
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery
 //	POST /shred                         delete a stream's @pii data key and files (body: namespace, id) — irreversible
 //	GET /dedup                           receipt and replay-guard counts

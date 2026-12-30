@@ -933,6 +933,23 @@ and redrives (`POST /dead_letters/{id}/redrive`) — or both at once, with
 of silent duplicates. Undeclared effect keys are runtime errors — a typo
 must not mint a fresh journal identity.
 
+`Client.QueryDeadLetters` lists parked deliveries by ascending ID.
+`DeadLetterQuery.Runner` keeps one runner's (`process:Billing`,
+`projection:Orders`, `timer`), so another runner's backlog cannot hide them.
+To read on, pass the last ID of a page as `AfterID`, until a page is empty:
+
+```go
+q := loom.DeadLetterQuery{Runner: "process:Billing", Limit: 100}
+for {
+	letters, err := client.QueryDeadLetters(ctx, q)
+	if err != nil || len(letters) == 0 {
+		return err
+	}
+	// ... look at the letters
+	q.AfterID = letters[len(letters)-1].ID
+}
+```
+
 Two opt-ins resolve the doubt without a person. An effect marked
 `@idempotent` declares the call safe to repeat, so an unsettled claim just
 re-runs. A `Reconcile` hook asks the other side what happened before doubt
@@ -1209,7 +1226,7 @@ POST /batches                                  durable command fan-out
 GET  /batches/{id}                             batch progress (+ /failures, /stream)
 GET  /effects?status=running                   the effect journal
 POST /effects/resolve                          settle an in-doubt effect ("redrive": true re-runs its dead letter too)
-GET  /dead_letters                             parked deliveries
+GET  /dead_letters?runner=&after_id=&limit=    parked deliveries by id, one runner's or all; after_id is the last page's last id
 POST /dead_letters/{id}/redrive                re-run one parked delivery
 POST /uploads                                  open a resumable file-upload session
 GET  /files?key=...                            stream a stored file back

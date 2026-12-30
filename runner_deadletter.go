@@ -76,8 +76,8 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte) (*Even
 	return &evt, nil
 }
 
-// DeadLetter is one parked delivery, as listed by DeadLetters and the
-// /dead_letters endpoint.
+// DeadLetter is one parked delivery, as listed by DeadLetters,
+// QueryDeadLetters and the /dead_letters endpoint.
 type DeadLetter struct {
 	ID       int64            `json:"id"`
 	Runner   string           `json:"runner"`
@@ -90,18 +90,40 @@ type DeadLetter struct {
 	ParkedAt time.Time `json:"parked_at"`
 }
 
-// DeadLetters lists parked deliveries, oldest first.
+// DeadLetterQuery says which dead letters to list.
+type DeadLetterQuery struct {
+	// Runner keeps one runner's, by the name in DeadLetter.Runner:
+	// "process:{name}", "projection:{name}" or "timer". Empty keeps all.
+	Runner string
+	// AfterID keeps the letters with a greater ID: that of the last letter
+	// of the previous page of this same query. Zero reads the first page.
+	AfterID int64
+	// Limit is the most letters to return: 100 when it is not 1 to 1000.
+	Limit int
+}
+
+// DeadLetters lists parked deliveries, oldest first: the first page of
+// every runner's. QueryDeadLetters filters them and reads further.
 func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, error) {
-	if limit <= 0 || limit > 1000 {
-		limit = 100
+	return c.QueryDeadLetters(ctx, DeadLetterQuery{Limit: limit})
+}
+
+// QueryDeadLetters lists the parked deliveries a query keeps, by ascending
+// ID. To read them all, pass each page's last ID as the next AfterID until a
+// page is empty. Redriving letters between pages moves no other letter. A
+// letter whose parking commits during the scan may have an ID the scan is
+// already past; the next scan from zero returns it.
+func (c *Client) QueryDeadLetters(ctx context.Context, q DeadLetterQuery) ([]DeadLetter, error) {
+	if q.Limit <= 0 || q.Limit > 1000 {
+		q.Limit = 100
 	}
 	rows, err := c.db.Query(ctx, `
 		SELECT id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure
 		FROM loom_dead_letters
-		WHERE service=$1
+		WHERE service=$1 AND ($2 = '' OR runner = $2) AND id > $3
 		ORDER BY id ASC
-		LIMIT $2`,
-		c.reg.Service, limit)
+		LIMIT $4`,
+		c.reg.Service, q.Runner, q.AfterID, q.Limit)
 	if err != nil {
 		return nil, err
 	}

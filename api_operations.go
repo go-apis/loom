@@ -68,8 +68,17 @@ func (c *Client) apiResolveEffect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Client) apiDeadLetters(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	letters, err := c.DeadLetters(r.Context(), limit)
+	params := r.URL.Query()
+	q := DeadLetterQuery{Runner: params.Get("runner")}
+	q.Limit, _ = strconv.Atoi(params.Get("limit"))
+	if after := params.Get("after_id"); after != "" {
+		var err error
+		if q.AfterID, err = strconv.ParseInt(after, 10, 64); err != nil {
+			apiError(w, http.StatusBadRequest, "bad after_id")
+			return
+		}
+	}
+	letters, err := c.QueryDeadLetters(r.Context(), q)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return

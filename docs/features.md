@@ -404,6 +404,7 @@ once per occurrence, by the process lease holder, when a letter parks for
 good, a runner falls more than `RunnerLagThreshold` behind, or an effect
 is left in doubt. `Config.RedriveLadder` redrives a dead letter on a list
 of delays first; `loom.Persistent(err)` dead-letters a reaction at once.
+`Client.QueryDeadLetters` lists one runner's letters, a page at a time.
 A hook's context carries the span of the work it is told about.
 
 Makes unnecessary: a job that polls `/dead_letters` and redrives them by
