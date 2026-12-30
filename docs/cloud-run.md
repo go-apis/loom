@@ -127,6 +127,9 @@ client. If several share a pool, add up what each needs.
 
 `StepConcurrency` limits projection/process steps only. It is not a
 reservation for HTTP traffic and does not limit all background loops.
+Reactions of a process named in `ProcessConcurrency` are not counted either:
+each may take a connection while it reads or dispatches, so add its bound to
+the budget.
 The default pool size of `max(NumCPU, 4)` is often too small, above all for a
 client that keeps three of them, or for multiple clients sharing one pool. Conversely, allocating a large
 pool on every autoscaled API instance can exhaust Postgres. Budget both

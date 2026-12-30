@@ -82,6 +82,8 @@ ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS last_error text NOT NULL D
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS stalled_since timestamptz;
 -- OnRunnerLag has been told the runner is behind (hooks.go)
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS lag_notified_at timestamptz;
+-- what a concurrent process has finished past global_seq (process_flight.go)
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS ahead text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS loom_dedup (
 	service   text NOT NULL,

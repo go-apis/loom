@@ -20,6 +20,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Config.ProcessConcurrency`: a process, by its name, can react to the local events
+  of that many instances at once. Each namespace, aggregate and ID keeps its order,
+  and a slow reaction holds up its own instance alone, as does an event that waits for
+  a durable retry. The bound counts every reaction of the process on that client:
+  durable retries, foreign events, redrives and replays too. A restart takes up what
+  was unfinished and leaves what was finished. Its `React` must be safe for concurrent
+  use. Without it a process reacts to one event at a time, as before. Run `Migrate`
+  before this build serves, whether or not you use it: it adds `ahead` to
+  `loom_checkpoints`.
 - `ResourceRecord.Ref`: a look reads the immutable backend reference that the
   driver gave an attempt's instance, from `Looking.Resource(name)` and
   `Looking.Resources`. It is the same after a restart of the runner. Operator

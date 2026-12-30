@@ -145,10 +145,11 @@ func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subsc
 // still at from (or, from zero, has no row yet): a runner has no claim
 // on a checkpoint somebody else has moved, and reads it again instead.
 // Any write through here means the runner got past where it was, so it
-// clears a projection's stall.
+// clears a projection's stall, and voids what a concurrent process kept
+// past the old position (process_flight.go).
 func passCheckpoint(ctx context.Context, q executor, service, runner string, from, to int64) (bool, error) {
 	const cleared = `global_seq = $3, updated_at = now(),
-			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL`
+			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = ''`
 	sql := `
 		UPDATE loom_checkpoints SET ` + cleared + `
 		WHERE service=$1 AND runner=$2 AND global_seq = $4`

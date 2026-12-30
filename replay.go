@@ -120,7 +120,14 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 			if err != nil {
 				return res, err
 			}
-			if _, err := c.reactWithRetry(withReplay(ctx, res.ID), p, decoded, processRetries); err != nil {
+			// it shares the process's bound, an event at a time
+			slots := c.processSlots[p.Name]
+			if err := slots.take(ctx); err != nil {
+				return res, err
+			}
+			_, err = c.reactWithRetry(withReplay(ctx, res.ID), p, decoded, processRetries)
+			slots.give()
+			if err != nil {
 				if ctx.Err() != nil {
 					return res, ctx.Err()
 				}

@@ -370,6 +370,35 @@ generated switches, folds from generated assignments.
   an operator's reset, a second leader after a forced hand-over — passes
   nothing and reads again. Since ADR 0019 the write after a handled
   event is guarded too.
+- **Independent instances can react at once**
+  (`Config.ProcessConcurrency`, `process_flight.go`). It is off unless a
+  process is named, because its `React` must then be safe for concurrent
+  use.
+  - The step reads and queues; each reaction runs on its own goroutine,
+    one per namespace, aggregate and ID, up to the bound. A reaction holds
+    no step slot, and a leader that yields the lease drains it like a step.
+  - The row keeps its rule: it stays just short of the oldest unfinished
+    event. What finished past it is kept in `loom_checkpoints.ahead`, with
+    where each unfinished instance goes on, in the same guarded write. A
+    restart delivers what is open and not the rest. The record names the sequence it was
+    written at and is void at any other, so a rewind redelivers everything.
+  - An event is finished once it was reacted to or parked. One that waits
+    for a durable retry (`@retry`, or an effect's submission lease) holds up
+    its instance, and the checkpoint, but takes no slot. The process fires
+    those retries itself, in their turn; the timer runner leaves the rows
+    alone. A process that is not named moves on past such an event.
+  - An event that can be neither handled nor parked is retried with a
+    backoff and holds up its own instance.
+  - However much piles up behind a blocked instance, the log is read on for
+    the others. At most 16 events of an instance are held; the rest is read
+    from its stream when it gets there. `ahead` names an instance with
+    unfinished events once, by the first of them. Reading stops only while
+    4096 instances have unfinished events, which bounds memory and `ahead`.
+  - The bound is one of slots (`processSlots`) that every reaction of the
+    process on that client takes: from the log, a durable retry, a foreign
+    event, a redrive or a replay. The timer runner and the redrive ladder
+    do not wait for one: they come back later. The bus still decides the
+    order of foreign events.
 - **A runner writes its checkpoint only when it matters** (ADR 0019,
   `runner_checkpoint.go`). Within a step, a run of ignored events was one
   write. With events arriving a few at a time, each runner still wrote
@@ -761,7 +790,10 @@ generated switches, folds from generated assignments.
   inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
-  like timers, not only the process leader — the lease is the election. **Visible while it waits**: between the immediate attempts
+  like timers, not only the process leader — the lease is the election.
+  The exception is a process named in `Config.ProcessConcurrency`: its
+  leader fires the retries of local events, because they hold up their
+  instance. **Visible while it waits**: between the immediate attempts
   and the eventual park the reaction is a `loom:retry` row on
   `GET /timers` (its `fire_at` is the next attempt; overdue flags a stuck
   runner) and counts in `/stats`' `timers_pending` and the timers gauge;

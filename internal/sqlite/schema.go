@@ -576,3 +576,4 @@ const LoopWorkerColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker t
 const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker_until timestamp;`
 const ResourceErrorDetailColumnDDL = `ALTER TABLE loom_resources ADD COLUMN error_detail text NOT NULL DEFAULT '';`
 const ResourceArchiveErrorDetailColumnDDL = `ALTER TABLE loom_resource_archive ADD COLUMN error_detail text NOT NULL DEFAULT '';`
+const CheckpointAheadColumnDDL = `ALTER TABLE loom_checkpoints ADD COLUMN ahead text NOT NULL DEFAULT '';`

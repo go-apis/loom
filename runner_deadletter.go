@@ -128,6 +128,13 @@ func (c *Client) DeadLetters(ctx context.Context, limit int) ([]DeadLetter, erro
 // re-run), or a parked timer command re-dispatches. The row is deleted on
 // success and kept on failure.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
+	return c.redriveDeadLetter(ctx, id, true)
+}
+
+// errProcessBusy is a redrive that found no slot and was not to wait for one.
+var errProcessBusy = errors.New("loom: the process has all its Config.ProcessConcurrency under way")
+
+func (c *Client) redriveDeadLetter(ctx context.Context, id int64, wait bool) error {
 	var runner string
 	var raw []byte
 	err := c.db.QueryRow(ctx, `
@@ -142,7 +149,7 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 
 	switch {
 	case strings.HasPrefix(runner, "process:"):
-		if err := c.redriveProcess(ctx, strings.TrimPrefix(runner, "process:"), raw); err != nil {
+		if err := c.redriveProcess(ctx, strings.TrimPrefix(runner, "process:"), raw, wait); err != nil {
 			return err
 		}
 	case runner == "timer":
@@ -166,7 +173,7 @@ func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
 	return err
 }
 
-func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte) error {
+func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte, wait bool) error {
 	p := c.process(process)
 	if p == nil {
 		return fmt.Errorf("loom: dead letter belongs to unknown process %s", process)
@@ -175,6 +182,16 @@ func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte)
 	if err != nil {
 		return err
 	}
+	slots := c.processSlots[p.Name]
+	if !slots.try() {
+		if !wait {
+			return errProcessBusy
+		}
+		if err := slots.take(ctx); err != nil {
+			return err
+		}
+	}
+	defer slots.give()
 	if err := c.react(ctx, p, evt); err != nil {
 		return err
 	}

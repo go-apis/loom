@@ -89,6 +89,28 @@ type Config struct {
 	// dispatches always find headroom regardless of pool size.
 	StepConcurrency int
 
+	// ProcessConcurrency lets a process, by its name, react to the events of
+	// that many instances at once. An instance is a namespace, aggregate type
+	// and ID: its local events are still delivered one at a time and in order,
+	// and one whose reaction takes long holds up no other. An event that waits
+	// for a durable retry holds up its instance too, until it is reacted to or
+	// parked. The process's React must be safe for concurrent use. A process
+	// that is not named reacts to one local event at a time, in log order, and
+	// moves on past one that waits for a durable retry.
+	//
+	// The number bounds every reaction of the process on this client: to its
+	// own service's log, a durable retry, a redrive, a replay, and events
+	// of other services, whose order is the Bus's. ReplayProcess and
+	// RedriveDeadLetter wait for room, so a reaction must not call them for its
+	// own process.
+	//
+	// The checkpoint stays short of the oldest unfinished event, and what is
+	// finished past it is kept beside it, so a restart takes up what was
+	// unfinished. A reaction under way holds no slot of StepConcurrency and no
+	// connection but for its own reads and commands: give the pool room for
+	// them. Run Migrate before a client of this build starts.
+	ProcessConcurrency map[string]int
+
 	// RunnerIdlePoll is how long a projection or process runner with
 	// nothing to do may sleep before it steps unwoken. New events wake a
 	// runner at once through the log fan-out (NOTIFY), so the unwoken
@@ -311,6 +333,7 @@ type Client struct {
 	seriesTimescale bool
 	bus             Bus
 	reg             *Registry
+	processSlots    map[string]*processSlots // of Config.ProcessConcurrency
 	log             *slog.Logger
 	readerNudge     chan struct{} // log advanced: wake the fan-out reader (runReader)
 	fan             *logFanout    // shared log tail + typed runner wake-ups
@@ -502,6 +525,10 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("loom: Config.Reconcile names effect %q, which no process declares", name)
 		}
 	}
+	slots, err := newProcessSlots(cfg.Registry, cfg.ProcessConcurrency)
+	if err != nil {
+		return nil, err
+	}
 	disk, err := openArchiveDisk(cfg.Cache.ArchiveDisk, cfg.ArchiveStore)
 	if err != nil {
 		return nil, err
@@ -532,6 +559,7 @@ func New(cfg Config) (*Client, error) {
 		mesh:              cfg.Mesh,
 		meshTenant:        cfg.MeshTenant,
 		meshSecret:        cfg.MeshHookSecret,
+		processSlots:      slots,
 		runnerIdlePoll:    cfg.RunnerIdlePoll,
 		checkpointEvery:   cfg.CheckpointEvery,
 		watchers:          map[chan struct{}]bool{},

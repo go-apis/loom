@@ -69,6 +69,7 @@ projection that can lag the log.
 | Stalled projection delay | [delays](../../internal/retry/backoff.go) | `StallBackoff` |
 | Append rate from observed heads | [telemetry](../../internal/telemetry/rate.go) | `Rate` |
 | Process reactions | [process](../../runner_process.go) | `processStep` |
+| Reactions of independent instances at once | [flight](../../process_flight.go) | `processFlight` |
 | In-memory position | [position](../../runner_checkpoint.go) | `runnerPos` |
 | Durable checkpoint | [store](../../runner_checkpoint_store.go) | `saveCheckpoint` |
 | Flush | [flush](../../runner_checkpoint_flush.go) | `flushCheckpoints` |

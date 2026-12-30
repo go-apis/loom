@@ -98,7 +98,7 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 				FOR UPDATE OF c SKIP LOCKED
 			), u AS (
 				UPDATE loom_checkpoints c SET global_seq = v.to_seq, updated_at = now(),
-					failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
+					failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = ''
 				FROM v, l
 				WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq
 				RETURNING c.runner, c.global_seq
@@ -152,7 +152,7 @@ func (c *Client) flushCheckpointsSQLite(ctx context.Context, runners []string, f
 	for i, r := range runners {
 		if _, err := c.db.Exec(ctx, `
 			UPDATE loom_checkpoints SET global_seq = $4, updated_at = now(),
-				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
+				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = ''
 			WHERE service = $1 AND runner = $2 AND global_seq = $3`,
 			c.reg.Service, r, froms[i], tos[i]); err != nil {
 			return nil, err

@@ -187,7 +187,8 @@ type dueTimer struct {
 //     dispatch — a cycle half in the application, which Postgres cannot
 //     see (runsheet on v0.50.0, 2026-09-25).
 //   - durable reaction retries and effect lease waits (retry.go fireRetry):
-//     claimed in the same lease;
+//     claimed in the same lease, or one by one in the same way by the
+//     flight of a concurrent process (fireOwnRetry);
 //     c.react runs with no transaction open, and only its outcome (clear,
 //     re-arm, park) is written, in a short transaction of its own.
 //   - batches (batch.go batchStep): already claim -> commit -> work; each
@@ -231,18 +232,19 @@ func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, err
 	if c.pool == nil {
 		return c.claimDueTimersSQLite(ctx, limit)
 	}
+	leave, args := c.leaveFlightRetries([]any{c.reg.Service, limit, timerLease.Seconds()})
 	rows, err := c.db.Query(ctx, `
 		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3)
 		FROM (
 			SELECT service, key, fire_at FROM loom_timers
-			WHERE service = $1 AND fire_at <= now()
+			WHERE service = $1 AND fire_at <= now()`+leave+`
 			ORDER BY fire_at ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		) due
 		WHERE t.service = due.service AND t.key = due.key
 		RETURNING t.key, t.command_type, t.command_version, t.command, t.meta, t.fire_at, due.fire_at`,
-		c.reg.Service, limit, timerLease.Seconds())
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -270,11 +272,12 @@ func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, err
 // (another poller, in theory, or the row firing twice) is simply
 // skipped, exactly as a lost SKIP LOCKED race would be.
 func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTimer, error) {
+	leave, args := c.leaveFlightRetries([]any{c.reg.Service, limit})
 	rows, err := c.db.Query(ctx, `
 		SELECT service, key, fire_at FROM loom_timers
-		WHERE service = $1 AND fire_at <= now()
+		WHERE service = $1 AND fire_at <= now()`+leave+`
 		ORDER BY fire_at ASC
-		LIMIT $2`, c.reg.Service, limit)
+		LIMIT $2`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +335,7 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 // fireClaimed fires one leased timer. Nothing here runs inside the claim.
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	if d.cmdType == retryTimerType { // a durable reaction retry (retry.go)
-		return c.fireRetry(ctx, d)
+		return c.fireRetryInSlot(ctx, d)
 	}
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)
 		return c.fireSchedule(ctx, d)

@@ -32,7 +32,12 @@ func (c *Client) splitSubscriptions(p *ReactorDef) (local, foreign []string) {
 // Steps only while this instance leads the service's processes (see
 // election.go): one instance reacts at a time, and the reaction runs on
 // no pinned connection — a process may be a long external call.
+// A process that Config.ProcessConcurrency names steps through a
+// processFlight instead (process_flight.go).
 func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func(ctx context.Context) (int, error) {
+	if slots := c.processSlots[p.Name]; slots != nil {
+		return c.newProcessFlight(p, local, pos, slots).step
+	}
 	runner := "process:" + p.Name
 	return func(ctx context.Context) (n int, retErr error) {
 		// counted before the lease is read: a leader yielding the lease
@@ -68,22 +73,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			subscribed: local,
 			leading:    func() bool { return c.leading() && c.newest() },
 			handle: func(ctx context.Context, evt *Event) error {
-				// same as the projection: decode this process's own types
-				// only, and into a copy of the shared event
-				decoded, err := c.decodeEvent(evt)
-				if err != nil {
-					return err
-				}
-				// a durable retry already owns this event: the
-				// redelivery converges on it rather than reacting twice
-				pending, err := c.retryPending(ctx, p, decoded)
-				if err != nil || pending {
-					return err
-				}
-				if attempts, err := c.reactWithRetry(ctx, p, decoded, processRetries); err != nil {
-					return c.exhausted(ctx, runner, p, decoded, err, attempts)
-				}
-				return nil
+				return c.deliverLocal(ctx, runner, p, evt)
 			},
 			// an applied event is written at once, from where the runner
 			// last left the row
@@ -104,6 +94,27 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		}
 		return n, err
 	}
+}
+
+// deliverLocal hands a process one event of its own service's log: nil once
+// it was reacted to, parked, or left to a durable retry.
+func (c *Client) deliverLocal(ctx context.Context, runner string, p *ReactorDef, evt *Event) error {
+	// same as the projection: decode this process's own types
+	// only, and into a copy of the shared event
+	decoded, err := c.decodeEvent(evt)
+	if err != nil {
+		return err
+	}
+	// a durable retry already owns this event: the
+	// redelivery converges on it rather than reacting twice
+	pending, err := c.retryPending(ctx, p, decoded)
+	if err != nil || pending {
+		return err
+	}
+	if attempts, err := c.reactWithRetry(ctx, p, decoded, processRetries); err != nil {
+		return c.exhausted(ctx, runner, p, decoded, err, attempts)
+	}
+	return nil
 }
 
 // reactWithRetry counts reaction attempts that can proceed. A reaction
@@ -210,6 +221,11 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		if pending, err := c.retryPending(ctx, p, evt); err != nil || pending {
 			return err // a durable retry owns it, and marks it processed
 		}
+		slots := c.processSlots[p.Name]
+		if err := slots.take(ctx); err != nil {
+			return err
+		}
+		defer slots.give()
 		if attempts, err := c.reactWithRetry(ctx, p, evt, processRetries); err != nil {
 			return c.exhausted(ctx, "process:"+p.Name, p, evt, err, attempts)
 		}

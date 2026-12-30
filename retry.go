@@ -1,10 +1,14 @@
 package loom
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-apis/loom/internal/retry"
@@ -29,6 +33,10 @@ import (
 // restart, and shows on /timers (and in /stats' timers_pending) while it
 // waits, so a reaction between its immediate attempts and its eventual
 // park is never invisible.
+//
+// A process that Config.ProcessConcurrency names fires the retries of its own
+// service's events itself, because they hold up their instance
+// (process_flight.go). The timer runner fires all others.
 
 // retryTimerType marks a loom_timers row as a durable retry rather than a
 // scheduled command. No command type can carry a ':'.
@@ -113,7 +121,121 @@ func (c *Client) retryPending(ctx context.Context, p *ReactorDef, evt *Event) (b
 	return err == nil, err
 }
 
-// fireRetry delivers the retry row the timer runner leased and committed.
+// localRetryPrefix is what the keys of a process's durable retries of this
+// service's own events begin with.
+func (c *Client) localRetryPrefix(p *ReactorDef) string {
+	return fmt.Sprintf("%s:process:%s/%s:", retryTimerType, p.Name, c.reg.Service)
+}
+
+// leaveFlightRetries is the condition, and its arguments after args, by which
+// the timer runner leaves the local retries of a concurrent process to its
+// flight (process_flight.go).
+func (c *Client) leaveFlightRetries(args []any) (string, []any) {
+	sql := ""
+	for _, p := range c.reg.Processes {
+		if local, _ := c.splitSubscriptions(p); c.processSlots[p.Name] == nil || len(local) == 0 {
+			continue
+		}
+		args = append(args, c.localRetryPrefix(p))
+		sql += fmt.Sprintf(" AND NOT (command_type = '%s' AND substr(key, 1, length($%[2]d::text)) = $%[2]d::text)", retryTimerType, len(args))
+	}
+	return sql, args
+}
+
+// localRetry is a durable retry of one of this service's own events.
+type localRetry struct {
+	key instanceKey
+	seq int64
+	typ string
+}
+
+// localRetries lists a process's durable retries of local events, in log
+// order. One whose record cannot be read has no instance: firing it parks it.
+func (c *Client) localRetries(ctx context.Context, p *ReactorDef) ([]localRetry, error) {
+	prefix := c.localRetryPrefix(p)
+	rows, err := c.db.Query(ctx, `
+		SELECT key, command FROM loom_timers
+		WHERE service=$1 AND substr(key, 1, length($2::text)) = $2::text AND command_type=$3`,
+		c.reg.Service, prefix, retryTimerType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []localRetry
+	for rows.Next() {
+		var key string
+		var cmd []byte
+		if err := rows.Scan(&key, &cmd); err != nil {
+			return nil, err
+		}
+		seq, err := strconv.ParseInt(strings.TrimPrefix(key, prefix), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("loom: durable retry %q: %w", key, err)
+		}
+		r := localRetry{seq: seq}
+		var rec retryRecord
+		var evt Event
+		if json.Unmarshal(cmd, &rec) == nil && json.Unmarshal(rec.Event, &evt) == nil {
+			r.key, r.typ = instanceKey{evt.Namespace, evt.AggregateType, evt.AggregateID}, evt.Type
+		}
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b localRetry) int { return cmp.Compare(a.seq, b.seq) })
+	return out, rows.Err()
+}
+
+// fireOwnRetry fires a concurrent process's durable retry if it is due, and
+// answers when to look at it again: zero once there is none left.
+func (c *Client) fireOwnRetry(ctx context.Context, key string) (time.Time, error) {
+	for fired := false; ; fired = true {
+		d := dueTimer{key: key, cmdType: retryTimerType}
+		var due bool
+		err := c.db.QueryRow(ctx, `
+			SELECT command, fire_at, fire_at <= now() FROM loom_timers
+			WHERE service=$1 AND key=$2 AND command_type=$3`,
+			c.reg.Service, key, retryTimerType).Scan(&d.cmd, &d.dueAt, &due)
+		if errors.Is(err, ErrNoRows) {
+			return time.Time{}, nil
+		}
+		if err != nil || !due || fired {
+			return d.dueAt, err
+		}
+		// the timer runner's lease, for the same reason (claimDueTimers)
+		d.leasedAt = nowUTC().Add(timerLease)
+		tag, err := c.db.Exec(ctx, `
+			UPDATE loom_timers SET fire_at=$5
+			WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
+			c.reg.Service, key, d.dueAt, d.cmd, d.leasedAt)
+		if err != nil {
+			return d.dueAt, err
+		}
+		if tag.RowsAffected() == 0 {
+			continue // somebody else has it
+		}
+		if err := c.fireRetry(ctx, d); err != nil {
+			c.releaseTimers([]dueTimer{d})
+			return d.dueAt, err
+		}
+	}
+}
+
+// fireRetryInSlot is fireRetry for the timer runner. It does not wait for a
+// slot of the process, which would hold up every other timer: without one the
+// retry is put off by a second.
+func (c *Client) fireRetryInSlot(ctx context.Context, d dueTimer) error {
+	var rec retryRecord
+	_ = json.Unmarshal(d.cmd, &rec) // fireRetry parks what cannot be read
+	slots := c.processSlots[rec.Process]
+	if !slots.try() {
+		d.dueAt = nowUTC().Add(time.Second)
+		c.releaseTimers([]dueTimer{d})
+		return nil
+	}
+	defer slots.give()
+	return c.fireRetry(ctx, d)
+}
+
+// fireRetry delivers the retry row that was leased and committed.
 // The reaction runs outside a transaction. Afterwards a short transaction
 // clears a successful delivery, re-arms a lease wait or a retry with
 // backoff, or parks the failed delivery and clears the row. Timer writes

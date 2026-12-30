@@ -167,7 +167,10 @@ func (c *Client) redriveDue(ctx context.Context) error {
 		return err
 	}
 	for _, d := range letters {
-		cause := c.RedriveDeadLetter(ctx, d.id)
+		cause := c.redriveDeadLetter(ctx, d.id, false)
+		if errors.Is(cause, errProcessBusy) {
+			continue // still due: the next round takes it
+		}
 		if cause == nil {
 			c.log.InfoContext(ctx, "dead letter healed on redrive", "id", d.id, "redrives", d.redrives+1)
 			continue
