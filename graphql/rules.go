@@ -34,6 +34,9 @@ type rootGate struct {
 	gate
 	kind       string
 	namespaced bool
+	// also is the gates a caller passes besides this one: those of the
+	// other commands an upload runs.
+	also []gate
 }
 
 // stateLoader reads the stored state of the thing an operation touches

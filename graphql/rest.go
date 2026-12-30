@@ -28,6 +28,21 @@ type rest struct {
 	cat *gateway.Catalogue
 }
 
+// RESTOption changes what REST serves.
+type RESTOption func(*restConfig)
+
+type restConfig struct{ internal []string }
+
+// Internal keeps commands and reads off REST that the gateway still has: a
+// request for one is answered 404 whoever asks, and OpenAPI does not mention
+// it. GraphQL and MCP are as they were, so keep those off the public edge, or
+// refuse the operation in Policy, if the public may not have it at all. A
+// subscription can be named too: REST serves none, and the document then
+// leaves it out. runPlan still runs a plan that was made over GraphQL.
+func Internal(operations ...string) RESTOption {
+	return func(c *restConfig) { c.internal = append(c.internal, operations...) }
+}
+
 // REST serves a gateway New returned as a REST API, for callers that do not
 // speak GraphQL. Mount it beside the gateway:
 //
@@ -65,8 +80,8 @@ type rest struct {
 // The gateway's own administration (Config.Status, Config.Fork) is not served,
 // whoever asks. Nor is a service's: mount Client.OperatorHandler apart, behind
 // the operators' authentication. Subscriptions, Files and Streams keep the
-// mounts they have.
-func REST(gatewayHandler http.Handler) (http.Handler, error) {
+// mounts they have. Internal keeps back more. OpenAPI describes what is left.
+func REST(gatewayHandler http.Handler, opts ...RESTOption) (http.Handler, error) {
 	h, ok := gatewayHandler.(*handler)
 	if !ok {
 		return nil, fmt.Errorf("graphql: REST takes the handler New returned")
@@ -81,6 +96,20 @@ func REST(gatewayHandler http.Handler) (http.Handler, error) {
 	}
 	for name := range h.operator {
 		delete(cat.Ops, name)
+	}
+	var cfg restConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	for _, name := range cfg.internal {
+		_, stream := cat.Streams[name]
+		if cat.Ops[name] == nil && !stream && !h.operator[name] {
+			return nil, fmt.Errorf("graphql: Internal names %q, and the gateway has no such operation", name)
+		}
+	}
+	for _, name := range cfg.internal {
+		delete(cat.Ops, name)
+		delete(cat.Streams, name)
 	}
 	return &rest{h: h, cat: cat}, nil
 }
@@ -247,10 +276,18 @@ func (s *rest) bodyArgs(op *gateway.Operation, body io.Reader) (map[string]any, 
 	if args == nil { // the body was null
 		args = map[string]any{}
 	}
-	if len(op.Args) == 1 && op.Args[0].Name == "input" && s.kindOf(op.Args[0]) == "INPUT_OBJECT" {
+	if _, alone := s.soleInput(op); alone {
 		return map[string]any{"input": args}, nil
 	}
 	return args, nil
+}
+
+// soleInput is the `input` of a command that takes nothing else.
+func (s *rest) soleInput(op *gateway.Operation) (gateway.Field, bool) {
+	if len(op.Args) == 1 && op.Args[0].Name == "input" && s.kindOf(op.Args[0]) == "INPUT_OBJECT" {
+		return op.Args[0], true
+	}
+	return gateway.Field{}, false
 }
 
 // filterOps is a filter parameter's suffix → FilterOp.

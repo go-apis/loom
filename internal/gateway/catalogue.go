@@ -15,7 +15,10 @@ import (
 type Catalogue struct {
 	Ops   map[string]*Operation
 	Types map[string]*TypeDef
-	names []string // sorted
+	// Streams is the subscriptions, by name. They are no part of Ops:
+	// neither MCP nor REST runs one.
+	Streams map[string]Field
+	names   []string // sorted
 }
 
 // An Operation's kinds.
@@ -60,7 +63,7 @@ type TypeDef struct {
 
 // NewCatalogue reads the catalogue from what Executor.Introspect answers.
 func NewCatalogue(schema map[string]any) (*Catalogue, error) {
-	c := &Catalogue{Ops: map[string]*Operation{}, Types: map[string]*TypeDef{}}
+	c := &Catalogue{Ops: map[string]*Operation{}, Types: map[string]*TypeDef{}, Streams: map[string]Field{}}
 	for _, raw := range list(schema["types"]) {
 		t := object(raw)
 		td := &TypeDef{Kind: str(t["kind"]), Name: str(t["name"]), Doc: str(t["description"])}
@@ -94,6 +97,11 @@ func NewCatalogue(schema map[string]any) (*Catalogue, error) {
 		}
 	}
 	sort.Strings(c.names)
+	if rt := c.Types[str(object(schema["subscriptionType"])["name"])]; rt != nil {
+		for _, f := range rt.Fields {
+			c.Streams[f.Name] = f
+		}
+	}
 	return c, nil
 }
 
@@ -249,7 +257,7 @@ func (c *Catalogue) selection(t TypeRef, paths []string, deep int, v *View) (str
 		hidden := v.hides(td.Name)
 		for _, f := range td.Fields {
 			switch {
-			case needsArgs(f):
+			case NeedsArgs(f):
 			case hidden[f.Name] != "":
 				v.leave(td.Name, f.Name, hidden[f.Name])
 			case c.Leaf(f.Type):
@@ -295,7 +303,7 @@ func (c *Catalogue) selection(t TypeRef, paths []string, deep int, v *View) (str
 		if f == nil {
 			return "", fmt.Errorf("%s has no field %q", td.Name, name)
 		}
-		if needsArgs(*f) {
+		if NeedsArgs(*f) {
 			return "", fmt.Errorf("%s.%s takes arguments and cannot be chosen here", td.Name, name)
 		}
 		if when := v.hides(td.Name)[name]; when != "" {
@@ -356,7 +364,9 @@ func (e *HiddenError) Error() string {
 // Extensions says the same to a program (gqlerrors.ExtendedError).
 func (e *HiddenError) Extensions() map[string]any { return map[string]any{"code": FieldHidden} }
 
-func needsArgs(f Field) bool {
+// NeedsArgs reports whether a field cannot be selected without arguments,
+// which leaves it out of what a caller may choose.
+func NeedsArgs(f Field) bool {
 	for _, a := range f.Args {
 		if a.Type.Required {
 			return true

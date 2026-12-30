@@ -64,7 +64,12 @@ func (b *builder) rootField(f Field) error {
 		if strings.HasSuffix(t, "!") {
 			at = gql.NewNonNull(sc)
 		}
-		args[name] = &gql.ArgumentConfig{Type: at}
+		args[name] = &gql.ArgumentConfig{Type: at, Description: f.ArgDocs[name]}
+	}
+	for name := range f.ArgDocs {
+		if _, ok := f.Args[name]; !ok {
+			return fmt.Errorf("graphql: field %s: ArgDocs describes %s, which is no argument of it", f.Name, name)
+		}
 	}
 	kind := "query"
 	switch f.On {
@@ -86,8 +91,9 @@ func (b *builder) rootField(f Field) error {
 	_, namespaced := f.Args["namespace"]
 	b.gated(kind, gate{roles: roles}, namespaced, name)
 	field := &gql.Field{
-		Type: out,
-		Args: args,
+		Type:        out,
+		Description: f.Doc,
+		Args:        args,
 		Resolve: func(p gql.ResolveParams) (any, error) {
 			ns, _ := p.Args["namespace"].(string)
 			if err := decide(p.Context, Decision{Kind: kind, Field: name, Namespace: ns, Args: p.Args, Fields: selectedFields(p), Roles: roles}); err != nil {
@@ -112,10 +118,11 @@ func (b *builder) subscriptionField(f Field, out gql.Output, args gql.FieldConfi
 		return fmt.Errorf("graphql: field %s: a Subscription needs Subscribe, and takes no Resolve", f.Name)
 	}
 	name, subscribe, roles := f.Name, f.Subscribe, f.Roles
-	return b.addSub(name, &gql.Field{
-		Type:    out,
-		Args:    args,
-		Resolve: payloadSource,
+	return b.addSub(name, gate{roles: roles}, &gql.Field{
+		Type:        out,
+		Description: f.Doc,
+		Args:        args,
+		Resolve:     payloadSource,
 		Subscribe: func(p gql.ResolveParams) (any, error) {
 			ns, _ := p.Args["namespace"].(string)
 			if err := decide(p.Context, Decision{Kind: "subscription", Field: name, Namespace: ns, Args: p.Args, Fields: selectedFields(p), Roles: roles}); err != nil {

@@ -204,6 +204,10 @@ callers, or write REST handlers that check access again. Mount
 approvals of the gateway under its own rules. Mount
 `cli.OperatorHandler()` apart, for operators only.
 
+Its OpenAPI document is `graphql.OpenAPI(api, options)`; do not write one by
+hand, or publish `loom openapi`, which has the private routes. Keep an
+operation off both with `graphql.REST(gateway, graphql.Internal("name"))`.
+
 ## Which rows a caller sees is an `@allow`
 
 Do not write a list resolver to filter by what the caller may see, or

@@ -19,11 +19,16 @@ import (
 	"github.com/go-apis/loom"
 )
 
-func (b *builder) addSub(name string, f *gql.Field) error {
+func (b *builder) addSub(name string, g gate, f *gql.Field) error {
 	if _, dup := b.subs[name]; dup {
 		return fmt.Errorf("graphql: subscription %q defined by two services — rename one side", name)
 	}
 	b.subs[name] = f
+	if b.subGates == nil {
+		b.subGates = map[string]rootGate{}
+	}
+	_, namespaced := f.Args["namespace"]
+	b.subGates[name] = rootGate{gate: g, kind: "subscription", namespaced: namespaced}
 	return nil
 }
 
@@ -167,10 +172,9 @@ func payloadSource(p gql.ResolveParams) (any, error) {
 // version is a change to a caller that selected it, and to no other.
 func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, from rowReader) *gql.Field {
 	return &gql.Field{
-		Type:        obj,
-		Description: "The object as it is now, null while it does not exist, then again on every change.",
-		Args:        nsIDArgs(),
-		Resolve:     payloadSource,
+		Type:    obj,
+		Args:    nsIDArgs(),
+		Resolve: payloadSource,
 		Subscribe: func(p gql.ResolveParams) (any, error) {
 			held, ns, id, err := parseNsID(p, g, from.target)
 			if err != nil {

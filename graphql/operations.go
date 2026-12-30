@@ -180,7 +180,7 @@ func (b *builder) operationField(cli *loom.Client, agg *loom.AggregateDef) error
 	}); err != nil {
 		return err
 	}
-	return b.addSub(name+"Changed", &gql.Field{
+	return b.addSub(name+"Changed", g, &gql.Field{
 		Description: "The progress of an operation this " + agg.Name + " runs, null before it starts, then again on every change. Completes once it has joined.",
 		Type:        operationView,
 		Args:        args,

@@ -92,7 +92,8 @@ func (b *builder) join(j Join) error {
 	}
 	resolve := j.Resolve
 	on.obj.AddFieldConfig(j.Field, &gql.Field{
-		Type: out,
+		Type:        out,
+		Description: j.Doc,
 		Resolve: func(p gql.ResolveParams) (any, error) {
 			src, _ := p.Source.(map[string]any)
 			if src == nil {

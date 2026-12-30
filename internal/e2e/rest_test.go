@@ -60,7 +60,7 @@ func restRegistry() *loom.Registry {
 		NewState: func() loom.AggregateState { return &restRelease{} },
 		Commands: []*loom.CommandDef{command("FileRelease"), command("SignRelease", "manager")}})
 	reg.Events = append(reg.Events, &loom.EventDef{Name: "ReleaseFiled", SchemaVersion: 1, New: func() any { return &restFiled{} }})
-	reg.Settings = append(reg.Settings, &loom.SettingDef{Name: "parcel_cap", Type: "int", Default: int64(3)})
+	reg.Settings = append(reg.Settings, &loom.SettingDef{Name: "parcel_cap", Type: "int", Default: int64(3), Doc: "How many parcels a courier carries."})
 	return reg
 }
 

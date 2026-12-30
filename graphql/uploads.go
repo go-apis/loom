@@ -83,9 +83,15 @@ func (b *builder) uploadMutation(cli *loom.Client, u *loom.UploadDef) error {
 		shown = gates[len(gates)-1]
 	}
 	b.gated("mutation", shown, true, field)
+	if len(gates) > 1 {
+		both := b.gates[field]
+		both.also = gates[:len(gates)-1]
+		b.gates[field] = both
+	}
 	b.muts[field] = &gql.Field{
-		Type: gql.NewNonNull(session),
-		Args: gql.FieldConfigArgument{"input": {Type: gql.NewNonNull(input)}},
+		Description: "Open an upload of a " + u.Name + ": send the file's bytes to the url in the answer.",
+		Type:        gql.NewNonNull(session),
+		Args:        gql.FieldConfigArgument{"input": {Type: gql.NewNonNull(input)}},
 		Resolve: func(p gql.ResolveParams) (any, error) {
 			args, _ := p.Args["input"].(map[string]any)
 			ns, _ := args["namespace"].(string)

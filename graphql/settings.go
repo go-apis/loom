@@ -80,6 +80,22 @@ func settingDoc(service string, def *loom.SettingDef, v loom.SettingValue) map[s
 	return doc
 }
 
+// declaredSetting is a setting and the service that declares it.
+type declaredSetting struct {
+	service string
+	def     *loom.SettingDef
+}
+
+func (b *builder) settings() []declaredSetting {
+	var out []declaredSetting
+	for _, cli := range b.services {
+		for _, d := range cli.Registry().Settings {
+			out = append(out, declaredSetting{cli.Registry().Service, d})
+		}
+	}
+	return out
+}
+
 // settingsFields adds the settings fields once any composed service
 // declares a setting.
 func (b *builder) settingsFields() error {
@@ -168,9 +184,9 @@ func (b *builder) settingsFields() error {
 		Type:        gql.NewNonNull(gql.NewList(gql.NewNonNull(settingChangeObject))),
 		Args: gql.FieldConfigArgument{
 			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
-			"name":      {Type: gql.NewNonNull(gql.String)},
-			"service":   {Type: gql.String},
-			"limit":     {Type: gql.Int},
+			"name":      {Type: gql.NewNonNull(gql.String), Description: "The setting."},
+			"service":   {Type: gql.String, Description: "The service that declares it, when more than one does."},
+			"limit":     {Type: gql.Int, Description: "The most changes to answer."},
 		},
 		Resolve: func(p gql.ResolveParams) (any, error) {
 			ns, _ := p.Args["namespace"].(string)
@@ -209,7 +225,7 @@ func (b *builder) settingsFields() error {
 	change := func(field, description string, reset bool) {
 		args := gql.FieldConfigArgument{
 			"namespace":        {Type: gql.NewNonNull(scalarNamespace), Description: "The namespace to set it for; \"*\" sets it for every namespace that has not set its own."},
-			"name":             {Type: gql.NewNonNull(gql.String)},
+			"name":             {Type: gql.NewNonNull(gql.String), Description: "The setting."},
 			"reason":           {Type: gql.NewNonNull(gql.String), Description: "Why. A change with no reason is refused."},
 			"service":          {Type: gql.String, Description: "The service that declares it, when more than one does."},
 			"expectedRevision": {Type: scalarLong, Description: "Change it only if it is still at this revision in the namespace; 0 if it was never changed there. Otherwise nothing changes and the error's code is SETTING_CONFLICT."},

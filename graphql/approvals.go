@@ -222,8 +222,8 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
 			"aggregate": {Type: gql.NewNonNull(gql.String), Description: "The aggregate whose instance asks."},
 			"id":        {Type: gql.NewNonNull(scalarUUID), Description: "The instance that asks."},
-			"name":      {Type: gql.NewNonNull(gql.String)},
-			"approve":   {Type: gql.NewNonNull(gql.Boolean)},
+			"name":      {Type: gql.NewNonNull(gql.String), Description: "The approval, as the instance named it."},
+			"approve":   {Type: gql.NewNonNull(gql.Boolean), Description: "true approves it, false rejects it."},
 			"reason":    {Type: gql.String, Description: "Why: worth giving for a no."},
 		},
 		Resolve: func(p gql.ResolveParams) (any, error) {

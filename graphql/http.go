@@ -32,7 +32,9 @@ var playgroundHTML []byte
 type handler struct {
 	fieldRules map[string]map[string][]loom.Rule
 	gates      map[string]rootGate
+	subGates   map[string]rootGate
 	operator   map[string]bool // builder.operator
+	settings   []declaredSetting
 	schema     gql.Schema
 	auth       Auth
 	policy     Policy

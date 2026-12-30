@@ -27,6 +27,9 @@ type Join struct {
 	Field   string // e.g. "recipient"
 	Returns string // result type name; must exist in the composed schema
 	List    bool
+	// Doc is the field's description in the schema, and in the documents
+	// written from it.
+	Doc     string
 	Resolve func(ctx context.Context, source map[string]any) (any, error)
 }
 
@@ -46,6 +49,9 @@ type Join struct {
 type Field struct {
 	On   string // "Query", "Mutation" or "Subscription"
 	Name string // the root field name, e.g. "myOrgs"
+	// Doc is the field's description in the schema: what GraphiQL, an agent
+	// over MCP and a reader of the OpenAPI document are told it is.
+	Doc string
 	// Returns names a composed type (aggregate, record, entity, named
 	// payload type) or a scalar — "Map" serves free-form JSON shapes.
 	Returns string
@@ -54,6 +60,8 @@ type Field struct {
 	// required. Types: String, UUID, Time, Long, Int, Float, Boolean,
 	// Map, Namespace.
 	Args map[string]string
+	// ArgDocs describes the arguments, by name.
+	ArgDocs map[string]string
 	// Resolve returns doc maps for object types (json field names — the
 	// shape Docs produces) or plain values for scalars.
 	Resolve func(ctx context.Context, args map[string]any) (any, error)
@@ -259,7 +267,7 @@ func New(cfg Config) (http.Handler, error) {
 			b.gated("mutation", gate{}, true, name)
 		}
 	}
-	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, operator: b.operator, fieldRules: b.fieldRules}
+	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, subGates: b.subGates, settings: b.settings(), operator: b.operator, fieldRules: b.fieldRules}
 	if err := h.mountMCP(cfg); err != nil {
 		return nil, err
 	}

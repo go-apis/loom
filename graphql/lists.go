@@ -17,9 +17,9 @@ import (
 func listArgs() gql.FieldConfigArgument {
 	return gql.FieldConfigArgument{
 		"namespace": {Type: gql.NewNonNull(scalarNamespace)},
-		"where":     {Type: gql.NewList(gql.NewNonNull(filterInput))},
-		"order":     {Type: gql.String},
-		"limit":     {Type: gql.Int},
+		"where":     {Type: gql.NewList(gql.NewNonNull(filterInput)), Description: "Comparisons a row must all pass."},
+		"order":     {Type: gql.String, Description: "The column to order by, in snake case, with - before it for descending. The last updated first when left out."},
+		"limit":     {Type: gql.Int, Description: "The most rows in one page."},
 		// the page after a row: that row's `cursor`, as an earlier page
 		// of the same list (same order and filters) gave it (ADR 0014)
 		"after": {Type: gql.String, Description: "Page past a row: the `cursor` of the last row of the previous page of this same list (same order and filters)."},

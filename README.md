@@ -2043,6 +2043,10 @@ scoped callers reach one only when a policy explicitly allows it. They
 are composed at the deployment, so the emitted SDL artifact does not
 carry them.
 
+Say what a field is for in `Doc`, and what its arguments are in `ArgDocs`
+(by argument name). A `Join` takes a `Doc` too. They are the descriptions
+GraphQL introspection and the OpenAPI document give.
+
 ### REST: the gateway without GraphQL
 
 `graphql.REST` serves the same gateway to callers that want plain HTTP:
@@ -2087,6 +2091,40 @@ they do there. The caller is who `Auth` says; `X-Actor` is not read.
 
 `Config.Status` and `Config.Fork` administer the service, so they stay off
 REST whoever asks. Subscriptions, `Files` and `Streams` keep their own mounts.
+
+#### The public OpenAPI document
+
+`graphql.OpenAPI` writes the OpenAPI 3.1 document of what `REST` serves:
+
+```go
+api, err := graphql.REST(gateway, graphql.Internal("reindexParcel"))
+if err != nil { return err }
+doc, err := graphql.OpenAPI(api, graphql.OpenAPIOptions{
+    Title: "Parcels", Version: "2.1.0", Server: "/api", GraphQL: "/graphql",
+})
+```
+
+It is written from the handler's own routes: each one served is in it, and
+nothing else, the HEAD beside each GET included. `Internal` names the operations to keep to yourselves. They
+answer 404 over REST and the document does not mention them; GraphQL still has
+them, under the same rules. A name the gateway does not have is an error.
+
+| Extension | On | Says |
+|---|---|---|
+| `x-loom-roles` | operation, stream | the caller holds one of these roles |
+| `x-loom-allow` | operation, stream, field | one of these `@allow` rules holds. `when` puts it in short, as a refusal does; `caller`, `callerIn`, `own` and `where` have it whole, a related row's `on` and `where` included |
+| `x-loom-also` | upload operation | the gates of the other commands it runs |
+| `x-loom-settings` | document | each setting declared: service, type, default, description |
+| `x-loom-streams` | document | each subscription: its URL, query, variables and events |
+
+A field with `@allow` is marked with who it is shown to. To leave it out, write
+the document for one kind of caller with `For: &graphql.Access{…}`, as `Auth`
+would return it. Operations that caller could never run, and fields it is never
+shown, are not in it.
+
+The extensions are what the schema declares. A `Policy` is code, so what it adds
+or lifts is not in the document. `loom openapi` is a different document: the
+private routes of one service's `HTTPHandler`.
 
 ### Agents: the gateway over MCP
 

@@ -59,6 +59,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `Auth`, `Policy`, `@role` and `@allow` as GraphQL and shows the same rows and fields. Hand-written
   `Field`s, settings and approvals are on it; `X-Actor` is not read, and the gateway's administration
   (`Config.Status`, `Config.Fork`) is not served ([guide](README.md#rest-the-gateway-without-graphql)).
+- `graphql.OpenAPI(api, options)` writes the OpenAPI 3.1 document of that REST API, from the routes it
+  serves. Roles and `@allow` rules are in `x-loom-roles` and `x-loom-allow`, settings and subscriptions
+  in `x-loom-settings` and `x-loom-streams`, and `For` writes it for one kind of caller, without what
+  that caller never sees ([guide](README.md#the-public-openapi-document)).
+- `graphql.REST(gateway, graphql.Internal("reindexParcel"))` keeps an operation off REST and out of its
+  document. GraphQL still has it.
+- A hand-written `Field` and a `Join` take a `Doc`, and a `Field` takes `ArgDocs`. They are descriptions
+  in GraphQL and OpenAPI. Subscriptions and the arguments of lists, settings and approvals are
+  described too.
 - `Client.OperatorHandler` is the operator routes of `HTTPHandler` alone, to mount behind the
   operators' own authentication. `HTTPHandler` keeps every route it had.
 - Series rows can be appended in the same transaction as events: pass a `loom.SeriesAppend` to

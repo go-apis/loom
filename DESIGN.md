@@ -1249,6 +1249,12 @@ operations it routes by is the one the MCP server searches
 builder adds them and are left out of it. A service's operator routes are a
 handler of their own, `Client.OperatorHandler`, which no public mount includes.
 
+The public OpenAPI document is written from the REST handler and not from the
+schema, so a route and its description cannot disagree. `graphql.OpenAPI` reads
+the catalogue the handler routes by, after `graphql.Internal` has taken
+operations out of it, and the gates the handler checks. `loom openapi` stays the
+document of a service's private routes.
+
 A rule about the row is one predicate with two readings. An `@allow`, a
 field's `@allow` and a policy's `Decision.Narrow` all come down to a
 `loom.Where`, with the caller's attributes and lists already in it

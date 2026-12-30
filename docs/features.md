@@ -551,6 +551,18 @@ the operator routes, to mount apart.
 Makes unnecessary: REST handlers that repeat the gateway's access checks, and
 a proxy that filters operator routes out of `HTTPHandler`.
 
+### An OpenAPI document of the public API
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`graphql.OpenAPI(api, options)` describes exactly the routes `graphql.REST`
+serves, with the roles and `@allow` rules of each operation and field, the
+settings, and the subscriptions. `graphql.Internal` keeps an operation off both.
+`For` writes the document one kind of caller should see.
+
+Makes unnecessary: a hand-kept public API document, and a script that strips
+private routes and fields out of `loom openapi`.
+
 ### Rules that depend on the row
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

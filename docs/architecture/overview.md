@@ -46,6 +46,7 @@ limits separate from normal project loading. For schema branches see
 | HTTP routes | [API](../../api.go) | `HTTPHandler` |
 | Operator routes alone | [API](../../api.go) | `OperatorHandler` |
 | Public REST over the gateway | [REST](../../graphql/rest.go) | `REST` |
+| Public OpenAPI document | [OpenAPI](../../graphql/openapi.go) | `OpenAPI` |
 | Operations REST and MCP offer | [catalogue](../../internal/gateway/catalogue.go) | `NewCatalogue` |
 | Command HTTP handler | [commands](../../api_service.go) | `apiDispatch` |
 | Batch jobs | [batches](../../api_batch.go) | `apiEnqueueBatch` |

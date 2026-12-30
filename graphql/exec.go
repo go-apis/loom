@@ -138,9 +138,12 @@ func (h *handler) Allowed(ctx context.Context, field string) bool {
 		return h.auth == nil
 	}
 	g, ok := h.gates[field]
-	if !ok {
-		return false
-	}
+	return ok && h.passes(ctx, a, field, g)
+}
+
+// passes reports whether a caller could run a root field in one of its
+// namespaces.
+func (h *handler) passes(ctx context.Context, a Access, field string, g rootGate) bool {
 	if h.policy != nil {
 		ctx = withPolicy(ctx, h.policy)
 	}
@@ -193,6 +196,7 @@ const introspection = `{
   __schema {
     queryType { name }
     mutationType { name }
+    subscriptionType { name }
     types {
       kind name description
       fields { name description args { name description type { ...ref } } type { ...ref } }
