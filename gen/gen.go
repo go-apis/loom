@@ -132,6 +132,9 @@ func (g *generator) render() (map[string][]byte, error) {
 	for _, sc := range g.schedules() {
 		files[filepath.Join(genDir, sc.file)] = g.scheduleFile(sc)
 	}
+	for _, rd := range g.reads() {
+		files[filepath.Join(genDir, rd.file)] = g.readFile(rd)
+	}
 	sql, err := g.tablesSQL()
 	if err != nil {
 		return nil, err

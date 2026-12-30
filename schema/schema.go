@@ -33,6 +33,7 @@ type Schema struct {
 	Types       []*NamedType  `yaml:"types,omitempty" json:"types,omitempty"`
 	Enums       []*Enum       `yaml:"enums,omitempty" json:"enums,omitempty"`
 	Settings    []*Setting    `yaml:"settings,omitempty" json:"settings,omitempty"`
+	Reads       []*Read       `yaml:"reads,omitempty" json:"reads,omitempty"`
 }
 
 // Setting is a value the service's behaviour reads and a person may
@@ -939,6 +940,7 @@ func (s *Schema) Sort() {
 	}
 	sort.Slice(s.Schedules, func(i, j int) bool { return s.Schedules[i].Name < s.Schedules[j].Name })
 	sort.Slice(s.Settings, func(i, j int) bool { return s.Settings[i].Name < s.Settings[j].Name })
+	sort.Slice(s.Reads, func(i, j int) bool { return s.Reads[i].Name < s.Reads[j].Name })
 	sort.Slice(s.Records, func(i, j int) bool { return s.Records[i].Name < s.Records[j].Name })
 	for _, r := range s.Records {
 		sort.Slice(r.Commands, func(i, j int) bool { return r.Commands[i].Name < r.Commands[j].Name })
@@ -1757,6 +1759,14 @@ func (s *Schema) Validate() error {
 		}
 	}
 
+	s.validateReads(fail)
+	for _, r := range s.Reads {
+		checkReadRoles("read", r.Name, r.Roles)
+		if state, _, _ := s.readSource(r); state != nil {
+			checkAllow("read", r.Name, r.Allow, state, nil)
+		}
+	}
+
 	var missing []string
 	seen := map[string]bool{}
 	var walk func(pl *Payload, root bool, at string)
@@ -1801,6 +1811,9 @@ func (s *Schema) Validate() error {
 	}
 	for _, t := range s.Types {
 		walk(t.Payload, true, "type "+t.Name)
+	}
+	for _, r := range s.Reads {
+		walk(r.Args, true, "read "+r.Name)
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)

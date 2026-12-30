@@ -226,6 +226,18 @@ one. Put `@key(code)`, or `@key(site, door_number)`, on the record or the
 the id, under the same rules. The key is not made unique, and creating
 something still takes an `aggregateId`.
 
+## A read that combines sources is declared with `read`
+
+Do not add a `Config.Fields` resolver or a projection only to answer a view
+of two sources. Declare `read card @of(Permit) { locale: string! } -> Card`
+(`-> [Card]` for a page), run `loom generate`, and fill in the stub: it gets
+the rows the caller may see, with hidden fields unset and named in
+`row.Hidden`. What it reads besides is not checked against the caller, so gate
+the read with `@allow` for that. Make a page's output one for each row, in
+order. `@retain(at, 30d)` for a feed, `@max(50)` to refuse a larger page,
+`@missing(error)` where `null` would be a mistake. Write the schema clients
+generate from with `graphql.SDL`.
+
 ## A change to who may see what shows in the contract
 
 A service with a gateway keeps an access contract: a test calling

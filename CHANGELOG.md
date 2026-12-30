@@ -20,6 +20,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `read name @of(T) { args } -> Out` (or `-> [Out]`) declares a query that answers a type nothing stores.
+  Loom finds the rows of `T` under its rules and the read's own, and a generated stub makes the output,
+  reading other sources as it needs. It is served over GraphQL, REST and MCP and is in the OpenAPI document.
+  `@alias` gives it more names, `@max` refuses a larger page, `@retain` keeps a page to a window and answers
+  an expired cursor with one to restart from, and `@missing(error)` answers `NOT_FOUND` for `null`. A page
+  takes `anyOf`, groups of `EQ`, `IN` and `HAS` conditions ([guide](README.md#declared-reads)).
+- `graphql.SDL` writes the composed schema of a gateway, with its joins and `Config.Fields`. A
+  `graphql.Join` may return a scalar ([guide](README.md#the-composed-schema-as-a-file)).
 - `@key(site, door_number)` on a record or a `@table` aggregate declares a natural key, of one part or
   several. Its get, its `{x}Changed` subscription and its commands then take `key` as well as `id` (or
   `aggregateId`), over GraphQL, REST and MCP, and the server finds the id. An id and a key of different

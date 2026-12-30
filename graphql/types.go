@@ -199,7 +199,7 @@ func (b *builder) outputType(t reflect.Type) (gql.Output, error) {
 		return gql.Float, nil
 	case reflect.Bool:
 		return gql.Boolean, nil
-	case reflect.Map:
+	case reflect.Map, reflect.Interface:
 		return scalarMap, nil
 	case reflect.Slice:
 		if t.Elem().Kind() == reflect.Uint8 {
@@ -239,12 +239,15 @@ func (b *builder) nestedObject(t reflect.Type) (*gql.Object, error) {
 		return existing.obj, nil
 	}
 	gqlFields := gql.Fields{}
+	if b.reads.pages[name] {
+		gqlFields["cursor"] = &gql.Field{Type: gql.String, Resolve: mapField("cursor"), Description: "In a page, this row's place in it: pass it as the read's `after` to read the page past this row."}
+	}
 	for _, f := range fields {
 		out, err := b.outputType(f.t)
 		if err != nil {
 			return nil, err
 		}
-		if !f.nullable {
+		if !b.optional(name, f) {
 			out = gql.NewNonNull(out)
 		}
 		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: mapField(f.snake), Description: b.docs[name+"."+f.snake]}
@@ -418,7 +421,7 @@ func (b *builder) inputType(t reflect.Type) (gql.Input, converter, error) {
 		return gql.Float, identity, nil
 	case reflect.Bool:
 		return gql.Boolean, identity, nil
-	case reflect.Map:
+	case reflect.Map, reflect.Interface:
 		return scalarMap, identity, nil // user keys pass through untouched
 	case reflect.Slice:
 		if t.Elem().Kind() == reflect.Uint8 {

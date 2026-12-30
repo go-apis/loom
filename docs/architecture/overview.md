@@ -62,6 +62,10 @@ limits separate from normal project loading. For schema branches see
 | Row rules at the gateway, policy narrowing | [gateway rows](../../graphql/row_rules.go) | `Narrow` |
 | Natural keys: the lookup | [natural keys](../../natural_key.go) | `ResolveKey` |
 | Natural keys at the gateway | [gateway keys](../../graphql/keys.go) | `addressed` |
+| Declared reads: the handler's side | [reads](../../read.go) | `RunRead` |
+| Declared reads: generated stubs and types | [read stubs](../../gen/reads.go) | `readFile` |
+| Declared reads at the gateway | [gateway reads](../../graphql/reads.go) | `declaredReads` |
+| Composed schema as SDL | [SDL](../../graphql/sdl.go) | `SDL` |
 | List cursors | [lists](../../graphql/lists.go) | `pageQuery` |
 | Subscriptions | [subscriptions](../../graphql/subscriptions.go) | `streamed` |
 | Transport by operation | [transport](../../graphql/transport.go) | `streams` |

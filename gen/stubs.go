@@ -18,6 +18,7 @@ const (
 	kindPolicies    = "policies"
 	kindProcesses   = "processes"
 	kindProjections = "projections"
+	kindReads       = "reads"
 )
 
 func (g *generator) folders() bool { return g.cfg.Layout == "folders" }
@@ -108,6 +109,21 @@ func (g *generator) stubs() map[string]string {
 		out[path] = b.String()
 	}
 
+	for _, r := range g.s.Reads {
+		path, pkg := g.place(kindReads, strings.ToLower(r.Name)+"_read.go")
+		name := readIface(r)
+		var b strings.Builder
+		fmt.Fprintf(&b, "package %s\n\n", pkg)
+		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n\n\t%q\n)\n\n", genImport)
+		answers := "the output of the one row the caller named, nil when there is none"
+		if r.Page {
+			answers = "one output for each row, in their order"
+		}
+		fmt.Fprintf(&b, "// %s implements %s.%s: %s.\n// Read what else it needs with loom.GetRecord, loom.GetEntity, loom.Load\n// and the Query reads, on ctx. Yours to edit.\ntype %s struct{}\n\n", name, g.genPkg, name, answers, name)
+		fmt.Fprintf(&b, "func (h *%s) %s {\n\tpanic(\"not implemented\")\n}\n", name, readMethod(r, g.genPkg+"."))
+		out[path] = b.String()
+	}
+
 	// upcasts stub: service-wide, at the root in both layouts (hops cross
 	// events, so no kind package fits)
 	if ups := g.upcastHops(); len(ups) > 0 {
@@ -183,6 +199,7 @@ func (g *generator) stubs() map[string]string {
 			{kindPolicies, len(g.s.Policies) > 0},
 			{kindProcesses, len(g.s.Processes) > 0},
 			{kindProjections, foldProjections > 0},
+			{kindReads, len(g.s.Reads) > 0},
 			{kindRecords, len(g.s.Records) > 0},
 		} {
 			if kind.used {
@@ -222,6 +239,9 @@ func (g *generator) stubs() map[string]string {
 	}
 	for _, r := range g.s.Records {
 		fmt.Fprintf(&b, "\timpl.%s(%s)\n", r.Name, g.qualify(kindRecords, r.Name))
+	}
+	for _, r := range g.s.Reads {
+		fmt.Fprintf(&b, "\timpl.%s(%s)\n", readIface(r), g.qualify(kindReads, readIface(r)))
 	}
 	fmt.Fprintf(&b, "\treturn %s.NewRegistry(impl)\n}\n", g.genPkg)
 	out["registry.go"] = b.String()

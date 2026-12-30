@@ -38,8 +38,10 @@ type rootGate struct {
 	kind       string
 	namespaced bool
 	// also is the gates a caller passes besides this one: those of the
-	// other commands an upload runs.
+	// other commands an upload runs, or a declared read's own.
 	also []gate
+	// expires is a read whose cursors do (loom.ReadDef.Retain).
+	expires bool
 }
 
 // stateLoader reads the stored state of the thing an operation touches

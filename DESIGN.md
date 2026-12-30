@@ -19,7 +19,7 @@ schema      := file+                    // joined in path order, parsed once
 file        := header? decl*            // header required on the first file by path; decls never span files
 header      := "service" IDENT          // later files: omit, or repeat the same name
 decl        := aggregate | record | entity | series | event | consume
-             | policy | process | projection | type | upcast | enum | scope
+             | policy | process | projection | type | upcast | enum | scope | read
 aggregate   := "aggregate" IDENT directives? "{" (state | command | event | upload)* "}"
 record      := "record" IDENT directives? "{" (state | command | event | upload)* "}"
 state       := "state" fields
@@ -36,6 +36,11 @@ projOn      := "on" eventRef ("key" "(" IDENT ")")?
 on          := "on" eventRef ("->" identList)?
 eventRef    := IDENT | IDENT "." IDENT          // qualified = foreign
 scope       := "scope" IDENT "(" clause ("," clause)* ")"      // conditions @allow rules share with `use`
+read        := "read" IDENT readDir* fields? "->" (IDENT | "[" IDENT "]")   // the output is a declared type; a list is a page
+readDir     := "@of" "(" IDENT ")"          // required: the entity, record or aggregate it starts at
+             | "@alias(a, b)" | "@role(...)" | "@allow(...)"
+             | "@max(N)" | "@retain(FIELD, Nd)"      // a page's
+             | "@missing(error)"                     // one row's
 type        := "type" IDENT fields
 enum        := "enum" IDENT "+="? "{" IDENT+ "}"     // += extends an enum declared once elsewhere
 entity      := "entity" IDENT "@table"? "{" (field | index)* "}"   // index needs @table
@@ -1262,6 +1267,20 @@ one in the same words, and only after they pass is the caller told that
 nothing has the key, that several things do, or that the id beside it is
 another's. The command itself receives an id and never sees the key. REST
 and MCP get this from the same operations as everything else.
+
+A declared read splits the work where the authority does. The gateway decides
+which rows: it runs the gate, row rules and field rules of the type the read
+starts at, then the read's own, then the filters, the keyset and the window.
+The service's code gets those rows with the hidden fields already out, and
+only makes outputs of them. So a handler cannot forget a rule about its first
+source. What it reads beside that is its own to guard, because Loom cannot
+tell what an output says about a second row. A page answers one output for
+each row, which keeps its cursors those of the rows.
+
+A retained page is always oldest first by the retained field, and its window
+is a keyset start and not another predicate. A cursor from before the window
+is refused and not moved up in silence: rows between it and the window may
+have gone unread, and only the client knows whether that matters.
 
 The public OpenAPI document is written from the REST handler and not from the
 schema, so a route and its description cannot disagree. `graphql.OpenAPI` reads

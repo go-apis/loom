@@ -172,6 +172,9 @@ type Registry struct {
 	Settings  []*SettingDef
 	Schedules []*ScheduleDef
 	Types     []*TypeDef
+	// Reads is the queries the schema declares beside the generated ones
+	// (read.go).
+	Reads []*ReadDef
 }
 
 // Rule is one @allow alternative from the schema: who may call an

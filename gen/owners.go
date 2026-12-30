@@ -30,7 +30,7 @@ func (o owner) commands() []*schema.Command {
 // with its file: <snake name>_gen.go. A name whose file is already taken —
 // by a fixed file (models_gen.go, loom_gen.go, upcasts_gen.go,
 // look_gen.go), by a
-// schema file's types file, by a reactor's or a schedule's file, or by an
+// schema file's types file, by a reactor's, schedule's or read's file, or by an
 // earlier name that snakes the same way — takes its
 // kind appended, then a number. The choice depends on the schema's
 // slices only, so it is the same on every run (ADR 0008).
@@ -44,6 +44,9 @@ func (g *generator) owners() []owner {
 	}
 	for _, sc := range g.schedules() {
 		taken[strings.TrimSuffix(sc.file, "_gen.go")] = true
+	}
+	for _, rd := range g.reads() {
+		taken[strings.TrimSuffix(rd.file, "_gen.go")] = true
 	}
 	return g.ownersIn(taken)
 }

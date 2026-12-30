@@ -1,0 +1,151 @@
+service passes
+
+// The fixture for declared reads: one row answered from two records, and a
+// retained feed of passages.
+
+enum Zone { public staff plant }
+
+/// Who a permit is for, as its card says.
+type HolderCard {
+  name: string!
+  /// The desk to ask for them at.
+  desk: string?
+}
+
+/// A permit with the person it is for.
+type PermitCard {
+  code: string!
+  /// What the gate says to whoever shows it.
+  greeting: string!
+  /// The holder, null for a permit nobody holds yet.
+  holder: HolderCard?
+  zones: [Zone]!
+  /// The plan of the site the permit opens, as it was drawn.
+  layout: map?
+  pin: string?
+  /// The fields kept from this caller.
+  withheld: [string]!
+}
+
+/// One passage through a gate.
+type PassageLine {
+  at: timestamp!
+  gate: string!
+  zone: Zone!
+  /// The gate and the zone in one line.
+  label: string!
+  note: string?
+  holder: HolderCard?
+  tags: [string]!
+  tip: string?
+}
+
+/// A gate as its log has it.
+type GateLine {
+  gate: string!
+  /// How many events it has.
+  version: int!
+}
+
+record Holder @allow(kind: admin) @allow(kind: keeper) {
+  state {
+    name: string
+    desk: string
+  }
+
+  command SaveHolder @allow(kind: admin) {
+    name: string!
+    desk: string
+  }
+}
+
+record Permit @key(code) @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+  state {
+    code: string
+    keeper: string
+    holder_id: uuid
+    zones: [Zone]
+    layout: map
+    pin: string @allow(kind: admin)
+    seal: string @secret
+  }
+
+  command SavePermit @allow(kind: admin) {
+    code: string!
+    keeper: string!
+    holder_id: uuid
+    zones: [Zone]
+    layout: map
+    pin: string
+    seal: string @secret
+  }
+}
+
+aggregate Gate @table @allow(kind: admin) {
+  state { gate: string }
+
+  command Pass @allow(kind: admin) {
+    at: timestamp!
+    gate: string!
+    keeper: string!
+    relief: string
+    zone: Zone!
+    tags: [string]
+    note: string
+    tip: string
+    holder_id: uuid
+  } -> Passed
+
+  event Passed {
+    passage_id: uuid!
+    at: timestamp!
+    gate: string!
+    keeper: string!
+    relief: string
+    zone: Zone!
+    tags: [string]
+    note: string
+    tip: string
+    holder_id: uuid
+  }
+}
+
+entity Passage @table @allow(kind: admin) @allow(kind: keeper, keeper: caller.user) {
+  at: timestamp!
+  gate: string!
+  keeper: string!
+  relief: string
+  zone: Zone!
+  tags: [string]
+  note: string @allow(kind: admin)
+  /// Told to whoever relieves the keeper.
+  tip: string @allow(kind: admin) @allow(this.relief: caller.user)
+  holder_id: uuid
+}
+
+projection passages -> Passage {
+  on Passed key(passage_id)
+}
+
+/// A permit and who holds it, as the gate shows them.
+read permitCard @of(Permit) @alias(card, permitOf) @allow(kind: admin) @allow(kind: keeper) {
+  /// The language of the greeting.
+  locale: string!
+  zone: Zone
+} -> PermitCard
+
+/// The same card for a caller that takes a missing permit for a mistake.
+read permitCardStrict @of(Permit) @missing(error) -> PermitCard
+
+/// Who went through which gate in the last 30 days, oldest first.
+read recentPassages @of(Passage) @alias(passageFeed) @max(3) @retain(at, 30d) {
+  /// Put in front of each label.
+  prefix: string
+} -> [PassageLine]
+
+/// Permits as cards, for the admins alone.
+read permitCards @of(Permit) @allow(kind: admin) -> [PermitCard]
+
+read gateLine @of(Gate) -> GateLine
+
+read gateLines @of(Gate) @max(100) -> [GateLine]

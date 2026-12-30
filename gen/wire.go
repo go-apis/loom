@@ -17,7 +17,7 @@ import (
 // Wiring by convention (loom.yml `wire:`, with `layout: folders`).
 //
 // A registry needs an implementation for every aggregate, record,
-// policy, process and @fold projection the schema declares. Under the
+// policy, process, @fold projection and read the schema declares. Under the
 // folders layout each has an obvious home — aggregates.Order,
 // processes.ShipOnPayment — and the only thing a hand-kept registry.go
 // adds is a line per declaration saying so: one shared list that every
@@ -184,6 +184,9 @@ func (g *generator) wireEntries() []wireEntry {
 			out = append(out, wireEntry{strings.ToLower(p.Name) + "_projection_gen.go", kindProjections, exported(p.Name), "impl." + g.implField(p.Name) + "(h)"})
 		}
 	}
+	for _, r := range g.s.Reads {
+		out = append(out, wireEntry{strings.ToLower(r.Name) + "_read_gen.go", kindReads, readIface(r), "impl." + readIface(r) + "(h)"})
+	}
 	return out
 }
 
@@ -201,7 +204,7 @@ func (g *generator) wireFiles() (map[string]string, error) {
 	genImport := g.cfg.Module + "/" + filepath.ToSlash(g.cfg.GenDir)
 
 	scans := map[string]*kindScan{}
-	for _, kind := range []string{kindAggregates, kindRecords, kindPolicies, kindProcesses, kindProjections} {
+	for _, kind := range []string{kindAggregates, kindRecords, kindPolicies, kindProcesses, kindProjections, kindReads} {
 		scan, err := g.scanKind(kind)
 		if err != nil {
 			return nil, err

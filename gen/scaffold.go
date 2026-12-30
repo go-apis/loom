@@ -133,9 +133,15 @@ type Bound struct{ impl *Impl }
 // BoundBy is the read of what impl has bound.
 func BoundBy(impl *Impl) Bound { return Bound{impl} }
 
-var loomKindOrder = map[string]int{"aggregate": 0, "record": 1, "policy": 2, "process": 3, "projection": 4}
-
-// loomRegisterAll adds every declaration to the registry and puts each
+`)
+	// a schema that declares no read generates what it did before reads
+	kinds, sortReads := `"aggregate": 0, "record": 1, "policy": 2, "process": 3, "projection": 4`, ""
+	if len(g.s.Reads) > 0 {
+		kinds += `, "read": 5`
+		sortReads = "\tsort.Slice(r.Reads, func(i, j int) bool { return r.Reads[i].Name < r.Reads[j].Name })\n"
+	}
+	fmt.Fprintf(&b, "var loomKindOrder = map[string]int{%s}\n\n", kinds)
+	b.WriteString(`// loomRegisterAll adds every declaration to the registry and puts each
 // list in name order — never init order — so the registry is the same on
 // every boot. A declaration whose implementation was never bound panics
 // with its name, or under partial is registered with none.
@@ -165,7 +171,9 @@ func loomRegisterAll(impl Impl, r *loom.Registry, partial bool) {
 	sort.Slice(r.Settings, func(i, j int) bool { return r.Settings[i].Name < r.Settings[j].Name })
 	sort.Slice(r.Tables, func(i, j int) bool { return r.Tables[i].Entity < r.Tables[j].Entity })
 	sort.Slice(r.Projections, func(i, j int) bool { return r.Projections[i].Name < r.Projections[j].Name })
-	sort.Slice(r.Joins, func(i, j int) bool {
+`)
+	b.WriteString(sortReads)
+	b.WriteString(`	sort.Slice(r.Joins, func(i, j int) bool {
 		if r.Joins[i].OnEntity != r.Joins[j].OnEntity {
 			return r.Joins[i].OnEntity < r.Joins[j].OnEntity
 		}

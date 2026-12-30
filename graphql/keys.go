@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -26,6 +27,13 @@ type naturalKey struct {
 
 // keyInputName is the input a type's natural key is given as.
 func keyInputName(typ string) string { return typ + "NaturalKey" }
+
+// takesKey reports a read whose `key` is a natural key: of what it answers,
+// or for a declared read of what it starts at.
+func takesKey(op *gateway.Operation) bool {
+	key := argOf(op, "key")
+	return key != nil && argOf(op, "id") != nil && strings.HasSuffix(key.Type.Name, keyInputName(""))
+}
 
 // naturalKeyOf builds a type's key input, nil for a type with no @key.
 func (b *builder) naturalKeyOf(typ string, key []string, state any) (*naturalKey, error) {
@@ -221,5 +229,5 @@ func namesOne(op *gateway.Operation, args map[string]any) bool {
 		return true
 	}
 	_, byKey := args["key"]
-	return byKey && argOf(op, "id") != nil && argOf(op, "key").Type.Name == keyInputName(op.Type.Name)
+	return byKey && takesKey(op)
 }

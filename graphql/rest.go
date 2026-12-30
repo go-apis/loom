@@ -69,8 +69,8 @@ func Internal(operations ...string) RESTOption {
 // is otherwise whole. A refusal is {"errors": [{"message", "extensions"}]}, as
 // over GraphQL: 400 for a request that is wrong, 401 with no usable
 // credentials, 403 when Policy, a rule or an approval refuses the caller, 404,
-// 405, 409 for a write that lost a race, 422 for a command that rejected, and
-// 429 with Retry-After when throttled.
+// 405, 409 for a write that lost a race, 410 for a cursor older than what a read
+// keeps, 422 for a command that rejected, and 429 with Retry-After when throttled.
 //
 // The gateway's Auth says who the caller is, or the Access its middleware put
 // on the context; no other header does, X-Actor included. An open gateway is
@@ -213,6 +213,10 @@ func restStatus(e gqlerrors.FormattedError, kind string) int {
 		return http.StatusForbidden
 	case errors.As(err, &conflict), code == SettingConflict:
 		return http.StatusConflict
+	case code == NotFound:
+		return http.StatusNotFound
+	case code == CursorExpired:
+		return http.StatusGone
 	case kind == gateway.KindCommand && len(e.Path) > 0:
 		return http.StatusUnprocessableEntity
 	}

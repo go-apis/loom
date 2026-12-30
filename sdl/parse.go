@@ -182,6 +182,8 @@ func (p *parser) schema() error {
 			err = p.projection()
 		case "schedule":
 			err = p.schedule()
+		case "read":
+			err = p.read()
 		case "setting":
 			err = p.setting()
 		case "type":

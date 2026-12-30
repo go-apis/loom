@@ -64,7 +64,7 @@ func Access(s *schema.Schema) ([]byte, error) {
 		roles    []string
 		rules    []*schema.Rule
 	}
-	var reads []read
+	var reads, declared []read
 	for _, a := range s.Aggregates {
 		reads = append(reads, read{lowerFirst(a.Name), a.Name, a.ReadRoles, a.ReadAllow})
 		if a.Table {
@@ -77,6 +77,20 @@ func Access(s *schema.Schema) ([]byte, error) {
 	for _, e := range s.Entities {
 		reads = append(reads, read{lowerFirst(e.Name), e.Name, e.ReadRoles, e.ReadAllow}, read{lowerFirst(e.Name) + "s", e.Name, e.ReadRoles, e.ReadAllow})
 	}
+	// a declared read is gated by what it starts at, and by itself
+	for _, r := range s.Reads {
+		of := r.Of
+		for _, src := range reads {
+			if src.of == r.Of {
+				of = fmt.Sprintf("%s, gated as `%s` is and", r.Of, src.name)
+				break
+			}
+		}
+		for _, name := range append([]string{r.Name}, r.Aliases...) {
+			declared = append(declared, read{name, of, r.Roles, r.Allow})
+		}
+	}
+	reads = append(reads, declared...)
 	sort.Slice(reads, func(i, j int) bool { return reads[i].name < reads[j].name })
 	b.WriteString("## Reads\n\nA read's subscription (`…Changed`) is gated as the read is.\n\n")
 	if len(reads) == 0 {

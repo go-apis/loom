@@ -588,6 +588,31 @@ disagree, and does not tell a caller whether a key it may not see exists.
 Makes unnecessary: a lookup endpoint from a code to a UUID, a list filtered to
 one row to learn its id, and ids derived from the key by each client.
 
+### Declared reads
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`read permitCard @of(Permit) { locale: string! } -> PermitCard` declares a
+query with typed arguments and an output type nothing stores. Loom finds the
+rows, under the rules of `Permit` and the read's own; a generated stub makes
+the output and may read other sources. GraphQL, REST, MCP and OpenAPI all
+have it. `@alias`, `@max`, `@retain` and `@missing(error)` say its other names,
+its largest page, how far back it goes and what a missing row answers.
+
+Makes unnecessary: a `Config.Fields` resolver that repeats the rules of what
+it reads, a projection kept only to join two sources, and a hand-written REST
+route or MCP tool for either.
+
+### The composed schema as SDL
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`graphql.SDL(gateway)` writes the whole schema a gateway serves, with joins,
+`Config.Fields` and descriptions, the same bytes each time.
+
+Makes unnecessary: introspecting a running server to feed a client generator,
+and a schema file patched by hand with the runtime fields.
+
 ### Aggregate versions in the gateway
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

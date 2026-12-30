@@ -89,8 +89,14 @@ type UploadSession {
 		}
 		b.WriteString("}\n\n")
 	}
+	gqlReadInputs(&b, s)
+	readTypes, pages := readOutputs(s)
 	for _, t := range s.Types {
-		gqlType(&b, "type", t.Name, t.Payload, enums)
+		if readTypes[t.Name] {
+			gqlReadType(&b, t, pages[t.Name], enums)
+		} else {
+			gqlType(&b, "type", t.Name, t.Payload, enums)
+		}
 		gqlType(&b, "input", t.Name+"Input", t.Payload, enums)
 	}
 	for _, a := range s.Aggregates {
@@ -201,6 +207,8 @@ type SeriesRetractResult {
 			fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(e.Name), e.Name, gate),
 			fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(e.Name), e.Name, gate))
 	}
+
+	queries = append(queries, gqlReads(s, enums)...)
 
 	for _, sr := range s.Series {
 		queries = append(queries,
@@ -412,6 +420,11 @@ func usesPlans(s *schema.Schema) bool {
 
 // usesRoles reports whether any command or read model declares @role.
 func usesRoles(s *schema.Schema) bool {
+	for _, r := range s.Reads {
+		if len(r.Roles) > 0 {
+			return true
+		}
+	}
 	for _, e := range s.Entities {
 		if len(e.ReadRoles) > 0 {
 			return true

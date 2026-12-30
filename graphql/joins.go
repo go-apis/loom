@@ -82,13 +82,16 @@ func (b *builder) join(j Join) error {
 	if !ok {
 		return fmt.Errorf("graphql: join on unknown type %s", j.OnType)
 	}
-	ret, ok := b.types[j.Returns]
-	if !ok {
+	var out gql.Output
+	if ret, ok := b.types[j.Returns]; ok {
+		out = ret.obj
+	} else if s, ok := scalarByName(j.Returns); ok {
+		out = s
+	} else {
 		return fmt.Errorf("graphql: join %s.%s returns unknown type %s", j.OnType, j.Field, j.Returns)
 	}
-	var out gql.Output = ret.obj
 	if j.List {
-		out = gql.NewList(gql.NewNonNull(ret.obj))
+		out = gql.NewList(gql.NewNonNull(out))
 	}
 	resolve := j.Resolve
 	on.obj.AddFieldConfig(j.Field, &gql.Field{

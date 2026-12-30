@@ -2098,6 +2098,121 @@ A `Policy` that reads `Args["id"]` or `Args["aggregateId"]` finds neither on
 a call by key. Use the row from `Decision.Target()`, or `Decision.Narrow`.
 In Go, `Client.ResolveKey` finds the id for a key and authorizes nobody.
 
+### Declared reads
+
+The generated queries answer what is stored. A `read` answers a type of its
+own, made from a row and whatever else you read:
+
+```
+type HolderCard { name: string!  desk: string? }
+
+type PermitCard {
+  code: string!
+  /// What the gate says to whoever shows it.
+  greeting: string!
+  /// The holder, null for a permit nobody holds yet.
+  holder: HolderCard?
+  /// The plan of the site, as it was drawn.
+  layout: map?
+}
+
+/// A permit and who holds it, as the gate shows them.
+read permitCard @of(Permit) @alias(card) @allow(kind: admin) @allow(kind: keeper) {
+  /// The language of the greeting.
+  locale: string!
+} -> PermitCard
+
+/// Who went through which gate, oldest first.
+read recentPassages @of(Passage) @max(50) @retain(at, 30d) -> [PassageLine]
+```
+
+`@of` names the entity, record or aggregate the read starts at. `-> Out` is
+about the one row the caller names, by `id` or by [`key`](#addressing-by-a-natural-key).
+`-> [Out]` is a page, and an aggregate needs `@table` for one. `loom generate`
+writes the types and a stub for you to fill in:
+
+```go
+func (h *PermitCardRead) PermitCard(ctx context.Context, row loom.ReadRow[loomgen.Permit], args *loomgen.PermitCardArgs) (*loomgen.PermitCard, error) {
+	out := &loomgen.PermitCard{Code: row.State.Code, Greeting: greet(args.Locale), Layout: row.State.Layout}
+	if row.State.HolderId == uuid.Nil {
+		return out, nil // holder is null
+	}
+	found, err := loom.GetRecord(ctx, "Holder", row.Namespace, row.State.HolderId)
+	if err != nil {
+		return nil, err
+	}
+	if holder, ok := found.(*loomgen.Holder); ok {
+		out.Holder = &loomgen.HolderCard{Name: holder.Name}
+	}
+	return out, nil
+}
+```
+
+```graphql
+{ card(namespace: "acme", key: {code: "p7"}, locale: "nl") { greeting holder { name } layout } }
+```
+
+```
+GET /api/permitCard?namespace=acme&key={"code":"p7"}&locale=nl&fields=greeting,holder.name        (URL-encoded)
+```
+
+Over MCP the same read is found by `search` and run by `get`, or by `list` for
+a page. The `///` texts are in the schema and in OpenAPI.
+
+**Who may see what.** A caller passes the `@role` and `@allow` of the type the
+read starts at and those of the read. Rules about the row take rows out of a
+page. A field the caller may not see is unset in `row.State` and named in
+`row.Hidden`; a `@secret` is never there, and on a page neither is a `@pii`
+field. Loom does not check what your code reads besides, the holder above:
+the read's own `@allow` is the place to say who may have it.
+
+**Nothing there.** A read of one row answers `null` when there is no row, or
+when your code returns nil. With `@missing(error)` it is the error
+`NOT_FOUND`, 404 over REST. A caller whose rules depend on the row is refused
+in the same words for a missing row as for a hidden one.
+
+**Pages.** A page takes `where`, `order`, `limit` and `after` as a list does,
+and each output has a `cursor`. Return one output for each row, in order.
+
+- `anyOf` is groups of conditions. A row must pass every condition of one
+  group, besides what is in `where`. `HAS` is for a list with one of the
+  values in it, or text that contains one:
+
+  ```graphql
+  { recentPassages(namespace: "acme", anyOf: [
+      {all: [{field: "zone", op: IN, values: ["staff", "plant"]}, {field: "tags", op: HAS, values: ["late"]}]},
+      {all: [{field: "gate", op: EQ, values: ["north"]}]}
+    ]) { at gate cursor } }
+  ```
+
+- `@max(50)` refuses a larger `limit` with `LIMIT_EXCEEDED`, and `max` in the
+  error's extensions. Without it a limit over 500 is cut to 500.
+- `@retain(at, 30d)` keeps the page to rows no older than that, oldest first,
+  and it takes no `order`. It hides older rows and deletes none. A cursor from
+  before the window is refused with `CURSOR_EXPIRED`, 410 over REST. The
+  extensions have `restart`, the cursor to go on from, and `retainedFrom`. The
+  field is `updated_at`, or a required timestamp of something `@table`.
+
+**A field from elsewhere.** A `graphql.Join` on the output type adds a field
+at the deployment, and its `Returns` may be a scalar such as `"Int"` or
+`"String"`. The parent has the `namespace` and `id` of the row the output was
+made of, unless the type has fields of those names.
+
+#### The composed schema as a file
+
+`loom graphql` writes one service's fragment. `graphql.SDL` writes what the
+gateway serves: every service, the joins and `Config.Fields`. Give it to a
+client generator:
+
+```go
+gateway, err := graphql.New(cfg)
+sdl, err := graphql.SDL(gateway)
+err = os.WriteFile("schema.graphql", sdl, 0o644)
+```
+
+It has the types, arguments and descriptions, and not who may run what:
+`graphql.OpenAPI` says that. The same gateway gives the same bytes.
+
 ### REST: the gateway without GraphQL
 
 `graphql.REST` serves the same gateway to callers that want plain HTTP:

@@ -47,7 +47,8 @@ type OpenAPIOptions struct {
 //	x-loom-roles     the caller holds one of these roles in the namespace
 //	x-loom-allow     and one of these rules holds; `when` says it in short, as
 //	                 a refusal does, and the rest has each condition whole
-//	x-loom-also      and the same of each of these (an upload's other commands)
+//	x-loom-also      and the same of each of these (an upload's other commands,
+//	                 a declared read's own)
 //
 // These are what the schema declares: Config.Policy may ask for more, or less.
 // x-loom-settings lists the settings the services declare. x-loom-streams
@@ -230,13 +231,16 @@ func (w *openAPIWriter) read(op *gateway.Operation, tag string, byID bool) map[s
 	if argOf(op, "id") != nil {
 		refused = append(refused, "404")
 	}
+	if w.h.gates[op.Name].expires {
+		refused = append(refused, "410")
+	}
 	if byID {
 		id += ".byId" // no GraphQL name has a dot
 	}
 	out := w.operation(op, id, tag, refused...)
 	params := []any{}
 	for _, arg := range op.Args {
-		if byID && arg.Name == "key" && arg.Type.Name == keyInputName(op.Type.Name) {
+		if byID && arg.Name == "key" && takesKey(op) {
 			continue // the path has said which one
 		}
 		p := w.queryParam(arg)
@@ -443,7 +447,7 @@ func jsonContent(schema map[string]any) map[string]any {
 }
 
 // refusalNames is the statuses REST refuses with, by their response's name.
-var refusalNames = map[string]string{"400": "BadRequest", "401": "Unauthenticated", "403": "Forbidden", "404": "NotFound", "409": "Conflict", "422": "Rejected", "429": "Throttled"}
+var refusalNames = map[string]string{"400": "BadRequest", "401": "Unauthenticated", "403": "Forbidden", "404": "NotFound", "409": "Conflict", "410": "Expired", "422": "Rejected", "429": "Throttled"}
 
 var refusalDocs = map[string]string{
 	"BadRequest":      "The request is wrong.",
@@ -451,6 +455,7 @@ var refusalDocs = map[string]string{
 	"Forbidden":       "The caller may not: by its role, a rule, a policy or the approval's own terms.",
 	"NotFound":        "There is none.",
 	"Conflict":        "The write lost a race. Read again before another try.",
+	"Expired":         "The cursor is older than what the read keeps. The extensions' `restart` is the cursor to go on from.",
 	"Rejected":        "The command rejected.",
 	"Throttled":       "Too many requests, or open streams, for this caller.",
 }

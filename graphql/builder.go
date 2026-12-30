@@ -61,6 +61,8 @@ type builder struct {
 	// built: the names versionField leaves to them.
 	joinFields map[[2]string]bool
 	final      Final // Config.Final
+	// reads is the types declared reads answer with (reads.go).
+	reads readTypes
 }
 
 // gated records root fields' gates for probes.
@@ -319,6 +321,9 @@ func (b *builder) service(cli *loom.Client) error {
 		if err := b.addSub(lowerFirst(entity)+"Changed", entGate, b.described(b.docChanged(cli, obj, entGate, "", entFrom), "The "+entity+" as it is now, null while it does not exist, then again on every change.", entity)); err != nil {
 			return err
 		}
+	}
+	if err := b.declaredReads(cli); err != nil {
+		return err
 	}
 	return b.seriesService(cli)
 }

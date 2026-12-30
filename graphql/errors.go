@@ -3,6 +3,7 @@ package graphql
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 
 	"github.com/graphql-go/graphql/gqlerrors"
@@ -24,6 +25,15 @@ const (
 	// SettingConflict refuses a setSetting or resetSetting whose
 	// expectedRevision is not the setting's (loom.ErrSettingConflict).
 	SettingConflict = "SETTING_CONFLICT"
+	// NotFound is a declared read's @missing(error): there is no such row.
+	NotFound = "NOT_FOUND"
+	// CursorExpired refuses a cursor older than a read's @retain window.
+	// `restart` beside it is the cursor to go on from, the oldest row still
+	// kept, and `retainedFrom` the time that window opened.
+	CursorExpired = "CURSOR_EXPIRED"
+	// LimitExceeded refuses a page larger than a read's @max, which `max`
+	// beside it says.
+	LimitExceeded = "LIMIT_EXCEEDED"
 )
 
 // codedError is an error a client can tell from others by its code.
@@ -31,6 +41,18 @@ type codedError struct{ code, msg string }
 
 func (e *codedError) Error() string              { return e.msg }
 func (e *codedError) Extensions() map[string]any { return map[string]any{"code": e.code} }
+
+// detailedError is a codedError with more for the client to act on.
+type detailedError struct {
+	codedError
+	more map[string]any
+}
+
+func (e *detailedError) Extensions() map[string]any {
+	out := e.codedError.Extensions()
+	maps.Copy(out, e.more)
+	return out
+}
 
 // deniedError is a refusal of the caller, by the Policy or a field's rules.
 // It reads as the error it wraps.

@@ -78,6 +78,9 @@ type Row struct {
 	// @table aggregate. Zero on entities and records, which have none, and
 	// on a mirror row Migrate has not versioned.
 	Version int `json:"version,omitempty"`
+	// Hidden names the state fields left out of Data because the caller of
+	// a declared read is not shown them (ReadRow). No query sets it.
+	Hidden []string `json:"-"`
 }
 
 // Cursor marks a page boundary for keyset pagination: the OrderBy

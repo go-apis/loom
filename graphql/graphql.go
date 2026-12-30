@@ -25,7 +25,7 @@ import (
 type Join struct {
 	OnType  string // GraphQL type name the field hangs off, e.g. "FormList"
 	Field   string // e.g. "recipient"
-	Returns string // result type name; must exist in the composed schema
+	Returns string // result type name, which must exist in the composed schema, or a scalar as Field.Returns has it
 	List    bool
 	// Doc is the field's description in the schema, and in the documents
 	// written from it.
@@ -45,7 +45,7 @@ type Join struct {
 // Resolvers read the caller through AccessFrom(ctx) (Access.Claims for
 // identity) and typically do their own scoped queries; note custom
 // fields are composed at the deployment, so the `loom graphql` SDL
-// artifact does not carry them.
+// artifact does not carry them: SDL writes the schema that does.
 type Field struct {
 	On   string // "Query", "Mutation" or "Subscription"
 	Name string // the root field name, e.g. "myOrgs"
@@ -179,6 +179,10 @@ func New(cfg Config) (http.Handler, error) {
 	}
 	for _, j := range cfg.Joins {
 		b.joinFields[[2]string{j.OnType, j.Field}] = true
+	}
+	var err error
+	if b.reads, err = readTypesOf(cfg.Services); err != nil {
+		return nil, err
 	}
 	for _, cli := range cfg.Services {
 		if err := b.service(cli); err != nil {
