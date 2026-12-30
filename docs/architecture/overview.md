@@ -41,6 +41,7 @@ limits separate from normal project loading. For schema branches see
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
 | Aggregate reads | [reads](../../client_read.go) | `Load` |
+| Reads inside a handler or reaction | [handler reads](../../reader.go) | `QueryRecords` |
 | Batched entity reads | [reads](../../client_read.go) | `Entities` |
 | HTTP routes | [API](../../api.go) | `HTTPHandler` |
 | Operator routes alone | [API](../../api.go) | `OperatorHandler` |

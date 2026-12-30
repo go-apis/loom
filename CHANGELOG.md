@@ -20,6 +20,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `loom.QueryRecords(ctx, …)` and `loom.QueryEntities(ctx, …)` list from inside a handler or reaction,
+  as `loom.GetRecord` and `loom.Load` read one. In a command handler or policy they run on the dispatch's
+  own transaction, so they need no second pooled connection and see what its earlier commands wrote. A
+  `StateReader` of your own must implement `loom.QueryReader` to answer them; `loomtest.Reader` does,
+  through its `Query` field ([guide](README.md#the-loop)).
 - `@allow` can compare the stored row: `this.region in caller.regions`, `this.status in [open, moving]`,
   `this.tags contains urgent`, `this.closed_at blank`, `exists Grant(depot_id: this.depot_id, …)` and
   their negations, with `kind in [a, b]` for the caller. `scope name(…)` names conditions for rules to

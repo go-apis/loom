@@ -108,8 +108,12 @@ ordinary Go files implementing generated interfaces. Everything else
 regenerates on every run.
 
 Handlers read state through their context — `loom.Load`, `loom.GetRecord`,
-`loom.GetEntity` — so handler structs hold only genuine external
-dependencies, and there's no client to plumb into the registry. Reads are
+`loom.GetEntity`, and `loom.QueryRecords` and `loom.QueryEntities` for
+lists — so handler structs hold only genuine external dependencies, and
+there's no client to plumb into the registry. In a command handler or a
+policy they read on the dispatch's own transaction: they need no second
+pooled connection, and they see the records and `@table` aggregates its
+earlier commands wrote (a projection's entity still lags). Reads are
 the only injected capability: dispatching from inside a handler would nest
 units of work, so reactions return commands instead.
 

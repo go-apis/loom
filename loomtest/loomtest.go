@@ -35,11 +35,15 @@ import (
 )
 
 // Reader is a fake StateReader for reactions that read state: register
-// what Lookup should find.
+// what Lookup should find. It is a loom.QueryReader too, answered by Query.
 type Reader struct {
 	Aggregates map[string]loom.AggregateState // key: name/namespace/id
 	Entities   map[string]loom.EntityState
 	Records    map[string]any
+	// Query answers loom.QueryRecords and loom.QueryEntities; name is the
+	// record or entity. The harness applies none of q itself. Nil finds no
+	// rows.
+	Query func(name string, q loom.Query) ([]loom.Row, error)
 }
 
 func key(name, ns string, id uuid.UUID) string { return name + "/" + ns + "/" + id.String() }
@@ -66,6 +70,17 @@ func (r *Reader) Record(ctx context.Context, name, ns string, id uuid.UUID) (any
 
 func (r *Reader) Entity(ctx context.Context, name, ns string, id uuid.UUID) (loom.EntityState, error) {
 	return r.Entities[key(name, ns, id)], nil
+}
+
+func (r *Reader) QueryRecords(ctx context.Context, name string, q loom.Query) ([]loom.Row, error) {
+	if r.Query == nil {
+		return nil, nil
+	}
+	return r.Query(name, q)
+}
+
+func (r *Reader) QueryEntities(ctx context.Context, name string, q loom.Query) ([]loom.Row, error) {
+	return r.QueryRecords(ctx, name, q)
 }
 
 // --- aggregates and records ---

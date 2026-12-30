@@ -399,7 +399,7 @@ func sortedTables(tables map[string]*tableSQL) []*tableSQL {
 
 // queryTable is the typed-table twin of queryDocs: same Query in, same Row
 // out, but filters and ORDER BY compile to real columns — no jsonb casts.
-func (c *Client) queryTable(ctx context.Context, ts *tableSQL, q Query) ([]Row, error) {
+func (c *Client) queryTable(ctx context.Context, db querier, ts *tableSQL, q Query) ([]Row, error) {
 	build := tableListSQL
 	if ts.sqlite {
 		build = sqliteTableListSQL
@@ -409,7 +409,7 @@ func (c *Client) queryTable(ctx context.Context, ts *tableSQL, q Query) ([]Row, 
 	if err != nil {
 		return nil, err
 	}
-	return c.scanRowList(ctx, query, args, q.versioned)
+	return c.scanRowList(ctx, db, query, args, q.versioned)
 }
 
 // tableListSQL builds the @table list read. Pure, so the SQL shape is

@@ -114,7 +114,7 @@ func BenchmarkSQLiteDocumentQueries(b *testing.B) {
 		b.Run("projection_shape/"+shape.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				rows, err := c.scanRows(ctx, shape.sql, args)
+				rows, err := c.scanRows(ctx, c.db, shape.sql, args)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -168,8 +168,14 @@ var fieldRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 // QueryEntities searches a read model: a projection's entity, or a @table
 // aggregate's state mirror (registered under the aggregate's name).
 func (c *Client) QueryEntities(ctx context.Context, entity string, q Query) ([]Row, error) {
+	return c.queryEntities(ctx, c.db, entity, q)
+}
+
+// queryEntities is QueryEntities on db: the pool, or a unit of work's
+// transaction.
+func (c *Client) queryEntities(ctx context.Context, db querier, entity string, q Query) ([]Row, error) {
 	if table := c.tables[entity]; table != nil {
-		return c.queryTable(ctx, table, q)
+		return c.queryTable(ctx, db, table, q)
 	}
 	found := false
 	for _, p := range c.reg.Projections {
@@ -180,11 +186,17 @@ func (c *Client) QueryEntities(ctx context.Context, entity string, q Query) ([]R
 	if !found {
 		return nil, fmt.Errorf("loom: unknown entity %s", entity)
 	}
-	return c.queryDocs(ctx, "loom_entities", "entity_type", entity, q)
+	return c.queryDocs(ctx, db, "loom_entities", "entity_type", entity, q)
 }
 
 // QueryRecords searches state-of-record objects.
 func (c *Client) QueryRecords(ctx context.Context, record string, q Query) ([]Row, error) {
+	return c.queryRecords(ctx, c.db, record, q)
+}
+
+// queryRecords is QueryRecords on db: the pool, or a unit of work's
+// transaction.
+func (c *Client) queryRecords(ctx context.Context, db querier, record string, q Query) ([]Row, error) {
 	found := false
 	for _, r := range c.reg.Records {
 		if r.Name == record {
@@ -194,16 +206,16 @@ func (c *Client) QueryRecords(ctx context.Context, record string, q Query) ([]Ro
 	if !found {
 		return nil, fmt.Errorf("loom: unknown record %s", record)
 	}
-	return c.queryDocs(ctx, "loom_records", "record_type", record, q)
+	return c.queryDocs(ctx, db, "loom_records", "record_type", record, q)
 }
 
-func (c *Client) queryDocs(ctx context.Context, table, typeCol, typeName string, q Query) ([]Row, error) {
+func (c *Client) queryDocs(ctx context.Context, db querier, table, typeCol, typeName string, q Query) ([]Row, error) {
 	q.rows = c.rows
 	query, args, err := docsListSQLForStore(table, typeCol, typeName, c.reg.Service, q, c.pool == nil)
 	if err != nil {
 		return nil, err
 	}
-	return c.scanRows(ctx, query, args)
+	return c.scanRows(ctx, db, query, args)
 }
 
 // docsListSQL builds the jsonb-document list read. Pure, so the SQL shape
@@ -459,13 +471,13 @@ func buildObjectSQL(pairs []string) string {
 
 // scanRows runs a list read and scans its (id, namespace, updated_at, doc)
 // rows.
-func (c *Client) scanRows(ctx context.Context, query string, args []any) ([]Row, error) {
-	return c.scanRowList(ctx, query, args, false)
+func (c *Client) scanRows(ctx context.Context, db querier, query string, args []any) ([]Row, error) {
+	return c.scanRowList(ctx, db, query, args, false)
 }
 
 // scanRowList is scanRows, with the version column of a versioned query.
-func (c *Client) scanRowList(ctx context.Context, query string, args []any, versioned bool) ([]Row, error) {
-	rows, err := c.db.Query(ctx, query, args...)
+func (c *Client) scanRowList(ctx context.Context, db querier, query string, args []any, versioned bool) ([]Row, error) {
+	rows, err := db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

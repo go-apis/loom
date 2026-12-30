@@ -11,9 +11,10 @@ import (
 // an external call from several aggregates, a reaction filling a command
 // from its own read model. The runtime injects read access into every
 // handler invocation, so implementations call loom.Load/GetRecord/
-// GetEntity on the ctx they were given instead of holding a client. This
-// keeps handler structs to genuine external dependencies and kills the
-// set-the-client-after-New wiring dance.
+// GetEntity, or QueryRecords/QueryEntities for a list, on the ctx they were
+// given instead of holding a client. This keeps handler structs to genuine
+// external dependencies and kills the set-the-client-after-New wiring
+// dance.
 //
 // Reads are deliberately the only capability injected: dispatching from
 // inside a handler would nest units of work — return commands instead.
@@ -34,6 +35,14 @@ type StateReader interface {
 	Load(ctx context.Context, aggregate, namespace string, id uuid.UUID) (AggregateState, int, error)
 	Record(ctx context.Context, record, namespace string, id uuid.UUID) (any, error)
 	Entity(ctx context.Context, entity, namespace string, id uuid.UUID) (EntityState, error)
+}
+
+// QueryReader is what handlers see behind loom.QueryRecords/QueryEntities.
+// It is apart from StateReader so that a fake written before it still is
+// one: a list read through a StateReader that is no QueryReader fails.
+type QueryReader interface {
+	QueryRecords(ctx context.Context, record string, q Query) ([]Row, error)
+	QueryEntities(ctx context.Context, entity string, q Query) ([]Row, error)
 }
 
 type readerKey struct{}
@@ -72,12 +81,32 @@ func (r txReader) Entity(ctx context.Context, entity, namespace string, id uuid.
 	return r.c.entity(ctx, r.q, entity, namespace, id)
 }
 
+func (r txReader) QueryRecords(ctx context.Context, record string, q Query) ([]Row, error) {
+	return r.c.queryRecords(ctx, r.q, record, q)
+}
+
+func (r txReader) QueryEntities(ctx context.Context, entity string, q Query) ([]Row, error) {
+	return r.c.queryEntities(ctx, r.q, entity, q)
+}
+
 func reader(ctx context.Context) (StateReader, error) {
 	c, ok := ctx.Value(readerKey{}).(StateReader)
 	if !ok {
 		return nil, fmt.Errorf("loom: no runtime in context — reads are available inside handlers and reactions")
 	}
 	return c, nil
+}
+
+func queryReader(ctx context.Context) (QueryReader, error) {
+	r, err := reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q, ok := r.(QueryReader)
+	if !ok {
+		return nil, fmt.Errorf("loom: %T cannot list — it must implement loom.QueryReader too", r)
+	}
+	return q, nil
 }
 
 // Load folds and returns an aggregate's current state and version, from
@@ -108,4 +137,27 @@ func GetEntity(ctx context.Context, entity, namespace string, id uuid.UUID) (Ent
 		return nil, err
 	}
 	return c.Entity(ctx, entity, namespace, id)
+}
+
+// QueryRecords is Client.QueryRecords from inside a handler or reaction.
+// In a unit of work it lists what the unit's earlier commands wrote too; the
+// record a command is handling is written once its handler returns.
+func QueryRecords(ctx context.Context, record string, q Query) ([]Row, error) {
+	r, err := queryReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.QueryRecords(ctx, record, q)
+}
+
+// QueryEntities is Client.QueryEntities from inside a handler or reaction.
+// In a unit of work it lists the @table aggregates the unit's earlier
+// commands wrote too. A projection's entity follows the log after the
+// commit, so it does not show the unit's events yet.
+func QueryEntities(ctx context.Context, entity string, q Query) ([]Row, error) {
+	r, err := queryReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.QueryEntities(ctx, entity, q)
 }

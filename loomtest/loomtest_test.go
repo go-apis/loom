@@ -45,3 +45,29 @@ func TestReactionScenario(t *testing.T) {
 			CustomerId:  customer, AmountCents: 4000, Currency: "USD",
 		})
 }
+
+// A reaction under test lists through the reader's Query.
+func TestReaderQuery(t *testing.T) {
+	list := func(r *loomtest.Reader) []loom.Row {
+		t.Helper()
+		ctx := loom.WithStateReader(t.Context(), r)
+		notes, err := loom.QueryRecords(ctx, "Note", loom.Query{Namespace: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		things, err := loom.QueryEntities(ctx, "Thing", loom.Query{Namespace: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(notes, things...)
+	}
+	if rows := list(&loomtest.Reader{}); len(rows) != 0 {
+		t.Fatalf("an empty reader lists %+v", rows)
+	}
+	rows := list(&loomtest.Reader{Query: func(name string, q loom.Query) ([]loom.Row, error) {
+		return []loom.Row{{ID: name, Namespace: q.Namespace}}, nil
+	}})
+	if len(rows) != 2 || rows[0].ID != "Note" || rows[1].ID != "Thing" || rows[0].Namespace != "t" {
+		t.Fatalf("listed %+v", rows)
+	}
+}

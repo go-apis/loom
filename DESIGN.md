@@ -736,10 +736,10 @@ generated switches, folds from generated assignments.
   second deadlocks the pool once every connection is held that way, and
   under load that is a matter of time (readLog opening @pii fields with
   its rows still open did it on 2026-10-30). A handler's or policy's
-  `loom.Load`/`GetRecord`/`GetEntity` runs on the dispatch's own
-  transaction for the same reason: that transaction holds the log lock,
-  the dispatches queued on the lock hold the pool, and a policy read on
-  the pool hung mesh-api on 2026-10-30.
+  `loom.Load`/`GetRecord`/`GetEntity`/`QueryRecords`/`QueryEntities`
+  runs on the dispatch's own transaction for the same reason: that
+  transaction holds the log lock, the dispatches queued on the lock hold
+  the pool, and a policy read on the pool hung mesh-api on 2026-10-30.
 - **The log lock is waited for with a deadline** (`Config.LogLockWait`,
   default 15s). A unit holds it for milliseconds; one that holds it for
   longer is stuck on something outside its transaction, and unbounded,
@@ -915,7 +915,8 @@ generated switches, folds from generated assignments.
   plain `slog.NewJSONHandler` writes `level`, which Cloud Logging does
   not read, and `severity>=ERROR` never finds `runner step failed`.
 - **Context-injected reads**: every handler/reaction invocation carries
-  read access (`loom.Load`/`GetRecord`/`GetEntity` on the ctx), so
+  read access (`loom.Load`/`GetRecord`/`GetEntity`, and
+  `QueryRecords`/`QueryEntities` for lists, on the ctx), so
   implementations never hold a client and registries wire without the
   set-client-after-New dance. Reads only — dispatch from inside a handler
   would nest units of work; reactions return commands. Inside a unit of

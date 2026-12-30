@@ -101,7 +101,7 @@ func (c *Client) QueryAdded(ctx context.Context, aggregate string, q Query, afte
 	found := map[key]Row{}
 	for ns, ids := range byNamespace {
 		q.Namespace, q.AllNamespaces, q.ids = ns, false, ids
-		got, err := c.queryTable(ctx, table, q)
+		got, err := c.queryTable(ctx, c.db, table, q)
 		if err != nil {
 			return AddedPage{}, err
 		}
