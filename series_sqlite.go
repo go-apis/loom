@@ -20,7 +20,7 @@ import (
 //   - migrate runs the plain (never the partitioned) DDL, adds a time
 //     index, and diffs columns through PRAGMA table_info — additive only,
 //     incompatible drift reported, exactly like Postgres;
-//   - @retain is a DELETE of rows older than the retention day cutoff,
+//   - retention is a DELETE of rows older than the cutoff (seriesCutoff),
 //     at Migrate and at every MaintainSeries tick (no partitions);
 //   - range and bucket reads select the real columns and assemble docs
 //     and aggregates in Go: SQLite has no to_jsonb, date_trunc,
@@ -91,16 +91,15 @@ func (c *Client) sqliteSeriesLiveColumns(ctx context.Context, table string) (map
 	return out, rows.Err()
 }
 
-// sqliteSeriesExpire deletes this service's rows of every @retain series
-// older than the retention cutoff — the same day boundary the Postgres
-// partition drop uses (UTC midnight, RetainDays back).
+// sqliteSeriesExpire deletes this service's rows of every series that has a
+// retention and are older than its cutoff — for @retain the same day
+// boundary the Postgres partition drop uses (UTC midnight, RetainDays back).
 func (c *Client) sqliteSeriesExpire(ctx context.Context) error {
-	today := time.Now().UTC().Truncate(24 * time.Hour)
 	for _, ss := range sortedSeries(c.series) {
-		if ss.def.RetainDays <= 0 {
+		if c.seriesRetentionSeconds(ss.def) == 0 {
 			continue
 		}
-		cutoff := today.AddDate(0, 0, -ss.def.RetainDays)
+		cutoff := c.seriesCutoff(ss.def, time.Now())
 		if _, err := c.db.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE service=?1 AND %s < ?2`,
 			ss.def.Table, quoteIdent(ss.def.Time)), c.reg.Service, cutoff); err != nil {
 			return fmt.Errorf("loom: expire %s: %w", ss.def.Table, err)

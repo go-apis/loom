@@ -1112,7 +1112,10 @@ generated switches, folds from generated assignments.
   (the table is the only copy), which is why the additive column diff
   reports incompatible drift for hand migration instead of the
   drop-Migrate-Rebuild remediation, and why Reset's sweep is the only
-  thing that ever empties one.
+  thing that ever empties one. Rows expire by `@retain`, in whole days,
+  or by `Config.SeriesRetention`, to the second (`seriesretention.go`);
+  Migrate reconciles the TimescaleDB policy and the partition functions
+  with whichever applies.
 - **HTTP API** (`api.go` / `query.go`): the registry drives a complete
   mounted surface — command dispatch, filtered entity/record queries
   (validated field names, parameterized values, typed numeric/bool

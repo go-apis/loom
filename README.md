@@ -635,7 +635,27 @@ whose table already exists unpartitioned is reported as drift for a
 hand migration, like any other incompatible series change.
 
 `Config.SeriesPartitionAhead` sets how many days ahead the partitions
-are kept (default 7). A deployment that runs Migrate as the schema
+are kept (default 7).
+
+`Config.SeriesRetention` overrides how long a series keeps its rows
+without changing the schema, by series name and to the second:
+
+```go
+cfg.SeriesRetention = map[string]time.Duration{"ReqSample": 90 * time.Minute}
+```
+
+A series it does not name keeps its `@retain`, or every row without one;
+a series without `@retain` can be named too. Maintenance deletes the rows
+older than an override exactly, where `@retain` alone expires whole days.
+It runs hourly, so call `MaintainSeries` yourself if that is too seldom.
+Migrate brings the retention the database holds in line, also after an
+override is removed: the TimescaleDB policy is moved, or removed from a
+series that keeps everything, and the functions below are rewritten. So
+give Migrate and the serving process the same map, and run Migrate after
+a change. Before that, the old policy or function still applies if it is
+the shorter one.
+
+A deployment that runs Migrate as the schema
 owner and serves as a role with DML rights only works too: Migrate
 leaves two `SECURITY DEFINER` functions per service,
 `loom_series_partition_<service>(tbl, day)` and

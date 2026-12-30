@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -75,7 +76,7 @@ func (c *Client) migrateSeries(ctx context.Context) error {
 	var drift []string
 	for _, ss := range sortedSeries(c.series) {
 		def := ss.def
-		retained := def.RetainDays > 0 && def.PartitionDDL != ""
+		retained := partitionedSeries(def)
 		if retained && !timescale {
 			// A @retain series on plain Postgres is range-partitioned by
 			// day so expiry is DROP TABLE. An existing unpartitioned table
@@ -103,12 +104,8 @@ func (c *Client) migrateSeries(ctx context.Context) error {
 				def.Table, def.Time); err != nil {
 				return fmt.Errorf("loom: hypertable %s: %w", def.Table, err)
 			}
-			if def.RetainDays > 0 {
-				if _, err := c.db.Exec(ctx,
-					`SELECT add_retention_policy($1::regclass, ($2::text)::interval, if_not_exists => TRUE)`,
-					def.Table, fmt.Sprintf("%d days", def.RetainDays)); err != nil {
-					return fmt.Errorf("loom: retention policy %s: %w", def.Table, err)
-				}
+			if err := c.migrateSeriesRetentionPolicy(ctx, def); err != nil {
+				return err
 			}
 		} else {
 			if _, err := c.db.Exec(ctx, fmt.Sprintf(
@@ -157,7 +154,18 @@ func (c *Client) migrateSeries(ctx context.Context) error {
 			"loom: incompatible series drift (series data is NOT rebuildable — migrate the column by hand):\n  - %s",
 			strings.Join(drift, "\n  - "))
 	}
-	return nil
+	if len(c.seriesRetention) == 0 || migrationmode.PreservingExisting(ctx) {
+		return nil
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
+	if err := c.expireSeriesRows(ctx, tx, timescale); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // tableShape reports whether a table exists and whether it is a
@@ -176,15 +184,18 @@ func (c *Client) tableShape(ctx context.Context, table string) (exists, partitio
 // a missing day repairs itself too).
 const defaultSeriesPartitionAhead = 7
 
-// MaintainSeries does the periodic upkeep every @retain series needs on
-// plain Postgres: create the next days' partitions and drop the ones
-// past retention. The runner calls it hourly; Migrate calls it once. It
-// is a no-op on TimescaleDB, where the retention policy does the work.
+// MaintainSeries does the periodic upkeep of every series that expires its
+// rows. For @retain on plain Postgres it creates the next days' partitions
+// and drops the ones past retention; on TimescaleDB the retention policy
+// does that work. For a series in Config.SeriesRetention it also deletes
+// the rows older than that, to the second, on every engine. The runner calls
+// it hourly, so a row can outlive a shorter retention by that much; call it
+// more often if that matters. Migrate does the same work once.
 func (c *Client) MaintainSeries(ctx context.Context) error {
 	if c.pool == nil {
 		return c.sqliteSeriesExpire(ctx) // no partitions: expiry is a DELETE
 	}
-	if c.seriesTimescale {
+	if c.seriesTimescale && len(c.seriesRetention) == 0 {
 		return nil
 	}
 	// One replica at a time: CREATE/DROP of the same partition from two
@@ -205,46 +216,68 @@ func (c *Client) MaintainSeries(ctx context.Context) error {
 	if !locked {
 		return nil
 	}
-	// A runtime role without DDL rights maintains through the functions
-	// Migrate created as the owner (seriesfuncs.go).
-	if ok, err := c.haveSeriesFuncs(ctx, tx); err != nil {
-		return err
-	} else if ok {
-		if _, err := tx.Exec(ctx, `SELECT `+c.seriesFuncName("maintain")+`($1)`, c.seriesAhead); err != nil {
-			return fmt.Errorf("loom: series maintenance: %w", err)
+	timescale := c.seriesTimescale
+	if !timescale {
+		if timescale, err = c.maintainAllPartitions(ctx, tx); err != nil {
+			return err
 		}
-		return tx.Commit(ctx)
 	}
-	for _, ss := range sortedSeries(c.series) {
-		if ss.def.RetainDays > 0 && ss.def.PartitionDDL != "" {
-			if err := c.maintainSeriesPartitions(ctx, tx, ss.def); err != nil {
-				return err
-			}
-		}
+	if err := c.expireSeriesRows(ctx, tx, timescale); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// maintainAllPartitions keeps the partitions of every @retain series, for a
+// client that has not seen TimescaleDB itself. It reports whether the
+// database has it after all, because another process ran Migrate; there are
+// no partitions to keep then.
+func (c *Client) maintainAllPartitions(ctx context.Context, tx dbConn) (timescale bool, err error) {
+	partitioned := slices.DeleteFunc(sortedSeries(c.series), func(ss *seriesSQL) bool { return !partitionedSeries(ss.def) })
+	// A runtime role without DDL rights maintains through the functions
+	// Migrate created as the owner (seriesfuncs.go).
+	if len(partitioned) > 0 {
+		if ok, err := c.haveSeriesFuncs(ctx, tx); err != nil {
+			return false, err
+		} else if ok {
+			if _, err := tx.Exec(ctx, `SELECT `+c.seriesFuncName("maintain")+`($1)`, c.seriesAhead); err != nil {
+				return false, fmt.Errorf("loom: series maintenance: %w", err)
+			}
+			return false, nil
+		}
+	}
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb')`).Scan(&timescale); err != nil || timescale {
+		return timescale, err
+	}
+	for _, ss := range partitioned {
+		if err := c.maintainSeriesPartitions(ctx, tx, ss.def); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // maintainSeriesPartitions creates and drops def's partitions on db: the
 // pool in Migrate, the transaction that holds the lock in MaintainSeries.
 func (c *Client) maintainSeriesPartitions(ctx context.Context, db dbConn, def *SeriesDef) error {
-	today := time.Now().UTC().Truncate(24 * time.Hour)
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	cutoff := c.seriesCutoff(def, now).Truncate(24 * time.Hour) // the day it falls in
 	for i := -1; i <= c.seriesAhead; i++ {
 		day := today.AddDate(0, 0, i)
-		part := seriesPartitionName(def.Table, day)
-		if _, err := db.Exec(ctx, fmt.Sprintf(
-			`CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')`,
-			part, def.Table, day.Format("2006-01-02"), day.AddDate(0, 0, 1).Format("2006-01-02"))); err != nil {
-			return fmt.Errorf("loom: partition %s: %w", part, err)
+		if day.Before(cutoff) {
+			continue
+		}
+		if err := createSeriesPartition(ctx, db, def.Table, day); err != nil {
+			return err
 		}
 	}
 	if migrationmode.PreservingExisting(ctx) {
 		return nil
 	}
-	cutoff := today.AddDate(0, 0, -def.RetainDays)
-	rows, err := db.Query(ctx, `
-		SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
-		WHERE i.inhparent = $1::regclass AND c.relname LIKE $2`, def.Table, def.Table+"_p________")
+	rows, err := db.Query(ctx, `SELECT name FROM (`+seriesPartitionsSQL("$1::regclass")+`) p
+		WHERE name LIKE $2 AND ends <= $3::timestamptz`, def.Table, def.Table+"_p________", cutoff)
 	if err != nil {
 		return fmt.Errorf("loom: list partitions %s: %w", def.Table, err)
 	}
@@ -255,10 +288,7 @@ func (c *Client) maintainSeriesPartitions(ctx context.Context, db dbConn, def *S
 			rows.Close()
 			return err
 		}
-		day, err := time.Parse("20060102", strings.TrimPrefix(name, def.Table+"_p"))
-		if err == nil && day.Before(cutoff) {
-			expired = append(expired, name)
-		}
+		expired = append(expired, name)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -268,6 +298,45 @@ func (c *Client) maintainSeriesPartitions(ctx context.Context, db dbConn, def *S
 		if _, err := db.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, name)); err != nil {
 			return fmt.Errorf("loom: drop partition %s: %w", name, err)
 		}
+	}
+	return nil
+}
+
+// seriesPartitionsSQL selects the name and the bounds of each partition of
+// parent, an SQL expression. Loom once wrote the bounds as bare dates, which
+// Postgres reads in the session's time zone, so a partition's name does not
+// tell which rows it holds: only its bounds do.
+func seriesPartitionsSQL(parent string) string {
+	return `SELECT name, bound[1]::timestamptz AS starts, bound[2]::timestamptz AS ends FROM (
+		SELECT c.relname AS name, regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([^'']+)''\) TO \(''([^'']+)''\)') AS bound
+		FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = ` + parent + `) b`
+}
+
+// seriesPartitionSpanSQL selects what the partition of a new day should hold:
+// that UTC day, moved at either end to meet a neighbour that does not begin
+// at UTC midnight, so the two neither overlap nor leave a gap. Nothing is
+// left for it when starts is not before ends. day is a timestamptz.
+func seriesPartitionSpanSQL(parent, day string) string {
+	return fmt.Sprintf(`SELECT
+		coalesce(max(ends) FILTER (WHERE starts <= %[2]s AND ends > %[2]s - interval '24 hours'), %[2]s) AS starts,
+		coalesce(min(starts) FILTER (WHERE starts > %[2]s AND starts < %[2]s + interval '48 hours'), %[2]s + interval '24 hours') AS ends
+		FROM (%[1]s) p`, seriesPartitionsSQL(parent), day)
+}
+
+// createSeriesPartition creates the partition of one UTC day, unless its rows
+// have a place already.
+func createSeriesPartition(ctx context.Context, db dbConn, table string, day time.Time) error {
+	part := seriesPartitionName(table, day)
+	var starts, ends time.Time
+	if err := db.QueryRow(ctx, seriesPartitionSpanSQL("$1::regclass", "$2::timestamptz"), table, day).Scan(&starts, &ends); err != nil {
+		return fmt.Errorf("loom: partition %s: %w", part, err)
+	}
+	if !starts.Before(ends) {
+		return nil
+	}
+	if _, err := db.Exec(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')`,
+		part, table, starts.UTC().Format(time.RFC3339Nano), ends.UTC().Format(time.RFC3339Nano))); err != nil {
+		return fmt.Errorf("loom: partition %s: %w", part, err)
 	}
 	return nil
 }
@@ -285,7 +354,7 @@ func (c *Client) ensureSeriesPartitionsFor(ctx context.Context, ss *seriesSQL, r
 	if timeIdx < 0 {
 		return nil
 	}
-	cutoff := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -ss.def.RetainDays)
+	cutoff := c.seriesCutoff(ss.def, time.Now()).Truncate(24 * time.Hour)
 	days := map[time.Time]bool{}
 	for _, row := range rows {
 		values := ss.def.Values(row)
@@ -321,11 +390,8 @@ func (c *Client) ensureSeriesPartitionsFor(ctx context.Context, ss *seriesSQL, r
 			}
 			continue
 		}
-		part := seriesPartitionName(ss.def.Table, day)
-		if _, err := c.db.Exec(ctx, fmt.Sprintf(
-			`CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')`,
-			part, ss.def.Table, day.Format("2006-01-02"), day.AddDate(0, 0, 1).Format("2006-01-02"))); err != nil {
-			return fmt.Errorf("loom: partition %s: %w", part, err)
+		if err := createSeriesPartition(ctx, c.db, ss.def.Table, day); err != nil {
+			return err
 		}
 	}
 	return nil

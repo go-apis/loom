@@ -213,11 +213,11 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	return nil
 }
 
-// hasRetainedSeries reports whether any series declares @retain; only
+// hasRetainedSeries reports whether any series expires its rows; only
 // then does the runner carry a maintenance loop.
 func (c *Client) hasRetainedSeries() bool {
 	for _, ss := range c.series {
-		if ss.def.RetainDays > 0 {
+		if c.seriesRetentionSeconds(ss.def) > 0 {
 			return true
 		}
 	}
@@ -225,8 +225,7 @@ func (c *Client) hasRetainedSeries() bool {
 }
 
 // runSeriesMaintenance keeps @retain series' day partitions created
-// ahead and drops the expired ones (plain Postgres; a no-op under a
-// TimescaleDB retention policy). Every instance runs it — the work is
+// ahead and expires what is past retention (MaintainSeries). Every instance runs it — the work is
 // idempotent (CREATE/DROP IF EXISTS), so two runners crossing is
 // harmless — and a failure just logs and waits for the next tick.
 func (c *Client) runSeriesMaintenance(ctx context.Context, every time.Duration) {

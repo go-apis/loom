@@ -70,7 +70,16 @@ func (c *Client) MigrationPlan(ctx context.Context) (MigrationPlan, error) {
 	if c.pool == nil && !strings.HasPrefix(c.sqlitePath, "file:") && (c.sqlitePath == ":memory:" || strings.ContainsAny(c.sqlitePath, "?#%")) {
 		return MigrationPlan{}, fmt.Errorf("loom: inspecting this SQLite client requires an unambiguous file-backed path")
 	}
-	return c.reg.MigrationSchema().Plan(ctx, c.pool, c.sqlitePath, c.sqliteListIndexes)
+	plan, err := c.reg.MigrationSchema().Plan(ctx, c.pool, c.sqlitePath, c.sqliteListIndexes)
+	if err != nil {
+		return plan, err
+	}
+	for _, ss := range sortedSeries(c.series) {
+		if keep, ok := c.seriesRetention[ss.def.Name]; ok {
+			plan.Limitations = append(plan.Limitations, fmt.Sprintf("%s: Config.SeriesRetention removes rows older than %s; affected rows unverified", ss.def.Table, keep))
+		}
+	}
+	return plan, nil
 }
 
 // Plan inspects one existing database. Supply exactly one PostgreSQL pool or SQLite

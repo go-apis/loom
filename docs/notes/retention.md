@@ -2,7 +2,7 @@
 
 Use this guide for **event payloads** on PostgreSQL or SQLite. This is not a
 TTL, a backup, or a mechanism for deleting projection rows. Time-series
-`@retain` is a separate, destructive policy. For a mixed audit projection,
+`@retain` (and its override, `Config.SeriesRetention`) is a separate, destructive policy. For a mixed audit projection,
 filter on the specific audit classes in the owning service instead of setting
 an age on every event of the aggregate.
 

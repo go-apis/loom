@@ -20,6 +20,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Config.SeriesRetention` overrides how long a series keeps its rows, by series name and to the
+  second. `MaintainSeries` deletes what is older on SQLite, PostgreSQL and TimescaleDB; series it
+  does not name keep the schema's `@retain`. Run `Migrate` with the same map after a change. It
+  now also reconciles what the database holds: on TimescaleDB an existing retention policy moves
+  to the configured age, where an edited `@retain` used to leave the old one in force, and
+  **a policy on a series with no retention is removed**, also one added by hand; name such a
+  series in the map instead. On plain PostgreSQL the partition functions of a schema with no
+  `@retain` series left are dropped ([guide](README.md#series-time-series-observations)).
+  Day partitions now begin at UTC midnight whatever the session's time zone, where `Migrate`
+  used the session's own, and expire by the rows they hold instead of the day in their name.
+  Partitions that exist stay as they are, and new ones join them without a gap.
 - A setting's change can be conditional on its revision. `SetSetting` and `ResetSetting` take
   `loom.ExpectRevision(revision)`, and `loom.NoSettingHistory` as the revision asks that the
   setting was never changed in the namespace. A stale one is `loom.ErrSettingConflict` and

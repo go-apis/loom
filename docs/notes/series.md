@@ -11,6 +11,7 @@ Code is in `series_sqlite.go`, and `series.go` hands off to it when
 | Migrate | DDL, BRIN or hypertable, `information_schema` diff | `SeriesDef.DDL` (never `PartitionDDL`), a btree index `<table>_time` on the time column, a diff through `pragma_table_info` |
 | Column diff | additive; type drift is an error | same: missing columns are added with `ALTER TABLE ... ADD COLUMN`, and a declared type that changed is reported as drift |
 | `@retain` | day partitions or a TimescaleDB policy | `DELETE` of rows before UTC midnight minus `RetainDays`, run at Migrate and on every `MaintainSeries` |
+| `Config.SeriesRetention` | the same with the override's age, then a `DELETE` of rows older than it, to the second | the `DELETE` alone, to the second |
 | Append / retract | `ON CONFLICT DO NOTHING` / row-value `IN` | the same SQL |
 | Range read | `to_jsonb(t)` | real columns, assembled into a doc in Go (times as RFC 3339, `jsonb` inline, booleans as booleans) |
 | Filters | text value cast by PostgreSQL | value parsed to the column type in Go (RFC 3339 times, ints, floats, bools); a bad value is an error. `like` is `loom_lower(col) LIKE loom_lower(?)` |
@@ -22,7 +23,7 @@ Code is in `series_sqlite.go`, and `series.go` hands off to it when
   held in memory only when percentiles are requested.
 - `Group` values for non-text dims are formatted by Go
   (`strconv`/RFC 3339), not by PostgreSQL's `::text`.
-- With `@retain`, rows older than the cutoff can still be appended. They
+- With a retention, rows older than the cutoff can still be appended. They
   are removed at the next `MaintainSeries` run. PostgreSQL rejects them
   instead, because their partition is missing.
 

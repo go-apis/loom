@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -189,6 +190,14 @@ type Config struct {
 	// SeriesPartitionAhead is how many days of @retain series partitions
 	// maintenance keeps created in advance on plain Postgres. Default 7.
 	SeriesPartitionAhead int
+
+	// SeriesRetention overrides how long a series keeps its rows, by series
+	// name, in whole seconds. A series it does not name keeps the schema's
+	// @retain, or every row without one. Migrate puts the retention in
+	// force where the database holds it (the TimescaleDB policy, the
+	// partition functions), so give it the same map as the serving process
+	// and run it after a change. See MaintainSeries.
+	SeriesRetention map[string]time.Duration
 
 	// LogLockWait bounds how long an append waits for the service's log
 	// lock, which one unit of work holds from its first append to its
@@ -415,9 +424,10 @@ type Client struct {
 	ladder          []time.Duration
 	lagThreshold    time.Duration
 
-	seriesAhead       int           // Config.SeriesPartitionAhead
-	logLockWait       time.Duration // Config.LogLockWait
-	seriesFuncs       atomic.Bool   // the series partition functions exist (seriesfuncs.go)
+	seriesAhead       int                      // Config.SeriesPartitionAhead
+	seriesRetention   map[string]time.Duration // Config.SeriesRetention
+	logLockWait       time.Duration            // Config.LogLockWait
+	seriesFuncs       atomic.Bool              // the series partition functions exist (seriesfuncs.go)
 	sqlitePath        string
 	sqliteListIndexes bool
 	retention         time.Duration // Config.Retention
@@ -495,6 +505,9 @@ func New(cfg Config) (*Client, error) {
 		if len(s.Keys) > 0 && len(s.Rollups) > 0 {
 			return nil, fmt.Errorf("loom: series %s: @rollup cannot be used with @key", s.Name)
 		}
+	}
+	if err := cfg.Registry.validateSeriesRetention(cfg.SeriesRetention); err != nil {
+		return nil, err
 	}
 	healthConfig, err := cfg.StorageHealth.validate(cfg.Registry)
 	if err != nil {
@@ -607,6 +620,7 @@ func New(cfg Config) (*Client, error) {
 		ladder:            cfg.RedriveLadder,
 		lagThreshold:      cfg.RunnerLagThreshold,
 		seriesAhead:       cfg.SeriesPartitionAhead,
+		seriesRetention:   maps.Clone(cfg.SeriesRetention),
 		gen:               generationFrom(cfg.Generation, cfg.Revision),
 		release:           releaseFrom(cfg.Release),
 		retention:         cfg.Retention,
