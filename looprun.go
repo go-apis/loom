@@ -494,7 +494,11 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	// The store may hold resources of the instance that this build's schema no
 	// longer declares. Only a service that has any is asked.
 	resources := len(def.Resources) > 0
-	if resources || c.usesResources() {
+	uses, err := c.knowsResources(ctx, c.db)
+	if err != nil {
+		return err
+	}
+	if resources || uses {
 		held, known, err := c.holdEndingLook(ctx, l)
 		if busy := asHandoffBusy(err); busy != nil {
 			return c.deferHandoff(ctx, l, busy)
@@ -570,7 +574,6 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	if err := c.settleAtDeadline(work, l.aggregate, l.namespace, l.id, start, told.Expired); err != nil {
 		return fail(err)
 	}
-	var err error
 	if told.Approvals, err = c.approvalsOf(work, l.aggregate, l.namespace, l.id); err != nil {
 		return fail(err)
 	}

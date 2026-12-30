@@ -21,6 +21,12 @@ var (
 	errResourceUnresolved = errors.New("loom: resource restart refused while an earlier attempt's start or cleanup is unresolved")
 )
 
+// ErrResourcesDisabled refuses to hold, restart or release a resource, or to
+// administer any, on a client with Config.ResourcesDisabled.
+var ErrResourcesDisabled error = errResourcesDisabled
+
+const errResourcesDisabled = resourceRequestError("loom: resource management is disabled on this client (Config.ResourcesDisabled)")
+
 // ResourceIntent is one Hold, Restart or Release a look made.
 type ResourceIntent struct {
 	Name   string
@@ -38,12 +44,13 @@ type resourceIntent struct {
 // lookResources is what Hold, Restart and Release need to know, and what
 // they and the runner stage for settlement.
 type lookResources struct {
-	defs    []ResourceDef
-	drivers map[string]ResourceDriver
-	refs    map[string]struct{}
-	marks   map[string]resourceMark
-	lost    map[string]string // the unregistered driver of a held attempt, by resource
-	retired map[string]bool   // resources with a superseded attempt, not released yet
+	disabled bool // Config.ResourcesDisabled
+	defs     []ResourceDef
+	drivers  map[string]ResourceDriver
+	refs     map[string]struct{}
+	marks    map[string]resourceMark
+	lost     map[string]string // the unregistered driver of a held attempt, by resource
+	retired  map[string]bool   // resources with a superseded attempt, not released yet
 
 	intents  []resourceIntent
 	conflict error
@@ -66,7 +73,8 @@ type givenResourceNotes struct {
 // commands. They fail outside a look, for an undeclared name and for a
 // second, different intent for the same name, which also fails the look.
 // Hold and Restart fail for an invalid spec or while an operator bars the
-// resource, and cannot be combined with LookDone.
+// resource, and cannot be combined with LookDone. All three fail with
+// ErrResourcesDisabled on a client with Config.ResourcesDisabled.
 func Hold(ctx context.Context, name string, spec any) error {
 	return sayResource(ctx, "Hold", resourceHold, name, spec)
 }
@@ -94,6 +102,9 @@ func sayResource(ctx context.Context, call, action, name string, spec any) error
 	i := slices.IndexFunc(r.defs, func(d ResourceDef) bool { return d.Name == name })
 	if i < 0 {
 		return fmt.Errorf("loom: %s: the aggregate declares no resource %q", call, name)
+	}
+	if r.disabled {
+		return fmt.Errorf("loom: %s %s: %w", call, name, ErrResourcesDisabled)
 	}
 	intent := resourceIntent{
 		ResourceIntent: ResourceIntent{Name: name, Action: action},
@@ -212,6 +223,7 @@ func (a resourceAttempt) supersededIn(later []resourceAttempt) bool {
 // what it was told for settlement.
 func (c *Client) prepareLookResources(ctx context.Context, told *Looking, said *lookResources, defs []ResourceDef) error {
 	in := loopInstance{told.Aggregate, told.Namespace, told.ID}
+	said.disabled = c.resourcesDisabled
 	said.defs, said.drivers, said.refs = defs, c.resourceDrivers, c.resourceSecretRefs
 	// Read the barriers first: one that changes after this read has another
 	// generation at settlement, whatever the attempts below say.
@@ -284,9 +296,9 @@ func (c *Client) resourceMarks(ctx context.Context, in loopInstance) (map[string
 // the loop row is locked, in the order resource_store.go gives.
 func (c *Client) settleLookResources(ctx context.Context, tx Tx, in loopInstance, said *lookSaid) error {
 	r := &said.resources
-	ends := said.done && len(r.defs) > 0
+	ends := said.done && len(r.defs) > 0 && !r.disabled
 	if said.done && !ends {
-		// Not declared does not mean not held (resource_undeclared.go).
+		// Not declared, or disabled here, does not mean not held (resource_undeclared.go).
 		var err error
 		if ends, err = c.holdsResources(ctx, tx, in); err != nil {
 			return err

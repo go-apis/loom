@@ -12,8 +12,13 @@ import (
 // work is left undone, and warns once until that is over. Where no client
 // stands for the process lease, every one of them does.
 
-// declaresResources reports that the service's schema has held resources.
+// declaresResources reports that the service's schema has held resources. To a
+// client with Config.ResourcesDisabled they are as undeclared: it needs no
+// binding, and learns from the store whether anything is held.
 func (c *Client) declaresResources() bool {
+	if c.resourcesDisabled {
+		return false
+	}
 	for _, aggregate := range c.reg.Aggregates {
 		if len(aggregate.Resources) > 0 {
 			return true

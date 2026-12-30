@@ -23,6 +23,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `LogQuery.BeforeSeq`, and `before_seq` on `GET /events`: an exclusive upper
   bound on the global sequence, to page the log newest first without losing or
   repeating events of one timestamp.
+- `Config.ResourcesDisabled`: a client that shares a registry with held resources
+  opens it without their drivers or an installation ID. Ordinary work goes on,
+  `Hold`, `Restart` and `Release` fail with `ErrResourcesDisabled`, and the client
+  never starts, probes, stops or sweeps a resource. Without it `New` is as strict
+  as before ([guide](docs/notes/held-resources.md#a-client-that-manages-none)).
 - Subscriptions that resume and finish. `{x}sAdded(namespace, where, limit,
   after)` on every `@table` aggregate delivers each row once, in pages, and
   resumes from a row's `cursor` (`Client.QueryAdded` is the read under it).

@@ -262,6 +262,7 @@ that knew at `Start` does.
 
 | `loom.Config` field | Meaning | Default |
 | --- | --- | --- |
+| `ResourcesDisabled` | This client [manages no resources](#a-client-that-manages-none), and needs none of the fields below. `New` refuses it with `ResourceRunner` | off |
 | `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one. It warns of one no resource names, which only serves [what is still held](#change-the-schema-a-driver-or-the-build) | required with resources |
 | `ResourceInstallationID` | A UUID that is this installation's alone and never changes. `New` refuses `ResourceRunner` with a driver and without it, also if the schema declares no resource | required with resources, and with `ResourceRunner` and a driver |
 | `ResourceRunner` | Lets this client call the drivers. At least one running client needs it ([which replicas](#which-replicas-need-resourcerunner)). Without any, intents are only recorded, and a loop that holds a started resource cannot end | off |
@@ -349,6 +350,28 @@ run looks as usual.
 
 A runner logs `resource lease acquired` when it takes the lead. `Client.Leading`
 and the lease in `Client.Status` are about the processes only.
+
+### A client that manages none
+
+A client that shares the registry but has nothing to do with the resources, such as an
+API beside the service's workers, sets `Config.ResourcesDisabled`. `New` then accepts a
+schema that declares resources without their drivers and without an installation ID, and
+`Start` accepts a store that nobody has bound. Without this field both stay required.
+
+- Commands, queries, processes, projections and looks work as usual.
+- `Hold`, `Restart` and `Release` in a look fail with `loom.ErrResourcesDisabled`, and
+  nothing is recorded. So do the operator methods that change resources, bind or trust.
+  A look that answers with that error has failed and is tried again like any other.
+  **The client also makes looks:** if some of them hold, do not `Start` it beside the
+  clients that manage the resources, or it takes looks from them and fails these.
+- It never starts, probes, stops or sweeps a resource, and does not log what the others
+  hold or leave undone. `Looking.Resources`, `Client.Resources` and `HeldResources` still
+  read the store.
+- `LookDone` ends the loop. If other clients hold something for it, that is recorded as to
+  be released, and the loop ends once their runner has confirmed it.
+
+It is not for a service that means to hold resources: some client needs the drivers and
+`ResourceRunner`.
 
 ### Connections
 

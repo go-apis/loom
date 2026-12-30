@@ -81,6 +81,19 @@ func (c *Client) findStoredResources(ctx context.Context, q querier, lock string
 	return true, nil
 }
 
+// knowsResources is usesResources for work on a loop that may hold something.
+// A client with Config.ResourcesDisabled asks the store until it finds a
+// binding if its schema declares any: it may not have started.
+func (c *Client) knowsResources(ctx context.Context, q querier) (bool, error) {
+	if !c.resourcesDisabled || c.usesResources() {
+		return c.usesResources(), nil
+	}
+	if !slices.ContainsFunc(c.reg.Aggregates, func(a *AggregateDef) bool { return len(a.Resources) > 0 }) {
+		return false, nil
+	}
+	return c.findStoredResources(ctx, q, "")
+}
+
 // readableResources reports whether there is anything to read, for an
 // operator's view. It finds the installation if the build does not know it.
 func (c *Client) readableResources(ctx context.Context) (bool, error) {
@@ -170,7 +183,7 @@ var errResourceDrivers = errors.New("loom: a client with Config.ResourceRunner c
 // may be one of several builds, so it only says so.
 func (c *Client) refuseUnregisteredDrivers(ctx context.Context, held heldByDriver) error {
 	missing := c.unregistered(held)
-	if len(missing) == 0 {
+	if len(missing) == 0 || c.resourcesDisabled {
 		return nil
 	}
 	if c.resourceRunnerAsked {

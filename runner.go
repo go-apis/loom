@@ -149,7 +149,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	c.startBatchRunner(ctx, poll)
 	loopDone := c.startLoopRunner(ctx)
 	var resourcesDone <-chan struct{}
-	if c.usesResources() {
+	if c.resourcesDisabled {
+		// others work on them, watch them and report them
+	} else if c.usesResources() {
 		resourcesDone = c.startResources(ctx, poll, stands, c.unregistered(held), false)
 	} else {
 		c.startResourcesOnce(ctx, poll, stands)

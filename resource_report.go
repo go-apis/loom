@@ -142,7 +142,7 @@ type ResourceInventory struct {
 func (c *Client) InspectResourceInventory(ctx context.Context) (ResourceInventory, error) {
 	report := ResourceInventory{Missing: []ResourceDifference{}, Orphaned: []ResourceDifference{}, Conflicting: []ResourceDifference{}}
 	if len(c.resourceDrivers) == 0 {
-		return report, errNoResources
+		return report, c.noResources()
 	}
 	b, err := c.readResourceBinding(ctx, c.db, "")
 	if err != nil {

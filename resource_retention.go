@@ -106,8 +106,15 @@ func (c *Client) deleteStreamResources(ctx context.Context, tx Tx, namespace str
 	if kept, err := resourcesKept(ctx, tx); err != nil || !kept {
 		return err
 	}
+	bound := true
+	if c.resourcesDisabled { // without a binding nothing can be opened, and there is no installation to lock under
+		var err error
+		if bound, err = c.knowsResources(ctx, tx); err != nil {
+			return err
+		}
+	}
 	for _, a := range c.reg.Aggregates {
-		if len(a.Resources) == 0 {
+		if len(a.Resources) == 0 || !bound {
 			continue
 		}
 		var owns bool

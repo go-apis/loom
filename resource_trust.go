@@ -316,7 +316,7 @@ func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evi
 // call is normalized, so that what is compared is what was stored.
 func (c *Client) checkResourceAuthority(auth ResourceAuthority, evidence bool) (ResourceAuthority, error) {
 	if len(c.resourceDrivers) == 0 {
-		return auth, errNoResources
+		return auth, c.noResources()
 	}
 	for _, text := range []*string{&auth.Actor, &auth.Reason, &auth.Evidence} {
 		*text = strings.TrimSpace(*text)
@@ -417,6 +417,14 @@ type resourceRequestError string
 func (e resourceRequestError) Error() string { return string(e) }
 
 const errNoResources = resourceRequestError("loom: this service declares no resources")
+
+// noResources says why this client has no driver.
+func (c *Client) noResources() error {
+	if c.resourcesDisabled {
+		return ErrResourcesDisabled
+	}
+	return errNoResources
+}
 
 // ResourceRefusal is the code under which a decision about resources was
 // refused, as the audit has it. "refused_request" and, on SQLite beside a

@@ -413,8 +413,8 @@ func (c *Client) finishResourceEnding(ctx context.Context, tx Tx, in loopInstanc
 // noteEndingWait has an ending loop looked at after its last release because
 // of a wait started from outside, which leaves no other mark on its row.
 func (c *Client) noteEndingWait(ctx context.Context, tx Tx, in loopInstance) error {
-	if !c.usesResources() {
-		return nil
+	if uses, err := c.knowsResources(ctx, tx); err != nil || !uses {
+		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE loom_loop_due SET outside_version=coalesce(outside_version, 1) + 1
 		WHERE service=$2 AND aggregate_type=$3 AND namespace=$4 AND aggregate_id=$5 AND EXISTS (

@@ -266,8 +266,11 @@ func safeResourceError(code string) string {
 // and answers those and the others that are: the store may hold attempts of a
 // resource that the schema no longer declares. Those others can do nothing
 // without an installation: a runner that has any is refused, and another
-// client goes on without them.
+// client goes on without them. A client with Config.ResourcesDisabled has none.
 func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
+	if cfg.ResourcesDisabled && cfg.ResourceRunner {
+		return nil, errors.New("loom: Config.ResourceRunner cannot be combined with Config.ResourcesDisabled")
+	}
 	var used map[string]ResourceDriver
 	for _, aggregate := range cfg.Registry.Aggregates {
 		for _, resource := range aggregate.Resources {
@@ -282,6 +285,9 @@ func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 			if !resourceid.ValidLabel(resource.Driver) && resource.Driver != "" {
 				return nil, fmt.Errorf("loom: %s resource %s: driver %q must be UTF-8 text without NUL", aggregate.Name, resource.Name, resource.Driver)
 			}
+			if cfg.ResourcesDisabled {
+				continue
+			}
 			driver := cfg.ResourceDrivers[resource.Driver]
 			if resource.Driver == "" || nilResourceDriver(driver) {
 				return nil, fmt.Errorf("loom: %s resource %s requires a registered driver %q", aggregate.Name, resource.Name, resource.Driver)
@@ -291,6 +297,9 @@ func registeredResourceDrivers(cfg Config) (map[string]ResourceDriver, error) {
 			}
 			used[resource.Driver] = driver
 		}
+	}
+	if cfg.ResourcesDisabled {
+		return nil, nil
 	}
 	if len(used) != 0 && !resourceid.ValidLabel(cfg.Registry.Service) {
 		return nil, fmt.Errorf("loom: resources require a service name of UTF-8 text without NUL, not %q", cfg.Registry.Service)

@@ -215,14 +215,26 @@ type Config struct {
 	MeshTenant     string
 	MeshHookSecret []byte
 
+	// ResourcesDisabled opts this client out of managing held resources, on a
+	// registry it shares with clients that do. New then asks for neither a
+	// driver nor a ResourceInstallationID, and ignores the other Resource
+	// fields, but for ResourceRunner, which it refuses. The client never
+	// starts, probes, stops or sweeps a resource, nor reports those that
+	// others hold.
+	//
+	// Everything else works as usual, looks included. In a look Hold, Restart
+	// and Release fail with ErrResourcesDisabled, and LookDone still ends the
+	// loop: what others hold for it is released by them first. The operator
+	// methods that change resources, bind or trust are refused.
+	ResourcesDisabled bool
 	// ResourceDrivers registers the drivers named by the schema's resources.
 	// Keep one registered for as long as the store holds attempts of it, also
 	// when no resource names it any more: they are probed, and released when
 	// their loop ends. A client with ResourceRunner refuses to start without it.
 	ResourceDrivers map[string]ResourceDriver
 	// ResourceInstallationID is a stable, nonzero UUID shared by controllers
-	// in one installation. Required when the service declares resources, and
-	// for any driver to be called: New refuses a client with ResourceRunner
+	// in one installation. Required when the service declares resources, unless
+	// ResourcesDisabled is set, and for any driver to be called: New refuses a client with ResourceRunner
 	// and a driver, but without it, also when no resource is declared.
 	ResourceInstallationID uuid.UUID
 	// ResourceStateDir is the trusted, persistent host-local directory shared
@@ -377,6 +389,7 @@ type Client struct {
 	meshTenant string // Config.MeshTenant
 	meshSecret []byte // Config.MeshHookSecret
 
+	resourcesDisabled      bool                      // Config.ResourcesDisabled: there are no drivers then
 	resourceDrivers        map[string]ResourceDriver // every registered one, declared in the registry or not
 	resourceInstallationID uuid.UUID
 	resourceStateDir       string
@@ -550,6 +563,7 @@ func New(cfg Config) (*Client, error) {
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 		sqlitePath:        cfg.SQLitePath,
 
+		resourcesDisabled:      cfg.ResourcesDisabled,
 		resourceDrivers:        resourceDrivers,
 		resourceInstallationID: cfg.ResourceInstallationID,
 		resourceStateDir:       cfg.ResourceStateDir,
@@ -595,7 +609,9 @@ func New(cfg Config) (*Client, error) {
 	if n, ok := cfg.Blobs.(UploadNotifier); ok {
 		n.NotifyUploads(c.FinalizeUpload)
 	}
-	c.warnUnusedResourceDrivers(cfg.ResourceDrivers)
+	if !c.resourcesDisabled {
+		c.warnUnusedResourceDrivers(cfg.ResourceDrivers)
+	}
 	return c, nil
 }
 
