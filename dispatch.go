@@ -274,6 +274,9 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 
 func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Metadata) ([]*Event, error) {
 	cmdName := cmd.LoomCommand()
+	if seed, ok := cmd.(*settingSeed); ok {
+		return c.handleSettingSeed(ctx, tx, seed, meta)
+	}
 	if newSettingCommand(cmdName) != nil {
 		return c.handleSettingCommand(ctx, tx, cmd, meta)
 	}

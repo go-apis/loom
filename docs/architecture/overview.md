@@ -34,6 +34,7 @@ limits separate from normal project loading. For schema branches see
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
 | Setting changes in a unit | [settings](../../settings.go) | `handleSettingCommand` |
+| Importing a setting's earlier values | [setting seed](../../setting_seed.go) | `SeedSetting` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
 | Aggregate reads | [reads](../../client_read.go) | `Load` |

@@ -174,6 +174,9 @@ CREATE TABLE IF NOT EXISTS loom_setting_changes (
 	at        timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS loom_setting_changes_by_setting ON loom_setting_changes (service, namespace, name, id);
+-- a value a seed imported: at is when it took effect, these when and by whom it was imported (setting_seed.go)
+ALTER TABLE loom_setting_changes ADD COLUMN IF NOT EXISTS imported_at timestamptz;
+ALTER TABLE loom_setting_changes ADD COLUMN IF NOT EXISTS imported_by text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS loom_loop_due (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,

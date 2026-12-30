@@ -716,7 +716,11 @@ generated switches, folds from generated assignments.
   `Dispatch` of a built-in command, `SettingUpdate` or `SettingReset`,
   which can be dispatched with other commands to commit or fail with
   them. The log lock is taken before the setting's row, so changes to one
-  setting are in the order of its stream. The gateway serves `settings`,
+  setting are in the order of its stream. `SeedSetting` imports a value
+  from before Loom kept it, with its original time, actor and reason, and
+  records the import's own time and actor beside them; it writes nothing
+  over a newer change, and is not a command a caller can send
+  (`setting_seed.go`). The gateway serves `settings`,
   `settingHistory`, `setSetting` and `resetSetting` for any service that
   declares one, under its own rules (`settings.go`,
   `graphql/settings.go`).

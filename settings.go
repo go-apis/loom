@@ -79,11 +79,18 @@ type SettingChange struct {
 	Namespace string `json:"namespace"`
 	// Old and New are the values before and after; nil is "not set here"
 	// — the first change has no Old, and a reset has no New.
-	Old    any       `json:"old"`
-	New    any       `json:"new"`
-	Actor  string    `json:"actor"`
-	Reason string    `json:"reason"`
-	At     time.Time `json:"at"`
+	Old    any    `json:"old"`
+	New    any    `json:"new"`
+	Actor  string `json:"actor"`
+	Reason string `json:"reason"`
+	// At is when the change took effect: for an imported one, when it did
+	// so originally.
+	At time.Time `json:"at"`
+	// ImportedAt and ImportedBy are when SeedSetting wrote the change here
+	// and who ran it; Actor, Reason and At are then the original's. Empty
+	// for a change made through Loom.
+	ImportedAt time.Time `json:"imported_at,omitzero"`
+	ImportedBy string    `json:"imported_by,omitempty"`
 }
 
 func (r *Registry) setting(name string) *SettingDef {
@@ -357,13 +364,15 @@ func SettingID(name string) uuid.UUID {
 }
 
 // SettingChanged is the event of a change to a setting. The event's
-// Metadata.Actor is who made it.
+// Metadata.Actor is who made it, or who imported it when Original is set.
 type SettingChanged struct {
 	Name string `json:"name"`
 	// Old and New — see SettingChange.
 	Old    any    `json:"old"`
 	New    any    `json:"new"`
 	Reason string `json:"reason"`
+	// Original is set for a value SeedSetting imported.
+	Original *SettingOriginal `json:"original,omitempty"`
 }
 
 func (*SettingChanged) LoomEvent() string { return SettingChangedEvent }
@@ -425,12 +434,13 @@ func (c *Client) handleSettingCommand(ctx context.Context, tx Tx, cmd Command, m
 			return nil, err
 		}
 	}
-	return c.changeSetting(ctx, tx, d, cmd, value, reason, meta)
+	return c.changeSetting(ctx, tx, d, cmd, value, reason, meta, nil)
 }
 
 // changeSetting writes a value (nil for a reset), its history row and its
-// change event on tx.
-func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Command, value any, reason string, meta Metadata) ([]*Event, error) {
+// change event on tx. original is set for a value that is imported, which
+// writes nothing if the setting has a newer change.
+func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Command, value any, reason string, meta Metadata, original *SettingOriginal) ([]*Event, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return nil, ErrNoReason
@@ -461,6 +471,15 @@ func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Co
 	if err := stalePlan(ctx, cmd, version); err != nil {
 		return nil, err
 	}
+	actor, importer := meta.Actor, ""
+	var at *time.Time // nil is now
+	if original != nil {
+		newer, err := c.settingChangedSince(ctx, tx, namespace, d.Name, original.At)
+		if err != nil || newer {
+			return nil, err
+		}
+		actor, importer, at = original.Actor, meta.Actor, &original.At
+	}
 	var prev []byte
 	err = tx.QueryRow(ctx, `
 		SELECT value FROM loom_settings WHERE service=$1 AND namespace=$2 AND name=$3 FOR UPDATE`,
@@ -478,16 +497,16 @@ func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Co
 		}
 	} else if _, err := tx.Exec(ctx, `
 		INSERT INTO loom_settings (service, namespace, name, value, actor, reason, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6, now())
+		VALUES ($1,$2,$3,$4,$5,$6, COALESCE($7::timestamptz, now()))
 		ON CONFLICT (service, namespace, name)
 		DO UPDATE SET value = EXCLUDED.value, actor = EXCLUDED.actor, reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at`,
-		c.reg.Service, namespace, d.Name, next, meta.Actor, reason); err != nil {
+		c.reg.Service, namespace, d.Name, next, actor, reason, at); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_setting_changes (service, namespace, name, old, new, actor, reason)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		c.reg.Service, namespace, d.Name, prev, next, meta.Actor, reason); err != nil {
+		INSERT INTO loom_setting_changes (service, namespace, name, old, new, actor, reason, at, imported_at, imported_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7, COALESCE($8::timestamptz, now()), CASE WHEN $8::timestamptz IS NOT NULL THEN now() END, $9)`,
+		c.reg.Service, namespace, d.Name, prev, next, actor, reason, at, importer); err != nil {
 		return nil, err
 	}
 	events := []*Event{{
@@ -500,7 +519,7 @@ func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Co
 		SchemaVersion: settingChangedDef.SchemaVersion,
 		At:            c.workflowNow(),
 		Meta:          meta,
-		Data:          &SettingChanged{Name: d.Name, Old: d.recorded(prev), New: value, Reason: reason},
+		Data:          &SettingChanged{Name: d.Name, Old: d.recorded(prev), New: value, Reason: reason, Original: original},
 		Command:       cmd.LoomCommand(),
 	}}
 	return events, c.appendEvents(ctx, tx, events)
@@ -526,7 +545,7 @@ func (c *Client) SettingHistory(ctx context.Context, namespace, name string, lim
 		limit = 100
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT old, new, actor, reason, at FROM loom_setting_changes
+		SELECT old, new, actor, reason, at, imported_at, imported_by FROM loom_setting_changes
 		WHERE service=$1 AND namespace=$2 AND name=$3
 		ORDER BY id DESC LIMIT $4`,
 		c.reg.Service, namespace, name, limit)
@@ -537,9 +556,15 @@ func (c *Client) SettingHistory(ctx context.Context, namespace, name string, lim
 	out := []SettingChange{}
 	for rows.Next() {
 		ch := SettingChange{Name: name, Namespace: namespace}
-		var prev, next []byte
-		if err := rows.Scan(&prev, &next, &ch.Actor, &ch.Reason, &ch.At); err != nil {
+		var (
+			prev, next []byte
+			imported   *time.Time
+		)
+		if err := rows.Scan(&prev, &next, &ch.Actor, &ch.Reason, &ch.At, &imported, &ch.ImportedBy); err != nil {
 			return nil, err
+		}
+		if imported != nil {
+			ch.ImportedAt = *imported
 		}
 		ch.Old, ch.New = d.recorded(prev), d.recorded(next)
 		out = append(out, ch)

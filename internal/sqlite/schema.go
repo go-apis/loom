@@ -626,6 +626,12 @@ const (
 	ApprovalNoGatewayDDL  = `ALTER TABLE loom_approvals ADD COLUMN no_gateway boolean NOT NULL DEFAULT false;`
 )
 
+// When and by whom a setting's value was imported (setting_seed.go).
+const (
+	SettingImportedAtDDL = `ALTER TABLE loom_setting_changes ADD COLUMN imported_at timestamp;`
+	SettingImportedByDDL = `ALTER TABLE loom_setting_changes ADD COLUMN imported_by text NOT NULL DEFAULT '';`
+)
+
 // The trace context of the work a hook is told about (hooks.go).
 const (
 	CheckpointStepTraceDDL = `ALTER TABLE loom_checkpoints ADD COLUMN step_trace text;`

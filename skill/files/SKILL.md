@@ -219,6 +219,9 @@ name, value, reason)`; the reason is not optional. When it must change
 together with other commands, pass a `&loom.SettingUpdate{…}` (or
 `SettingReset`) to the same `cli.Dispatch`: all of them commit, or none.
 Each change is a `loom.SettingChangedEvent` that `WatchChanges` reports.
+To import values another system kept, call `cli.SeedSetting(ctx,
+loom.SettingSeed{…})` for each, oldest first, with its original time, actor
+and reason; it never replaces a newer value.
 
 ## Work that recurs is a schedule
 

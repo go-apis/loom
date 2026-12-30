@@ -2117,6 +2117,26 @@ changes, err := cli.WatchChanges(ctx, loom.ChangeFilter{
 })
 ```
 
+To bring in values from the system that kept them before, seed them from
+your own import code, oldest first:
+
+```go
+ctx = loom.WithMeta(ctx, loom.Metadata{Actor: "import:mesh-api"}) // who runs the import
+applied, err := cli.SeedSetting(ctx, loom.SettingSeed{
+	Namespace: "acme", Name: "build_cap", Value: 4,
+	At: changedAt, Actor: "user:ann", Reason: "two more runners arrived", // as it was made
+})
+```
+
+The history keeps the original time, actor and reason as `At`, `Actor` and
+`Reason`, and the import's own as `ImportedAt` and `ImportedBy`. A seed never
+replaces a newer value: once the setting was changed or reset through Loom
+in that namespace, or has an import as late as this one, nothing is written
+and `applied` is false. So the import can be run again, but a value missed
+before the first change cannot be added after it. `SeedSetting` is
+privileged: only Go code holding the client can call it. It has no command,
+so REST, the gateway, MCP, batches and timers do not offer it.
+
 Through the gateway, a service that declares a setting gets `settings`
 and `settingHistory` to read and `setSetting` and `resetSetting` to
 change, under the gateway's own rules, with the caller as the actor —

@@ -45,13 +45,15 @@ var (
 		Name:        "SettingChange",
 		Description: "One change to a setting in a namespace.",
 		Fields: gql.Fields{
-			"name":      {Type: gql.NewNonNull(gql.String)},
-			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
-			"old":       {Type: gql.String, Description: "The value before, as JSON; null when the namespace had not set it."},
-			"new":       {Type: gql.String, Description: "The value after, as JSON; null for a reset."},
-			"actor":     {Type: gql.NewNonNull(gql.String)},
-			"reason":    {Type: gql.NewNonNull(gql.String)},
-			"at":        {Type: gql.NewNonNull(scalarTime)},
+			"name":       {Type: gql.NewNonNull(gql.String)},
+			"namespace":  {Type: gql.NewNonNull(scalarNamespace)},
+			"old":        {Type: gql.String, Description: "The value before, as JSON; null when the namespace had not set it."},
+			"new":        {Type: gql.String, Description: "The value after, as JSON; null for a reset."},
+			"actor":      {Type: gql.NewNonNull(gql.String)},
+			"reason":     {Type: gql.NewNonNull(gql.String)},
+			"at":         {Type: gql.NewNonNull(scalarTime), Description: "When it took effect; for an imported change, when it did so originally."},
+			"importedAt": {Type: scalarTime, Description: "When an imported change was written here; null for one made here."},
+			"importedBy": {Type: gql.String, Description: "Who imported it; actor is who made it originally."},
 		},
 	})
 )
@@ -186,6 +188,9 @@ func (b *builder) settingsFields() error {
 				doc := map[string]any{"name": ch.Name, "namespace": ch.Namespace, "actor": ch.Actor, "reason": ch.Reason, "at": ch.At.UTC().Format(time.RFC3339Nano)}
 				if ch.Old != nil {
 					doc["old"] = jsonText(ch.Old)
+				}
+				if !ch.ImportedAt.IsZero() {
+					doc["importedAt"], doc["importedBy"] = ch.ImportedAt.UTC().Format(time.RFC3339Nano), ch.ImportedBy
 				}
 				if ch.New != nil {
 					doc["new"] = jsonText(ch.New)

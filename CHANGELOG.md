@@ -20,6 +20,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.SeedSetting` imports a setting's value from the system that kept it before, with its
+  original effective time, actor and reason. `SettingHistory` and the gateway's
+  `settingHistory` show those, and beside them when the value was imported and by whom
+  (`ImportedAt`, `ImportedBy`). A seed never replaces a newer value, so an import can be run
+  again. Only Go code holding the client can seed: REST, the gateway and MCP do not offer it.
+  Run `Migrate` before this build, which adds two columns to `loom_setting_changes`
+  ([guide](README.md#settings)).
 - A setting can change in the same `Dispatch` as other commands: pass a `loom.SettingUpdate`
   or `loom.SettingReset` beside them. If any command rejects, the value, its history and its
   event are all rolled back and no watcher is woken. Every change, also by `SetSetting`,
