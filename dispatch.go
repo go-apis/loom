@@ -274,6 +274,9 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 
 func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Metadata) ([]*Event, error) {
 	cmdName := cmd.LoomCommand()
+	if newSettingCommand(cmdName) != nil {
+		return c.handleSettingCommand(ctx, tx, cmd, meta)
+	}
 	agg, def := c.reg.aggregateForCommand(cmdName)
 	if def == nil {
 		if rec, rdef := c.reg.recordForCommand(cmdName); rdef != nil {

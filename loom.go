@@ -724,5 +724,8 @@ func (r *Registry) eventDef(name string) *EventDef {
 			}
 		}
 	}
+	if name == SettingChangedEvent {
+		return settingChangedDef
+	}
 	return nil
 }

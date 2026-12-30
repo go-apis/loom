@@ -2089,6 +2089,33 @@ err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
   namespace (`"*"`), else the default; `Client.SettingValue` says which.
 - **A value of the wrong type is refused**, as is a setting the schema
   does not declare.
+- **A change is an event**, `loom.SettingChanged`, on the setting's own
+  stream in the log: its value before and after, and the reason. The value,
+  the history and the event commit together, and wake watchers.
+
+To change a setting with other commands, or not at all, dispatch the
+change beside them. If any command rejects, nothing is written and no
+watcher is woken:
+
+```go
+err := cli.Dispatch(ctx,
+	&loom.SettingUpdate{Namespace: "acme", Name: "build_cap", Value: 4, Reason: "two more runners arrived"},
+	&loomgen.AddRunners{ /* … */ })
+```
+
+`loom.SettingReset` is the reset. `SetSetting` and `ResetSetting` are a
+`Dispatch` of one of them, so do not call them inside a handler. A batch
+(`EnqueueBatch`, `AsBatch`) takes both too, but runs each item on its own:
+only `Dispatch` is all or nothing. Over REST they are
+`POST /commands/loom:set_setting` and `/commands/loom:reset_setting`. To
+follow one setting:
+
+```go
+changes, err := cli.WatchChanges(ctx, loom.ChangeFilter{
+	Types:        []string{loom.SettingChangedEvent},
+	AggregateIDs: []uuid.UUID{loom.SettingID("build_cap")},
+})
+```
 
 Through the gateway, a service that declares a setting gets `settings`
 and `settingHistory` to read and `setSetting` and `resetSetting` to

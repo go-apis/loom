@@ -8,6 +8,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Settings are the values a service's behaviour reads and a person may
@@ -18,7 +20,9 @@ import (
 // A change always says why. SetSetting and ResetSetting refuse an empty
 // reason, and every change is kept — who made it, when, why, the value
 // before and the value after — so a setting that surprises someone can
-// be traced to the person and the reason.
+// be traced to the person and the reason. Each is also an event in the log
+// (SettingChanged), and can be dispatched with other commands
+// (SettingUpdate, SettingReset).
 //
 // A setting is read for a namespace. A namespace that has not set it
 // takes the value set for every namespace (EveryNamespace), and failing
@@ -170,6 +174,17 @@ func (d *SettingDef) stored(raw []byte) (any, error) {
 	return d.coerce(v)
 }
 
+// recorded is stored for a change's record. A value kept under an older
+// declaration of the setting may no longer be of its type: the record
+// shows it as it was written.
+func (d *SettingDef) recorded(raw []byte) any {
+	v, err := d.stored(raw)
+	if err != nil {
+		_ = json.Unmarshal(raw, &v)
+	}
+	return v
+}
+
 func (c *Client) settingDef(name string) (*SettingDef, error) {
 	d := c.reg.setting(name)
 	if d == nil {
@@ -291,86 +306,213 @@ func (c *Client) Settings(ctx context.Context, namespace string) ([]SettingValue
 	return out, nil
 }
 
+// SettingUpdate is SetSetting as a command: pass it to Dispatch beside
+// others to change a setting with them, or not at all. The value, its
+// history row and the change event (SettingChanged) commit with the
+// unit's other events, and wake the same watchers. The setting is checked
+// when the command runs, as SetSetting checks it.
+//
+// A handler of the same unit that reads the setting through the client
+// reads the value before the unit until it commits.
+type SettingUpdate struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Value     any    `json:"value"`
+	Reason    string `json:"reason"`
+}
+
+// SettingReset is ResetSetting as a command, see SettingUpdate. Where the
+// namespace has no value of its own it changes and records nothing.
+type SettingReset struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Reason    string `json:"reason"`
+}
+
+// The names a setting's change goes by in the log. No name a schema
+// declares can carry a ':'.
+const (
+	SettingUpdateCommand = "loom:set_setting"
+	SettingResetCommand  = "loom:reset_setting"
+	// SettingChangedEvent is the type of a SettingChanged event, and
+	// SettingAggregate the aggregate type of its stream.
+	SettingChangedEvent = "loom:setting_changed"
+	SettingAggregate    = "loom:setting"
+)
+
+func (s *SettingUpdate) LoomCommand() string { return SettingUpdateCommand }
+func (s *SettingReset) LoomCommand() string  { return SettingResetCommand }
+
+func (s *SettingUpdate) CommandTarget() (string, uuid.UUID) { return s.Namespace, SettingID(s.Name) }
+func (s *SettingReset) CommandTarget() (string, uuid.UUID)  { return s.Namespace, SettingID(s.Name) }
+
+// settingSpace is the uuid v5 namespace of setting stream ids.
+var settingSpace = uuid.MustParse("b52c7c0e-6f0d-4c1b-9a37-3e1f8d2a5c64")
+
+// SettingID is the id of the stream a setting's change events are on, in
+// each namespace: what a ChangeFilter or LogQuery names to follow one
+// setting.
+func SettingID(name string) uuid.UUID {
+	return uuid.NewSHA1(settingSpace, []byte(name))
+}
+
+// SettingChanged is the event of a change to a setting. The event's
+// Metadata.Actor is who made it.
+type SettingChanged struct {
+	Name string `json:"name"`
+	// Old and New — see SettingChange.
+	Old    any    `json:"old"`
+	New    any    `json:"new"`
+	Reason string `json:"reason"`
+}
+
+func (*SettingChanged) LoomEvent() string { return SettingChangedEvent }
+
+// settingChangedDef is known to every registry, also one that no longer
+// declares a setting: its log may hold the changes of when it did.
+var settingChangedDef = &EventDef{Name: SettingChangedEvent, SchemaVersion: 1, New: func() any { return &SettingChanged{} }}
+
+// newSettingCommand is an empty setting command of the type named, nil for
+// any other.
+func newSettingCommand(name string) Command {
+	switch name {
+	case SettingUpdateCommand:
+		return &SettingUpdate{}
+	case SettingResetCommand:
+		return &SettingReset{}
+	}
+	return nil
+}
+
 // SetSetting sets a setting for a namespace (EveryNamespace for all that
 // have not set their own), and keeps the change: who (the context's
 // Metadata.Actor), when, the reason and the value before. An empty
-// reason is ErrNoReason; a value of the wrong type is refused.
+// reason is ErrNoReason; a value of the wrong type is refused. It is a
+// Dispatch of a SettingUpdate, so not for use inside a handler.
 func (c *Client) SetSetting(ctx context.Context, namespace, name string, value any, reason string) error {
-	d, err := c.settingDef(name)
-	if err != nil {
-		return err
-	}
-	v, err := d.coerce(value)
-	if err != nil {
-		return err
-	}
-	return c.changeSetting(ctx, d, namespace, v, reason)
+	return c.Dispatch(ctx, &SettingUpdate{Namespace: namespace, Name: name, Value: value, Reason: reason})
 }
 
 // ResetSetting takes a namespace's own value away, so it reads as set
 // for every namespace or by default again. The reset is kept as a
-// change, and needs a reason like any other.
+// change, and needs a reason like any other. It is a Dispatch of a
+// SettingReset.
 func (c *Client) ResetSetting(ctx context.Context, namespace, name, reason string) error {
-	d, err := c.settingDef(name)
-	if err != nil {
-		return err
-	}
-	return c.changeSetting(ctx, d, namespace, nil, reason)
+	return c.Dispatch(ctx, &SettingReset{Namespace: namespace, Name: name, Reason: reason})
 }
 
-// changeSetting writes a value (nil for a reset) and its history row in
-// one transaction, under the setting's row lock.
-func (c *Client) changeSetting(ctx context.Context, d *SettingDef, namespace string, value any, reason string) error {
+// handleSettingCommand runs a SettingUpdate or SettingReset in a unit of
+// work.
+func (c *Client) handleSettingCommand(ctx context.Context, tx Tx, cmd Command, meta Metadata) ([]*Event, error) {
+	var (
+		name, reason string
+		value        any
+	)
+	switch s := cmd.(type) {
+	case *SettingUpdate:
+		name, reason, value = s.Name, s.Reason, s.Value
+	case *SettingReset:
+		name, reason = s.Name, s.Reason
+	default:
+		return nil, fmt.Errorf("loom: command %s is a %T, not a setting's", cmd.LoomCommand(), cmd)
+	}
+	d, err := c.settingDef(name)
+	if err != nil {
+		return nil, err
+	}
+	if _, reset := cmd.(*SettingReset); !reset {
+		if value, err = d.coerce(value); err != nil {
+			return nil, err
+		}
+	}
+	return c.changeSetting(ctx, tx, d, cmd, value, reason, meta)
+}
+
+// changeSetting writes a value (nil for a reset), its history row and its
+// change event on tx.
+func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Command, value any, reason string, meta Metadata) ([]*Event, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
-		return ErrNoReason
+		return nil, ErrNoReason
 	}
+	namespace, id := cmd.CommandTarget()
 	if namespace == "" {
-		return fmt.Errorf("loom: setting %s: no namespace (use loom.EveryNamespace for all)", d.Name)
+		return nil, fmt.Errorf("loom: setting %s: no namespace (use loom.EveryNamespace for all)", d.Name)
 	}
-	actor := MetaFrom(ctx).Actor
 	var next []byte
 	if value != nil {
 		var err error
 		if next, err = json.Marshal(value); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
-		return err
+	// The log lock comes before the setting's row lock, never after: a unit
+	// that appended before it changes a setting holds them in that order.
+	// It also makes the value and version read here the latest.
+	if !Planning(ctx) {
+		if err := c.lockLog(ctx, tx); err != nil {
+			return nil, err
+		}
 	}
-	defer tx.Rollback(ctx)
+	version, err := c.settingVersion(ctx, tx, namespace, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := stalePlan(ctx, cmd, version); err != nil {
+		return nil, err
+	}
 	var prev []byte
 	err = tx.QueryRow(ctx, `
 		SELECT value FROM loom_settings WHERE service=$1 AND namespace=$2 AND name=$3 FOR UPDATE`,
 		c.reg.Service, namespace, d.Name).Scan(&prev)
 	if err != nil && !errors.Is(err, ErrNoRows) {
-		return err
+		return nil, err
 	}
 	if next == nil {
 		if prev == nil {
-			return nil // nothing set here: nothing to reset, nothing to record
+			return nil, nil // nothing set here: nothing to reset, nothing to record
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM loom_settings WHERE service=$1 AND namespace=$2 AND name=$3`,
 			c.reg.Service, namespace, d.Name); err != nil {
-			return err
+			return nil, err
 		}
 	} else if _, err := tx.Exec(ctx, `
 		INSERT INTO loom_settings (service, namespace, name, value, actor, reason, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6, now())
 		ON CONFLICT (service, namespace, name)
 		DO UPDATE SET value = EXCLUDED.value, actor = EXCLUDED.actor, reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at`,
-		c.reg.Service, namespace, d.Name, next, actor, reason); err != nil {
-		return err
+		c.reg.Service, namespace, d.Name, next, meta.Actor, reason); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO loom_setting_changes (service, namespace, name, old, new, actor, reason)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		c.reg.Service, namespace, d.Name, prev, next, actor, reason); err != nil {
-		return err
+		c.reg.Service, namespace, d.Name, prev, next, meta.Actor, reason); err != nil {
+		return nil, err
 	}
-	return tx.Commit(ctx)
+	events := []*Event{{
+		Service:       c.reg.Service,
+		Namespace:     namespace,
+		AggregateType: SettingAggregate,
+		AggregateID:   id,
+		Version:       version + 1,
+		Type:          SettingChangedEvent,
+		SchemaVersion: settingChangedDef.SchemaVersion,
+		At:            c.workflowNow(),
+		Meta:          meta,
+		Data:          &SettingChanged{Name: d.Name, Old: d.recorded(prev), New: value, Reason: reason},
+		Command:       cmd.LoomCommand(),
+	}}
+	return events, c.appendEvents(ctx, tx, events)
+}
+
+// settingVersion is the version a setting's stream is at.
+func (c *Client) settingVersion(ctx context.Context, q dbConn, namespace string, id uuid.UUID) (version int, err error) {
+	err = q.QueryRow(ctx, `
+		SELECT COALESCE(max(version), 0) FROM loom_events
+		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4`,
+		c.reg.Service, namespace, SettingAggregate, id).Scan(&version)
+	return version, err
 }
 
 // SettingHistory lists the changes to a setting in a namespace, newest
@@ -399,14 +541,7 @@ func (c *Client) SettingHistory(ctx context.Context, namespace, name string, lim
 		if err := rows.Scan(&prev, &next, &ch.Actor, &ch.Reason, &ch.At); err != nil {
 			return nil, err
 		}
-		// a value kept under an older declaration of the setting may no
-		// longer be of its type: history shows it as it was written
-		if ch.Old, err = d.stored(prev); err != nil {
-			_ = json.Unmarshal(prev, &ch.Old)
-		}
-		if ch.New, err = d.stored(next); err != nil {
-			_ = json.Unmarshal(next, &ch.New)
-		}
+		ch.Old, ch.New = d.recorded(prev), d.recorded(next)
 		out = append(out, ch)
 	}
 	return out, rows.Err()

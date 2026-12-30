@@ -215,7 +215,10 @@ with its generated reader, `loomgen.Setting<Name>(ctx, cli, namespace)`.
 Do not read it from an environment variable or keep it in a table of
 your own: a setting is changed with a reason and keeps its history, and
 the gateway serves it. Change one with `cli.SetSetting(ctx, namespace,
-name, value, reason)`; the reason is not optional.
+name, value, reason)`; the reason is not optional. When it must change
+together with other commands, pass a `&loom.SettingUpdate{…}` (or
+`SettingReset`) to the same `cli.Dispatch`: all of them commit, or none.
+Each change is a `loom.SettingChangedEvent` that `WatchChanges` reports.
 
 ## Work that recurs is a schedule
 

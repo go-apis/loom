@@ -22,6 +22,9 @@ func (c *Client) newCommand(name string) Command {
 	if _, def := c.reg.recordForCommand(name); def != nil {
 		return def.New()
 	}
+	if len(c.reg.Settings) > 0 {
+		return newSettingCommand(name)
+	}
 	return nil
 }
 

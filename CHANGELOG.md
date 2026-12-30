@@ -20,6 +20,15 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- A setting can change in the same `Dispatch` as other commands: pass a `loom.SettingUpdate`
+  or `loom.SettingReset` beside them. If any command rejects, the value, its history and its
+  event are all rolled back and no watcher is woken. Every change, also by `SetSetting`,
+  `ResetSetting` and the gateway, now appends a `loom.SettingChanged` event
+  (`loom:setting_changed`) to the log, which wakes `Watch` and `WatchChanges`. `SetSetting` and
+  `ResetSetting` are now a `Dispatch`, so they honour an idempotency key in the context.
+  Upgrade every replica before you change a setting: an older build does not know the event
+  type, and its `Migrate` refuses a log that holds one
+  ([guide](README.md#settings)).
 - An approval can say more about who answers it, and how. `Approval.Command` names a command
   of the asking aggregate whose `@role` and `@allow` the answerer must satisfy, in place of
   `Role` or beside it. Access to every namespace, or an open gateway, does not satisfy them:

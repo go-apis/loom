@@ -410,7 +410,9 @@ built outside the service.
 
 `setting <name>: <type> @default(<value>)`, read with its generated
 reader and changed with `SetSetting(…, reason)`: per namespace, with its
-history and a required reason, served by the gateway.
+history and a required reason, served by the gateway. Each change is an
+event that wakes watchers, and a `SettingUpdate` passed to `Dispatch`
+commits or fails with the commands beside it.
 
 Makes unnecessary: environment variables for values people change while
 the service runs; a settings table of the service's own.

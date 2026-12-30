@@ -33,6 +33,7 @@ limits separate from normal project loading. For schema branches see
 | Construction | [client](../../client.go) | `New` |
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
+| Setting changes in a unit | [settings](../../settings.go) | `handleSettingCommand` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
 | Aggregate reads | [reads](../../client_read.go) | `Load` |

@@ -472,6 +472,9 @@ func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string,
 }
 
 func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
+	if cmd := newSettingCommand(cmdType); cmd != nil {
+		return cmd, json.Unmarshal(raw, cmd)
+	}
 	for _, agg := range c.reg.Aggregates {
 		for _, def := range agg.Commands {
 			if def.Name == cmdType {

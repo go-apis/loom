@@ -201,6 +201,9 @@ func (c *Client) planOnce(ctx context.Context, cmd Command) ([]PlannedEvent, int
 func (c *Client) targetVersion(ctx context.Context, q dbConn, cmd Command) (version int, err error) {
 	name := cmd.LoomCommand()
 	ns, id := cmd.CommandTarget()
+	if newSettingCommand(name) != nil {
+		return c.settingVersion(ctx, q, ns, id)
+	}
 	if agg, def := c.reg.aggregateForCommand(name); def != nil {
 		_, version, err = c.loadState(ctx, q, agg, ns, id)
 		return version, err

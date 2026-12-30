@@ -709,10 +709,14 @@ generated switches, folds from generated assignments.
   the typed `loomgen.SettingBuildCap`): the namespace's own value, else
   the one set for every namespace (`EveryNamespace`, `"*"`), else the
   default. `SetSetting` and `ResetSetting` refuse an empty reason
-  (`ErrNoReason`) and a value of the wrong type, and write the value and
-  a history row in one transaction: who (the context's actor), when,
-  why, the value before and after (`loom_settings`,
-  `loom_setting_changes`). The gateway serves `settings`,
+  (`ErrNoReason`) and a value of the wrong type, and write the value, a
+  history row and a `SettingChanged` event in one transaction: who (the
+  context's actor), when, why, the value before and after
+  (`loom_settings`, `loom_setting_changes`, `loom_events`). Each is a
+  `Dispatch` of a built-in command, `SettingUpdate` or `SettingReset`,
+  which can be dispatched with other commands to commit or fail with
+  them. The log lock is taken before the setting's row, so changes to one
+  setting are in the order of its stream. The gateway serves `settings`,
   `settingHistory`, `setSetting` and `resetSetting` for any service that
   declares one, under its own rules (`settings.go`,
   `graphql/settings.go`).
