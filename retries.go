@@ -118,7 +118,11 @@ func (c *Client) Retries(ctx context.Context, f RetryFilter) (RetryPage, error) 
 		record, mark, holder = `CASE WHEN json_valid(command) THEN json_remove(command, '$.event.data') ELSE command END`, `fire_at`, `COALESCE(`+timerSQLite.by+`, '')`
 		sealed = `CASE WHEN json_valid(command) THEN ` + sealed + ` ELSE CAST(command AS TEXT) LIKE '%"` + piiPrefix + `%' END`
 	}
-	asks := c.timerSQL()
+	asks := *c.timerSQL()
+	if c.pool == nil { // which gives up at 1,000 levels: so Go reads what the filter asks for, as it reads the page
+		event := c.member(`command`, `event`)
+		asks.process, asks.eventOf, asks.target = c.member(`command`, `process`), c.member(event, `aggregate_type`), c.member(event, `aggregate_id`)
+	}
 	args := []any{c.reg.Service, retryTimerType, f.After}
 	where := ""
 	match := func(expr, value string) {
@@ -197,13 +201,11 @@ func (c *Client) Retries(ctx context.Context, f RetryFilter) (RetryPage, error) 
 // waitingRetry reads a retry record without its event's payload. sealed says
 // that the payload has @pii fields.
 func (c *Client) waitingRetry(raw []byte, sealed bool) Retry {
-	var rec retryRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	rec, evt, err := decodeRetry(raw)
+	if err != nil && rec.Event == nil {
 		// fireRetry will park it, and say why
 		return Retry{Reason: "unreadable retry record"}
-	}
-	var evt Event
-	_ = json.Unmarshal(rec.Event, &evt) // likewise
+	} // likewise if only the event cannot be read
 	r := Retry{
 		Process: rec.Process, Event: evt.Type, Service: evt.Service, Position: evt.GlobalSeq,
 		Aggregate: evt.AggregateType, ID: evt.AggregateID,

@@ -262,6 +262,37 @@ func TestReplaySweepsAllThatIsDue(t *testing.T) {
 			r.ran(slices.Repeat([]string{"Closed@1"}, 50)...)
 		})
 
+		// Each redrive of the first 50 finds that others were faster. The clock of a replay stands still between the sweeps.
+		t.Run("a letter behind 50 that lose their delivery", func(t *testing.T) {
+			r := paidOrder(t, store, time.Minute)
+			r.say = closedBank
+			r.step("Paid@1", "Paid@1", "Paid@1")
+			for range 49 {
+				r.exec(`INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts)
+					SELECT service, runner, envelope, error, attempts FROM loom_dead_letters WHERE service=$1 ORDER BY id LIMIT 1`)
+			}
+			dueLetters(r, 1)
+			r.exec(`UPDATE loom_dead_letters SET redrive_at=now() WHERE service=$1`)
+			_, d := r.opens(replayedOrder.AggregateID, r.process(r.reaction(1, "Paid", "Closed")))
+			lost, closed := 0, 0
+			r.say = func(_ context.Context, _ int, evt *Event) error {
+				if evt.Type == "Closed" {
+					closed++
+					return nil
+				}
+				lost++
+				return fmt.Errorf("moved: %w", ErrDeliveryLost)
+			}
+			r.replays(d, 0)
+			if lost != 50 || closed != 1 {
+				t.Errorf("%d redrives were lost, and the letter behind them ran %d times", lost, closed)
+			}
+			r.replays(d, 3*time.Second) // and they have another turn each second
+			if lost != 200 || closed != 1 {
+				t.Errorf("%d redrives were lost after 3 s, and the letter behind them ran %d times", lost, closed)
+			}
+		})
+
 		// One sweep tells a hook of 100. Nothing else is due that would bring another sweep, and
 		// the ladder, which comes first, fails each time.
 		const due = 201

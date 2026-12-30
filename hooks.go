@@ -155,12 +155,16 @@ func collectRows[T any](rows Rows, scan func(ScanRow) (T, error)) ([]T, error) {
 // submission lease defers the same step. Other failures take the next
 // step or leave the letter for notifyDeadLetters. If the lead is lost meanwhile (whileLeading),
 // no reaction begins, and what is due is left to the next leader.
+//
+// A sweep takes one page, those that are due for the longest time first. No letter of it may stay where it is, or
+// a page of them would keep all others from their turn. So each that is still there and that no other redrive has gets
+// another time or none, whatever the redrive answered.
 func (c *Client) redriveDue(ctx context.Context) error {
 	_, err := c.stepLadder(ctx)
 	return err
 }
 
-// stepLadder is redriveDue, and answers how many letters it took a step with. Each of
+// stepLadder is redriveDue, and answers how many letters it dealt with. Each of
 // those has gone, or is due at another time or never.
 func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 	if len(c.ladder) == 0 {
@@ -170,7 +174,7 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 		SELECT id, redrives, redrive_at FROM loom_dead_letters
 		WHERE service=$1 AND redrive_at <= now()
 			AND (redriving_until IS NULL OR redriving_until <= now()) -- or those that another redrive has could fill the page
-		ORDER BY id LIMIT 50`, c.reg.Service)
+		ORDER BY redrive_at, id LIMIT 50`, c.reg.Service)
 	if err != nil {
 		return 0, err
 	}
@@ -187,18 +191,22 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 		return 0, err
 	}
 	for _, d := range letters {
-		cause := c.RedriveDeadLetter(ctx, d.id)
+		cause := c.redriveLetter(ctx, d.id, &d.at, nil)
 		if errors.Is(cause, errProcessGone) {
 			return stepped, nil
 		}
-		if errors.Is(cause, ErrDeadLetterRedriving) || errors.Is(cause, ErrDeadLetterDismissed) || errors.Is(cause, ErrNoDeadLetter) {
-			continue // an operator was faster: no step of the ladder was taken
-		}
-		if errors.Is(cause, ErrDeliveryLost) {
-			continue // moved while this ran: the next look goes on at that version
-		}
-		if errors.Is(cause, errRedriveLost) {
-			continue // the letter is another redrive's, or the next look takes the step again
+		if errors.Is(cause, ErrDeadLetterRedriving) || errors.Is(cause, ErrDeliveryLost) || errors.Is(cause, errRedriveLost) {
+			// An operator was faster, the delivery was moved while this ran, or the claim was lost: no step
+			// was taken. It has another turn in a second, after the others that are due: in a replay the clock stands still between two sweeps.
+			tag, err := c.db.Exec(ctx, `
+				UPDATE loom_dead_letters SET redrive_at=now() + make_interval(secs => 1)
+				WHERE service=$1 AND id=$2 AND redrives=$3 AND redrive_at=$4 AND redrive_claim IS NULL`,
+				c.reg.Service, d.id, d.redrives, d.at)
+			if err != nil {
+				return stepped, err
+			}
+			stepped += int(tag.RowsAffected())
+			continue
 		}
 		if cause == nil {
 			c.log.InfoContext(ctx, "dead letter healed on redrive", "id", d.id, "redrives", d.redrives+1)
@@ -213,7 +221,8 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 		} else {
 			redrives++
 			_, classified := workflowRetryAt(cause)
-			if redrives < len(c.ladder) && !IsPersistent(cause) && !classified {
+			// If the delivery was dismissed with another letter of it, no redrive will ever run this one.
+			if redrives < len(c.ladder) && !IsPersistent(cause) && !classified && !errors.Is(cause, ErrDeadLetterDismissed) {
 				at := c.workflowNow().Add(c.ladder[redrives])
 				next = &at
 			}
@@ -223,10 +232,17 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 		if err != nil {
 			return stepped, err
 		}
-		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5, workflow_failure=$8
-			WHERE service=$1 AND id=$2 AND redrives=$6 AND redrive_at=$7 AND redrive_claim IS NULL`,
-			c.reg.Service, d.id, redrives, keptText(cause), next, d.redrives, d.at, failure)
+		// One that is gone is not found. One that was put on hold is off the ladder already (holdLetter), and stays so.
+		steps := func(text string, failure []byte) (CommandTag, error) {
+			return c.db.Exec(ctx, `
+				UPDATE loom_dead_letters SET redrives=$3, error=$4, redrive_at=$5, workflow_failure=$8
+				WHERE service=$1 AND id=$2 AND redrives=$6 AND (redrive_at=$7 OR redrive_at IS NULL AND $5::timestamptz IS NULL) AND redrive_claim IS NULL`,
+				c.reg.Service, d.id, redrives, text, next, d.redrives, d.at, failure)
+		}
+		tag, err := steps(keptText(cause), failure)
+		if refusedValue(err) { // PostgreSQL holds no zero byte, and no text that is not UTF-8. The step is taken all the same
+			tag, err = steps(strings.ToValidUTF8(strings.ReplaceAll(keptText(cause), "\x00", ""), "\uFFFD"), nil)
+		}
 		if err != nil {
 			return stepped, err
 		}

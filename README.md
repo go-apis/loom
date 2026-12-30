@@ -919,7 +919,12 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   all the same, it cannot make a call or a dispatch, settle the delivery or change the
   letter once that was dismissed or is another redrive's, and it answers an error.
 - **Nothing starts the reaction again**: not the process, whichever instance leads, not
-  a retry that waits, not another letter of the delivery, and not the bus.
+  a retry that waits, not another letter of the delivery, and not the bus. The exception
+  is an event from the bus with a letter or a retry that says no time or no aggregate ID, as
+  letters of `v0.223.0` can, also of an event that a Loom published, and those of a
+  publisher that is no Loom. Such a one still runs, and dismissing it ends no other: dismiss or cancel each of them.
+  If a dismissed letter of `v0.223.0` says no time or no aggregate ID, the bus also starts the reaction if it brings the event again
+  ([why](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 - **A reaction that is running already is not stopped, and cannot finish the delivery.**
   The bus may have brought an event twice, and one of the two parked it. From then on
   each `loom.Once`, `loom.OnceReconciled` and `Dispatch` of the other gets
@@ -931,7 +936,10 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   An unknown ID, or one that was redriven with success, is `ErrNoDeadLetter` (404),
   and redriving a dismissed letter is `ErrDeadLetterDismissed` (409).
 - **A delivery from another service is marked as handled**, so the process does not
-  run if the bus delivers it again. `Handled` says so. It is false for an event of
+  run if the bus delivers it again. `Handled` says so. Another event that has its number still runs, if nothing with the number was handled.
+  The exception is a letter of `v0.223.0` that says no time or no aggregate ID, or a letter of a retry that could not be read: the event
+  runs if the bus delivers it again, since nothing tells it from another one. The letter of such a retry ends no delivery at all. One that cannot be decoded can get
+  a dead letter again ([when](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#where-a-delivery-from-the-bus-ends)). `Handled` is false for an event of
   the service's own. Its process is past that already, or passes it by: if it was held
   because the process is gone, a later build that has the process does not run it.
 - **An effect in doubt stays in doubt.** The answer names it in `EffectsInDoubt`,

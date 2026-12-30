@@ -80,10 +80,12 @@ func TestADismissedDeliveryDoesNotRunAgain(t *testing.T) {
 		}
 		bus := loom.NewMemoryBus()
 		cli, _ := startDismiss(t, ctx, store, reg, bus)
+		// The bus brings an event again as it was: with one ID and one time.
+		order, at := uuid.NewString(), time.Now().Format(time.RFC3339Nano)
 		deliver := func(seq int64, data string) {
 			t.Helper()
-			env := &loom.Envelope{Service: "orders", Namespace: "default", AggregateType: "Order", AggregateID: uuid.NewString(), Version: 1,
-				GlobalSeq: seq, Type: "OrderPlaced", SchemaVersion: 1, At: time.Now().Format(time.RFC3339Nano), Data: json.RawMessage(data)}
+			env := &loom.Envelope{Service: "orders", Namespace: "default", AggregateType: "Order", AggregateID: order, Version: 1,
+				GlobalSeq: seq, Type: "OrderPlaced", SchemaVersion: 1, At: at, Data: json.RawMessage(data)}
 			waitFor(t, ctx, "the delivery to be taken", func() bool { return bus.Publish(ctx, env) == nil })
 		}
 

@@ -194,7 +194,7 @@ func (s *goneTimer) Begin(ctx context.Context) (Tx, error) {
 }
 
 func (tx goneTimerTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	if tx.s.times > 0 && strings.HasPrefix(sql, `SELECT command_type FROM loom_timers`) {
+	if tx.s.times > 0 && strings.HasPrefix(sql, `SELECT command_type, command FROM loom_timers`) {
 		tx.s.times--
 		if _, err := tx.Tx.Exec(ctx, `DELETE FROM loom_timers`); err != nil {
 			panic(err)

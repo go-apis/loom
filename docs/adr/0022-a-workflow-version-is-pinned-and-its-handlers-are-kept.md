@@ -120,6 +120,7 @@ All of it is additive, and the same on PostgreSQL and SQLite.
 | `loom_loop_due.version_hold` | The hold, and the failure state from before it. A partial index covers held rows only. |
 | `loom_delivery_versions` (new) | The version of a delivery, by process and event. Written before the reaction. Whoever settles the delivery changes it to its negative, and the row stays until the checkpoint has passed the event and [nothing names the delivery](#one-attempt-at-a-delivery-acts). For an event of another service the receipt says the same, so the row is deleted with it. For processes that declare `@v`, and for the retries, redrives and moves of any process. Version 0 is the mark of a [dismissal](#corrections-found-in-review) that came before the checkpoint. |
 | `loom_delivery_attempts` (new), `loom_effects.ended` | Which attempts at a delivery have acted and have not ended, so that nobody moves it meanwhile ([rules](#one-attempt-at-a-delivery-acts)). |
+| `loom_dedup.event`, `.dismissed` | Which event a receipt is of, and if only a dismissal left it ([rules](#one-attempt-at-a-delivery-acts)). `v0.223.0` beside this release writes neither: null and false. |
 | `loom_effects.definition_version` | The version of the delivery that the effect is of, if the process declares `@v`. A fork copies it with the effect. |
 | `loom_operation_plans.definition_version` | The look's version when it froze the plan, in the same insert. **Neither it nor `plan` is ever updated.** It is a column because an exact replay compares the bytes of `plan`. |
 | `loom_operation_plans.advanced_by` | The version now in use, if a migration moved the plan before its first run. |
@@ -245,7 +246,8 @@ for one that is not, a letter has the version in its envelope (`delivery_version
 Loom ignores. The version of a delivery is that of its row, else of its effects, else what the letter or
 the retry says, else 1. The effects come before the letter, because a redrive as another version moves
 them, and not the other letters. For the same reason a build that holds a delivery writes no letter
-if the row is gone: another instance has finished it.
+if the row is gone, since another instance has finished it. But the row of an event from the bus can also have gone with another event that has its number.
+If that number has a receipt, and none names this very event, the letter is written without a row ([more](#one-attempt-at-a-delivery-acts)).
 
 A leader that adopts a delivery without a row takes the version of the letter too, if no effect names one.
 
@@ -268,8 +270,9 @@ version sees its dead letters there too.
 
 **A delivery is held if its version no longer subscribes to the event.** The rule above was applied only where the build
 lacked the version. If it had the version, and the subscription was gone from it, the reaction answered nothing, and that counted as a success: what an older
-build had begun was forgotten. Now "fits" means for a delivery that the reaction of its version is there **and subscribes to the event**. For an event of the service's own log it must also be one that the walk over the log brings, and it brings none that the build has as another service's event (`reactsToLogged`). A new leader, a retry whose
-time has come, a redrive, the bus and a fork's copy all ask that (`reactionTo`), with and without `@v`. The dead letter says which version does not react to which event. Redrive it on a build in
+build had begun was forgotten. Now "fits" means for a delivery that the reaction of its version is there **and subscribes to the event**. A new leader, a retry whose
+time has come, a redrive, the bus and a fork's copy all ask that (`reactionTo`), with and without `@v`. For an event of the service's own log it must also be one that the walk over the log brings, and it brings none that the build has as another service's event.
+Only a new leader and a fork's copy ask that (`reactsToLogged`). A retry and a redrive do not: see the [known limits](#known-limits). The dead letter says which version does not react to which event. Redrive it on a build in
 which it does, or as another version, or dismiss it (`TestADroppedSubscriptionHoldsTheDelivery`).
 
 **A frozen plan keeps its version from the moment it is frozen.** That was so only once it had a run. A plan that no look had advanced yet was in no count and no migration, and went on
@@ -432,7 +435,8 @@ Loom releases since W06 already show and respect one.
   its earlier failure count, and records that. The version did not change.
 
 A **delivery** is held as a dead letter under its process, with the same code and
-owner. The redrive ladder leaves classified letters alone. An operator redrives it on
+owner. The redrive ladder leaves classified letters alone. A letter that was parked for another failure leaves the ladder in the statement
+that puts it on hold (`TestAHeldLetterIsOffTheLadder`). An operator redrives it on
 a build that has the version, or redrives it as another version, which is a migration
 with a record.
 
@@ -548,7 +552,10 @@ of one that takes 75 to 95 µs without it, on a local PostgreSQL. These are the 
 - A dispatch whose transaction is open for more than 15 seconds goes on record once more, just before it commits.
 - A reaction's own dispatch that appends no event reads once more, since it takes no log lock.
 - An event that the bus brings again after it was settled is decoded before it is passed by, and so is one whose retry or redrive finds
-  that nothing is left to run. That is no statement, unless the event has fields to decrypt.
+  that nothing is left to run. That is no statement, unless the event has fields to decrypt. One from the bus that cannot be decoded sends none more either:
+  the statement that looks for a receipt also says whether that is its own (`TestDeliveryStatementsOfAnEventThatCannotBeDecoded`).
+- If the number of an event from the bus has a receipt already as the event is settled, that costs one statement more, or two if the receipt is of another event: this one then gets a receipt of its own.
+  That takes two attempts at a time, or two events with one number.
 - A redrive or a retry writes and settles a row at version 1. Without it nothing could tell an
   attempt under way that an operator moved the delivery.
 - **An instance that starts or takes over while a process has an open row of another service's event asks once for each event of
@@ -582,7 +589,7 @@ that a delivery without a row does not, and an attempt from the bus does without
 bring the event again. One without versions beside it cannot tell whose row it is ([limit](#known-limits)).
 So there are never more rows than unfinished deliveries, events that the checkpoint has not passed, and what came to lie there since the last sweep.
 A redrive or a retry of a settled delivery runs nothing and answers no error: its letter or timer just goes. It
-cannot be moved.
+cannot be moved. (There are two exceptions, both of an event from the bus: its letter or retry lacks the time or the instance, or no receipt says that it is of this event, [below](#known-limits).)
 All of this also holds for an event whose envelope names no source service, which the bus takes: its key is `:<global_seq>`.
 
 **An event from the bus can name the receiving service itself as its source**, though its type is another service's. The log can have an event with the same number, and
@@ -590,11 +597,23 @@ All of this also holds for an event whose envelope names no source service, whic
 dismissed. The log does not ask for receipts, and this delivery does not ask for the row or the checkpoint: neither ends the other
 (`TestAnEventFromTheBusThatNamesItsReceiver`).
 Which of the two a dead letter or a retry has is for the log to say, and not for what the build declares of the type, since another build may declare it otherwise. A dismissal, a redrive, a retry and a leader that takes over
-read the event with that number: if its type, its aggregate ID and its time are the letter's, the letter is of the log's event. If not, or if there is none, the bus brought it.
+read the event with that number and compare all that an envelope says of which event it has: its type, namespace, aggregate type, aggregate ID, aggregate version and time (`eventMembers`, `TestEveryMemberTellsTwoEventsApart`). If they are the letter's, the letter is of the log's event. If not, or if there is none, the bus brought it.
+The log keeps microseconds, so the times are compared to the microsecond there. Those of two events from the bus are compared to the nanosecond.
+Whoever holds a delivery compares the same members with each dead letter that has its number. Only a letter of the very event stands for it, and none that no redrive takes, unless the delivery could not be redriven either. Otherwise, and also if the type, the aggregate ID or the time is missing, it gets one of its own (`TestAHeldRetryKeepsItsOwnRecord`, `TestALetterThatCouldNotHoldItsEventStandsForNoOther`).
+A receipt says in `loom_dedup.event` which event it is of, as a short hash of the same members. A redrive and a retry of an event from the bus go by the receipt of that very event alone.
+**If a letter or a retry does not say the time or the instance of its event, [as some do](#known-limits), no receipt ends a dead letter or a retry of it**: nothing tells it apart from another one for certain, and each runs, as in `v0.223.0` (`TestALetterWithoutATimeEndsNoOther`). If the envelope of an event from the bus has no time or no aggregate ID that a letter can hold (it is missing, or no UUID, as `bill-17`), its letter and its retry have a hash of the envelope as it came, with those texts and the data, and without the trace and the number (`unkept_event`). Their receipt has that too, and it ends only an attempt that the bus has begun at an event with the same envelope (`TestAnUndecodableEventIsParkedBesideOneThatIsAlmostTheSame`).
+If the number has another
+receipt already, this one gets its own beside it (`TestAReceiptEndsOnlyItsOwnEvent`). The two events still share one row in `loom_delivery_versions`, and whoever is settled or dismissed first takes that along. An attempt at the other goes on without a row, as one that never had one, and if no reaction
+of the build fits it, its dead letter is written without one too: the letter names the version (`TestAnAttemptOutlivesTheRowOfAnotherEvent`). A receipt does not say which event it is of if `v0.223.0` wrote it, if it was compacted, or if the letter that was dismissed did not say it.
+**Such a one proves nothing about this event**: it ends no redrive, no retry and no attempt that the bus has begun, and one that fails is parked, as in `v0.223.0` (`TestAReceiptThatNamesNoEventEndsNoAttempt`). Only before the bus's attempt begins is any receipt with the number enough: then the event is a duplicate, as there. The receipt of a dismissal is not: `v0.223.0` has none, and would run another event with the number.
+So that receipt has a mark (`loom_dedup.dismissed`), and the bus passes by the very event only. Once anything with the number is settled, the number is over, as there, and the mark goes.
+There is one more difference between what settles an event. `v0.223.0` leaves a receipt if the bus's own attempt succeeds, but none if a retry or a redrive settles an event that names the receiving service as its source. So here such a retry, redrive or dismissal leaves its receipt under a key that has the event besides the number: it ends that very event, and no other, also for a `v0.223.0` beside this release ([all places](#where-a-delivery-from-the-bus-ends)).
+That is not so for an event that cannot be decoded. `v0.223.0` parks it without a look at the receipts and the retries, so here only its own receipt keeps it from a dead letter (`TestAnEventThatCannotBeDecodedIsParkedWhateverHasItsNumber`), and no retry that waits under its number does (`TestAnEventThatCannotBeDecodedIsParkedWhileARetryOfAnotherWaits`). A letter that could not hold something else of its event has the hash of what the event had, in the same field, so its dismissal leaves a receipt that names the event. A dismissal does not keep such an event away for good: if `CompactDedup` has made a bit of that receipt, which it does only once something else with the number was settled, or the letter that was dismissed did not say its event, as one of `v0.223.0`, an event that cannot be decoded is parked again when the bus brings it again, as in `v0.223.0`.
+If others take the row again and again, or write it anew, that settles nothing: a redrive and a retry answer `loom.ErrDeliveryLost` and are tried again later (`TestARowThatOthersTakeSettlesNothing`), and what a failed attempt leaves is written all the same (`TestAFailureIsRecordedHoweverOftenOthersAreInTheWay`, `TestAnAttemptOutlivesTheRowOfAnotherEvent`), unless an operator has moved the row meanwhile ([below](#known-limits)). `CompactDedup` leaves a receipt alone while a dead letter or a retry names its number, since a bit in a block cannot say which event it is of. The letter of a retry that could not be read [names none](#the-key-of-a-retry-and-its-record).
 
 **An attempt acts only while the delivery is its own.** The claim of an effect asks for the row at the
 attempt's version in its own statement, and a dispatch in its own transaction. For an event of another service both also ask
-that there is no receipt: an attempt without versions has no row, and settles with that alone. Both lock the row, and so does a move. So
+that there is no receipt of that very event: an attempt without versions has no row, and settles with that alone. Both lock the row, and so does a move. So
 either the move comes first, and the attempt gets `loom.ErrDeliveryLost`, which says to which version the
 delivery was moved, or that it was settled or dismissed, or that another leader has passed the event. Or the claim or the dispatch comes first, and **the move is refused until that
 attempt has ended**. Otherwise both versions would act. Each effect says how many of its attempts belong to an attempt at the
@@ -623,8 +642,14 @@ by taking away its own row in `loom_delivery_attempts`. And what it is just find
 A dispatch that began while the letter was the redrive's own goes through, also if the claim lapses meanwhile and another redrive takes the letter. If it had
 the commands that the reaction returned, the delivery is settled with it, and the other redrive cannot settle it a second time.
 If a redrive fails and the store cannot say whether the letter was still its own, the ladder counts no step, and takes the same one again once the claim has lapsed.
+A sweep of the ladder takes 50 letters, those that are due for the longest time first. **Each that it could not redrive gets another time or leaves the ladder**, so a page of them keeps no other letter from its turn
+(`TestDismissedLettersStopNoRedrive`, `TestNoAnswerOfARedriveStopsTheLadder`). It leaves for good if it is on hold, or if its delivery was dismissed with another letter. If that is one of the service's own events, the letter stays, `Config.OnDeadLetter` is told of it then, and it can be dismissed too.
+If it is another service's, all that is left of the dismissal is a receipt, as of a delivery that was settled: the letter is removed at its turn, and nobody is told of that one (if that letter or the dismissed one lacks the time or the instance, its reaction [runs](#known-limits)). If another redrive has the letter, or the delivery was
+moved meanwhile, or the claim was lost, no step is counted, and it has another turn a second later, behind the others that are due. An answer that the store does not take as it is, such as one with a zero byte on PostgreSQL or a time to try again after the year 9999, is
+stored without what is refused, and does not end the sweep.
+The ladder claims a letter only if its turn is still the one that the sweep read. So one that was put on hold since is left alone, also if an operator's redrive did that a moment before (`TestAHeldLetterIsOffTheLadder`).
 
-**A dismissal ends every attempt.** Version 0 in the row, or the receipt for an event of another service, is what each attempt asks for, so none starts
+**A dismissal ends every attempt**, but for one from the bus if the letter does not say which event it has ([known limits](#known-limits)). Version 0 in the row, or the receipt for an event of another service, is what each attempt asks for, so none starts
 a reaction after it, and none that is running makes a further call or dispatch, or settles the delivery (`TestADismissedDeliveryNeverRuns`). The operator is told of
 a call that is being made: it is in `EffectsInDoubt`. If an attempt has settled the delivery just before, that stands, and the dismissal only takes the letter.
 
@@ -641,7 +666,7 @@ row, so it does not matter who commits just before it:
 | Whoever settles a delivery | The row is at the version of the attempt. For an event of another service, its receipt is the first: of two that write one, the second has lost, and its commands are rolled back. |
 | The log runner without versions | No other leader has come to the event or further, and none has parked it or armed a retry: the checkpoint row says so (`failing_seq`), in the statement that moves it. |
 | A log runner that cannot move the checkpoint | The delivery is still at its version. It is marked as settled, and the next leader passes the event by. |
-| All others: a canceled retry, a new leader, a dismissal, an attempt that found the delivery settled | `dropDelivery` locks the row. It goes only with a receipt, or if the event is passed and no letter or retry names it. For a canceled retry of another service's event, no letter names it. |
+| All others: a canceled retry, a new leader, a dismissal, an attempt that found the delivery settled | `dropDelivery` locks the row. It goes only with a receipt of its number, or if the event is passed and no letter or retry names it. For a canceled retry of another service's event, no letter names it. |
 | The sweep of settled rows | The checkpoint has passed the event, and no letter or retry names it. Nobody adds one to a settled delivery. |
 | The sweep of rows without an owner, once a minute | It finds a row whose event is passed, or that has a receipt, or that is at version 1 for another service's event and a process without versions, and that no letter, retry or live attempt names. Then it locks the row, and the statement that deletes it asks all of that again: a letter or a dispatch may have come. |
 | An operator's move | No transaction is open that asked before the row was there. The row is at the version that was read, and the letter is still this redrive's. |
@@ -658,7 +683,7 @@ what was settled, without a statement more: with versions, as it writes the row 
 reaction, and as the flusher reads the checkpoints back every `Config.CheckpointEvery`.
 
 **A process without versions** has no row for an event from the log or the bus. Its attempt asks that no row at
-another version, no receipt and no checkpoint says that it is over. A move of a delivery without a row first writes one at version
+another version, no receipt of that very event and no checkpoint says that it is over. A move of a delivery without a row first writes one at version
 1. Then **every move** locks `loom_delivery_versions` against writers, and waits for as long as the statements and dispatches that could have
 missed the row take to end, at most `Config.LogLockWait`. Only after that, and under that lock, does it read the row, the receipt and what
 other attempts did. A row that was there before is no reason to skip this: a redrive that failed can have written it while the
@@ -676,6 +701,44 @@ when the marker is gone or was never left: that is a [known limit](#known-limits
 
 **A success counts also if the leader has lost its place.** If the checkpoint is not where it left it, or cannot be written, or `Close` cancels the
 runner just then, the delivery is recorded as settled by itself, for at most 5 seconds. The next leader passes the event by, and a letter or retry that another one has left runs nothing.
+
+### Where a delivery from the bus ends
+
+These are all places where the bus is done with an event of another service and its reaction has not run to its end. Two events can have one number, so each says what it asks besides that.
+In none of them does this release end an event that `v0.223.0` would have run or parked, but for the [known limits](#known-limits) that each names (`TestTheBusEndsNoEventForARetry`, `TestTheBusEndsNoEventForAReceipt`). What a client answers with an error, as one that a newer build has replaced, the bus brings again.
+
+| The bus is done with the event, since | This release asks | `v0.223.0` asks |
+| --- | --- | --- |
+| the process does not react to its type | for the type, and if some version of the process has a delivery under way for that | for the type |
+| it was settled by the bus's own attempt | before the attempt: for a receipt, or its bit, of that number. If it cannot be decoded: for the receipt of this very event | the same for the number. It parks what it cannot decode, without asking |
+| it was settled by a retry or a redrive | the same. But if the event names this service as its source: only for the receipt of this very event | the same. But if the event names this service as its source: nothing, there is no receipt, and it runs again |
+| its dead letter was dismissed | for the receipt of this very event. A letter that does not say which event it has leaves none that ends anything | nothing: it has no dismissal |
+| a retry waits | if the process has `@retry` or effects, or its current version does not react to the event ([limit](#known-limits)): for a retry whose key has that number, whatever its record says. If not: for a retry that runs this very event as it fires: its key names a delivery by the [rule below](#the-key-of-a-retry-and-its-record), and its record has this event. If it cannot be decoded: nothing, it is parked | if the process has `@retry` or effects: for a retry with that number. If not: nothing, it runs also beside its own retry |
+| it was settled or dismissed while the attempt began or ran | for the receipt of this very event | nothing: both run |
+| the delivery was moved to another version, or no reaction fits its version | for the row of that number. What no reaction fits becomes a dead letter | nothing: it has no versions |
+| its reaction failed, and a retry with its number is there | if that runs this very event as it fires, as above. If not, the event is parked | for the number: the event is lost |
+| it is for a projection (`loom-projections`) | for the type, the source, and a receipt or bit of that number | the same |
+
+The log asks for a retry in the same way: a process that has neither `@retry` nor effects passes an event of its own log by only for a retry that runs that very event as it fires, if its current version reacts to the event. A retry goes by its record then, and not by its key.
+Loom writes the two alike. If they differ, as after a change by hand, the retry runs what its record says as it fires, and keeps no other event from its reaction, but where the key alone counts in the table (`TestARetryStandsOnlyForWhatItRuns`).
+If nothing can run such a retry, as one of a process that the build does not have, its dead letter of the runner `retry` names no delivery: not that of the key, which can have a dead letter or an attempt of its own, and not that of the record. So its dismissal marks none as handled, and neither does a
+cancellation of the retry end an attempt at one (`TestWhatIsLeftOfAnotherRetryEndsNothing`). `v0.223.0` does not write a key beside any letter.
+
+#### The key of a retry and its record
+
+**The key of a retry names a delivery if the retry can be decoded as it is when it fires, no member of its record or of its event comes twice, and it says the process, the service and the number of the key.** What a member says is what Go's decoder finds and is no null, so `Service` says the service, and `servıce`
+with a dotless i does not (`TestARetryWithADotlessISaysNoService`). Of two members with the very same name PostgreSQL stores only the last.
+As a retry fires, the members of its event get the names as Loom writes them, so a statement that reads its letter finds the same delivery and the same event (`TestTheLetterOfARetryHasTheNamesThatLoomWrites`). One other shape counts too, since `v0.223.0` has written it for an event that is no JSON: the process of the key, and an event that is its type and nothing else. Any other record names no delivery, whatever is wrong with it, as one with too many levels, one that is cut off, an event that is empty or null, or a member whose type is not that of the record or the event in Go (`TestARetryWhoseRecordDiffersFiresForNoOther`,
+`TestTheLetterOfARetryWhoseRecordDiffersEndsNoOther`, `TestACanceledRetryWhoseRecordDiffersEndsNoOther`, `TestWhatIsCutOffNamesNoOtherDelivery`).
+One function decodes the record and one its event (`decodeRetry`, `decodeEnvelope`), for the retry that fires and for all that ask which delivery it is of. They leave the event's data as it is, and look at nothing that a retry fires without, as when its fields were sealed. So a retry whose data a build cannot decode still stands for its event, and becomes its letter as it fires.
+A dead letter of a process that is redriven or dismissed goes by the same function: if its event cannot be decoded, it names no delivery (`TestALetterNamesItsDeliveryAsItIsDecoded`).
+The exception is a letter that is no JSON for Go: it has too many levels, or it is a text in SQLite that is broken, as `"data":[1,]`, which Loom does not write. Each object and each list in it is then read as an empty one, so what is wrong inside one is not seen, in the data or in `meta.actor`. If the rest can be decoded, the letter names its delivery, and still cannot be redriven.
+All that goes by the key asks for that: the letter of a retry, its cancellation, and whether the bus or the log passes an event by for it, but where the key alone counts in the table. A retry that cannot be decoded, or has a member twice, does not run: it becomes a letter without a name. So does one that says another delivery than its key if
+nothing in the build reacts to its event (`TestARetryWhoseRecordDiffersIsNotHeldForAnother`). Else it fires as any retry of the delivery that it says, as with `v0.223.0`.
+A retry that says that it could not hold all of its event (`unkept`) names its delivery too, but cannot run it. So it keeps no event from its reaction, but where the key alone counts (`TestARetryStandsForWhatItCanRun`).
+The cost: **the letter or the cancellation of a retry that cannot be read ends no delivery**, also if it was of the one that the key names. Its dismissal marks nothing as handled, stops no attempt, and names none of its calls that are in doubt. `v0.223.0` settles nothing there either.
+
+What only asks if a retry waits goes by its key, whatever its record says: the count of open work, the removal of rows and `CompactDedup`. For the delivery of the key that can keep too much, and ends nothing. If the record says another one, these do not look for that.
 
 ### Known limits
 
@@ -706,10 +769,12 @@ of the second list are to be closed before one does.
 - **The look after a hold may not be told of an event.** The instances of a loop that a build no longer has are held also without versions, and that build notes no event on them. The release looks for such an event, and can
   miss one in the cases that the second list names: it was appended after the release, it was made before an answer and committed after it, a clock was behind, a fork brought it with its old time, or a look came between and `v0.223.0` had made the row for a wait. The look still comes and reads the state with the event in it, but `Looking.Event` is false.
   `v0.223.0` notes none of these events either.
-- **An old letter can lack the name of its delivery.** `v0.223.0` parked a retry that it could not read, or whose process it did not have, without its key. (If the
-  retry had no event at all, the key is in the letter, and Loom reads it there.) Of an event that
-  could not be written as JSON, as one from the bus with a time zone of 24 hours, its letter has only the type. Dismissing such a
-  letter marks no delivery as handled, ends no attempt that is running, and names none of its calls. A letter that this release parks has the name. If the bus brings the event again to a build that has the process, or that has yet to pass it in the log, it runs, as with `v0.223.0`.
+- **The letter of a retry can lack the name of its delivery.** `v0.223.0` parked a retry that it could not read, or whose process it did not have, without its key. If it could not read
+  anything of the retry, or nothing of an event of a process that it had, it wrote the key into the letter as its one member, `{"retry_key": "..."}`. Loom does not go by that: nothing is left there that says the same as the key. This release names the delivery beside the letter, but not if it cannot read the
+  record of the retry ([above](#where-a-delivery-from-the-bus-ends)). Of an event that
+  could not be written as JSON, as one from the bus with a time zone of 24 hours, the letter of `v0.223.0` has only the type. Dismissing a
+  letter without a name marks no delivery as handled, ends no attempt that is running, and names none of its calls. If the bus brings the event again to a build that has the process, or that has yet to pass it in the log, it runs, as with `v0.223.0`. If the process
+  declares a version by then, it runs at that, since such a letter does not say that the delivery began before.
 - **A letter with more levels than Go reads can only be dismissed.** Go reads 10,000 levels of lists and objects, and an event whose data has as many has one more in its letter. Loom knows on both stores which
   delivery that letter names, and a dismissal by its ID ends the delivery. A redrive answers `exceeded max depth` and the letter stays, as in `v0.223.0`. `Client.DeadLetters` and `Client.DismissedDeadLetters` list it, but
   the same lists over HTTP, and so in the console, answer nothing for a page that has it. In `v0.223.0` `GET /dead_letters` fails for such a page too. What else a letter can hold, and what `v0.223.0` does with it, is
@@ -720,9 +785,32 @@ of the second list are to be closed before one does.
   brings the event again, as with `v0.223.0`. SQLite has no such limit (`TestALetterOfAPublisherWithALongName`).
 - **An event from the bus that names the receiving service itself as its source shares two names with the event of the log that has the same number**: that of its
   retry and those of its effects, as in `v0.223.0`. It takes a publisher that fills in the wrong name, or two services that share one. If a process reacts to both events, and one of the two waits for
-  its retry as the other comes, that other one is passed by without a reaction. And if both make a call under the same name in `loom.Once`, the second gets the result of the first.
-  `v0.223.0` does both too. Everything else is kept apart ([above](#one-attempt-at-a-delivery-acts)). A letter of such an event that names no type, as one of
-  a retry that could not be read, is taken for one of the log's event if there is one with the number. A dismissal then marks that event, and leaves no receipt: the event from the bus can run again, and an attempt at it that is running can finish.
+  its retry as the other comes, that other one is passed by without a reaction if the process has `@retry` or effects, as in `v0.223.0`. If it has neither, as after a deploy that took them away, the other one runs, as there. One from the bus that cannot be decoded is parked. And if both make a call under the same name in `loom.Once`, the second gets the result of the first,
+  as in `v0.223.0`. `ResolveEffectRedrive` finds the letter to redrive by those names. If both events have one, it redrives the older letter, as `v0.223.0` does, and the other stays: redrive that by its ID.
+  Everything else is kept apart ([above](#one-attempt-at-a-delivery-acts)). A letter of such an event that names no type is taken for one of the log's event if there is one with the number. A dismissal then marks that event, and leaves no receipt: the event from the bus can run again, and an attempt at it that is running can finish. The letter of a retry that cannot be read names neither of the two (`TestALetterThatLosesItsEventIsNotOfTheLogs`).
+  The same goes for one that says all that the log's event does, and whose time differs by less than a microsecond.
+- **The bus tells two events with the same source and the same number apart by nothing**, as after a publisher's store was replaced and its numbers began again. Once one of them is settled, the bus brings the other to no reaction, as in `v0.223.0`.
+  The exception is one that a retry or a redrive has settled and that names the receiving service as its source: then the other runs, as there. A dismissal of one does not end the other either.
+  **If a dismissed letter does not say all of its event, the bus's next delivery of that event runs**, or is parked again if it cannot be decoded, as in `v0.223.0`, which has no dismissal: nothing tells the event from another one with the number, and that one must not be lost. That goes for a letter of `v0.223.0` whose event could not be decoded, whose publisher gave no time or no aggregate ID, or that has only the key of a retry, and for a letter of either release whose retry could not be read.
+  The dismissal ends the letter all the same, and nothing in Loom starts the reaction. Only the bus can, if it brings the event once more.
+  If both have a dead letter or a retry, each has its own turn. What they still share: the names of their effects, so if both make a call under the same name in `loom.Once`, the second gets the result of the first; and the name of the retry, so while one waits for its retry
+  the bus passes the other by if the process has `@retry` or effects. `v0.223.0` does both too. If the process has neither, as after a deploy that took them away, the other one runs, as in `v0.223.0`. There the event whose retry waits runs too if the bus brings it again. Here it does so only if the record of the retry does not say all of its event, as one of `v0.223.0` can: then the reaction runs once more as the retry fires.
+  If both fail at the same time and each would arm the retry, the second becomes a dead letter that says so. In `v0.223.0` it is lost. An event that cannot be decoded is not passed by: it is parked, whatever waits or has a receipt under its number, unless that receipt names it. If `CompactDedup` has made a bit of that receipt, which it does only once something else with the number was settled, or the letter that was dismissed did not say its event, as one of `v0.223.0`, an event that cannot be decoded is parked again when the bus brings it again, as in `v0.223.0`. An attempt that the bus has begun ends only with a receipt of that very event. One that does not say which event it is of proves nothing about this one: from `v0.223.0` beside this release, or from the dismissal of a letter that does not say all of its event, as one of `v0.223.0` can.
+  The attempt goes on, and is parked if it fails, or arms its retry. So if that receipt was of the same event after all, its reaction runs to the end a second time, as in `v0.223.0`. A call that `loom.Once` has on record is not made again.
+  If the bus brings one event twice at a time, and the receipt of the first attempt is compacted while the second still runs, the second goes on to its end, as in `v0.223.0`. A call that `loom.Once` has on record is not made again.
+  And if an operator cancels a retry while it runs, and another event with its number has a receipt, the attempt is not told of it and goes on, as each does in `v0.223.0`. If an operator moves one of the two to another version (`RedriveDeadLetterAs`), that is the version of the row that both have. An attempt that the bus has begun at the other, and that has made no call and no dispatch yet, then loses as if it had been moved itself: its next call or dispatch gets `loom.ErrDeliveryLost`, the commands that it returns do not run, and if it fails it leaves neither a dead letter nor a retry. **That event is then lost**, since the bus is done with it. So see that no attempt at the other runs before you move one of two such events. `v0.223.0` has no versions, and no such move.
+- **Each dead letter and each retry of an event without a time or without an instance runs, also if they are of the same event.** Letters and receipts of `v0.223.0` can lack what says which event they are of, also if a Loom published it: of an event from the bus that it could not decode, its letter has only the type, the service and the number.
+  A publisher that is no Loom may leave out `at` or `aggregate_id` as well. If the bus brings such an event twice and both are parked,
+  both letters run when they are redriven, by an operator or by the ladder. That also goes for a letter that is left after another one was redriven or dismissed, or after the bus's own attempt succeeded: dismiss each of them. And a letter that does say all of its event still runs after one of the same event that does not was redriven or dismissed. If a retry of it is held, it gets a letter beside one that is there. `v0.223.0` runs each letter and each retry too. A call that `loom.Once` has on record is not made again,
+  and what the bus brings after the first receipt starts no reaction. The exceptions are a receipt that only the dismissal of such a letter of `v0.223.0` left, and a letter of `v0.223.0` that names the receiving service as its source: that leaves none, also if it is redriven. In both the event runs if the bus brings it again, as in `v0.223.0`.
+  A letter of this release has a hash of the envelope as it came. So once that is dismissed, the event is passed by if the bus brings the same envelope again (`TestALetterWithoutATimeEndsNoOther`), and runs if the publisher sends it with other bytes. An attempt that the bus has begun ends with the receipt of an event whose envelope is the same but for the trace. If the publisher sends such an event again with other bytes in its data, it counts as another one there: the attempt goes on, and one that cannot be decoded is parked again.
+- **A receipt from before this release ends no dead letter and no retry.** `v0.223.0` does not write which event a receipt is of. So if it handled an event, and a dead letter or a retry of the same event is still there, a redrive or the retry runs the reaction once more, as in `v0.223.0`. A call that `loom.Once` has on record is not made again.
+  From then on there is a receipt that says it, and another letter of the event runs nothing, unless that letter lacks the time or the instance (above). Dismiss a letter whose event you know to be handled.
+- **A letter of a process that the build does not have is not held if nothing says at which version its delivery began**: it names none, and there is no row and no effect, as in a service that declares no version. A redrive answers `dead letter belongs to unknown process ...`, and the letter keeps its turns on the redrive ladder. So it can run by itself
+  once a build has the process again. A retry of such a process becomes a dead letter of the runner `retry` when its time comes, which can only be dismissed. `v0.223.0` does the same with both.
+- **A pending local retry can run automatically against a same-named foreign subscription after the event changes service, without an operator redrive.** The retry asks whether the reaction subscribes to an event of that name, and not whether that
+  is now another service's. So the reaction gets the event as the service's own log has it. A turn on the redrive ladder does the same with a dead letter, and so does an operator's redrive. `v0.223.0` does all three. Give the event of the other service another name,
+  or see that no retry and no dead letter of the old one is left before you deploy the change. `Client.Retries` and `Client.DeadLetters` list them.
 - **An event of the log that the bus brings back to its own service can run once more after a dismissal.** It takes a build that declares the type as another service's, though the log has the very event, as after the type
   went from one service to another. The letter is then one of the log's event, and its dismissal leaves no receipt. If the bus brings the event again, or an attempt that the bus began is running, that reaction goes through. `v0.223.0` reacts to it each time (`runner_process.go:185-216` there).
   **A delivery that has a row, and that the log began before the type went to another service, is held** as a dead letter, as if the subscription were gone: the log brings the process no event of another service.
@@ -748,10 +836,11 @@ of the second list are to be closed before one does.
     while the effect is still running at the same attempt, so it replaces neither an operator's answer nor a newer attempt.
 
   The delivery, its receipt and the letter stay as they are in all of these, and the attempt's next call or dispatch gets `loom.ErrDeliveryLost`.
-- **`v0.223.0` knows none of this.** Beside it, or after a rollback to it, an event whose delivery was settled before the
-  checkpoint passed it runs again there, as it always did. No event is lost, and the effects that it finds under the same name are
-  not repeated. It does not see a dismissal either: it runs a dismissed event that its process has not passed, and a retry of a dismissed delivery that still
-  waits. It redrives without a claim, so a letter can be dismissed under it. Dismiss once its last instance has gone. The rows that it leaves are removed by the next leader that knows them.
+- **`v0.223.0` knows none of this.** Beside it, or after a rollback to it, an event of the service's own log whose delivery was settled before the
+  checkpoint passed it runs again there, as it always did. The effects that it finds under the same name are
+  not repeated. Its receipt of an event from the bus does not say which event that is, and proves nothing about another one with the number: an attempt at that one which fails is parked, and a redrive of it runs.
+  But if the bus brings an event only after there is a receipt with its number, that is a duplicate, as in `v0.223.0`. It does not see a dismissal either: it runs a dismissed event that its process has not passed, and a retry of a dismissed delivery that still
+  waits. It redrives without a claim, so a letter can be dismissed under it. It takes the receipt of a dismissal of another service's event for one of its own, and passes any event with that number by. Dismiss once its last instance has gone. The rows that it leaves are removed by the next leader that knows them.
 - **A success that the store takes no record of is known to nobody.** If it cannot be reached at all, or refuses the row of the
   delivery itself, the event runs again, at the same version. Effects and a dispatch with an idempotency key are not repeated.
 - `ReplayProcess` is a new pass on purpose, and is not held back. A dispatch into another service's store is checked
@@ -786,10 +875,16 @@ of the second list are to be closed before one does.
   taken that answer in, the instance is then held, and a build without the loop forks a stream into it, the copied events have earlier times than the row, and are taken for noted. A token from before the fork is refused.
   **But a migration with a new token, or a release, does not tell the next look of them** (`Looking.Event` is false). That look comes at once and reads the state with the events in it. `v0.223.0` keeps the times too, and a build without the loop
   notes nothing there. Fork with a build that has the loop, or see that the look goes by the state and not by `Looking.Event`.
-- **`v0.223.0` does not see a move.** Beside it, or after a rollback to it, it reacts to a delivery that was moved, and its receipt
-  ends the delivery.
+- **`v0.223.0` does not see a move.** Beside it, or after a rollback to it, it reacts to a delivery that was moved. Its receipt does not say which event it is of, so it ends no dead letter, no retry and no
+  attempt of this release: each of those runs the reaction to its end, at the version that the delivery was moved to or, as follows, at the one before. What the bus brings after that receipt is a duplicate.
+- **A move can be lost for another letter of the delivery, or for its retry**: they still name the version before, and begin at that if the delivery has no effect and its row has gone with a receipt of its number, also one that does not say which event it is of.
 - **An event from the bus that names the receiving service itself has no version of its own.** It runs at the version of the effects that it left, or that its letter or retry
   names, else at the current one. If it had only dispatched and the bus brings it again to a newer build, it begins at the current version. `RedriveDeadLetterAs` refuses to move it.
+  A dead letter of it also counts as a trace of the log's event with the same number, if the process has yet to pass that one: a new leader then begins that event at the version that the letter names, and not at the current one.
+  `loom workflow versions` counts the two as one delivery.
+- **A delivery whose dead letter records a version, but that has no row, no receipt and no effect, can be handled at version 1**, whatever the letter says: by a build without declared versions, and by any build if the bus brings the event again. A redrive of the letter goes by its version, and so does a new leader of a process with versions. `v0.223.0` knows no versions.
+- **An event to which only another version than the current one reacts can be lost behind a retry of another event.** The bus and the log then pass it by for any retry whose key has its number, whatever the record of the retry says, also if the process has neither `@retry` nor effects.
+  If the retry is of another event with that number, or its record was changed by hand, it runs that, and the reaction to the event that was passed by does not run. Nobody is told. `v0.223.0` has no versions, and carries no reaction of an older one.
 - **A retry that is canceled while it runs can leave its delivery to another version.** The cancellation takes the version of another
   service's event along. If that retry had only dispatched, and the bus then brings the event again, it begins at the current version.
 - **A build that no longer subscribes to an event of the service's own log can pass by a delivery that the leader before it began late.** A new leader reads the open deliveries once, as it takes the lease. Say the leader before it was only thought dead, wakes after

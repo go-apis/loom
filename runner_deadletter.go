@@ -58,16 +58,22 @@ func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Even
 		return err
 	}
 	cond, args := a.fence(c.reg.Service, runner, raw, keptText(kept), attempts, c.firstRedrive(runner, cause), failureData)
-	tag, err := q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
-		SELECT $1::text,$2::text,$3::jsonb,$4::text,$5::int,$6::timestamptz,$7::jsonb WHERE `+cond, args...)
-	if err != nil {
-		return err
+	for {
+		tag, err := q.Exec(ctx, `
+			INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
+			SELECT $1::text,$2::text,$3::jsonb,$4::text,$5::int,$6::timestamptz,$7::jsonb WHERE `+cond, args...)
+		if err != nil {
+			return err
+		}
+		if a == nil || tag.RowsAffected() > 0 {
+			break
+		}
+		// Not only once more: an error would give the event back to the bus, which goes by the number and would not bring it again.
+		if err := a.lost(ctx, q); !errors.Is(err, errRowTaken) {
+			return err
+		}
 	}
 	if a != nil {
-		if tag.RowsAffected() == 0 {
-			return a.lost(ctx, q)
-		}
 		if err := a.ended(ctx, q); err != nil {
 			return err
 		}
@@ -88,6 +94,18 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 		current.SchemaVersion = def.SchemaVersion
 		evt = &current
 	}
+	written := func(evt *Event, data any, unkept string) ([]byte, error) {
+		is := evt.is
+		if is == "" && unkept != "" {
+			is, _ = eventID(evt)
+		}
+		return json.Marshal(struct {
+			*Event
+			Data   any    `json:"data,omitempty"`
+			Unkept string `json:"unkept,omitempty"`
+			Is     string `json:"unkept_event,omitempty"`
+		}{evt, data, unkept, is})
+	}
 	parked := evt
 	if def != nil && len(def.PII) > 0 && evt.Data != nil {
 		if dataRaw, err := json.Marshal(evt.Data); err == nil {
@@ -97,7 +115,7 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 				if dataRaw, err = evt.key.sealFields(dataRaw, def.PII); err == nil {
 					copied := *evt
 					copied.Data = json.RawMessage(dataRaw)
-					if raw, err := json.Marshal(copied); err == nil {
+					if raw, err := written(&copied, copied.Data, evt.unkept); err == nil {
 						return markSealed(raw, sealedWhen{seq: evt.GlobalSeq, at: evt.At})
 					}
 				}
@@ -113,17 +131,11 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 	if raw, ok := data.(json.RawMessage); ok && len(raw) == 0 {
 		data = nil
 	}
-	written := func(evt *Event, data any, unkept string) ([]byte, error) {
-		return json.Marshal(struct {
-			*Event
-			Data   any    `json:"data,omitempty"`
-			Unkept string `json:"unkept,omitempty"`
-		}{evt, data, unkept})
-	}
 	raw, err := written(parked, data, evt.unkept)
 	if err != nil {
 		// It cannot be redriven, but a dismissal has to know which delivery it was (letterDelivery).
 		rest := *parked
+		rest.is, _ = eventID(parked)
 		if _, err := rest.At.MarshalJSON(); err != nil {
 			rest.At = time.Time{}
 		}
@@ -153,6 +165,7 @@ func (c *Client) parkUndecoded(ctx context.Context, runner string, env *Envelope
 	if _, err := time.Parse(time.RFC3339Nano, env.At); err != nil && env.At != "" {
 		evt.unkept = also(evt.unkept, fmt.Sprintf("its at %q, which is no time", env.At))
 	}
+	evt.is, _ = eventID(evt) // before anything is left out
 	const data, texts = 1, 2 // what is left out
 	var refused error
 	for without := 0; ; without++ {
@@ -228,20 +241,59 @@ func (c *Client) letterSealed(id int64, raw []byte) sealedWhen {
 	}})
 }
 
+// parkedEvent is a sealedEnvelope as it is stored in a dead letter or a retry. Its data is left as it is, for the service to read.
+type parkedEvent struct {
+	Event
+	Data   json.RawMessage `json:"data"`
+	Unkept string          `json:"unkept"`
+	Is     string          `json:"unkept_event"` // the id of the event as it came, if the members do not say it (envelopeID, sealedEnvelope)
+}
+
+// decodeEnvelope is the one way to read a sealedEnvelope as an event. Whoever runs it (openEnvelope) and whoever says which delivery it is of
+// (storedRetryDelivery, openLetterDelivery) use this, so that none of them takes what another one refuses.
+func decodeEnvelope(raw []byte) (evt parkedEvent, err error) {
+	return evt, json.Unmarshal(raw, &evt)
+}
+
+// decodeHead is decodeEnvelope for who asks only which event an envelope has, and not for its data. An event whose data has as many levels as Go
+// reads is one deeper in its envelope, and is stored so. That can be redriven by nobody, and names its delivery all the same. So does a
+// text in SQLite that is broken inside a list or an object, which Loom does not write. No list and no object is read then, also not meta, and each is an
+// empty one: where it should be a text or a number that is an error, as in any other envelope, and not a member that is not there.
+func decodeHead(raw []byte) (parkedEvent, error) {
+	evt, err := decodeEnvelope(raw)
+	if unreadable := (*json.SyntaxError)(nil); !errors.As(err, &unreadable) {
+		return evt, err
+	}
+	shallow := map[string]json.RawMessage{}
+	eachMember(raw, func(name string, value []byte) {
+		switch value[0] {
+		case '{':
+			value = []byte(`{}`)
+		case '[':
+			value = []byte(`[]`)
+		}
+		shallow[name] = value
+	})
+	if len(shallow) == 0 {
+		return evt, err
+	}
+	if raw, err = json.Marshal(shallow); err != nil {
+		return evt, err
+	}
+	return decodeEnvelope(raw)
+}
+
 // openEnvelope decodes a sealedEnvelope back into a typed event.
 func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when sealedWhen) (*Event, error) {
-	var parked struct {
-		Event
-		Data   json.RawMessage `json:"data"`
-		Unkept string          `json:"unkept"`
-	}
-	if err := json.Unmarshal(raw, &parked); err != nil {
+	parked, err := decodeEnvelope(raw)
+	if err != nil {
 		return nil, err
 	}
 	if parked.Unkept != "" {
 		return nil, fmt.Errorf("loom: this event cannot be redriven, since its dead letter could not hold %s", parked.Unkept)
 	}
 	evt := parked.Event
+	evt.is = parked.Is
 	ctx, _ = c.trackKeys(ctx)
 	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data, when)
 	if err != nil {
@@ -330,14 +382,18 @@ var errRedriveLost = errors.New("loom: the redrive could not keep its claim on t
 // another one. If that happens while this runs, with another letter of the same
 // delivery, this one makes no further call or dispatch, stays, and answers
 // ErrDeliveryLost. If the delivery is settled, by another attempt at it, nothing
-// is left to run: the letter goes, and the answer is nil.
+// is left to run: the letter goes, and the answer is nil. For an event from the bus
+// only a receipt that names this very event says so. One that names no event, as each of
+// v0.223.0, proves nothing, and no receipt does if the letter lacks the event's
+// time or aggregate ID: then the reaction runs, as in v0.223.0.
 func (c *Client) RedriveDeadLetter(ctx context.Context, id int64) error {
-	return c.redriveLetter(ctx, id, nil)
+	return c.redriveLetter(ctx, id, nil, nil)
 }
 
 // redriveLetter is RedriveDeadLetter. before runs first, under the claim on the
-// letter, and its error ends the redrive.
-func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx context.Context, claim redriveClaim, runner string, raw []byte) error) (err error) {
+// letter, and its error ends the redrive. due is for the ladder: when its turn was as it read the
+// letter. If that has changed since, as for one that was put on hold, the letter is not claimed.
+func (c *Client) redriveLetter(ctx context.Context, id int64, due *time.Time, before func(ctx context.Context, claim redriveClaim, runner string, raw []byte) error) (err error) {
 	ctx, leave, err := c.enter(ctx, "redrive")
 	if err != nil {
 		return err
@@ -348,9 +404,9 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, before func(ctx co
 	var raw []byte
 	err = c.db.QueryRow(ctx, `
 		UPDATE loom_dead_letters SET redrive_claim=$3, redriving_until=now() + make_interval(secs => $4)
-		WHERE service=$1 AND id=$2 AND (redriving_until IS NULL OR redriving_until <= now())
+		WHERE service=$1 AND id=$2 AND (redriving_until IS NULL OR redriving_until <= now()) AND ($5::timestamptz IS NULL OR redrive_at=$5)
 		RETURNING runner, envelope`,
-		c.reg.Service, id, claim.token, c.redriveLease.Seconds()).Scan(&runner, &raw)
+		c.reg.Service, id, claim.token, c.redriveLease.Seconds(), due).Scan(&runner, &raw)
 	if errors.Is(err, ErrNoRows) {
 		return c.whyNoLetter(ctx, id)
 	}

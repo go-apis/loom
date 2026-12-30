@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -237,7 +238,11 @@ func TestDismissDeadLetter(t *testing.T) {
 			evt := retryEvent(9, "ns", aggregate)
 			evt.Service = "billing"
 			raw := c.sealedEnvelope(t.Context(), c.db, evt)
-			if err := c.parkRetryRaw(t.Context(), dueTimer{key: retryKey("gone", evt)}, raw, "retry for unknown process gone"); err != nil {
+			record, err := json.Marshal(retryRecord{Process: "gone", Event: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.parkRetryRaw(t.Context(), dueTimer{key: retryKey("gone", evt), cmd: record}, raw, "retry for unknown process gone"); err != nil {
 				t.Fatal(err)
 			}
 			for runner, envelope := range map[string]string{

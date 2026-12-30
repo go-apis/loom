@@ -105,6 +105,10 @@ func (e *lostDelivery) Error() string {
 
 func (e *lostDelivery) Unwrap() error { return ErrDeliveryLost }
 
+// errRowTaken is for a statement of an attempt that has not lost. Its event is from the bus, and its row went just then, along with
+// another event that has its number, and another attempt may have written it anew. The same statement again finds that.
+var errRowTaken = errors.New("loom: another event with the number of this one was just settled: try again")
+
 // settledDelivery is the loss of an attempt that has nothing left to do, since
 // the delivery is settled. It is nil for any other error.
 func settledDelivery(err error) *lostDelivery {
@@ -444,18 +448,30 @@ type deliveryState struct {
 	version int
 	kept    bool // there is a row
 	done    bool // there is a receipt
+	stands  bool // only from deliveryStateFor
 }
 
 func (s deliveryState) over() bool { return s.done || s.kept && s.version <= 0 }
 
-func (c *Client) deliveryState(ctx context.Context, q querier, d delivery) (s deliveryState, err error) {
+func (c *Client) deliveryState(ctx context.Context, q querier, d delivery) (deliveryState, error) {
+	return c.deliveryStateFor(ctx, q, d, nil)
+}
+
+// deliveryStateFor also says whether that is the state of a delivery that is still a's, in one statement and without a lock.
+func (c *Client) deliveryStateFor(ctx context.Context, q querier, d delivery, a *attempt) (s deliveryState, err error) {
 	source, block, mask := receiptBit(d.key())
 	var version *int
+	args := []any{c.reg.Service, d.process, d.key(), source, block, mask, d.event}
+	into, stands := []any{&version, &s.done}, ""
+	if a != nil {
+		var cond string
+		cond, args = a.fenceDelivery(args)
+		// What has just gone or changed is seen as it was, or as it is: a lock would see that it was there, and find nothing.
+		stands, into = `, `+strings.ReplaceAll(cond, " FOR SHARE", ""), append(into, &s.stands)
+	}
 	err = q.QueryRow(ctx, `
 		SELECT (SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3),
-			EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$2 AND event_key=$3)
-			OR EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1 AND process=$2 AND source=$4 AND block=$5 AND (mask & $6::bigint)<>0)`,
-		c.reg.Service, d.process, d.key(), source, block, mask).Scan(&version, &s.done)
+			`+receivedSQL(d, 2, 3, 7, 4, 5, 6)+stands, args...).Scan(into...)
 	if version != nil && !d.itself { // else it is that of the log's event of that number
 		s.version, s.kept = *version, true
 	}
@@ -503,9 +519,22 @@ func (c *Client) lookLogged(ctx context.Context, d delivery) (l loggedLook, err 
 
 // lost says why an attempt's statement found that the delivery is no longer its own.
 func (a *attempt) lost(ctx context.Context, q querier) error {
-	s, err := a.c.deliveryState(ctx, q, a.delivery)
+	s, err := a.c.deliveryStateFor(ctx, q, a.delivery, a)
 	if err != nil {
 		return err
+	}
+	if a.c.foreign(a.delivery) && s.stands {
+		// Its row went just then, and maybe there is another one already.
+		owns := true
+		if a.redrive != nil {
+			cond, args := a.redrive.has(2)
+			if err := q.QueryRow(ctx, `SELECT $1::text IS NOT NULL AND `+cond, append([]any{a.c.reg.Service}, args...)...).Scan(&owns); err != nil {
+				return err
+			}
+		}
+		if owns {
+			return errRowTaken
+		}
 	}
 	lost := a.lostTo(s)
 	if a.version == 0 && !a.c.foreign(a.delivery) && (!s.kept || s.version == 1) {
@@ -516,10 +545,11 @@ func (a *attempt) lost(ctx context.Context, q querier) error {
 		}
 		lost.passed = passed >= a.seq
 	}
-	if a.itself && a.redrive != nil && !s.done {
-		lost.settled, lost.gone = false, false // that it has no row says nothing
+	if a.c.foreign(a.delivery) && a.redrive != nil && !s.done {
+		// That it has no row says nothing: it never had one, or an attempt at another event with its number took that along.
+		lost.settled, lost.gone = false, false
 	}
-	lost.unclaimed = a.redrive != nil && !lost.settled && lost.now == a.version
+	lost.unclaimed = a.redrive != nil && !lost.settled && (lost.now == a.version || !s.kept)
 	return lost
 }
 
@@ -530,11 +560,33 @@ func (a *attempt) stands(ctx context.Context, q querier) error {
 		return nil
 	}
 	cond, args := a.fence(a.c.reg.Service)
-	var stands bool
-	if err := q.QueryRow(ctx, `SELECT `+cond, args...).Scan(&stands); err != nil || stands {
-		return err
+	for {
+		var stands bool
+		if err := q.QueryRow(ctx, `SELECT `+cond, args...).Scan(&stands); err != nil || stands {
+			return err
+		}
+		if err := a.lost(ctx, q); !errors.Is(err, errRowTaken) {
+			return err
+		}
 	}
-	return a.lost(ctx, q)
+}
+
+// standsWithoutRow says whether an attempt at an event from the bus goes on though its row is gone: another event with its
+// number was settled or dismissed, and that took the row along. Its own receipt is what counts then, as for an attempt that never had a row.
+func (a *attempt) standsWithoutRow(ctx context.Context, q querier) (stands bool, err error) {
+	if !a.c.foreign(a.delivery) {
+		return false, nil
+	}
+	cond, args := a.fenceDelivery([]any{a.c.reg.Service})
+	for {
+		if err := q.QueryRow(ctx, `SELECT `+cond, args...).Scan(&stands); err != nil || stands {
+			return stands, err
+		}
+		// It may have waited for a row that went, and not have seen the one that came after it.
+		if s, err := a.c.deliveryStateFor(ctx, q, a.delivery, a); err != nil || !s.stands {
+			return false, err
+		}
+	}
 }
 
 func (a *attempt) lostTo(s deliveryState) *lostDelivery {
@@ -567,7 +619,7 @@ func (a *attempt) fenceDelivery(args []any) (cond string, all []any) {
 	n := len(args)
 	args = append(args, a.process, a.key())
 	if a.itself {
-		return a.unreceived("true", args, n)
+		return a.unreceived("true", "", args, n)
 	}
 	row := fmt.Sprintf(`FROM loom_delivery_versions WHERE service=$1 AND process=$%d AND event_key=$%d`, n+1, n+2)
 	if a.version > 0 {
@@ -577,7 +629,7 @@ func (a *attempt) fenceDelivery(args []any) (cond string, all []any) {
 		if a.service == a.c.reg.Service {
 			return cond, args
 		}
-		return a.unreceived(cond, args, n)
+		return a.unreceived(cond, row, args, n)
 	}
 	// No row, or one of an attempt at version 1, and if that is just being settled
 	// then nothing is left of it to lock: NULL, and the attempt has lost. What was settled
@@ -587,17 +639,19 @@ func (a *attempt) fenceDelivery(args []any) (cond string, all []any) {
 		return cond + fmt.Sprintf(` AND coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner='process:' || $%d), 0) < $%d`, n+1, n+3),
 			append(args, a.seq)
 	}
-	return a.unreceived(cond, args, n)
+	return a.unreceived(cond, "", args, n)
 }
 
 // unreceived adds to a fence that no attempt has left the receipt of an event of another
-// service. $n+1 is the process and $n+2 the event's key.
-func (a *attempt) unreceived(cond string, args []any, n int) (string, []any) {
+// service. $n+1 is the process and $n+2 the event's key. row is that of the attempt, if cond asks for it: it may
+// also be gone, if another event with the number has a receipt (standsWithoutRow).
+func (a *attempt) unreceived(cond, row string, args []any, n int) (string, []any) {
 	source, block, mask := receiptBit(a.key())
 	m := len(args)
-	return cond + fmt.Sprintf(` AND NOT EXISTS (SELECT 1 FROM loom_dedup WHERE service=$1 AND process=$%d AND event_key=$%d)
-		AND NOT EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1 AND process=$%d AND source=$%d AND block=$%d AND (mask & $%d::bigint)<>0)`,
-		n+1, n+2, n+1, m+1, m+2, m+3), append(args, source, block, mask)
+	if row != "" {
+		cond = `(` + cond + ` OR NOT EXISTS (SELECT 1 ` + row + `) AND ` + numberReceivedSQL(n+1, n+2, m+1, m+2, m+3) + `)`
+	}
+	return cond + ` AND NOT ` + receivedSQL(a.delivery, n+1, n+2, m+4, m+1, m+2, m+3), append(args, source, block, mask, a.event)
 }
 
 // attemptDispatch is a dispatch that a reaction makes with its own context. An
@@ -729,7 +783,11 @@ func (a *attempt) settle(ctx context.Context, tx Tx) error {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return a.lost(ctx, tx)
+		if stands, err := a.standsWithoutRow(ctx, tx); err != nil {
+			return err
+		} else if !stands {
+			return a.lost(ctx, tx)
+		}
 	}
 	if err := a.unlist(ctx, tx); err != nil {
 		return err
@@ -738,11 +796,8 @@ func (a *attempt) settle(ctx context.Context, tx Tx) error {
 		// The row is this attempt's now. One without a row that has settled the delivery has
 		// left only the receipt, maybe just now: whoever writes that second has lost.
 		source, block, mask := receiptBit(a.key())
-		tag, err := tx.Exec(ctx, `
-			INSERT INTO loom_dedup (service, process, event_key) SELECT $1::text,$2::text,$3::text
-			WHERE NOT EXISTS (SELECT 1 FROM loom_dedup_blocks WHERE service=$1 AND process=$2 AND source=$4 AND block=$5 AND (mask & $6::bigint)<>0)
-			ON CONFLICT DO NOTHING`, service, a.process, a.key(), source, block, mask)
-		if err == nil && tag.RowsAffected() == 0 {
+		wrote, err := writeReceipt(ctx, tx, a.delivery, `NOT `+receivedSQL(a.delivery, 2, 3, 7, 4, 5, 6), service, a.process, a.key(), source, block, mask, a.event)
+		if err == nil && !wrote {
 			err = a.lost(ctx, tx)
 		}
 		return err
@@ -760,11 +815,15 @@ func (a *attempt) receive(ctx context.Context, q dbConn) error {
 	// Not whether a redrive has its letter: it has just deleted that in this transaction
 	// (redriveClaim.settle), or has asked as this began (ownsLetter).
 	cond, args := a.fenceDelivery([]any{service, a.process, a.key()})
-	tag, err := q.Exec(ctx, `
-		INSERT INTO loom_dedup (service, process, event_key) SELECT $1::text,$2::text,$3::text WHERE `+cond+`
-		ON CONFLICT DO NOTHING`, args...)
-	if err != nil || tag.RowsAffected() > 0 {
-		return err
+	for range 2 {
+		if wrote, err := writeReceipt(ctx, q, a.delivery, cond, args...); err != nil || wrote {
+			return err
+		}
+		if stands, err := a.standsWithoutRow(ctx, q); err != nil {
+			return err
+		} else if !stands {
+			break
+		}
 	}
 	return a.lost(ctx, q)
 }
@@ -841,13 +900,21 @@ func (a *attempt) holds(ctx context.Context, tx dbStore) error {
 	if a.version == 0 {
 		return a.unlisted(ctx, tx)
 	}
-	tag, err := tx.Exec(ctx, `UPDATE loom_delivery_versions SET began_at=began_at + interval '1 microsecond'
-		WHERE service=$1 AND process=$2 AND event_key=$3 AND version=$4`, a.c.reg.Service, a.process, a.key(), a.version)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return a.lost(ctx, tx)
+	for {
+		tag, err := tx.Exec(ctx, `UPDATE loom_delivery_versions SET began_at=began_at + interval '1 microsecond'
+			WHERE service=$1 AND process=$2 AND event_key=$3 AND version=$4`, a.c.reg.Service, a.process, a.key(), a.version)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			break
+		}
+		if stands, err := a.standsWithoutRow(ctx, tx); err != nil || stands {
+			return err
+		}
+		if err := a.lost(ctx, tx); !errors.Is(err, errRowTaken) {
+			return err // else what it leaves would not be written, and the bus goes by the number
+		}
 	}
 	if a.logged && a.service == a.c.reg.Service && a.c.tookOverLately() {
 		return a.unlisted(ctx, tx) // the leader before may have run without versions
@@ -1090,7 +1157,7 @@ func (c *Client) pinDelivery(ctx context.Context, d delivery, begins int, may ma
 		cond, more = may(len(args) + 1)
 		args = append(args, more...)
 	}
-	for range 3 {
+	for try := range 3 {
 		err = c.db.QueryRow(ctx, `
 			INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at)
 			SELECT $1::text, $2::text, $3::text,
@@ -1115,8 +1182,19 @@ func (c *Client) pinDelivery(ctx context.Context, d delivery, begins int, may ma
 				return nil, err
 			}
 		}
-		if s.over() || may != nil && !s.kept {
+		if s.over() || may != nil && !s.kept && !c.foreign(d) {
 			return nil, a.lostTo(s)
+		}
+		if may != nil && !s.kept && try == 2 {
+			// The letter or the retry is gone. Or it is there, and each time an attempt at another event with that number took the row: that settles nothing.
+			cond, more := may(2)
+			var there bool
+			if err := c.db.QueryRow(ctx, `SELECT $1::text IS NOT NULL AND `+cond, append([]any{c.reg.Service}, more...)...).Scan(&there); err != nil {
+				return nil, err
+			} else if !there {
+				return nil, a.lostTo(s)
+			}
+			return nil, fmt.Errorf("%w (event %s, process %s): others take its row all the time: try again", ErrDeliveryLost, d.key(), d.process)
 		}
 		if s.kept {
 			a.version = s.version
@@ -1159,7 +1237,8 @@ func (c *Client) resumeDelivery(ctx context.Context, p *ReactorDef, d delivery, 
 // it. So if its type is another service's, the bus brought it (delivery.itself).
 func (c *Client) eventDelivery(runner string, evt *Event) delivery {
 	def := c.reg.eventDef(evt.Type)
-	return delivery{process: strings.TrimPrefix(runner, "process:"), service: evt.Service, seq: evt.GlobalSeq,
+	id, unsure := eventID(evt)
+	return delivery{process: strings.TrimPrefix(runner, "process:"), service: evt.Service, seq: evt.GlobalSeq, event: id, unsure: unsure,
 		itself: evt.Service == c.reg.Service && def != nil && def.Service != ""}
 }
 

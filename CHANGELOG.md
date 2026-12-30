@@ -108,7 +108,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `loom.ErrDeadLetterRedriving` (HTTP 409); both ran before. After a process died in a
   redrive its letter is free again within 2 minutes.
 - A foreign event that cannot be decoded is looked up among the handled deliveries
-  first, so it does not park again once its dead letter was dismissed.
+  first, so it does not park again once its dead letter was dismissed, for as long as the
+  receipt of that is there: once `CompactDedup` has packed it, it parks again, as before. The receipt of
+  another event with its number does not count, nor one that does not say of which event it is,
+  as after the dismissal of a letter that `v0.223.0` parked.
 
 ### Fixed
 
@@ -119,7 +122,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
 - **An ordinary timer is never taken for a durable retry.** If `WithKey` gave it the key that the retry of an event would have (`loom:retry:process:...`), a process with
   `@retry` or effects passed that event without reacting. And a retry that found its key taken was not armed, and the event was lost. Now the process reacts, and an event
-  whose retry cannot be armed becomes a dead letter that names the key ([more](docs/adr/0002-no-transaction-across-a-dispatch.md#durable-retry-rows)).
+  whose retry cannot be armed becomes a dead letter that names the key, also if the retry of another event with the same source and number has it ([more](docs/adr/0002-no-transaction-across-a-dispatch.md#durable-retry-rows)).
 - **An instance that lost the process lease while it waited starts no reaction.** It could wait for its turn beside other processes, or
   between two attempts, and then react to an event that the next leader reacts to as well. The same goes for what `Config.RedriveLadder` redrives.
 - **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The
@@ -249,7 +252,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   envelope).
 - **A retry or a dead letter of an event that its process no longer subscribes to is kept**, also in a service without `@v`. Before, the
   reaction answered nothing, that counted as a success, and the retry or the letter was gone. Now the retry becomes a dead letter with the code
-  `no_workflow_handler`, and `RedriveDeadLetter` refuses. Subscribe again and redrive it, or dismiss it
+  `no_workflow_handler`, and `RedriveDeadLetter` refuses. Such a letter leaves `Config.RedriveLadder`: only an operator redrives it. Subscribe again and redrive it, or dismiss it
   ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
 - **One event no longer runs twice because several attempts at it meet**: the log runner, a redrive, a `@retry` and
   the bus. Redriving a dead letter whose delivery has finished meanwhile now runs nothing and only removes the letter, also for a
@@ -259,7 +262,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   error**: nothing is parked or retried for it. `RedriveDeadLetterAs` refuses to move an event of the service's own log for a
   minute after a process without `@v` has parked it, or an instance that had taken over less than a minute before, and says when to try again. A canceled retry (`CancelTimer`) that is running gets it too. A `v0.223.0` beside this release does not take part, and runs such an event
   again as before
-  ([rules](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)).
+  ([rules](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)). `Migrate` adds the columns `event` and `dismissed` to `loom_dedup`: a receipt says which event it is of, so two dead letters
+  of different events that another service sent under one number still run once each.
+  A receipt from before this release does not say it, and ends no dead letter, no retry and no attempt that the bus has begun: those run, and what fails is parked, as in `v0.223.0`.
+  A dead letter or a retry that says no time or no aggregate ID, as a letter of `v0.223.0` can and one of a publisher that is no Loom, runs each time, as in `v0.223.0`: dismiss each that must not.
 - **`ForkStream` keeps the version of the effects that it copies**, and the reaction to the copied event runs
   at that version, not at the current one. Before, a version that renames an effect did not find
   the recorded one, and made the call again. An effect without a version counts as version 1. If the build
@@ -351,9 +357,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   dismissed it, when and why. They are kept until `Reset`. `POST
   /dead_letters/{id}/dismiss` and `GET /dead_letters/dismissed` serve it with the
   access of a redrive, and so does the console. A running redrive is never
-  dismissed. A delivery from another service is marked as handled. **Nothing starts the reaction
-  to a dismissed delivery again**, also not a retry that waits or another letter of it, and an attempt
-  that is running gets `loom.ErrDeliveryLost` from what it does next. A redrive that lost its claim on
+  dismissed. A delivery from another service is marked as handled. That ends only the very event, and no other one with its number. If a letter does not say which event it has, as one of `v0.223.0` can and one of a retry that could not be read, its dismissal marks none, and the
+  event runs if the bus brings it again. That of such a retry ends no attempt either. Otherwise **nothing starts the reaction to a dismissed delivery again**, also not a retry that waits or another letter of it, unless the delivery is
+  another service's and that retry or letter says no time or no aggregate ID, as one of `v0.223.0` can: such a one still runs, so cancel or dismiss it too. The same goes for each of them if the dismissed letter is such a one. An attempt
+  that is running gets `loom.ErrDeliveryLost` from what it does next, but not one from the bus if the dismissed letter does not say which event it has. Another letter of it leaves the redrive ladder at its next turn. If the event is one of the service's own, that letter stays and `OnDeadLetter` is told; if it is another service's, the letter is removed, as of a delivery that was settled, unless it says no time or no aggregate ID: then that letter keeps its turns. A redrive that lost its claim on
   the letter changes nothing any more ([limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)). **An effect in doubt is
   not settled**: the answer names it. `Migrate` adds the table
   `loom_dismissed_letters` and three columns to `loom_dead_letters`. An older release

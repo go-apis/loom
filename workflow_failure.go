@@ -86,5 +86,16 @@ func workflowFailureJSON(failure *WorkflowFailure) ([]byte, error) {
 	if failure == nil {
 		return nil, nil
 	}
-	return json.Marshal(failure)
+	raw, err := json.Marshal(failure)
+	if err != nil {
+		// JSON has no time after the year 9999, nor a zone of 24 hours.
+		kept := *failure
+		if kept.RetryAt = kept.RetryAt.UTC(); kept.RetryAt.Year() > 9999 {
+			kept.RetryAt = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		} else if kept.RetryAt.Year() < 0 {
+			kept.RetryAt = time.Time{}
+		}
+		return json.Marshal(kept)
+	}
+	return raw, nil
 }

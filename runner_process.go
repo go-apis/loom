@@ -394,6 +394,11 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		}
 		d := delivery{process: p.Name, service: env.Service, seq: env.GlobalSeq, itself: env.Service == c.reg.Service}
 		var stored foreignDelivery
+		if !current && p.Version == 0 && c.deliveries.mayBeForeign(p.Name) == 0 {
+			return nil // as openForeign would find: most events on the bus end here
+		}
+		bare := bareEvent(env)
+		d.event, d.unsure = eventID(bare)
 		if !current {
 			// without versions that is no statement, unless the process has such a delivery open
 			if stored, err = c.openForeign(ctx, p, d); err != nil || !stored.done && stored.version == 0 && !stored.traced {
@@ -417,6 +422,12 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 				return err
 			}
 		}
+		// v0.223.0 parks one that it cannot decode without a look at the receipts and the retries. So the number alone does not do: another
+		// event can have that. One that no version of the process reacts to is none of its own, whatever has the number.
+		parks := undecodable != nil && (current || contains(foreign, env.Type) && (stored.version != 0 || stored.traced))
+		if parks {
+			stored.done = stored.own
+		}
 		if stored.done {
 			c.tel.count(ctx, c.tel.dedupHits, 1, attribute.String("loom.process", p.Name))
 			if stored.version != 0 { // whoever wrote the receipt had no row, or was cut off
@@ -424,7 +435,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			}
 			return nil
 		}
-		if stored.armed {
+		if stored.armed != nil && !parks && (!current || c.leavesToRetry(p, stored.armed, bare)) {
 			return nil // a durable retry owns it, and marks it processed
 		}
 
@@ -500,6 +511,9 @@ func bareEvent(env *Envelope) *Event {
 	}
 	if id, err := uuid.Parse(env.AggregateID); err == nil {
 		evt.AggregateID = id
+	}
+	if _, unsure := eventID(evt); unsure {
+		evt.is = envelopeID(env)
 	}
 	return evt
 }
