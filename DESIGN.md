@@ -498,6 +498,9 @@ generated switches, folds from generated assignments.
   (`wait.go`, ADR 0012). An ordinary event leaves the
   wait open until application code ends it. If the answering look runs
   late, it can see both pending event input and the expired wait.
+  `Client.QueryWaits` lists waits across instances by aggregate, namespace
+  and deadline, one row each, with a keyset cursor over the deadline and
+  the wait's identity (`wait_query.go`).
 - **An operation plan is frozen on its loop turn.** `FreezeOperationPlan`
   stages a versioned snapshot in `loom_operation_plans`, keyed by the service,
   loop instance, and operation ID. Lease-fenced settlement commits the plan

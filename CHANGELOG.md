@@ -20,6 +20,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.QueryWaits` lists the waits that loops hold, by aggregate, namespace and
+  deadline, and `Client.ListWaits` reads them through `Pages` and `Every`. Waits that
+  share a deadline are each read once ([guide](docs/notes/workflow-recovery.md#listing-overdue-waits)).
 - `Client.WatchChanges` is `Watch` with a filter: a channel of the committed events of the
   given event types, aggregate types, aggregate IDs and namespaces, by any instance, with
   their sequence, version, time and metadata. A dispatch that appends nothing, fails or

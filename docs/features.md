@@ -421,6 +421,16 @@ cursor loop: newest-first lists are read oldest first and reversed.
 
 Makes unnecessary: hand-written `for cursor != ""` loops over a list read.
 
+### `Client.ListWaits`
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+Page through the waits that loops hold, by aggregate, namespace and
+deadline ([guide](notes/workflow-recovery.md#listing-overdue-waits)).
+
+Makes unnecessary: a read of `loom_loop_due`, or a `LoopDue` call per
+instance, to find the waits that are overdue.
+
 ### `Client.WatchChanges`
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

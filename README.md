@@ -1246,7 +1246,8 @@ loom.WaitFor(ctx, loom.Wait{Name: "payment", Owner: "customer:" + id, Deadline: 
 When the deadline passes with the wait still open, the look is called
 and told so, once: `told.ExpiredWait("payment")`. `loom.StopWaiting`
 ends a wait that has been answered. Outside a look, `Client.Wait` and
-`Client.EndWait` do the same.
+`Client.EndWait` do the same. `Client.ListWaits` reads the waits of many
+instances, such as [all that are overdue](docs/notes/workflow-recovery.md#listing-overdue-waits).
 
 **An approval** is a wait on a person's yes or no, kept as a record:
 

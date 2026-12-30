@@ -890,6 +890,38 @@ if your product needs to interpret out-of-order messages. Replay is read-only.
 The inbox has no automatic retention. Keep payloads small and use references
 for large or sensitive results.
 
+## Listing overdue waits
+
+`client.ListWaits(aggregate)` reads the waits that instances of a `@loop`
+aggregate hold, for `loom.Pages` and `loom.Every`. An empty aggregate reads
+those of every loop. This walks the waits of one namespace that are overdue:
+
+```go
+overdue := loom.Query{
+    Namespace: ns, OrderBy: "deadline",
+    Filters: []loom.Filter{{Field: "deadline", Op: "lte", Value: time.Now().Format(time.RFC3339Nano)}},
+}
+for page, err := range loom.Pages(ctx, client.ListWaits("Order"), overdue) {
+    if err != nil {
+        return err
+    }
+    for _, row := range page {
+        var w loom.LoopWait // Aggregate, Namespace, ID, Name, Owner, Deadline
+        if err := json.Unmarshal(row.Data, &w); err != nil {
+            return err
+        }
+    }
+}
+```
+
+Fix the cutoff before the walk, as here, so every page uses the same one.
+Waits that share a deadline are each read once. With no `OrderBy` the walk
+goes by instance and wait name, so a wait that is given another deadline
+meanwhile is still read once. An ordinary wait leaves the list when a look
+that was told of its expiry succeeds. The list includes the waits Loom keeps itself, such as
+approvals and parked loops; `loom.ManagedWait(w.Name)` tells those of
+approvals, agents and operations. Authorize the scope before you share it.
+
 ## Diagnosing a stall
 
 Run `Client.Migrate` before upgrading workflow readers and runners. On both

@@ -102,6 +102,17 @@ var registerSQLiteFuncs = sync.OnceFunc(func() {
 	}); err != nil {
 		panic("loom: register sqlite loom_rfc3339_micros(): " + err.Error())
 	}
+	// The wait query orders and compares the deadlines kept in JSON.
+	if err := modernsqlite.RegisterDeterministicScalarFunction("loom_wait_deadline", 1, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		raw, _ := args[0].(string)
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return nil, fmt.Errorf("loom: invalid workflow wait metadata: %w", err)
+		}
+		return waitDeadlineKey(at), nil
+	}); err != nil {
+		panic("loom: register sqlite loom_wait_deadline(): " + err.Error())
+	}
 })
 
 // sqliteNow reads clock_timestamp() as the plain microsecond integer the
