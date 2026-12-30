@@ -98,7 +98,7 @@ go build $race -o /dev/null ./...
 # no shard gets several of them by chance. All others follow in turn.
 slow='TestALetterKeepsTheVersionOfItsDelivery TestWorkflowVersionsCountsOldLetters TestTimersAndStepsShareThePool
 	TestDismissRacesARedrive TestWorkflowVersionLegacyDelivery TestResourceDueQueryPlan TestWorkflowVersionDeliveryKeepsItsVersion
-	TestResourceLaunchClaims TestTimerPollsReadNoBacklogAgain TestTwoLettersOfADeliveryMakeOneCall'
+	TestResourceLaunchClaims TestTimerPollsReadNoBacklogAgain TestTwoLettersOfADeliveryMakeOneCall TestLedgerCrash'
 # The same for e2e.
 slow_e2e='TestLedgerVerify TestAHeldResourceWithoutALoopIsReported TestAHeldResourceWithALoopRaisesNoAlarm TestLedgerPost TestLedgerTotals
 	TestDeleteStreamBeforeTheResourceMigration TestLedgerSteps TestACrashDuringStartWaitsForItsClaim TestARenamedDriverIsNotSilent TestLedgerGateway'

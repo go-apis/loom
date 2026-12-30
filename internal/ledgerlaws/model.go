@@ -195,10 +195,15 @@ func (b *Book) moved(key string, more int64) bool {
 	return in.Cmp(half) > 0 || out.Cmp(half) > 0
 }
 
-// anyOutside is outside for any account that there is. A yearly total has no law then.
-func (b *Book) anyOutside() bool {
+// mayBeUnread is whether a total may say that it is not ready: if one of its accounts is outside of the bounds. It must
+// not give a wrong number then either, and the other accounts of it have theirs.
+func (b *Book) mayBeUnread(ledger, total string) bool {
+	t := b.Rules.total(ledger, total)
+	if t == nil {
+		return false
+	}
 	for key := range balances(b.Steps, every) {
-		if b.moved(key, 0) {
+		if f := strings.SplitN(key, " ", 4); f[1] == ledger && kindOf(f[2]) == t.On && b.moved(key, 0) {
 			return true
 		}
 	}

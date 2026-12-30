@@ -220,6 +220,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **The rest of Loom knows ledgers.** `Reset` of a PostgreSQL store with a ledger waits until nobody writes, so that no transfer is left without its balances. If that does not come
   within `Config.LogLockWait` it is a `loom.ErrResetBusy`, and nothing is changed. Archiving, restoring, forking, capturing, snapshots, history and a projection rebuild refuse the name of a ledger plainly. A replay of an
   instance runs in a store with a ledger that was only migrated.
+- **A rollback of a service with a ledger is safe.** `v0.223.0` works beside the migration, and again after a rollback, until the first transfer is posted. From then on the release floor
+  stops it, with an error that names the event of the ledger. All events of a ledger share the floor of the first one, so a rollback to an earlier release that has the ledger works, also after a later one
+  took the first return ([ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md)). What a ledger costs next to an aggregate that keeps a balance, and
+  how its laws were tested, is in the [measurements](docs/measurements/ledger.md).
 - **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
   `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through
   what every account has. Each line has the `scale` that the store keeps, so the amounts of a ledger that the build does not declare are shown right too.

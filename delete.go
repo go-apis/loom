@@ -57,10 +57,13 @@ func (c *Client) PreviewDeleteStream(ctx context.Context, namespace string, id u
 
 // maybeOfLedger is whether an event may be one of a ledger. It goes by the names that a ledger gives its events, and never by
 // what is in them: the data may be damaged. An event that is not stored plain, as in the archive, counts whatever its name is.
-// So it says yes too often, and never decides: refuseTransferDeletion does, by what the store has declared. A service without a
-// ledger pays one statement more for a stream with such an event, if the store has the ledgers of another service.
+// So it says yes too often, and never decides: refuseTransferDeletion does, by what the store has declared.
 const maybeOfLedger = `(to_regclass('loom_ledgers') IS NOT NULL AND (archive_state<>0 OR
 	type IN (aggregate_type || 'Pending', aggregate_type || 'Settled', aggregate_type || 'Failed', aggregate_type || 'Returned')))`
+
+// serviceHasLedger is no for a service without a ledger, which then sends no statement for them, whatever its events are called. It names
+// the table, so it can only be asked of a store that has it. Only if the first ledger of a store is migrated during the deletion is it left out.
+const serviceHasLedger = ` AND EXISTS (SELECT 1 FROM loom_ledgers l WHERE l.service=$1)`
 
 // deleteStream sends a service without a ledger no more statements if another service of the store has one. So the first one also
 // asks for the tables of resources, which makes up for the lock, and the ledgers are asked for only if an event may be of one.
@@ -111,9 +114,13 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 	res := &StreamDeletion{}
 	// what it removed is what counts, not what was there before: a ledger and
 	// its first transfer may be new since the look above
+	mayBe := maybeOfLedger
+	if ledgers {
+		mayBe += serviceHasLedger
+	}
 	rows, err = tx.Query(ctx, `
 		DELETE FROM loom_events WHERE service=$1 AND namespace=$2 AND aggregate_id=$3
-		RETURNING aggregate_type, `+maybeOfLedger,
+		RETURNING aggregate_type, `+mayBe,
 		c.reg.Service, namespace, id)
 	if err != nil {
 		return nil, err

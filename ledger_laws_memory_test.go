@@ -81,8 +81,9 @@ func (s *lawMemory) State() *ledgerlaws.State {
 					continue
 				}
 				n, err := s.m.Total(context.Background(), TotalQuery{Namespace: e.evt.Namespace, Account: e.account, Total: t.Name, Unit: e.unit, Year: year})
-				if err != nil {
-					s.t.Fatal(err)
+				if err != nil { // it does not fit
+					out.Unread = append(out.Unread, t.Ledger+" "+t.Name)
+					continue
 				}
 				out.Totals[of] = [2]int64{n.Counted, n.TakenOff}
 			}

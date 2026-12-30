@@ -143,9 +143,10 @@ func (s *lawTurns) run(ctx context.Context, order uint64, tasks []*lawTask, call
 			if !waits {
 				return errLawHung
 			}
-			// PostgreSQL ends one of them after a second, if they wait for each other
+			// PostgreSQL ends one of them after a second, if they wait for each other. All may also end, if their process was killed.
 			if err := s.await("one of the calls that wait for each other", func() bool {
-				return slices.ContainsFunc(tasks, func(t *lawTask) bool { return t.at != lawWaits && t.at != lawOver && t.at != lawBusy })
+				return !slices.ContainsFunc(tasks, func(t *lawTask) bool { return t.at == lawWaits }) ||
+					slices.ContainsFunc(tasks, func(t *lawTask) bool { return t.at != lawWaits && t.at != lawOver && t.at != lawBusy })
 			}); err != nil {
 				return errors.Join(errLawHung, err)
 			}

@@ -35,6 +35,10 @@ generation.
   committed, so a type costs it one insert in its life, not one per
   append. A row that an insert meets proves nothing before that: it may
   be the transaction's own, and roll back with it.
+- **The events of a ledger share a floor.** A build that has a ledger knows
+  all four of its events, so each gets the first release that wrote any of
+  them. Otherwise a later release that takes the first return would forbid
+  a rollback to the one that posted the transfer, which knows returns too.
 - **`Start` checks.** A client whose release is older than any floor of
   its service returns a `*FloorError` before it starts a runner: the
   newest such floor, a type that release first wrote, and how many more

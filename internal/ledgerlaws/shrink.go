@@ -7,12 +7,18 @@ import (
 )
 
 // Shrink makes a case shorter for as long as it still breaks the law, or until the time is over. broken says which law a case breaks, nil for none.
-// It gives a case away for a shorter one that breaks another law only where the first one was law 10, which is
-// what is left if several calls at one moment went wrong in no way that is known.
+// It gives a case away for one that breaks another law only where the first one was law 10, which is what there is
+// to say of calls at one moment. If one of them breaks a law alone, that is the law.
+//
+// Calls one after the other take more words than the same at one moment, and are tried all the same, as they may lead to
+// less. What it answers is the shortest case of all that it saw break the law that it ends with.
 func Shrink(c *Case, found *Break, until time.Time, broken func(*Case) *Break) (*Case, *Break) {
-	s := &shrinker{best: c, found: found, until: until, broken: broken}
+	s := &shrinker{best: c, found: found, least: c, leastFound: found, until: until, broken: broken}
 	if n := found.Move; n < len(c.Moves) { // what came later has not even been done
 		s.try(&Case{Rules: c.Rules, Moves: c.Moves[:n]})
+	}
+	if at := len(s.best.Moves) - 1; at >= 0 && s.best.Moves[at].Overlap {
+		s.split(at)
 	}
 	for size := -1; size != s.size() && !s.over(); {
 		size = s.size()
@@ -21,14 +27,17 @@ func Shrink(c *Case, found *Break, until time.Time, broken func(*Case) *Break) (
 		s.commands()
 		s.rules()
 	}
-	return s.best, s.found
+	return s.least, s.leastFound
 }
 
 type shrinker struct {
-	best   *Case
-	found  *Break
-	until  time.Time
-	broken func(*Case) *Break
+	best  *Case // to go on from
+	found *Break
+	// least is the shortest that broke the law of found.
+	least      *Case
+	leastFound *Break
+	until      time.Time
+	broken     func(*Case) *Break
 }
 
 func (s *shrinker) over() bool { return time.Now().After(s.until) }
@@ -43,7 +52,9 @@ func (s *shrinker) try(c *Case) bool {
 	if found == nil || found.Law != s.found.Law && s.found.Law != 10 {
 		return false
 	}
-	s.best, s.found = c, found
+	if s.best, s.found = c, found; found.Law != s.leastFound.Law || len(c.String()) <= len(s.least.String()) {
+		s.least, s.leastFound = c, found
+	}
 	return true
 }
 
@@ -64,6 +75,15 @@ func (s *shrinker) change(at int, moves ...Move) bool {
 	return s.try(&Case{Rules: s.best.Rules, Moves: slices.Replace(slices.Clone(s.best.Moves), at, at+1, moves...)})
 }
 
+// split makes the calls of an overlap one after the other.
+func (s *shrinker) split(at int) bool {
+	var turns []Move
+	for _, call := range s.best.Moves[at].Calls {
+		turns = append(turns, Move{Now: s.best.Moves[at].Now, Calls: []Call{call}})
+	}
+	return s.change(at, turns...)
+}
+
 // calls has fewer calls at the same moment, or none.
 func (s *shrinker) calls() {
 	for at := len(s.best.Moves) - 1; at >= 0; at-- {
@@ -71,11 +91,7 @@ func (s *shrinker) calls() {
 		if !m.Overlap {
 			continue
 		}
-		var turns []Move
-		for _, call := range m.Calls {
-			turns = append(turns, Move{Now: m.Now, Calls: []Call{call}})
-		}
-		if s.change(at, turns...) {
+		if s.split(at) {
 			continue
 		}
 		for i := len(m.Calls) - 1; i >= 0 && len(m.Calls) > 2; i-- {

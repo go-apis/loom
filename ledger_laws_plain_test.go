@@ -1,13 +1,18 @@
 package loom
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-apis/loom/internal/ledgerlaws"
 	"github.com/google/uuid"
@@ -147,4 +152,71 @@ func TestLawStatements(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestLawStatementsOfADeletion: also to delete a stream with an event that is named as one of a ledger, or that is in the archive, a service
+// without a ledger sends no more statements than before there were ledgers. Another service of the same store has one.
+func TestLawStatementsOfADeletion(t *testing.T) {
+	w05Stores(t, func(t *testing.T, store string) {
+		h := newLawHome(t, store)
+		other := h.open(lawRegistry("other", &ledgerlaws.Rules{}), h.path("plain"), nil)
+		h.migrate(other.c)
+		t.Cleanup(func() { h.close(other) })
+		for i, set := range []string{`type='CounterFailed'`, `type='CounterPending'`, `archive_state=1`} {
+			for _, what := range []string{"add", "preview", "delete"} {
+				says, sent, err := h.sendPlain(&ledgerlaws.Plain{What: what, ID: i + 1, Amount: 1})
+				if want := map[string]string{"add": "done"}[what]; err != nil || says != cmp.Or(want, "1 events") {
+					t.Fatalf("%s, %s: %q, %v", set, what, says, err)
+				}
+				if most := lawStatements[store][what]; len(sent) == 0 || len(sent) > most {
+					t.Errorf("%s of an event with %s sent %d statements, and %d before there were ledgers:\n  %s", what, set, len(sent), most, strings.Join(sent, "\n  "))
+				}
+				if what == "add" {
+					execResource(t, h.plain.c, `UPDATE loom_events SET `+set+` WHERE service='plain' AND aggregate_id=$1`, lawID('p', h.calls.space, i+1))
+				}
+			}
+		}
+	})
+}
+
+// TestLawTurnsEndTogether has two calls that wait for a lock and end at once, as those of a process that was killed do. That is no deadlock.
+func TestLawTurnsEndTogether(t *testing.T) {
+	var locked atomic.Int64
+	turns := newLawTurns(func() (int, error) { return int(locked.Load()), nil })
+	tasks := []*lawTask{{process: &lawProcess{}}, {process: &lawProcess{}}}
+	killed := make(chan struct{})
+	go func() {
+		defer close(killed)
+		for t.Context().Err() == nil {
+			turns.mu.Lock()
+			both := len(turns.tasks) == 2 && tasks[0].at == lawWaits && tasks[1].at == lawWaits
+			turns.mu.Unlock()
+			if both {
+				return
+			}
+			runtime.Gosched()
+		}
+	}()
+	began := time.Now()
+	err := turns.run(t.Context(), 1, tasks, func(ctx context.Context, i int) {
+		if err := tasks[i].next("select"); err != nil {
+			t.Error(err)
+		}
+		locked.Add(1)
+		<-killed
+	})
+	if err != nil {
+		t.Errorf("after %v: %v", time.Since(began), err)
+	}
+}
+
+// TestLawFileNames has the file that is called file5000.db, in a run of 20 minutes. Its name is none of the settings of SQLite.
+func TestLawFileNames(t *testing.T) {
+	h := newLawHome(t, "sqlite")
+	h.files = 4999
+	s := h.begin(&ledgerlaws.Rules{}, 1)
+	defer s.end()
+	if filepath.Base(s.file) != "file5000.db" {
+		t.Errorf("it is called %s", s.file)
+	}
 }

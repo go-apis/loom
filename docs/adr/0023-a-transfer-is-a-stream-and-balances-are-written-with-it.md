@@ -381,7 +381,8 @@ flag, which follows from the rules: nothing else says what the declaration was.
 - A stream that holds a transfer can never be deleted, archived or thinned out.
 - `Reset` of a store with a ledger waits for its writers, and may end with `ErrResetBusy` if they never pause.
 - A build that does not know a ledger cannot read its events. The release floor stops such a build from starting once a
-  transfer is posted.
+  transfer is posted. Until then a rollback to it works, and a rollback to a build with the ledger works at any time
+  ([ADR 0013](0013-an-event-type-has-a-release-floor.md)). `TestLedgerOverlap` has all three.
 - A ledger's unit and scale are fixed from the first transfer: another scale would give the old numbers
   another meaning. `loom compat` calls such a change breaking.
 

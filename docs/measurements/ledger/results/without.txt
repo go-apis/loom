@@ -1,0 +1,111 @@
+# round 1 begins, 15:22:10 UTC, load 31.01 54.13 64.57 on 96 processors
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    179478 ns/op	      5572 dispatches/s	         1.000 events/op	     70318 projection-events/s	        15.00 projection-steps	    8699 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    229327 ns/op	      4361 dispatches/s	         1.000 events/op	     61037 projection-events/s	        15.00 projection-steps	    8666 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    266639 ns/op	      3750 dispatches/s	         1.000 events/op	      2777 projection-events/s	        15.00 projection-steps	    8304 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    162997 ns/op	      6135 dispatches/s	         1.000 events/op	      2898 projection-events/s	        15.00 projection-steps	    8407 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    269888 ns/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    182090 ns/op	      5492 dispatches/s	         1.000 events/op	     58074 projection-events/s	        15.00 projection-steps	    8777 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    223016 ns/op	      4484 dispatches/s	         1.000 events/op	     59111 projection-events/s	        15.00 projection-steps	    8765 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    254178 ns/op	      3934 dispatches/s	         1.000 events/op	      2868 projection-events/s	        15.00 projection-steps	    8382 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    167504 ns/op	      5970 dispatches/s	         1.000 events/op	      2873 projection-events/s	        15.00 projection-steps	    8484 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    280351 ns/op
+# round 2 begins, 15:22:26 UTC, load 26.97 52.09 63.74 on 96 processors
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    166342 ns/op	      6012 dispatches/s	         1.000 events/op	     72807 projection-events/s	        15.00 projection-steps	    8788 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    219654 ns/op	      4553 dispatches/s	         1.000 events/op	     66092 projection-events/s	        15.00 projection-steps	    8755 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    246295 ns/op	      4060 dispatches/s	         1.000 events/op	      2941 projection-events/s	        15.00 projection-steps	    8381 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    171824 ns/op	      5820 dispatches/s	         1.000 events/op	      2745 projection-events/s	        15.00 projection-steps	    8483 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    266422 ns/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    180708 ns/op	      5534 dispatches/s	         1.000 events/op	     69112 projection-events/s	        15.00 projection-steps	    8710 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    179017 ns/op	      5586 dispatches/s	         1.000 events/op	     68141 projection-events/s	        15.00 projection-steps	    8670 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    284917 ns/op	      3510 dispatches/s	         1.000 events/op	      2475 projection-events/s	        15.00 projection-steps	    8301 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    188296 ns/op	      5311 dispatches/s	         1.000 events/op	      2113 projection-events/s	        15.00 projection-steps	    8406 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    318424 ns/op
+# round 3 begins, 15:22:44 UTC, load 31.92 51.82 63.45 on 96 processors
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    207298 ns/op	      4824 dispatches/s	         1.000 events/op	     60879 projection-events/s	        15.00 projection-steps	    8704 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    262121 ns/op	      3815 dispatches/s	         1.000 events/op	     38627 projection-events/s	        15.00 projection-steps	    8680 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    348903 ns/op	      2866 dispatches/s	         1.000 events/op	      2412 projection-events/s	        15.00 projection-steps	    8303 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    201356 ns/op	      4966 dispatches/s	         1.000 events/op	      2635 projection-events/s	        15.00 projection-steps	    8402 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    295600 ns/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    211274 ns/op	      4733 dispatches/s	         1.000 events/op	     40099 projection-events/s	        15.00 projection-steps	    8783 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    234427 ns/op	      4266 dispatches/s	         1.000 events/op	     57834 projection-events/s	        15.00 projection-steps	    8745 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    279864 ns/op	      3573 dispatches/s	         1.000 events/op	      2630 projection-events/s	        15.00 projection-steps	    8384 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    174339 ns/op	      5736 dispatches/s	         1.000 events/op	      2628 projection-events/s	        15.00 projection-steps	    8488 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    317215 ns/op
+# round 4 begins, 15:23:02 UTC, load 29.01 49.86 62.56 on 96 processors
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    180780 ns/op	      5532 dispatches/s	         1.000 events/op	     70062 projection-events/s	        15.00 projection-steps	    8779 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    232057 ns/op	      4309 dispatches/s	         1.000 events/op	     49573 projection-events/s	        15.00 projection-steps	    8753 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    280727 ns/op	      3562 dispatches/s	         1.000 events/op	      2820 projection-events/s	        15.00 projection-steps	    8383 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    169516 ns/op	      5899 dispatches/s	         1.000 events/op	      2434 projection-events/s	        15.00 projection-steps	    8486 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    280058 ns/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    229700 ns/op	      4353 dispatches/s	         1.000 events/op	     48918 projection-events/s	        15.00 projection-steps	    8700 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    203411 ns/op	      4916 dispatches/s	         1.000 events/op	     61332 projection-events/s	        15.00 projection-steps	    8672 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    286208 ns/op	      3494 dispatches/s	         1.000 events/op	      2691 projection-events/s	        15.00 projection-steps	    8299 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    169631 ns/op	      5895 dispatches/s	         1.000 events/op	      2474 projection-events/s	        15.00 projection-steps	    8409 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    259826 ns/op
+# round 5 begins, 15:23:19 UTC, load 26.57 48.30 61.84 on 96 processors
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    201698 ns/op	      4958 dispatches/s	         1.000 events/op	     66391 projection-events/s	        15.00 projection-steps	    8713 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    223843 ns/op	      4467 dispatches/s	         1.000 events/op	     45125 projection-events/s	        15.00 projection-steps	    8667 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    283090 ns/op	      3532 dispatches/s	         1.000 events/op	      2796 projection-events/s	        15.00 projection-steps	    8301 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    169927 ns/op	      5885 dispatches/s	         1.000 events/op	      2566 projection-events/s	        15.00 projection-steps	    8406 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    418336 ns/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    264684 ns/op	      3778 dispatches/s	         1.000 events/op	     49104 projection-events/s	        15.00 projection-steps	    8798 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    233051 ns/op	      4291 dispatches/s	         1.000 events/op	     39806 projection-events/s	        15.00 projection-steps	    8746 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    429241 ns/op	      2330 dispatches/s	         1.000 events/op	      1495 projection-events/s	        15.00 projection-steps	    8382 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    251577 ns/op	      3975 dispatches/s	         1.000 events/op	      2445 projection-events/s	        15.00 projection-steps	    8486 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    343009 ns/op
+# round 6 begins, 15:23:40 UTC, load 28.78 46.99 61.05 on 96 processors
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    201369 ns/op	      4966 dispatches/s	         1.000 events/op	     57389 projection-events/s	        15.00 projection-steps	    8788 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    222306 ns/op	      4498 dispatches/s	         1.000 events/op	     49064 projection-events/s	        15.00 projection-steps	    8746 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    332203 ns/op	      3010 dispatches/s	         1.000 events/op	      2453 projection-events/s	        15.00 projection-steps	    8382 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    184875 ns/op	      5409 dispatches/s	         1.000 events/op	      2444 projection-events/s	        15.00 projection-steps	    8479 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    333516 ns/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    211759 ns/op	      4722 dispatches/s	         1.000 events/op	     61065 projection-events/s	        15.00 projection-steps	    8705 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    204149 ns/op	      4898 dispatches/s	         1.000 events/op	     56754 projection-events/s	        15.00 projection-steps	    8666 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    299539 ns/op	      3338 dispatches/s	         1.000 events/op	      2581 projection-events/s	        15.00 projection-steps	    8301 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    176944 ns/op	      5652 dispatches/s	         1.000 events/op	      2760 projection-events/s	        15.00 projection-steps	    8408 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    282839 ns/op
+# round 7 begins, 15:23:58 UTC, load 29.34 46.25 60.58 on 96 processors
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    183174 ns/op	      5459 dispatches/s	         1.000 events/op	     66881 projection-events/s	        15.00 projection-steps	    8710 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    261957 ns/op	      3817 dispatches/s	         1.000 events/op	     42047 projection-events/s	        15.00 projection-steps	    8668 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    352518 ns/op	      2837 dispatches/s	         1.000 events/op	      2093 projection-events/s	        15.00 projection-steps	    8304 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    185215 ns/op	      5399 dispatches/s	         1.000 events/op	      2581 projection-events/s	        15.00 projection-steps	    8407 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    297057 ns/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    187902 ns/op	      5322 dispatches/s	         1.000 events/op	     54459 projection-events/s	        15.00 projection-steps	    8777 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    224605 ns/op	      4452 dispatches/s	         1.000 events/op	     55695 projection-events/s	        15.00 projection-steps	    8767 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    253808 ns/op	      3940 dispatches/s	         1.000 events/op	      2485 projection-events/s	        15.00 projection-steps	    8382 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    169393 ns/op	      5903 dispatches/s	         1.000 events/op	      2649 projection-events/s	        15.00 projection-steps	    8478 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    287773 ns/op
+# round 8 begins, 15:24:16 UTC, load 27.49 44.76 59.78 on 96 processors
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    174594 ns/op	      5728 dispatches/s	         1.000 events/op	     74472 projection-events/s	        15.00 projection-steps	    8775 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    237615 ns/op	      4208 dispatches/s	         1.000 events/op	     42429 projection-events/s	        15.00 projection-steps	    8754 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    287826 ns/op	      3474 dispatches/s	         1.000 events/op	      2809 projection-events/s	        15.00 projection-steps	    8381 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    178481 ns/op	      5603 dispatches/s	         1.000 events/op	      2638 projection-events/s	        15.00 projection-steps	    8482 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    320616 ns/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    196797 ns/op	      5081 dispatches/s	         1.000 events/op	     64328 projection-events/s	        15.00 projection-steps	    8704 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    226604 ns/op	      4413 dispatches/s	         1.000 events/op	     60514 projection-events/s	        15.00 projection-steps	    8684 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    268679 ns/op	      3722 dispatches/s	         1.000 events/op	      2786 projection-events/s	        15.00 projection-steps	    8301 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    173326 ns/op	      5769 dispatches/s	         1.000 events/op	      2416 projection-events/s	        15.00 projection-steps	    8403 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    277257 ns/op
+# round 9 begins, 15:24:33 UTC, load 30.61 44.59 59.49 on 96 processors
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    198308 ns/op	      5043 dispatches/s	         1.000 events/op	     46924 projection-events/s	        15.00 projection-steps	    8710 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    329370 ns/op	      3036 dispatches/s	         1.000 events/op	     21675 projection-events/s	        15.00 projection-steps	    8671 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    466924 ns/op	      2142 dispatches/s	         1.000 events/op	      1598 projection-events/s	        15.00 projection-steps	    8301 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    258716 ns/op	      3865 dispatches/s	         1.000 events/op	      1844 projection-events/s	        15.00 projection-steps	    8405 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    378368 ns/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    237912 ns/op	      4203 dispatches/s	         1.000 events/op	     43498 projection-events/s	        15.00 projection-steps	    8787 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    254143 ns/op	      3935 dispatches/s	         1.000 events/op	     42586 projection-events/s	        15.00 projection-steps	    8743 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    315272 ns/op	      3172 dispatches/s	         1.000 events/op	      2409 projection-events/s	        15.00 projection-steps	    8379 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    198855 ns/op	      5029 dispatches/s	         1.000 events/op	      3929 projection-events/s	        15.00 projection-steps	    8488 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    325837 ns/op
+# round 10 begins, 15:24:54 UTC, load 31.59 43.92 58.95 on 96 processors
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    222936 ns/op	      4486 dispatches/s	         1.000 events/op	     59069 projection-events/s	        15.00 projection-steps	    8776 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    236574 ns/op	      4227 dispatches/s	         1.000 events/op	     53116 projection-events/s	        15.00 projection-steps	    8745 B/op	     186 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    298272 ns/op	      3353 dispatches/s	         1.000 events/op	      2573 projection-events/s	        15.00 projection-steps	    8380 B/op	     169 allocs/op
+new BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    176441 ns/op	      5668 dispatches/s	         1.000 events/op	      2480 projection-events/s	        15.00 projection-steps	    8482 B/op	     169 allocs/op
+new BenchmarkPerfDispatchOne-8   	    3000	    278758 ns/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-8         	    3000	    201920 ns/op	      4952 dispatches/s	         1.000 events/op	     57185 projection-events/s	        15.00 projection-steps	    8704 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/SQLite/Baseline/writers=4-8         	    3000	    234651 ns/op	      4262 dispatches/s	         1.000 events/op	     42389 projection-events/s	        15.00 projection-steps	    8669 B/op	     184 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=1-8     	    3000	    247958 ns/op	      4033 dispatches/s	         1.000 events/op	      2846 projection-events/s	        15.00 projection-steps	    8302 B/op	     167 allocs/op
+old BenchmarkCommandPathDispatch/PostgreSQL/Baseline/writers=4-8     	    3000	    163754 ns/op	      6107 dispatches/s	         1.000 events/op	      2680 projection-events/s	        15.00 projection-steps	    8407 B/op	     167 allocs/op
+old BenchmarkPerfDispatchOne-8   	    3000	    288669 ns/op
+# the end, 15:25:11 UTC, load 28.66 42.45 58.14 on 96 processors

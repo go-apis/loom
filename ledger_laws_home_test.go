@@ -88,7 +88,7 @@ func (h *lawHome) open(reg *Registry, path string, turns *lawTurns) *lawClient {
 	if h.pool == nil {
 		// Nobody waits for a lock in SQLite: lawConn does. A process dies here and the machine does not, so nothing has to reach the disk.
 		dsn := strings.NewReplacer("_busy_timeout=5000", "_busy_timeout=0", "_synchronous=FULL", "_synchronous=OFF").Replace(sqliteDSN(path))
-		if strings.Contains(dsn, "5000") || strings.Contains(dsn, "FULL") {
+		if strings.Contains(dsn, "=5000") || strings.Contains(dsn, "=FULL") {
 			h.t.Fatalf("the settings of SQLite are others: %s", dsn)
 		}
 		plain, err := sql.Open("sqlite", dsn)

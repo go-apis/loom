@@ -48,7 +48,8 @@ type EventFloor struct {
 	EventType string `json:"event_type"`
 	// Release is the first writer's Config.Release. Zero is a type first
 	// written by a build that stated none, or before floors were kept:
-	// it holds no build back.
+	// it holds no build back. For an event of a ledger it is the first
+	// release that wrote any event of that ledger.
 	Release int64     `json:"release"`
 	At      time.Time `json:"at"`
 }
@@ -190,16 +191,45 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		return err
 	}
 	for _, typ := range fresh {
-		if _, err := tx.Exec(ctx, `
+		if l := c.reg.ledgerOfEvent(typ); l != nil {
+			err = c.recordLedgerFloor(ctx, tx, l, typ)
+		} else {
+			_, err = tx.Exec(ctx, `
 			INSERT INTO loom_event_floors (service, event_type, release)
 			VALUES ($1,$2,$3)
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, typ, c.release); err != nil {
+				c.reg.Service, typ, c.release)
+		}
+		if err != nil {
 			return err
 		}
 		use.types = append(use.types, typ)
 	}
 	return nil
+}
+
+// ledgerOfEvent is the ledger that has the event, nil for any other event.
+func (r *Registry) ledgerOfEvent(typ string) *LedgerDef {
+	for _, l := range r.Ledgers {
+		if typ == l.Pending || typ == l.Settle.Event || typ == l.Fail.Event || typ == l.Return.Event {
+			return l
+		}
+	}
+	return nil
+}
+
+// recordLedgerFloor is recordFloors for an event of a ledger. A build has all four events of a ledger or none, so the
+// release that wrote the first of them knows the others too. If a later one takes the first return, it is that
+// earlier release that the return needs, and a rollback to it is not refused.
+func (c *Client) recordLedgerFloor(ctx context.Context, tx Tx, l *LedgerDef, typ string) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO loom_event_floors (service, event_type, release)
+		SELECT $1, $2, COALESCE((SELECT MIN(release) FROM loom_event_floors
+			WHERE service=$1 AND event_type IN ($4,$5,$6,$7) AND release>0 AND release<$3), $3)
+		WHERE true
+		ON CONFLICT DO NOTHING`,
+		c.reg.Service, typ, c.release, l.Pending, l.Settle.Event, l.Fail.Event, l.Return.Event)
+	return err
 }
 
 // keepVersionFloor writes the floor of workflow versions, if this build

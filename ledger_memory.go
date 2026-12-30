@@ -346,7 +346,7 @@ func (m *memoryLedgers) Transfer(_ context.Context, ledger, namespace string, id
 }
 
 // Total is Client.Total. It counts as countStep does: in the year of the step that is counted, and what fails or comes back
-// is taken off there. Whether a year still has room for a transfer is not asked.
+// is taken off there. A store refuses a transfer for which a year has no room. Here it is posted, and the year is an error.
 func (m *memoryLedgers) Total(_ context.Context, query TotalQuery) (t LedgerTotal, err error) {
 	defer m.mu.Unlock()
 	a, unit, err := m.readsAccount(query.Namespace, query.Account, query.Unit, true)
@@ -361,7 +361,7 @@ func (m *memoryLedgers) Total(_ context.Context, query TotalQuery) (t LedgerTota
 	if err != nil {
 		return t, fmt.Errorf("loom: total: %w", err)
 	}
-	counted, takenOff := int64(0), int64(0)
+	var counted, takenOff big.Int
 	years := map[uuid.UUID]int{} // in which a transfer was counted
 	for _, e := range m.of(query.Namespace, a, unit) {
 		if pays := e.by.MovedIn == 0 && e.by.PendingIn == 0; pays || !slices.Contains(d.Transfers, e.transfer) || !recordedBy(e.evt, query.RecordedBy) {
@@ -377,13 +377,16 @@ func (m *memoryLedgers) Total(_ context.Context, query TotalQuery) (t LedgerTota
 			year = z.Year(e.countsFrom)
 			years[id] = year
 			if year == query.Year {
-				counted += amount
+				counted.Add(&counted, big.NewInt(amount))
 			}
 		default:
 			if was && year == query.Year {
-				takenOff += amount
+				takenOff.Add(&takenOff, big.NewInt(amount))
 			}
 		}
 	}
-	return ledgerTotal(counted, takenOff), nil
+	if !counted.IsInt64() { // what was taken off is no more than that
+		return t, fmt.Errorf("loom: total: %s of %s counted %s %s in %d, which does not fit 64 bits", query.Total, a, &counted, unit, query.Year)
+	}
+	return ledgerTotal(counted.Int64(), takenOff.Int64()), nil
 }

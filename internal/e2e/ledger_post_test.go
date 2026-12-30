@@ -1102,6 +1102,9 @@ func tracedPool(t *testing.T, store e2e.ResourceStore) (*pgxpool.Pool, *statemen
 func kindsOf(sent []string) []string {
 	var got []string
 	for _, line := range sent {
+		if strings.HasPrefix(line, "INSERT INTO loom_event_floors ") {
+			continue // once for each type of event, and it reads the other floors in the same statement
+		}
 		for _, kind := range [][2]string{
 			{"pg_advisory_xact_lock", "lock"}, {"INSERT INTO loom_events", "append"},
 			{"INSERT INTO loom_ledger_balances", "zero"}, {"UPDATE loom_ledger_balances", "add"}, {"INSERT INTO loom_ledger_entries", "entry"},

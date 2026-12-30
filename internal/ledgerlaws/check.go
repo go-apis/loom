@@ -59,7 +59,7 @@ type State struct {
 	Balances, Sums map[string][4]int64
 	// Totals are what each year has counted and taken off, by TotalKey.
 	Totals map[string][2]int64
-	// Unread are the totals that say that they are not ready.
+	// Unread are the totals that say that they are not ready, each as its ledger and its name.
 	Unread []string
 }
 
@@ -149,7 +149,16 @@ func (b *Book) move(m Move, before *State, s Store) (*Book, *State, *Break) {
 	if len(m.Calls) == 1 && m.Calls[0].Plain != nil {
 		return b.plain(m, before, s)
 	}
-	results := s.Do(m)
+	next, after, wrong := b.judge(m, s.Do(m), before, s)
+	if wrong != nil && m.Overlap && wrong.Law != 10 {
+		// It is law 10 for as long as nobody has seen it without the overlap. Shrink tries that first, and then has the law that is broken alone.
+		wrong.Law, wrong.Says = 10, wrong.Error()
+	}
+	return next, after, wrong
+}
+
+// judge compares what a move has answered and left with the laws.
+func (b *Book) judge(m Move, results []Result, before *State, s Store) (*Book, *State, *Break) {
 	after := before
 	if slices.ContainsFunc(m.Calls, func(c Call) bool { return c.Read == nil || c.Read.What == "rebuild" }) {
 		after = s.State()
@@ -260,8 +269,7 @@ func (b *Book) after(call Call, now time.Time, says string, r Result) []*Book {
 		if r.Cut || r.Unasked {
 			return []*Book{b}
 		}
-		law := call.Read.lawOf()
-		if says == b.answer(*call.Read) || (law == 8 || call.Read.What == "verify" || call.Read.What == "rebuild") && b.anyOutside() {
+		if says == b.answer(*call.Read) || strings.HasPrefix(says, "an error: ") && call.Read.lawOf() == 8 && b.mayBeUnread(call.Read.Ledger, call.Read.Total) {
 			return []*Book{b}
 		}
 		return nil
@@ -386,22 +394,26 @@ func (b *Book) audit(before, after *State) *Break {
 			}
 		}
 	}
-	if book.anyOutside() {
-		return nil
+	for _, name := range after.Unread {
+		if ledger, total, _ := strings.Cut(name, " "); !book.mayBeUnread(ledger, total) {
+			return broken(8, "%s is not ready, and nothing has made it so", name)
+		}
 	}
-	if len(after.Unread) > 0 {
-		return broken(8, "these are not ready, and nothing has made them so: %v", after.Unread)
-	}
-	years := map[string]string{}
+	years, unread := map[string]string{}, map[string]bool{}
 	for _, t := range b.Rules.Totals {
 		for _, ns := range []string{"eu", "us"} {
 			for of, n := range book.totals(t, ns, len(book.Steps)) {
-				years[TotalKey(ns, t.Ledger, t.Name, of.account, of.unit, of.year)] = fmt.Sprintf("%v %v", n[0], n[1])
+				key := TotalKey(ns, t.Ledger, t.Name, of.account, of.unit, of.year)
+				if slices.Contains(after.Unread, t.Ledger+" "+t.Name) && book.moved(AccountKey(ns, t.Ledger, of.account, of.unit), 0) {
+					unread[key] = true // it says so, whatever it has kept
+					continue
+				}
+				years[key] = fmt.Sprintf("%v %v", n[0], n[1])
 			}
 		}
 	}
 	for key, n := range after.Totals {
-		if _, ok := years[key]; !ok && n != [2]int64{} {
+		if _, ok := years[key]; !ok && !unread[key] && n != [2]int64{} {
 			return broken(8, "%s has counted and taken off %v, and nothing came in", key, n)
 		}
 	}
