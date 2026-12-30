@@ -85,7 +85,7 @@ func (r *replayRun) start(ctx context.Context, head int64) error {
 		name := "projection:" + p.Name
 		r.steps = append(r.steps, replayStep{name, c.projectionStep(p, newRunnerPos(name, nil))})
 	}
-	for _, p := range c.reg.Processes {
+	for _, p := range c.reactors() {
 		local, foreign := c.splitSubscriptions(p)
 		if len(local) > 0 {
 			if err := c.seedProcessCheckpoint(ctx, p, head); err != nil {

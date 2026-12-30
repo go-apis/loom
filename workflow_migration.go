@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/google/uuid"
 )
 
@@ -320,12 +321,14 @@ func (m *workflowMigration) ask(ctx context.Context, migrate LookFunc) (said *lo
 	cmds, err = func() (cmds []Command, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("the migration panicked: %v", r)
+				text := panics.Text(r)
+				err = fmt.Errorf("the migration panicked: %s", text)
 				c.log.ErrorContext(ctx, "workflow migration panicked", "aggregate", in.aggregate, "namespace", in.namespace, "id", in.id,
-					"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+					"panic", text, "stack", string(debug.Stack()))
 			}
 		}()
-		return migrate(context.WithValue(WithLooking(withReader(ctx, c), told), lookSaidKey{}, said))
+		cmds, err = migrate(context.WithValue(WithLooking(withReader(ctx, c), told), lookSaidKey{}, said))
+		return cmds, asked(err)
 	}()
 	if err == nil {
 		err = ctx.Err()
@@ -462,7 +465,7 @@ func (m *workflowMigration) settle(ctx context.Context, said *lookSaid, cmds []C
 	// Not dispatch: it writes the version floor by itself, which would stay.
 	for _, cmd := range cmds {
 		if v, ok := cmd.(Validator); ok {
-			if err := v.Validate(); err != nil {
+			if err := asked(v.Validate()); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}
 		}

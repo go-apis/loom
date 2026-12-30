@@ -118,7 +118,7 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	for i, cmd := range cmds {
 		raw, err := json.Marshal(cmd)
 		if err != nil {
-			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
+			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), asked(err))
 		}
 		if raw, err = c.sealCommand(ctx, tx, cmd, raw); err != nil {
 			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
@@ -128,8 +128,13 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	if c.pool == nil && c.keys != nil {
 		// The time of the batch tells whether its commands are older than a key
 		// (pii_replaced.go), and they can be what the key was made for. On PostgreSQL
-		// both have the time of the transaction. On SQLite each has its own.
-		if _, err := tx.Exec(ctx, `UPDATE loom_batches SET created_at=now() WHERE service=$1 AND id=$2`, c.reg.Service, id); err != nil {
+		// both have the time of the transaction. On SQLite each has its own, and so has
+		// each now() of a statement.
+		sealed, err := sqliteNow(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE loom_batches SET created_at=$3, updated_at=$3 WHERE service=$1 AND id=$2`, c.reg.Service, id, sealed); err != nil {
 			return err
 		}
 	}

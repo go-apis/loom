@@ -47,6 +47,7 @@ func (c *Client) attemptAt(ctx context.Context, runner string, evt *Event, versi
 // the runner actually made, and the version of the delivery, 0 for none. An attempt
 // that lost its delivery meanwhile parks nothing, and gets ErrDeliveryLost.
 func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Event, cause error, attempts, version int) error {
+	cause = asked(cause) // it can be what a reaction answered
 	raw := markDelivery(c.sealedEnvelope(ctx, q, evt), version)
 	kept := c.hideEvent(evt, cause)
 	failureData, err := workflowFailureJSON(keptFailure(kept))
@@ -90,7 +91,7 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 	}
 	parked := evt
 	if def != nil && len(def.PII) > 0 && evt.Data != nil {
-		if dataRaw, err := json.Marshal(evt.Data); err == nil {
+		if dataRaw, err := encoded(evt.Data); err == nil {
 			if evt.key != nil {
 				// With the key it was opened with, also if that is shredded by now:
 				// under a new one an erased value would come back.
@@ -108,26 +109,29 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 			}
 		}
 	}
-	// Data that is missing stays so: a null would be read back as an empty event.
+	// Data that is missing is a null with no_data beside it. A null alone would be read back as an empty event. But v0.223.0, which
+	// writes one, gives an upcast no bytes at all if there is none, and the upcast can panic.
 	data := parked.Data
 	if raw, ok := data.(json.RawMessage); ok && len(raw) == 0 {
 		data = nil
 	}
 	written := func(evt *Event, data any, unkept string) ([]byte, error) {
-		return json.Marshal(struct {
+		return encoded(struct {
 			*Event
-			Data   any    `json:"data,omitempty"`
+			Data   any    `json:"data"`
+			NoData bool   `json:"no_data,omitempty"`
 			Unkept string `json:"unkept,omitempty"`
-		}{evt, data, unkept})
+		}{evt, data, data == nil, unkept})
 	}
 	raw, err := written(parked, data, evt.unkept)
 	if err != nil {
 		// It cannot be redriven, but a dismissal has to know which delivery it was (letterDelivery).
-		rest := *parked
+		// The text of the error stays out: the encoder can quote a value there.
+		rest, lost := *parked, fmt.Sprintf("its data, a %T that cannot be written as JSON", evt.Data)
 		if _, err := rest.At.MarshalJSON(); err != nil {
-			rest.At = time.Time{}
+			rest.At, lost = time.Time{}, "its time, which cannot be written as JSON, and its data"
 		}
-		raw, _ = written(&rest, nil, also(evt.unkept, "its data or its time: "+err.Error()))
+		raw, _ = written(&rest, nil, also(evt.unkept, lost))
 	}
 	return raw
 }
@@ -153,8 +157,9 @@ func (c *Client) parkUndecoded(ctx context.Context, runner string, env *Envelope
 	if _, err := time.Parse(time.RFC3339Nano, env.At); err != nil && env.At != "" {
 		evt.unkept = also(evt.unkept, fmt.Sprintf("its at %q, which is no time", env.At))
 	}
-	const data, texts = 1, 2 // what is left out
-	var refused error
+	cause = c.hideEvent(evt, cause) // while it has its data
+	const data, texts = 1, 2        // what is left out
+	var refused string
 	for without := 0; ; without++ {
 		try := *evt
 		if without&data != 0 {
@@ -165,20 +170,25 @@ func (c *Client) parkUndecoded(ctx context.Context, runner string, env *Envelope
 			try.unkept = also(try.unkept, "its namespace, aggregate_type and meta")
 		}
 		if without != 0 {
-			try.unkept += ": " + refused.Error()
+			try.unkept += ", which PostgreSQL refuses (SQLSTATE " + refused + ")"
 		}
 		err := c.parkNow(ctx, runner, &try, cause, processRetries, version)
-		if !refusedValue(err) || without == data|texts {
+		code := refusedValue(err)
+		if code == "" || without == data|texts {
 			return err
 		}
-		refused = err
+		refused = code
 	}
 }
 
-// refusedValue says whether PostgreSQL has no way to hold a value, as a zero byte in a jsonb, which SQLite takes.
-func refusedValue(err error) bool {
+// refusedValue is PostgreSQL's code if it has no way to hold a value, as a zero byte in a jsonb, which SQLite takes. Else it is
+// empty. The text of the error can quote the value.
+func refusedValue(err error) string {
 	var pg *pgconn.PgError
-	return errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "54"))
+	if errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "54")) {
+		return pg.Code
+	}
+	return ""
 }
 
 // envelopeSeal is what an envelope says of when its @pii fields were sealed. It
@@ -233,6 +243,7 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when s
 	var parked struct {
 		Event
 		Data   json.RawMessage `json:"data"`
+		NoData bool            `json:"no_data"`
 		Unkept string          `json:"unkept"`
 	}
 	if err := json.Unmarshal(raw, &parked); err != nil {
@@ -240,6 +251,9 @@ func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when s
 	}
 	if parked.Unkept != "" {
 		return nil, fmt.Errorf("loom: this event cannot be redriven, since its dead letter could not hold %s", parked.Unkept)
+	}
+	if parked.NoData {
+		parked.Data = nil
 	}
 	evt := parked.Event
 	ctx, _ = c.trackKeys(ctx)
@@ -569,7 +583,7 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 		if a != nil {
 			defer a.rest()
 		}
-		return c.hideEvent(evt, c.react(ctx, p, evt))
+		return c.hideEvent(evt, asked(c.react(ctx, p, evt)))
 	}()
 	if err != nil {
 		a.leave(ctx)
@@ -577,11 +591,11 @@ func (c *Client) redriveProcess(ctx context.Context, claim redriveClaim, process
 	return a, err
 }
 
-// process finds a registered process by name; nil when none.
+// process finds a registered process by name, to run its reactions (asking); nil when none.
 func (c *Client) process(name string) *ReactorDef {
 	for _, p := range c.reg.Processes {
 		if p.Name == name {
-			return p
+			return p.asking()
 		}
 	}
 	return nil

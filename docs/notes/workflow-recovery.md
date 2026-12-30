@@ -1053,7 +1053,9 @@ version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item
   Without a generation on PostgreSQL it looks when it starts, and once a minute only if it declares a
   version. The failure count, retry time or park from before the hold are as they were.
 - **A rollback to `v0.223.0` or older releases nothing**, also for a loop without a version that the newer
-  build no longer had: that release sees a parked instance. Call `Client.EndWait` for each one there.
+  build no longer had: that release sees a parked instance. Once the
+  last instance of the service's newer build has stopped, find those of the service and call `Client.EndWait` for each one there
+  ([the query](../../CHANGELOG.md#if-you-go-back-to-v02230)).
 - `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
   instance held, and its parent is told once that it is parked.
 - Events, messages, answers of people and agents, and finishes of operation children are
@@ -1249,7 +1251,7 @@ SELECT aggregate_type, namespace, aggregate_id, operation_id, policy_revision
 FROM loom_operation_runs WHERE service='workflow' AND NOT joined AND policy_revision IS NOT NULL;
 ```
 
-When it lists none, and nobody migrates any more, remove the floor. The next migration writes it again:
+When it lists none, and nobody migrates any more, remove the floor of that service. The next migration writes it again:
 
 ```sql
 DELETE FROM loom_event_floors

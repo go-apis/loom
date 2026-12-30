@@ -6,13 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
+	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/panics"
 )
 
 // A dismissed dead letter is one that an operator decided nobody will redrive.
@@ -49,7 +54,8 @@ var (
 // The letter is as it was, but for the values of @pii fields: they are sealed
 // in the envelope, so that Shred still makes them unreadable, and those that Loom
 // recognises in the error are replaced there. The error can still hold one in a form that
-// it does not look for. If they could no longer be read the error is withheld.
+// it does not look for. If they could no longer be read the error is withheld. So it is if code of the service
+// panicked while Loom read the letter, and then a value that rested unsealed is left out.
 type DismissedDeadLetter struct {
 	DeadLetter
 	DismissedBy string    `json:"dismissed_by"`
@@ -364,7 +370,11 @@ func (c *Client) whyNoLetter(ctx context.Context, id int64) error {
 // after a Shred: every value of a @pii field is sealed in the envelope, and
 // its texts go through storedTexts, which replaces what it recognises. The fields are the ones this build declares and those
 // that are sealed already, here or in the log. sealed is when those of the envelope were.
-func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedWhen) (DeadLetter, error) {
+//
+// To read it runs code of the service. Whatever panics there, the letter is kept all the same: its texts are withheld, and values that rest
+// unsealed are left out. An error is answered.
+func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedWhen) (kept DeadLetter, err error) {
+	given := d
 	var top map[string]json.RawMessage
 	var head struct {
 		Type        string    `json:"type"`
@@ -389,21 +399,41 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	var fields []string
 	var shape reflect.Type
 	var known []*knownValues
-	readable := true
+	var unknown error               // the shape
+	readable, unread := true, false // unread: which fields the log has sealed is not known
+	defer func() {
+		r := recover()
+		if r == nil && !errors.Is(err, errShielded) { // which has caught it where it was
+			return
+		}
+		if r != nil {
+			c.log.ErrorContext(ctx, "reading a dead letter panicked", "id", given.ID, "panic", panics.Text(r), "stack", string(debug.Stack()))
+		}
+		kept = given
+		kept.Error, kept.Failure = storedTexts(given.Error, given.Failure, false)
+		kept.Envelope, err = withoutValues(given.Envelope, body, fields, unread)
+	}()
 	if d.Runner == "timer" {
-		body, fields, shape = "command", c.reg.piiForCommand(head.CommandType), c.commandType(head.CommandType)
+		body, fields = "command", c.reg.piiForCommand(head.CommandType)
+		shape, unknown = c.commandType(head.CommandType)
 		_ = json.Unmarshal(top[body], &head) // the target is in the command
 	} else {
 		if def := c.reg.eventDef(head.Type); def != nil {
-			fields, shape = def.PII, payloadType(def)
+			fields = def.PII
+			shape, unknown = payloadType(def)
 		}
 		if head.Service == c.reg.Service && head.GlobalSeq > 0 {
+			unread = true
 			logged, declared, found, err := c.loggedValues(ctx, c.db, head.GlobalSeq, head.Type, head.AggregateID)
+			if found {
+				fields = declared
+			}
+			unread = err != nil && !found
 			switch {
 			case err != nil:
 				return d, err
 			case found:
-				fields, readable, known = declared, logged != nil, append(known, logged)
+				readable, known = logged != nil, append(known, logged)
 			}
 		}
 	}
@@ -437,7 +467,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	if err != nil {
 		return d, err
 	}
-	d.Error, d.Failure = storedTexts(d.Error, d.Failure, readable && letter != nil, append(known, letter)...)
+	d.Error, d.Failure = storedTexts(d.Error, d.Failure, readable && unknown == nil && letter != nil, append(known, letter)...)
 	if !plain {
 		return d, nil
 	}
@@ -476,6 +506,27 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	}
 	d.Envelope, err = json.Marshal(top)
 	return d, err
+}
+
+// withoutValues is an envelope without the fields of its body that rest unsealed, or without any that does if all is set.
+func withoutValues(envelope []byte, body string, fields []string, all bool) ([]byte, error) {
+	var top, doc map[string]json.RawMessage
+	if err := json.Unmarshal(envelope, &top); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(top[body], &doc)
+	was := len(doc)
+	maps.DeleteFunc(doc, func(name string, raw json.RawMessage) bool {
+		return !isSealed(raw) && string(raw) != "null" && (all || slices.Contains(fields, name))
+	})
+	if len(doc) == was {
+		return envelope, nil
+	}
+	var err error
+	if top[body], err = json.Marshal(doc); err != nil {
+		return nil, err
+	}
+	return json.Marshal(top)
 }
 
 // DismissedFilter pages DismissedDeadLetters.

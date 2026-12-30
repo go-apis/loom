@@ -40,7 +40,7 @@ func (c *Client) appendEvents(ctx context.Context, tx Tx, evts []*Event) error {
 	for i, e := range evts {
 		data, err := json.Marshal(e.Data)
 		if err != nil {
-			return fmt.Errorf("marshal %s: %w", e.Type, err)
+			return fmt.Errorf("marshal %s: %w", e.Type, asked(err))
 		}
 		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
 			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, def.PII); err != nil {

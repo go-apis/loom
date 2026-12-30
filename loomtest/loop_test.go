@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,5 +253,23 @@ func TestLoopScenarioIsAtTheCurrentVersion(t *testing.T) {
 	}
 	if !slices.Contains(names, "deadline:new") || slices.Contains(names, "deadline:old") {
 		t.Errorf("waits %v", names)
+	}
+}
+
+// selfishError panics with itself when it is asked for its text.
+type selfishError struct{}
+
+func (e *selfishError) Error() string { panic(e) }
+
+// A look that panics has failed, also if what it panics with has no text.
+func TestALookThatPanicsHasFailed(t *testing.T) {
+	for want, with := range map[string]any{
+		"the look panicked: the kiln cracked":         "the kiln cracked",
+		"the look panicked: a *loomtest_test.selfish": &selfishError{},
+	} {
+		loop := loomtest.Loop(t, clock.NewRegistry(), func(context.Context) ([]loom.Command, error) { panic(with) }).Look(noon)
+		if loop.Failures() != 1 || !strings.Contains(loop.State().LastError, want) {
+			t.Errorf("%d failures, the last with %q, want %q", loop.Failures(), loop.State().LastError, want)
+		}
 	}
 }

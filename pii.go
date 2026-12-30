@@ -202,9 +202,9 @@ func (c *Client) currentDEK(ctx context.Context, q querier, namespace string, id
 		if _, err := rand.Read(fresh); err != nil {
 			return nil, err
 		}
-		w, err := c.keys.Wrap(ctx, fresh)
+		w, err := shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Wrap(ctx, fresh) })
 		if err != nil {
-			return nil, err
+			return nil, asked(err)
 		}
 		// Appends commit in the order of global_seq (lockLog), so whatever has
 		// at most minted_after was sealed before this key was there to seal it.
@@ -228,8 +228,9 @@ func (c *Client) currentDEK(ctx context.Context, q querier, namespace string, id
 		return nil, err
 	}
 
-	if key.dek, err = c.keys.Unwrap(ctx, wrapped); err != nil {
-		return nil, fmt.Errorf("loom: unwrap data key for %s/%s: %w", namespace, id, err)
+	key.dek, err = shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Unwrap(ctx, wrapped) })
+	if err != nil {
+		return nil, &unwrapError{fmt.Sprintf("%s/%s", namespace, id), asked(err)}
 	}
 	if uncommitted {
 		return key, nil

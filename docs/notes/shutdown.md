@@ -110,12 +110,18 @@ is gone. That is why step 2 comes before step 5.
 
 ## Back up a SQLite store
 
-With the service stopped:
+The file holds every service that uses it. With all of them stopped:
 
 1. Stop everything else that has the file open: other clients, a `sqlite3` shell.
    SQLite folds its log into the main file only when the last connection closes.
 2. Call `Close`, and go on only if it returned `nil`. After a `CloseError` the newest
-   events may be in `loom.db-wal` alone.
+   events may be in `loom.db-wal` alone. **`v0.223.0` has no `Close`**: cancel the context of
+   `Start`, and wait until the process has ended. It leaves events in `loom.db-wal`, so fold them in:
+
+   ```sh
+   sqlite3 loom.db 'PRAGMA wal_checkpoint(TRUNCATE);'
+   ```
+
 3. Check that there is no `loom.db-wal` beside the file. If there is one, something
    still has the file open, or did when it crashed.
 4. Copy `loom.db`. It alone holds every event up to the newest.

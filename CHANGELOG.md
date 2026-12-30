@@ -14,15 +14,121 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Before you upgrade
 
-- **Look for code that waits, inside an open transaction, for something that a timer or a process has to do first**, in a handler, a reaction or anywhere
-  else. This holds for every setting, also for one timer at a time: the store cannot see such a wait, and it can last for ever. `v0.223.0` got
-  through these two on PostgreSQL, and this release does not:
-  - The transaction holds the row of a timer that another timer cancels too. That one then takes the only slot and waits for the row, and what
-    the transaction waits for never fires.
-  - The transaction cancels more than 500 earlier timers of one instance, and waits for a later one.
+From `v0.223.0`, in this order. If several services share the database, each goes through these steps with its own build, and `orders` stands for its name. What
+concerns all of them says so.
 
-  Commit first, then wait ([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)).
-- Read also under [Changed](#changed) what `Start` refuses, and which `MaxConns` it needs now.
+1. **Check the size of the pool (PostgreSQL).** `Start` now refuses one that is too small. **A `MaxConns` of 5 is always enough for it, or 5 + `StepConcurrency` if you set
+   that.** This is for each client: if several share a pool, add them up. Some can do with less, and a busy one needs more ([the exact rule](docs/cloud-run.md#postgres-connections)).
+2. **Build with this release and run `loom generate`**, in one change. Do not declare a version (`@v`) yet ([why](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+
+   **First look for code that waits, inside an open transaction, for something that a timer or a process has to do**, in a handler, a reaction or anywhere
+   else, and commit before the wait ([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)). This holds for every setting, also for one timer
+   at a time: the store cannot see such a wait, and it can last for ever. `v0.223.0` got through these two on PostgreSQL, and this release does not:
+   - The transaction holds the row of a timer that another timer cancels too. That one then takes the only slot and waits for the row, and what
+     the transaction waits for never fires.
+   - The transaction cancels more than 500 earlier timers of one instance, and waits for a later one.
+
+   See also what `Start` refuses now, under [Changed](#changed).
+3. **Rehearse steps 4 to 6 on a copy of production size, and choose a quiet time (PostgreSQL).** On these tables `Migrate` builds five indexes, and the writes
+   of all services on the database to a table wait until its own are done. Only the first service that migrates builds them ([more](docs/notes/migrations.md#beside-a-running-service)):
+
+   | Table | New indexes |
+   | --- | --- |
+   | `loom_timers` | `loom_timers_order`, `loom_timers_claimed`, `loom_timers_lane` |
+   | `loom_loop_due` | `loom_loop_due_held` |
+   | `loom_batches` | `loom_batches_running` |
+4. **Back up the database, which holds all its services, and run `Migrate` of the new build** of each service that you upgrade. On PostgreSQL `v0.223.0` can go on serving meanwhile. On SQLite stop every
+   service that uses the file before [the backup](docs/notes/shutdown.md#back-up-a-sqlite-store): `v0.223.0` has no `Client.Close`, so cancel the context of `Start` and wait until the process has ended. Then
+   `migrate verify` of the new build has to pass, for each service that you upgrade. For a service that stays on `v0.223.0`, `migrate verify` and `migrate apply` fail from now on
+   ([take them out of its deploy](#if-you-go-back-to-v02230), step 3).
+5. **Give the role that serves its rights on the new tables (PostgreSQL)**, if it is not the role that migrates. All services use these tables, so do it for the role of each
+   that you upgrade:
+
+   ```sql
+   GRANT SELECT, INSERT, UPDATE, DELETE ON loom_delivery_versions, loom_delivery_attempts,
+     loom_operation_migrations, loom_workflow_audit, loom_dismissed_letters TO serving_role;
+   ```
+6. **Check the streams of each aggregate with `@snapshot`.** This release folds a stream from its events where `v0.223.0` loaded its snapshot, and can so
+   come upon an event that is missing or cannot be read. Run [`backfill-snapshots`](docs/notes/snapshot-backfill.md) of the new build, which
+   sees to the streams of its own service only:
+
+   ```sh
+   ./orders-ops backfill-snapshots --apply > backfill.jsonl
+   tail -n 1 backfill.jsonl | jq .done
+   jq -c '.batch[]? | select(.outcome == "failed")' backfill.jsonl
+   ```
+
+   - `.done` is not `true`: run it again from the start, without `--after`. An interrupted run does not list every stream that failed.
+   - A stream failed as `unreadable`: load it with `Client.Load` of the new build. If that works, it loads as in `v0.223.0`: keep its row in `loom_snapshots`.
+   - That load fails, or the `reason` is another one: do [what the reason asks for](docs/notes/snapshot-backfill.md#streams-that-get-none) before you start the new build.
+
+   This does not find [a snapshot whose events are all missing](docs/notes/snapshot-backfill.md#what-it-does-not-find), nor a stream that is shredded and gets `@pii` data
+   again, which [`v0.223.0` may not be able to read after you go back](docs/notes/shredded-streams.md#going-back-to-v02230).
+7. **Start the new build.** On PostgreSQL it can run beside `v0.223.0`, with a higher generation if you use them. Dismiss no dead letter of the
+   service until its last `v0.223.0` has stopped.
+
+### If you go back to `v0.223.0`
+
+In this order, for the service that goes back: here `orders`, so put its name into each query. Other services on the database can stay on the new release. The store is kept.
+
+1. **While the new build still runs**, [move back each operation](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation) of the service that you moved with `Client.MigrateOperation`,
+   and remove its floor `operation policy migrations` as described there.
+2. **Before you stop anything, look if the old build can start.** This lists every type of event that the service has stored, with
+   [the oldest release that may start](docs/adr/0013-an-event-type-has-a-release-floor.md) on it:
+
+   ```sql
+   SELECT event_type, release FROM loom_event_floors WHERE service = 'orders' ORDER BY release DESC;
+   ```
+
+   - The old build does not declare one of them: do not go back to it.
+   - It declares them all, but one has a higher release than the old build states (`Config.Release` or `LOOM_RELEASE`): its `Start` would refuse. Give
+     each such type the release of the old build, here 41. A build that states none is not refused.
+
+     ```sql
+     UPDATE loom_event_floors SET release = 41 WHERE service = 'orders' AND event_type = 'OrderPlaced';
+     ```
+3. **Take `migrate verify` and `migrate apply` of `v0.223.0` out of the deploy.** Both fail for every service on the database, because of 14 columns that this release has added to
+   the tables that all share (`extra column; Migrate does not remove it`). **Leave the columns in place**: services on this release use them, and so does the next upgrade:
+
+   | Table | Added columns |
+   | --- | --- |
+   | `loom_snapshots` | `shape`, `shape_version` |
+   | `loom_keys` | `minted_after` |
+   | `loom_loop_due` | `definition_version`, `version_hold` |
+   | `loom_operation_plans` | `definition_version`, `advanced_by` |
+   | `loom_operation_runs` | `advanced_by`, `policy_revision` |
+   | `loom_effects` | `definition_version`, `ended` |
+   | `loom_dead_letters` | `redrive_claim`, `redriving_until`, `retry_key` |
+4. **Stop the new build and start the old one**, with its generated code from `v0.223.0`:
+   - End the requests to the new build. Wait until this lists, as caught up, each projection of the old build and each of its processes that reacts to the
+     service's own events. `v0.223.0` [cannot read every event](docs/notes/shredded-streams.md#going-back-to-v02230) that they have yet to pass:
+
+     ```sql
+     SELECT runner, NOT EXISTS (SELECT 1 FROM loom_events e WHERE e.service = c.service AND e.global_seq > c.global_seq) AS caught_up
+     FROM loom_checkpoints c WHERE service = 'orders';
+     ```
+
+     If one is missing or stays behind, the log of the new build names it (`runner step failed`, `log reader failed` or `runner never checkpointed`):
+     correct that first. If the reason is `message authentication failed`,
+     [shred the stream that it names again](docs/notes/shredded-streams.md#when-it-is-too-close-to-tell), which also erases its new data. If the new build
+     does not declare the projection or process any more, deploy the new build with it once more, and let it catch up.
+
+     This check is not complete, since the service can still write by itself after it. If a projection or process of the old build logs
+     `message authentication failed`, start the new build again and let it catch up.
+   - Stop the new build and repeat step 2, since it could store another type until then. If the old build does not declare that one, start the new build again.
+   - Start the old build. On PostgreSQL it can also start before the new one stops, with a higher generation if you use them, but only if it declares every
+     type of event that the new one does. If its `Start` refuses, repeat step 2 while the new one serves.
+5. **Once the last instance of the service's new build has stopped**, end the [holds](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits) that it left, and no other
+   service's. This lists them:
+
+   ```sql
+   SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
+   WHERE service = 'orders' AND version_hold IS NOT NULL AND parked AND workflow_failure->>'code' = 'no_workflow_handler';
+   ```
+
+   For each call `Client.EndWait` of the service's old build, for the wait `loom.looks-failing`. Then see to
+   [its streams that were shredded and written again](docs/notes/shredded-streams.md#going-back-to-v02230).
+6. To upgrade again, begin at step 4 of the upgrade.
 
 ### Withdrawn
 
@@ -67,13 +173,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   ([measurements](docs/measurements/timers.md#one-at-a-time-by-default)).
 - **`Start` refuses a PostgreSQL pool in which timers and process steps could block each
   other or a lease for ever**, for every client and not only with `Config.ResourceRunner`. With the
-  default settings the least `MaxConns` is 3, 4 for a client that can take the
-  process lease or the resource lease, and 5 for one that can take both (it was 4).
-  pgx's default is 4 on a host with up to four CPUs, so set it for the last of
-  these before you upgrade. If you set `StepConcurrency` above 1, the least is
-  the connections that the client keeps (1 to 3) + 1 for a timer + process steps + 1. Process steps count up to the number of processes of
-  the service's own events. The error names the number
-  ([the count](docs/cloud-run.md#postgres-connections)).
+  default settings the least `MaxConns` is 3 to 5 ([which](docs/cloud-run.md#postgres-connections)). The error names the number.
 - **`Start` warns of a pool on which handlers can stop each other.** With the default settings and processes, a pool of 4, 5 or 6 can stop for ever
   under handlers that read through the client in their transaction, as in `v0.223.0`. The warning names the
   `MaxConns` that ends this, 7 at most for a client that keeps two connections ([limits of a small pool](docs/cloud-run.md#limits-of-a-small-pool)).
@@ -88,19 +188,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   keep another user's process from reading it, that process goes by the 5 minutes alone, as before, and logs it. If you already have a
   folder of that name, Loom puts its files beside yours, logs a warning, and leaves yours alone
   ([what it does](docs/notes/shutdown.md#back-up-a-sqlite-store)). `Migrate` adds the small table
-  `loom_timer_files` on SQLite, and no timer fires there without it, so run it before the
-  new build starts. Rows that an older release claimed fire when their lease ends, as they
+  `loom_timer_files` on SQLite, and no timer fires there without it. Rows that an older release claimed fire when their lease ends, as they
   would have. PostgreSQL keeps its lease ([timers](README.md#timers)).
 - **A snapshot is loaded only if it was saved with the present shape of the state**: the
   names and types of its fields, and which are sealed. An old one left an added field
   empty, although events before it held the value. Any other snapshot is ignored, the
   stream is folded from its events, and the next due write replaces the snapshot.
-  **Snapshots from before this release have no shape and are not loaded**, since nothing
-  says what they lack. So after the upgrade each stream of an aggregate with `@snapshot`
+  **Snapshots from before this release have no shape and are not loaded**, but for [one case](#before-you-upgrade). So after the upgrade each stream of an aggregate with `@snapshot`
   folds from its first event until its next due snapshot: 8 to 11 ms for 1,000 events,
   0.5 to 0.8 s for 100,000 ([measurements](docs/measurements/snapshot-shape.md)).
-  `Migrate` adds two columns to `loom_snapshots`, so run it before the new build
-  starts. An older build may go on writing beside it.
+  An older build may go on writing beside it.
   `loom generate` adds `AggregateDef.StateShape`. Code generated before compiles and runs,
   and is checked by the Go type of its state. A fold that changes while the state's
   fields stay the same is **not** detected ([guide](docs/notes/snapshot-shape.md)).
@@ -115,7 +212,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - A plan notes every outside call that a reaction makes side by side, as with `loom.Once` in goroutines. Before, it could miss some of
   them, and the race detector reported it.
 - **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
-  panic as its reason, a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
+  panic as its reason (in a service with `@pii` fields the Go type of the panic, as its text can quote a value: the log has it), a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
   attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
 - **An ordinary timer is never taken for a durable retry.** If `WithKey` gave it the key that the retry of an event would have (`loom:retry:process:...`), a process with
   `@retry` or effects passed that event without reacting. And a retry that found its key taken was not armed, and the event was lost. Now the process reacts, and an event
@@ -124,7 +221,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   between two attempts, and then react to an event that the next leader reacts to as well. The same goes for what `Config.RedriveLadder` redrives.
 - **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The
   letter had only the type, the service and the number, and a redrive had the reaction see an empty event. One that came without data stays parked. If the letter cannot
-  hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that.
+  hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that. It has the Go type of the data and not the text of the
+  encoder's error, which can quote a value. After a rollback `v0.223.0` reads a letter without data as it reads its own, with `data: null`.
 - **On SQLite, `DeleteStream` and `ResolveEffectRedrive` no longer fail with `malformed JSON`** because some event of the service, or some dead letter, has more than 1,000 levels of lists and
   objects. On PostgreSQL, `DeadLetters` and `Config.OnDeadLetter` no longer fail because of a letter with more than 10,000 ([what is left](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 - **An event without data never comes to an upcast.** One that fills in defaults made up an event of it, and one that expects data could panic. The event is
@@ -134,10 +232,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   ([limits](README.md#storage-schema-v2)).
 - **A stream that was shredded and then got new `@pii` data can be read and dispatched to.** The new data
   made a new key, and the older events failed under it (`message authentication failed`). `v0.223.0` hid this
-  while a snapshot from after the shred existed; this release does not load that snapshot. What was sealed before
+  while a snapshot from after the shred existed. What was sealed before
   the shred now reads as the zero value and what came after it opens, in every read and rebuild, also for
   streams that `v0.223.0` shredded. A rebuild keeps the newer values, and dead letters of such a stream can be
-  dismissed. Damaged data and a missing key still fail. `Migrate` adds the column `minted_after` to
+  dismissed. Damaged data and a missing key still fail, unless there is
+  [a snapshot of `v0.223.0` that hides them](docs/notes/snapshot-shape.md#snapshots-from-before-this-change), as there. `Migrate` adds the column `minted_after` to
   `loom_keys` ([how it is told, and when it cannot be](docs/notes/shredded-streams.md)).
 - **`Rewrap` (`loom rewrap`) no longer brings back a key that was shredded while it ran.** If the stream had new
   `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
@@ -153,6 +252,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   a text can still hold a value, also after a `Shred`, as every text in `v0.223.0` can: do not write personal data into a reason or an error. What is sealed as data is not affected.
   When a letter is dismissed or a halted event is skipped, its texts are looked through again, and all withheld if the values cannot be read any more. `RedriveDeadLetter`, the log and traces still give the whole
   error ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
+- **The error of an event with `@pii` fields that cannot be decoded no longer has the text of the decoder**, which can quote a value. It names the type of the event, the field and the Go type of
+  the decoder's error, and `errors.As` still finds that one. A command that has no such value itself could fail with it, and the value was stored with the failure.
 - After the store's clock steps back, a held resource that a look was busy with at that moment is probed or stopped a
   second later. It waited another minute each time, in `v0.223.0` too.
 - `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
@@ -191,9 +292,18 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - **`loom generate` writes Go that compiles for a process, a policy, a `@fold` projection without an `on`, and for an
   aggregate or a record without a command.** The schema was accepted, and the build failed.
 - **A process, a policy or a `@fold` projection may have a name that is taken**: `look`, `upcasts` or `commandUpcasts`
-  in a schema with a `@loop` or an `upcast`, that of one of another kind, and in the flat layout that of an aggregate or a
+  in a schema with a `@loop` or an `upcast`, for a projection that of a process or a policy, and in the flat layout that of an aggregate or a
   record. The generated Go did not compile. The method that binds it now ends in its kind, as `impl.LookProcess(…)`,
   and in a number if that is taken too. No name changes in code that compiled.
+- **A panic with a value that panics too when it is asked for its text no longer ends the process.** A look, a migration, a schedule, a hook and the work of a timer fail with the
+  Go type of such a value.
+- **A `KeyWrapper` or an `ArchiveStore` that panics no longer ends the process** when Loom seals or reads a value: the work that needed it fails, as if it had answered an error, with the
+  Go type of the panic. The log has its text and the stack. [What is still not caught](docs/notes/shredded-streams.md).
+- **An error of your own type that panics when it is asked what it is no longer ends the process**: the failure of the command, the reaction, the stored event, the fold, the look or the migration is recorded, also if the error panics with itself. If such a type is in
+  the error that `Dispatch` returns, `errors.Is` and `errors.As` find it as before, and `errors.Unwrap` no longer leads to it.
+- **`loom generate` refuses two reactors whose names are too alike**: `process shipOrder` beside `process ship_order`, a policy and a process of one name, or
+  `process lookProcess` beside `process look` and a `@loop`. After one of the two was removed from the schema, its code could have run as the other. The Go that
+  `v0.223.0` generated for such a pair did not compile. Rename one ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).
 - **Two implementations no longer get one file.** `process shipOrder` beside `process shiporder`, and in the flat layout
   a `process registry` or an aggregate and a reactor whose names differ only in case, wrote one file over the other, and
   the generated Go did not compile. The second one now has a file of its own, as `shiporder_2.go`. No other file
@@ -307,8 +417,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `LookDone`: an instance that begins again goes on at the version of a plan that it left open. `loom workflow versions` counts such a plan. No version means 1,
   as for all rows from before. `Migrate` adds eight nullable columns, to `loom_loop_due`,
   `loom_operation_plans`, `loom_operation_runs` and `loom_effects`, one partial index and four empty tables:
-  `loom_delivery_versions`, `loom_delivery_attempts`, `loom_operation_migrations` and `loom_workflow_audit`. Run it before
-  the new build starts. `v0.223.0` can go on running beside it on PostgreSQL. A service that
+  `loom_delivery_versions`, `loom_delivery_attempts`, `loom_operation_migrations` and `loom_workflow_audit`. A service that
   declares no version sends no more statements than before, but for the cases named above.
   **The first release that declares a version cannot be rolled back past**: it writes a floor, and an
   older build that states a release refuses to start with a `*loom.FloorError`. A build
@@ -387,10 +496,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `BindResources` and then `TrustResources` before it can hold any, and
   `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
   one bound to another installation or host. Services without resources need
-  no change in their code. On PostgreSQL, a serving role that is not the one
-  that migrates needs the same rights on these tables as on Loom's others, also
-  in a service without resources: grant them right after `Migrate`, or `Start`
-  fails with `permission denied`. On a store that `Migrate` has not given these tables yet
+  no change in their code. On a store that `Migrate` has not given these tables yet
   `DeleteStream`, `PreviewDeleteStream` and `ArchiveEvents` work as before.
 - A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
   `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.

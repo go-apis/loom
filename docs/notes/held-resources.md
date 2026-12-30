@@ -357,7 +357,7 @@ On PostgreSQL a client keeps these connections of its pool, and works with the r
 | Kept | When |
 | --- | --- |
 | One to `LISTEN` | always |
-| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt` |
+| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `RedriveLadder`, `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt`, or if an earlier build left an unfinished delivery of such an event |
 | One for the resource lease | while it leads the resource work. It can with `ResourceRunner` and no local driver in use |
 
 If a pool has no more than that, everything in the client waits for ever. Each timer

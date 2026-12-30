@@ -106,7 +106,7 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 	}
 	defer leave()
 	if v, ok := cmd.(Validator); ok {
-		if err := v.Validate(); err != nil {
+		if err := asked(v.Validate()); err != nil {
 			return nil, fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 		}
 	}
@@ -329,7 +329,7 @@ func (r *planRun) processes(ctx context.Context, tx Tx) {
 	deadline := time.Now().Add(planBudget)
 	for i := 0; i < len(r.events); i++ {
 		e := r.events[i]
-		for _, p := range r.c.sortedReactors(r.c.reg.Processes) {
+		for _, p := range r.c.sortedReactors(r.c.reactors()) {
 			pr := e.reaction("process", p.Name)
 			if pr == nil {
 				continue

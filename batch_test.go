@@ -497,3 +497,29 @@ func (x *tappedTx) CopyFrom(ctx context.Context, table pgx.Identifier, columns [
 	}
 	return x.Tx.CopyFrom(ctx, table, columns, rows)
 }
+
+// TestABatchIsNotUpdatedBeforeItIsMade: a client with keys moves the time of a new batch to when its commands are sealed. A batch
+// that nothing has worked on yet was updated when it was made, with keys and without.
+func TestABatchIsNotUpdatedBeforeItIsMade(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for name, is := range map[string]struct {
+			c   *Client
+			cmd Command
+		}{
+			"with keys":    {replacedClient(t, store, 100).Client, &tinCmd{CommandBase{Namespace: "ns", AggregateID: uuid.New()}, "personal", "name"}},
+			"without keys": {openCloseTest(t, closeConfig(store)), noteLease()},
+		} {
+			id, err := is.c.EnqueueBatch(t.Context(), "ns", []Command{is.cmd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := is.c.GetBatch(t.Context(), id)
+			if err != nil || b == nil {
+				t.Fatal(b, err)
+			}
+			if b.CreatedAt.IsZero() || b.UpdatedAt.Before(b.CreatedAt) {
+				t.Errorf("%s: made at %v, updated at %v", name, b.CreatedAt, b.UpdatedAt)
+			}
+		}
+	})
+}

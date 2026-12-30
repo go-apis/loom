@@ -84,7 +84,7 @@ func (c *Client) decodeStoredCommand(cmdType string, version int, raw []byte) (C
 		}
 		out, err := fn(raw)
 		if err != nil {
-			return nil, &UpcastError{Type: cmdType, Stored: version, At: v, To: shape.version, Err: err}
+			return nil, asked(&UpcastError{Type: cmdType, Stored: version, At: v, To: shape.version, Err: err})
 		}
 		raw = out
 	}
