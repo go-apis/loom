@@ -1369,6 +1369,20 @@ way the look is called and reads the outcome:
 if refund, ok := told.Approval("refund"); ok && refund.Status == loom.ApprovalApproved { ... }
 ```
 
+An answer may carry `Evidence`, a reference to what it rests on, which the
+record keeps. To run commands with an answer, give them to
+`Client.AnswerApprovalWith`:
+
+```go
+rec, err := client.AnswerApprovalWith(ctx, "Order", ns, id, "refund",
+    loom.ApprovalAnswer{Approve: true, Evidence: "https://tickets.example/812", Roles: roles},
+    &RecordSignOff{...})
+```
+
+The answer, its evidence, the end of the wait and what the commands did
+are committed in one transaction. If a command fails, the approval stays
+open and can be answered again. The commands run for a no as well as a yes.
+
 A refused answer matches one of these with `errors.Is`; an error of the
 store matches none of them:
 

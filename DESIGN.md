@@ -572,7 +572,10 @@ generated switches, folds from generated assignments.
   (`Client.Approvals`), and a wait on its instance, so the loop is called
   when it is settled. `AnswerApproval` takes an answer from someone
   holding the role, before the deadline, records who and why, ends the
-  wait and brings the instance's next look to now. At the deadline the
+  wait and brings the instance's next look to now. `AnswerApprovalWith`
+  does so in one unit of work with the caller's commands: it locks the
+  approval's row before them and the loop's row after, the order of a
+  look's settlement. At the deadline the
   runner gives an open approval its declared action, by `deadline`,
   before the look that is told the wait has expired. The look reads how
   it came out with `LookingAt(ctx).Approval(name)`. The gateway serves

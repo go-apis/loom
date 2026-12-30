@@ -18,7 +18,8 @@ import (
 // (loom_approvals), so a product can list what is waiting on whom, and
 // as a wait on its instance, so the loop is called when it is settled:
 //
-//   - answered in time (Client.AnswerApproval), by someone who
+//   - answered in time (Client.AnswerApproval, or
+//     Client.AnswerApprovalWith beside commands), by someone who
 //     may: the record says who, yes or no, and why, and the instance is
 //     looked at at once;
 //   - not answered by the deadline: the record takes its declared
@@ -96,8 +97,11 @@ type ApprovalRecord struct {
 	Status    string    `json:"status"`
 	// AnsweredBy is the actor who answered or withdrew it, "deadline" or
 	// "look". Reason and AnsweredAt are of that answer or withdrawal.
-	AnsweredBy string     `json:"answered_by,omitempty"`
-	Reason     string     `json:"reason,omitempty"`
+	AnsweredBy string `json:"answered_by,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	// Evidence is the answer's reference to what it rests on, if it gave
+	// one (ApprovalAnswer.Evidence).
+	Evidence   string     `json:"evidence,omitempty"`
 	AskedAt    time.Time  `json:"asked_at"`
 	AnsweredAt *time.Time `json:"answered_at,omitempty"`
 }
@@ -261,7 +265,7 @@ func (c *Client) writeApproval(ctx context.Context, q dbConn, aggregate, namespa
 		ON CONFLICT (service, aggregate_type, namespace, aggregate_id, name) DO UPDATE
 		SET what = EXCLUDED.what, role = EXCLUDED.role, deadline = EXCLUDED.deadline, at_deadline = EXCLUDED.at_deadline,
 		    command = EXCLUDED.command, transports = EXCLUDED.transports, no_gateway = EXCLUDED.no_gateway,
-		    status = 'open', answered_by = '', reason = '', asked_at = now(), answered_at = NULL
+		    status = 'open', answered_by = '', reason = '', evidence = '', asked_at = now(), answered_at = NULL
 		WHERE $10 OR (loom_approvals.status=$11 AND loom_approvals.asked_at=$12)`,
 		c.reg.Service, aggregate, namespace, id, a.Name, a.What, a.Role, a.Deadline, a.AtDeadline, told == nil, prior.Status, prior.AskedAt,
 		a.Command, strings.Join(a.Transports, ","), a.NoGateway)
@@ -290,6 +294,10 @@ type ApprovalAnswer struct {
 	Approve bool
 	// Reason says why; optional for a yes, and worth giving for a no.
 	Reason string
+	// Evidence refers to what the answer rests on: a URL, or the id of a
+	// report or a file. It is optional, and Loom keeps it as it is given,
+	// without space around it.
+	Evidence string
 	// Roles is the roles the answerer holds. The approval's role must
 	// be among them, and one of its command's.
 	Roles []string
@@ -321,11 +329,80 @@ type ApprovalAnswer struct {
 // refused: the deadline's action stands. On an answer the approval's
 // wait ends and its instance is looked at at once.
 func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer) (*ApprovalRecord, error) {
+	return c.settleApproval(ctx, aggregate, namespace, id, name, c.answering(ctx, aggregate, namespace, id, answer))
+}
+
+// AnswerApprovalWith is AnswerApproval in one transaction with commands,
+// which run as Client.Dispatch runs them, with its checks, policies and
+// retries. The answer, its evidence, the end of the approval's wait and what
+// the commands did are committed together. If the answer is refused or a
+// command fails, none of it is, and an approval that was open still is.
+//
+// The commands run once the answer has been accepted, whether it is a yes or
+// a no: give those that belong to this answer. Under an idempotency key
+// (WithIdempotencyKey) a repeat of an answer that was committed runs nothing
+// and returns the approval as that answer left it.
+func (c *Client) AnswerApprovalWith(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer, cmds ...Command) (*ApprovalRecord, error) {
+	settle := c.answering(ctx, aggregate, namespace, id, answer)
+	var (
+		rec      *ApprovalRecord
+		replayed bool
+	)
+	// The approval's row is locked before the log and the loop's row after
+	// it, as a look's settlement and every dispatch do.
+	err := c.dispatch(ctx, func(ctx context.Context, tx Tx) (err error) {
+		key, _ := ctx.Value(idempotencyKey{}).(*idempotency)
+		if replayed = key != nil && key.replayed && len(cmds) > 0; replayed {
+			rec, err = c.answeredBefore(ctx, tx, aggregate, namespace, id, name, answer)
+			return err
+		}
+		rec, err = c.recordSettled(ctx, tx, aggregate, namespace, id, name, settle)
+		return err
+	}, func(ctx context.Context, tx Tx) error {
+		if replayed {
+			return nil
+		}
+		return c.releaseApproval(ctx, tx, aggregate, namespace, id, name)
+	}, cmds...)
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// answeredBefore is the approval that a repeat of answer, under an
+// idempotency key already used, finds answered so. Any other is an error: the
+// key's commands were committed without this answer.
+func (c *Client) answeredBefore(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer) (*ApprovalRecord, error) {
+	rec, err := c.approval(ctx, tx, aggregate, namespace, id, name, false)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, noApproval(aggregate, id, name)
+	}
+	status := ApprovalRejected
+	if answer.Approve {
+		status = ApprovalApproved
+	}
+	switch {
+	case !rec.Settled():
+		return nil, fmt.Errorf("loom: approval %q is open, but its answer's idempotency key is used already: answer under another", name)
+	case rec.Status != status || rec.AnsweredBy != MetaFrom(ctx).Actor ||
+		rec.Reason != strings.TrimSpace(answer.Reason) || rec.Evidence != strings.TrimSpace(answer.Evidence) ||
+		!answer.AskedAt.IsZero() && !answer.AskedAt.Equal(rec.AskedAt):
+		return nil, fmt.Errorf("%w: approval %q is %s already, by %s", ErrApprovalSettled, name, rec.Status, rec.AnsweredBy)
+	}
+	return rec, nil
+}
+
+// answering is how settleApproval settles an approval with answer.
+func (c *Client) answering(ctx context.Context, aggregate, namespace string, id uuid.UUID, answer ApprovalAnswer) settleApprovalFunc {
 	if t := transportFrom(ctx); t != "" {
 		answer.Transport = t
 	}
 	agg := c.reg.aggregateDef(aggregate)
-	return c.settleApproval(ctx, aggregate, namespace, id, name, func(tx Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
+	return func(ctx context.Context, tx Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
 		var state AggregateState
 		if def, err := rec.command(agg); err == nil && def != nil && slices.ContainsFunc(def.Allow, Rule.RowRules) {
 			stored, version, err := c.loadState(ctx, tx, agg, namespace, id)
@@ -341,7 +418,7 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 			return err == nil && ok[0], err
 		}
 		return rec.AnswerOn(agg, state, MetaFrom(ctx).Actor, answer, at)
-	})
+	}
 }
 
 // WithdrawApproval withdraws an open approval from outside a look: its
@@ -353,25 +430,48 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 // and a withdrawal one succeeds. No
 // role is checked: callers authorize who may withdraw.
 func (c *Client) WithdrawApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name, reason string) (*ApprovalRecord, error) {
-	return c.settleApproval(ctx, aggregate, namespace, id, name, func(_ Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
+	return c.settleApproval(ctx, aggregate, namespace, id, name, func(ctx context.Context, _ Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error) {
 		return rec.Withdraw(MetaFrom(ctx).Actor, reason, at)
 	})
 }
 
+// settleApprovalFunc is how an open approval stands once it is settled at a
+// time, or why it cannot be.
+type settleApprovalFunc func(ctx context.Context, tx Tx, rec ApprovalRecord, at time.Time) (ApprovalRecord, error)
+
 // settleApproval settles an open approval from outside a look, as settle
 // says, under its row's lock, and tells its loop.
-func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, settle func(Tx, ApprovalRecord, time.Time) (ApprovalRecord, error)) (*ApprovalRecord, error) {
+func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, settle settleApprovalFunc) (*ApprovalRecord, error) {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	rec, err := c.recordSettled(ctx, tx, aggregate, namespace, id, name, settle)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.releaseApproval(ctx, tx, aggregate, namespace, id, name); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+func noApproval(aggregate string, id uuid.UUID, name string) error {
+	return fmt.Errorf("%w: %s %s has no approval %q", ErrApprovalMissing, aggregate, id, name)
+}
+
+// recordSettled locks an approval's row and writes it as settle says.
+func (c *Client) recordSettled(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, name string, settle settleApprovalFunc) (*ApprovalRecord, error) {
 	rec, err := c.approval(ctx, tx, aggregate, namespace, id, name, true)
 	if err != nil {
 		return nil, err
 	}
 	if rec == nil {
-		return nil, fmt.Errorf("%w: %s %s has no approval %q", ErrApprovalMissing, aggregate, id, name)
+		return nil, noApproval(aggregate, id, name)
 	}
 	var now time.Time
 	if c.pool == nil {
@@ -382,27 +482,26 @@ func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string
 	} else if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return nil, err
 	}
-	settled, err := settle(tx, *rec, now)
+	settled, err := settle(ctx, tx, *rec, now)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE loom_approvals SET status=$6, answered_by=$7, reason=$8, answered_at=$9
+		UPDATE loom_approvals SET status=$6, answered_by=$7, reason=$8, answered_at=$9, evidence=$10
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND name=$5`,
-		c.reg.Service, aggregate, namespace, id, name, settled.Status, settled.AnsweredBy, settled.Reason, now); err != nil {
-		return nil, err
-	}
-	// an answer or a withdrawal is news for the loop: look now
-	if err := c.noteLoopAnswer(ctx, tx, aggregate, namespace, id); err != nil {
-		return nil, err
-	}
-	if err := c.endWaitTx(ctx, tx, aggregate, namespace, id, approvalWait(name)); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		c.reg.Service, aggregate, namespace, id, name, settled.Status, settled.AnsweredBy, settled.Reason, now, settled.Evidence); err != nil {
 		return nil, err
 	}
 	return &settled, nil
+}
+
+// releaseApproval ends the wait of an approval that was settled. An answer or
+// a withdrawal is news for the loop: it looks now.
+func (c *Client) releaseApproval(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, name string) error {
+	if err := c.noteLoopAnswer(ctx, tx, aggregate, namespace, id); err != nil {
+		return err
+	}
+	return c.endWaitTx(ctx, tx, aggregate, namespace, id, approvalWait(name))
 }
 
 // settleAtDeadline gives each approval whose wait has expired its
@@ -436,12 +535,12 @@ func (c *Client) settleAtDeadline(ctx context.Context, aggregate, namespace stri
 	return nil
 }
 
-const approvalColumns = `aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline, status, answered_by, reason, asked_at, answered_at, command, transports, no_gateway`
+const approvalColumns = `aggregate_type, namespace, aggregate_id, name, what, role, deadline, at_deadline, status, answered_by, reason, asked_at, answered_at, command, transports, no_gateway, evidence`
 
 func scanApproval(row ScanRow) (*ApprovalRecord, error) {
 	var r ApprovalRecord
 	var transports string
-	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.What, &r.Role, &r.Deadline, &r.AtDeadline, &r.Status, &r.AnsweredBy, &r.Reason, &r.AskedAt, &r.AnsweredAt, &r.Command, &transports, &r.NoGateway)
+	err := row.Scan(&r.Aggregate, &r.Namespace, &r.ID, &r.Name, &r.What, &r.Role, &r.Deadline, &r.AtDeadline, &r.Status, &r.AnsweredBy, &r.Reason, &r.AskedAt, &r.AnsweredAt, &r.Command, &transports, &r.NoGateway, &r.Evidence)
 	if errors.Is(err, ErrNoRows) {
 		return nil, nil
 	}

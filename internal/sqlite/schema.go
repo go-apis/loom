@@ -639,6 +639,9 @@ const (
 	ApprovalNoGatewayDDL  = `ALTER TABLE loom_approvals ADD COLUMN no_gateway boolean NOT NULL DEFAULT false;`
 )
 
+// ApprovalEvidenceDDL is what an answer rests on (ApprovalAnswer.Evidence).
+const ApprovalEvidenceDDL = `ALTER TABLE loom_approvals ADD COLUMN evidence text NOT NULL DEFAULT '';`
+
 // When and by whom a setting's value was imported (setting_seed.go).
 const (
 	SettingImportedAtDDL = `ALTER TABLE loom_setting_changes ADD COLUMN imported_at timestamp;`

@@ -340,6 +340,8 @@ CREATE TABLE IF NOT EXISTS loom_approvals (
 ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS command text NOT NULL DEFAULT '';
 ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS transports text NOT NULL DEFAULT '';
 ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS no_gateway boolean NOT NULL DEFAULT false;
+-- what the answer rests on (ApprovalAnswer.Evidence)
+ALTER TABLE loom_approvals ADD COLUMN IF NOT EXISTS evidence text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS loom_approvals_waiting ON loom_approvals (service, namespace, status, deadline);
 
 CREATE TABLE IF NOT EXISTS loom_agents (

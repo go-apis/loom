@@ -36,6 +36,7 @@ limits separate from normal project loading. For schema branches see
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
 | Commands in the caller's transaction | [transaction](../../transaction.go) | `Transaction` |
+| An approval's answer with commands in one unit | [approvals](../../approval.go) | `AnswerApprovalWith` |
 | Batched loads and writes of a unit | [dispatch group](../../dispatch_group.go) | `group` |
 | Setting changes in a unit | [settings](../../settings.go) | `handleSettingCommand` |
 | Series rows in a unit | [series dispatch](../../series_dispatch.go) | `handleSeriesAppend` |

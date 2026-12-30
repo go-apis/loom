@@ -282,13 +282,13 @@ func TestApprovalsThroughTheGateway(t *testing.T) {
 	if raw, _ := json.Marshal(res.Data["approvals"]); string(raw) != `[{"aggregate":"Kiln","atDeadline":"expire","id":"`+kiln.AggregateID.String()+`","name":"fire","role":"kiln-master","service":"clock","status":"open","what":"Fire the kiln's load"}]` {
 		t.Errorf("the approvals waiting on the kiln master: %s", raw)
 	}
-	answer := `mutation($id: UUID!) { answerApproval(namespace: "pottery", aggregate: "Kiln", id: $id, name: "fire", approve: true, reason: "ready") { status answeredBy reason } }`
+	answer := `mutation($id: UUID!) { answerApproval(namespace: "pottery", aggregate: "Kiln", id: $id, name: "fire", approve: true, reason: "ready", evidence: "photo:41") { status answeredBy reason evidence } }`
 	vars := map[string]any{"id": kiln.AggregateID.String()}
 	if res := ex.Exec(potter, answer, vars); len(res.Errors) == 0 || !strings.Contains(res.Errors[0], "not yours to answer") {
 		t.Errorf("a potter answering for the kiln master: %v", res.Errors)
 	}
 	res = ex.Exec(master, answer, vars)
-	if raw, _ := json.Marshal(res.Data["answerApproval"]); len(res.Errors) > 0 || string(raw) != `{"answeredBy":"user:master","reason":"ready","status":"approved"}` {
+	if raw, _ := json.Marshal(res.Data["answerApproval"]); len(res.Errors) > 0 || string(raw) != `{"answeredBy":"user:master","evidence":"photo:41","reason":"ready","status":"approved"}` {
 		t.Errorf("the kiln master's answer: %s %v", raw, res.Errors)
 	}
 	waitFor(t, ctx, "the kiln to be fired on the answer", func() bool { return kilnState(t, ctx, cli, kiln).Fired })

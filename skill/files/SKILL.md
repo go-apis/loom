@@ -319,7 +319,8 @@ deadline calls the look, told which wait expired
 may answer it, and what happens at the deadline. `Role` names a role; for
 a decision that all-namespace access must not be enough for, set `Command`
 to a command of the aggregate, and its `@role` and `@allow` decide. `Transports`
-and `NoGateway` limit how it is answered. When its question no longer
+and `NoGateway` limit how it is answered. To commit commands together with an
+answer, use `client.AnswerApprovalWith`. When its question no longer
 stands, end it with `loom.WithdrawApproval(ctx, name, reason)`, or
 `client.WithdrawApproval` outside a look.
 

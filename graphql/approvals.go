@@ -45,6 +45,7 @@ var approvalObject = gql.NewObject(gql.ObjectConfig{
 		"status":     {Type: gql.NewNonNull(gql.String), Description: "open, approved, rejected, expired or withdrawn."},
 		"answeredBy": {Type: gql.String, Description: "Who answered or withdrew it, \"deadline\" or \"look\"."},
 		"reason":     {Type: gql.String},
+		"evidence":   {Type: gql.String, Description: "What the answer rests on, as a reference: a URL, or the id of a report or a file."},
 		"askedAt":    {Type: gql.NewNonNull(scalarTime)},
 		"answeredAt": {Type: scalarTime},
 	},
@@ -64,6 +65,9 @@ func approvalDoc(service string, r loom.ApprovalRecord) map[string]any {
 		doc["answeredBy"] = r.AnsweredBy
 		if r.Reason != "" {
 			doc["reason"] = r.Reason
+		}
+		if r.Evidence != "" {
+			doc["evidence"] = r.Evidence
 		}
 		if r.AnsweredAt != nil {
 			doc["answeredAt"] = r.AnsweredAt.UTC().Format(time.RFC3339Nano)
@@ -225,6 +229,7 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 			"name":      {Type: gql.NewNonNull(gql.String), Description: "The approval, as the instance named it."},
 			"approve":   {Type: gql.NewNonNull(gql.Boolean), Description: "true approves it, false rejects it."},
 			"reason":    {Type: gql.String, Description: "Why: worth giving for a no."},
+			"evidence":  {Type: gql.String, Description: "What the answer rests on, as a reference: a URL, or the id of a report or a file."},
 		},
 		Resolve: func(p gql.ResolveParams) (any, error) {
 			ns, _ := p.Args["namespace"].(string)
@@ -244,6 +249,7 @@ func (b *builder) approvalFields(explicit loom.ApprovalVisibility) error {
 			answer := loom.ApprovalAnswer{}
 			answer.Approve, _ = p.Args["approve"].(bool)
 			answer.Reason, _ = p.Args["reason"].(string)
+			answer.Evidence, _ = p.Args["evidence"].(string)
 			asked, err := cli.Approval(p.Context, aggregate, ns, id, name)
 			if err != nil {
 				return nil, err

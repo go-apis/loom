@@ -66,7 +66,8 @@ deadline, kept by loom with the instance; a passed deadline calls the
 look, told the wait expired. An approval is a wait with a record: who may
 answer, and what happens at the deadline. `Command` has the `@role` and
 `@allow` of a command decide who may answer, and `Transports` and
-`NoGateway` limit how. `WithdrawApproval` takes back one
+`NoGateway` limit how. An answer may name its `Evidence`, and
+`AnswerApprovalWith` commits it together with commands. `WithdrawApproval` takes back one
 whose question no longer stands. Through the gateway a caller sees the
 approvals of the instances it may read, or those `Config.ApprovalVisible`
 allows.

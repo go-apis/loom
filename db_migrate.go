@@ -83,6 +83,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_approvals", "command", sqlitedialect.ApprovalCommandDDL},
 			{"loom_approvals", "transports", sqlitedialect.ApprovalTransportsDDL},
 			{"loom_approvals", "no_gateway", sqlitedialect.ApprovalNoGatewayDDL},
+			{"loom_approvals", "evidence", sqlitedialect.ApprovalEvidenceDDL},
 			{"loom_setting_changes", "imported_at", sqlitedialect.SettingImportedAtDDL},
 			{"loom_setting_changes", "imported_by", sqlitedialect.SettingImportedByDDL},
 		} {

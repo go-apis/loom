@@ -127,6 +127,7 @@ func (r ApprovalRecord) AnswerOn(agg *AggregateDef, state AggregateState, actor 
 		r.Status = ApprovalApproved
 	}
 	r.AnsweredBy, r.Reason, r.AnsweredAt = actor, strings.TrimSpace(answer.Reason), &at
+	r.Evidence = strings.TrimSpace(answer.Evidence)
 	return r, nil
 }
 
