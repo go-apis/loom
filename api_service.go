@@ -53,12 +53,20 @@ func (c *Client) apiDispatch(w http.ResponseWriter, r *http.Request) {
 		CorrelationID: r.Header.Get("X-Correlation-Id"),
 		Actor:         r.Header.Get("X-Actor"),
 	})
-	err = c.Dispatch(ctx, cmd)
+	done := map[string]any{"status": "ok"}
+	switch s := cmd.(type) {
+	case *SettingUpdate:
+		done["revision"], err = c.dispatchSetting(ctx, s.Name, s)
+	case *SettingReset:
+		done["revision"], err = c.dispatchSetting(ctx, s.Name, s)
+	default:
+		err = c.Dispatch(ctx, cmd)
+	}
 	var conflict *ConflictError
 	switch {
 	case err == nil:
-		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ok"})
-	case errors.As(err, &conflict):
+		writeJSON(w, http.StatusAccepted, done)
+	case errors.As(err, &conflict), errors.Is(err, ErrSettingConflict):
 		apiError(w, http.StatusConflict, err.Error())
 	default:
 		apiError(w, http.StatusUnprocessableEntity, err.Error())

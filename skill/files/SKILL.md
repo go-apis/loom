@@ -218,6 +218,9 @@ the gateway serves it. Change one with `cli.SetSetting(ctx, namespace,
 name, value, reason)`; the reason is not optional. When it must change
 together with other commands, pass a `&loom.SettingUpdate{…}` (or
 `SettingReset`) to the same `cli.Dispatch`: all of them commit, or none.
+When the new value depends on the one you read, pass
+`loom.ExpectRevision(v.Revision)` from `cli.SettingValue` and handle
+`loom.ErrSettingConflict` by reading again.
 Each change is a `loom.SettingChangedEvent` that `WatchChanges` reports.
 To import values another system kept, call `cli.SeedSetting(ctx,
 loom.SettingSeed{…})` for each, oldest first, with its original time, actor

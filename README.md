@@ -2075,9 +2075,9 @@ namespace)`), and the client reads and changes them:
 
 ```go
 cap, _ := loomgen.SettingBuildCap(ctx, cli, "acme")           // 2
-err := cli.SetSetting(ctx, "acme", "build_cap", 4, "two more runners arrived")
-err = cli.SetSetting(ctx, loom.EveryNamespace, "build_cap", 3, "the new default for all")
-err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
+rev, err := cli.SetSetting(ctx, "acme", "build_cap", 4, "two more runners arrived")
+_, err = cli.SetSetting(ctx, loom.EveryNamespace, "build_cap", 3, "the new default for all")
+rev, err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
 ```
 
 - **A change says why.** An empty reason is `loom.ErrNoReason`, and
@@ -2093,6 +2093,25 @@ err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
   stream in the log: its value before and after, and the reason. The value,
   the history and the event commit together, and wake watchers.
 
+To change only what you have read, pass the revision you read it at. A
+change returns the new one, and `SettingValue` and `SettingHistory` show it:
+
+```go
+v, err := cli.SettingValue(ctx, "acme", "build_cap")
+rev, err := cli.SetSetting(ctx, "acme", "build_cap", 4, "two more runners arrived",
+	loom.ExpectRevision(v.Revision))
+if errors.Is(err, loom.ErrSettingConflict) { /* someone changed it: read it again */ }
+```
+
+`loom.ExpectRevision(loom.NoSettingHistory)` asks that the setting was never
+changed in that namespace, so of two first writes one commits. A conflict
+writes nothing and is not retried. A reset and an import are changes too:
+after either, an earlier revision and `NoSettingHistory` both conflict. A
+revision belongs to one namespace: to change the value set for every
+namespace, read it at `loom.EveryNamespace`. Later revisions are higher, but
+do not count on the next number. A repeat under an idempotency key returns
+`NoSettingHistory`, so read the setting before you change it again.
+
 To change a setting with other commands, or not at all, dispatch the
 change beside them. If any command rejects, nothing is written and no
 watcher is woken:
@@ -2107,8 +2126,10 @@ err := cli.Dispatch(ctx,
 `Dispatch` of one of them, so do not call them inside a handler. A batch
 (`EnqueueBatch`, `AsBatch`) takes both too, but runs each item on its own:
 only `Dispatch` is all or nothing. Over REST they are
-`POST /commands/loom:set_setting` and `/commands/loom:reset_setting`. To
-follow one setting:
+`POST /commands/loom:set_setting` and `/commands/loom:reset_setting`, which
+answer with the `revision`. Each command takes an `ExpectedRevision`
+(`expected_revision` in JSON); over REST a conflict is a 409. To follow one
+setting:
 
 ```go
 changes, err := cli.WatchChanges(ctx, loom.ChangeFilter{
@@ -2140,7 +2161,8 @@ so REST, the gateway, MCP, batches and timers do not offer it.
 Through the gateway, a service that declares a setting gets `settings`
 and `settingHistory` to read and `setSetting` and `resetSetting` to
 change, under the gateway's own rules, with the caller as the actor —
-and so through the MCP tools too.
+and so through the MCP tools too. The reads give `revision`, the changes
+take `expectedRevision`, and a conflict has the code `SETTING_CONFLICT`.
 
 ## The console
 

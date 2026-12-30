@@ -412,7 +412,9 @@ built outside the service.
 reader and changed with `SetSetting(…, reason)`: per namespace, with its
 history and a required reason, served by the gateway. Each change is an
 event that wakes watchers, and a `SettingUpdate` passed to `Dispatch`
-commits or fails with the commands beside it. `SeedSetting` imports
+commits or fails with the commands beside it. A change returns a
+revision, and `ExpectRevision` refuses one made over a change the
+caller has not seen. `SeedSetting` imports
 values from before, with who set them, when and why.
 
 Makes unnecessary: environment variables for values people change while

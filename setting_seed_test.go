@@ -84,7 +84,7 @@ func TestProductGapG33(t *testing.T) {
 			apply(t, c, seed(4, original), false)
 			apply(t, c, seed(5, original), false)
 
-			if err := c.SetSetting(as("user:bob"), "a", "build_cap", 8, "rush"); err != nil {
+			if _, err := c.SetSetting(as("user:bob"), "a", "build_cap", 8, "rush"); err != nil {
 				t.Fatal(err)
 			}
 			// again, after it: the same seed, and one that claims a later time
@@ -122,7 +122,7 @@ func TestProductGapG33(t *testing.T) {
 		t.Run("a reset is newer too", func(t *testing.T) {
 			c := open(t, "g33_reset")
 			apply(t, c, seed(4, original), true)
-			if err := c.ResetSetting(as("user:bob"), "a", "build_cap", "back"); err != nil {
+			if _, err := c.ResetSetting(as("user:bob"), "a", "build_cap", "back"); err != nil {
 				t.Fatal(err)
 			}
 			apply(t, c, seed(4, original), false)
@@ -152,7 +152,7 @@ func TestProductGapG33(t *testing.T) {
 			for i := range errs {
 				wg.Go(func() {
 					if i == 4 {
-						errs[i] = other.SetSetting(as("user:bob"), "a", "build_cap", 8, "rush")
+						_, errs[i] = other.SetSetting(as("user:bob"), "a", "build_cap", 8, "rush")
 						return
 					}
 					_, errs[i] = c.SeedSetting(as("import:mesh"), seed(4, original))
@@ -205,7 +205,7 @@ func TestProductGapG33(t *testing.T) {
 
 		t.Run("a store from before", func(t *testing.T) {
 			c := open(t, "g33_upgrade")
-			if err := c.SetSetting(as("user:bob"), "a", "build_cap", 8, "rush"); err != nil {
+			if _, err := c.SetSetting(as("user:bob"), "a", "build_cap", 8, "rush"); err != nil {
 				t.Fatal(err)
 			}
 			for _, column := range []string{"imported_at", "imported_by"} {

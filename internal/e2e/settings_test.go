@@ -58,7 +58,7 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 
 	// no reason: refused, and nothing changed or recorded
 	for _, reason := range []string{"", "   "} {
-		if err := cli.SetSetting(smith, "forge", "strike_cap", 5, reason); !errors.Is(err, loom.ErrNoReason) {
+		if _, err := cli.SetSetting(smith, "forge", "strike_cap", 5, reason); !errors.Is(err, loom.ErrNoReason) {
 			t.Errorf("a change with reason %q: %v, want ErrNoReason", reason, err)
 		}
 	}
@@ -71,10 +71,10 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 
 	// with a reason: stored with who, when, why and the old value
 	began := time.Now().Add(-time.Second)
-	if err := cli.SetSetting(smith, "forge", "strike_cap", 5, "the new anvil takes more"); err != nil {
+	if _, err := cli.SetSetting(smith, "forge", "strike_cap", 5, "the new anvil takes more"); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.SetSetting(jones, "forge", "strike_cap", 8, "rush order"); err != nil {
+	if _, err := cli.SetSetting(jones, "forge", "strike_cap", 8, "rush order"); err != nil {
 		t.Fatal(err)
 	}
 	value, err := cli.SettingValue(ctx, "forge", "strike_cap")
@@ -99,10 +99,10 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 	}
 
 	// every namespace, then one namespace's own, then a reset
-	if err := cli.SetSetting(smith, loom.EveryNamespace, "heat", "hot", "winter"); err != nil {
+	if _, err := cli.SetSetting(smith, loom.EveryNamespace, "heat", "hot", "winter"); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.SetSetting(smith, "foundry", "heat", "cold", "the foundry is resting"); err != nil {
+	if _, err := cli.SetSetting(smith, "foundry", "heat", "cold", "the foundry is resting"); err != nil {
 		t.Fatal(err)
 	}
 	for ns, want := range map[string]struct {
@@ -115,10 +115,10 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 			t.Errorf("heat in %s: %q from %s (%v), want %q from %s", ns, heat, v.From, err, want.heat, want.from)
 		}
 	}
-	if err := cli.ResetSetting(smith, "foundry", "heat", ""); !errors.Is(err, loom.ErrNoReason) {
+	if _, err := cli.ResetSetting(smith, "foundry", "heat", ""); !errors.Is(err, loom.ErrNoReason) {
 		t.Errorf("a reset with no reason: %v", err)
 	}
-	if err := cli.ResetSetting(jones, "foundry", "heat", "work is back"); err != nil {
+	if _, err := cli.ResetSetting(jones, "foundry", "heat", "work is back"); err != nil {
 		t.Fatal(err)
 	}
 	if heat, _ := clockgen.SettingHeat(ctx, cli, "foundry"); heat != clockgen.HeatHot {
@@ -140,12 +140,12 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 		"an int for a bool":        {"forge_open", 1, "is a bool"},
 		"a setting never declared": {"anvil_colour", "black", "declares no setting"},
 	} {
-		if err := cli.SetSetting(smith, "forge", c.setting, c.value, "trying"); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := cli.SetSetting(smith, "forge", c.setting, c.value, "trying"); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want an error saying %q", name, err, c.want)
 		}
 	}
 	// a whole number given as a float is an int; the list reads them all
-	if err := cli.SetSetting(smith, "forge", "strike_cap", float64(4), "from JSON"); err != nil {
+	if _, err := cli.SetSetting(smith, "forge", "strike_cap", float64(4), "from JSON"); err != nil {
 		t.Errorf("a whole float for an int: %v", err)
 	}
 	all, err := cli.Settings(ctx, "forge")
@@ -252,6 +252,43 @@ func TestSettingsThroughTheGateway(t *testing.T) {
 	res = run("smith", `mutation { resetSetting(namespace: "forge", name: "strike_cap", reason: "back to normal") { value from } }`)
 	if raw, _ := json.Marshal(res.Data["resetSetting"]); len(res.Errors) > 0 || string(raw) != `{"from":"default","value":"3"}` {
 		t.Errorf("resetSetting: %s %v", raw, res.Errors)
+	}
+
+	// a change that expects a revision: refused with its code when stale
+	res = run("smith", `{ settings(namespace: "forge") { name revision } settingHistory(namespace: "forge", name: "strike_cap") { revision } }`)
+	history, _ := res.Data["settingHistory"].([]any)
+	if len(res.Errors) > 0 || len(history) != 2 {
+		t.Fatalf("revisions: %v %v", res.Data, res.Errors)
+	}
+	latest, first := history[0].(map[string]any)["revision"], history[1].(map[string]any)["revision"]
+	if raw, _ := json.Marshal(res.Data["settings"]); !strings.Contains(string(raw), fmt.Sprintf(`{"name":"strike_cap","revision":%v}`, latest)) || !strings.Contains(string(raw), `{"name":"draught","revision":0}`) {
+		t.Errorf("the settings' revisions: %s, want strike_cap at %v", raw, latest)
+	}
+	for _, stale := range []any{0, first} {
+		for _, doc := range []string{
+			`mutation { setSetting(namespace: "forge", name: "strike_cap", value: "7", reason: "x", expectedRevision: %v) { value } }`,
+			`mutation { resetSetting(namespace: "forge", name: "strike_cap", reason: "x", expectedRevision: %v) { value } }`,
+		} {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"query":%q}`, fmt.Sprintf(doc, stale))))
+			r.Header.Set("Authorization", "Bearer smith")
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			gateway.ServeHTTP(w, r)
+			if !strings.Contains(w.Body.String(), `"code":"SETTING_CONFLICT"`) {
+				t.Errorf("expecting revision %v: %s", stale, w.Body)
+			}
+		}
+	}
+	if history, err := cli.SettingHistory(ctx, "forge", "strike_cap", 0); err != nil || len(history) != 2 {
+		t.Errorf("a conflict left history: %+v %v", history, err)
+	}
+	res = run("smith", fmt.Sprintf(`mutation { setSetting(namespace: "forge", name: "strike_cap", value: "7", reason: "x", expectedRevision: %v) { value revision } }`, latest))
+	if len(res.Errors) > 0 {
+		t.Fatalf("expecting the latest revision: %v", res.Errors)
+	}
+	set := res.Data["setSetting"].(map[string]any)
+	if res := run("smith", fmt.Sprintf(`mutation { resetSetting(namespace: "forge", name: "strike_cap", reason: "x", expectedRevision: %v) { value } }`, set["revision"])); set["value"] != "7" || len(res.Errors) > 0 {
+		t.Errorf("after %v, a reset expecting its revision: %v", set, res.Errors)
 	}
 
 	// the gateway's rules hold

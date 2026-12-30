@@ -20,6 +20,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- A setting's change can be conditional on its revision. `SetSetting` and `ResetSetting` take
+  `loom.ExpectRevision(revision)`, and `loom.NoSettingHistory` as the revision asks that the
+  setting was never changed in the namespace. A stale one is `loom.ErrSettingConflict` and
+  writes nothing. `SettingValue` and `SettingHistory` show the `Revision`. `SettingUpdate` and
+  `SettingReset` take an `ExpectedRevision` in a `Dispatch`, REST answers with the revision or a
+  409, and the gateway has `revision`, `expectedRevision` and the code `SETTING_CONFLICT`.
+  **Breaking:** `SetSetting` and `ResetSetting` now return `(revision int64, err error)`; write
+  `_, err :=` where you do not need the revision ([guide](README.md#settings)).
 - `Client.SeedSetting` imports a setting's value from the system that kept it before, with its
   original effective time, actor and reason. `SettingHistory` and the gateway's
   `settingHistory` show those, and beside them when the value was imported and by whom

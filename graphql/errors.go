@@ -21,6 +21,9 @@ const (
 	// RateLimited is a ThrottledError's code; `retryAfter` beside it is in
 	// seconds.
 	RateLimited = "RATE_LIMITED"
+	// SettingConflict refuses a setSetting or resetSetting whose
+	// expectedRevision is not the setting's (loom.ErrSettingConflict).
+	SettingConflict = "SETTING_CONFLICT"
 )
 
 // codedError is an error a client can tell from others by its code.

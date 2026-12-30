@@ -2,6 +2,7 @@ package graphql
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -28,17 +29,18 @@ var (
 		Name:        "Setting",
 		Description: "A value the service's behaviour reads and a person may change while it runs, as one namespace has it.",
 		Fields: gql.Fields{
-			"service": {Type: gql.NewNonNull(gql.String)},
-			"name":    {Type: gql.NewNonNull(gql.String)},
-			"type":    {Type: gql.NewNonNull(gql.String), Description: "string, int, bool, float or enum."},
-			"value":   {Type: gql.NewNonNull(gql.String), Description: "The value in force, as JSON."},
-			"default": {Type: gql.NewNonNull(gql.String), Description: "The schema's default, as JSON."},
-			"values":  {Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(gql.String))), Description: "An enum setting's values."},
-			"from":    {Type: gql.NewNonNull(gql.String), Description: "Where the value comes from: namespace (set here), every_namespace (set for all that have not set their own) or default."},
-			"actor":   {Type: gql.String, Description: "Who made the change behind the value."},
-			"reason":  {Type: gql.String, Description: "Why."},
-			"at":      {Type: scalarTime, Description: "When."},
-			"doc":     {Type: gql.String, Description: "What the setting is."},
+			"service":  {Type: gql.NewNonNull(gql.String)},
+			"name":     {Type: gql.NewNonNull(gql.String)},
+			"type":     {Type: gql.NewNonNull(gql.String), Description: "string, int, bool, float or enum."},
+			"value":    {Type: gql.NewNonNull(gql.String), Description: "The value in force, as JSON."},
+			"default":  {Type: gql.NewNonNull(gql.String), Description: "The schema's default, as JSON."},
+			"values":   {Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(gql.String))), Description: "An enum setting's values."},
+			"from":     {Type: gql.NewNonNull(gql.String), Description: "Where the value comes from: namespace (set here), every_namespace (set for all that have not set their own) or default."},
+			"actor":    {Type: gql.String, Description: "Who made the change behind the value."},
+			"reason":   {Type: gql.String, Description: "Why."},
+			"at":       {Type: scalarTime, Description: "When."},
+			"doc":      {Type: gql.String, Description: "What the setting is."},
+			"revision": {Type: gql.NewNonNull(scalarLong), Description: "The revision of the latest change in this namespace, a reset too; 0 if it was never changed here. Pass it as expectedRevision to change what you read."},
 		},
 	})
 	settingChangeObject = gql.NewObject(gql.ObjectConfig{
@@ -47,6 +49,7 @@ var (
 		Fields: gql.Fields{
 			"name":       {Type: gql.NewNonNull(gql.String)},
 			"namespace":  {Type: gql.NewNonNull(scalarNamespace)},
+			"revision":   {Type: gql.NewNonNull(scalarLong), Description: "The setting's revision once this change was made."},
 			"old":        {Type: gql.String, Description: "The value before, as JSON; null when the namespace had not set it."},
 			"new":        {Type: gql.String, Description: "The value after, as JSON; null for a reset."},
 			"actor":      {Type: gql.NewNonNull(gql.String)},
@@ -66,7 +69,7 @@ func jsonText(v any) string {
 func settingDoc(service string, def *loom.SettingDef, v loom.SettingValue) map[string]any {
 	doc := map[string]any{
 		"service": service, "name": v.Name, "type": v.Type, "value": jsonText(v.Value), "default": jsonText(v.Default),
-		"values": orEmpty(def.Values), "from": v.From,
+		"values": orEmpty(def.Values), "from": v.From, "revision": v.Revision,
 	}
 	if v.From != loom.SettingFromDefault {
 		doc["actor"], doc["reason"], doc["at"] = v.Actor, v.Reason, v.At.UTC().Format(time.RFC3339Nano)
@@ -185,7 +188,7 @@ func (b *builder) settingsFields() error {
 			}
 			out := make([]any, len(changes))
 			for i, ch := range changes {
-				doc := map[string]any{"name": ch.Name, "namespace": ch.Namespace, "actor": ch.Actor, "reason": ch.Reason, "at": ch.At.UTC().Format(time.RFC3339Nano)}
+				doc := map[string]any{"name": ch.Name, "namespace": ch.Namespace, "revision": ch.Revision, "actor": ch.Actor, "reason": ch.Reason, "at": ch.At.UTC().Format(time.RFC3339Nano)}
 				if ch.Old != nil {
 					doc["old"] = jsonText(ch.Old)
 				}
@@ -205,10 +208,11 @@ func (b *builder) settingsFields() error {
 
 	change := func(field, description string, reset bool) {
 		args := gql.FieldConfigArgument{
-			"namespace": {Type: gql.NewNonNull(scalarNamespace), Description: "The namespace to set it for; \"*\" sets it for every namespace that has not set its own."},
-			"name":      {Type: gql.NewNonNull(gql.String)},
-			"reason":    {Type: gql.NewNonNull(gql.String), Description: "Why. A change with no reason is refused."},
-			"service":   {Type: gql.String, Description: "The service that declares it, when more than one does."},
+			"namespace":        {Type: gql.NewNonNull(scalarNamespace), Description: "The namespace to set it for; \"*\" sets it for every namespace that has not set its own."},
+			"name":             {Type: gql.NewNonNull(gql.String)},
+			"reason":           {Type: gql.NewNonNull(gql.String), Description: "Why. A change with no reason is refused."},
+			"service":          {Type: gql.String, Description: "The service that declares it, when more than one does."},
+			"expectedRevision": {Type: scalarLong, Description: "Change it only if it is still at this revision in the namespace; 0 if it was never changed there. Otherwise nothing changes and the error's code is SETTING_CONFLICT."},
 		}
 		if !reset {
 			args["value"] = &gql.ArgumentConfig{Type: gql.NewNonNull(gql.String), Description: "The new value, as JSON: 8, true, \"hot\". A string or enum setting also takes the bare word."}
@@ -228,8 +232,12 @@ func (b *builder) settingsFields() error {
 					return nil, err
 				}
 				reason, _ := p.Args["reason"].(string)
+				var opts []loom.SettingOption
+				if revision, ok := p.Args["expectedRevision"].(int64); ok {
+					opts = append(opts, loom.ExpectRevision(revision))
+				}
 				if reset {
-					err = cli.ResetSetting(p.Context, ns, d.Name, reason)
+					_, err = cli.ResetSetting(p.Context, ns, d.Name, reason, opts...)
 				} else {
 					text, _ := p.Args["value"].(string)
 					var value any
@@ -242,7 +250,10 @@ func (b *builder) settingsFields() error {
 					if _, quoted := value.(string); !quoted && d.Type == "string" {
 						value = text
 					}
-					err = cli.SetSetting(p.Context, ns, d.Name, value, reason)
+					_, err = cli.SetSetting(p.Context, ns, d.Name, value, reason, opts...)
+				}
+				if errors.Is(err, loom.ErrSettingConflict) {
+					return nil, &codedError{code: SettingConflict, msg: err.Error()}
 				}
 				if err != nil {
 					return nil, err

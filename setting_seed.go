@@ -91,7 +91,7 @@ func (c *Client) handleSettingSeed(ctx context.Context, tx Tx, s *settingSeed, m
 	if err != nil {
 		return nil, err
 	}
-	events, err := c.changeSetting(ctx, tx, d, s, value, s.Reason, meta, &SettingOriginal{Actor: s.Actor, At: s.At})
+	events, err := c.changeSetting(ctx, tx, d, s, value, s.Reason, meta, nil, &SettingOriginal{Actor: s.Actor, At: s.At})
 	s.applied = err == nil && len(events) > 0
 	return events, err
 }

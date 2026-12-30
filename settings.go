@@ -24,6 +24,9 @@ import (
 // (SettingChanged), and can be dispatched with other commands
 // (SettingUpdate, SettingReset).
 //
+// Every change has a revision. A writer that read one can ask that its own
+// change is made only if nothing changed since (ExpectRevision).
+//
 // A setting is read for a namespace. A namespace that has not set it
 // takes the value set for every namespace (EveryNamespace), and failing
 // that the schema's default.
@@ -49,6 +52,15 @@ const EveryNamespace = "*"
 // ErrNoReason is a change to a setting that does not say why.
 var ErrNoReason = errors.New("loom: a setting is changed with a reason: say why")
 
+// ErrSettingConflict is a change to a setting that expected a revision the
+// setting is not at: someone else changed it. Nothing was written. Read the
+// setting again before another try.
+var ErrSettingConflict = errors.New("loom: setting revision conflict")
+
+// NoSettingHistory is the revision of a setting that was never changed in a
+// namespace. A reset is a change, so no reset brings it back.
+const NoSettingHistory int64 = 0
+
 // SettingValue is a setting as a namespace has it.
 type SettingValue struct {
 	Name    string `json:"name"`
@@ -64,6 +76,10 @@ type SettingValue struct {
 	Reason string    `json:"reason,omitempty"`
 	At     time.Time `json:"at,omitempty"`
 	Doc    string    `json:"doc,omitempty"`
+	// Revision is that of the latest change in the namespace itself, a reset
+	// too, whatever From says; NoSettingHistory if there is none. It is what
+	// ExpectRevision takes to change the setting in this namespace.
+	Revision int64 `json:"revision"`
 }
 
 // Where a setting's value comes from (SettingValue.From).
@@ -77,6 +93,9 @@ const (
 type SettingChange struct {
 	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
+	// Revision is the setting's in the namespace once this change was made.
+	// Later changes have higher ones, not always the next number.
+	Revision int64 `json:"revision"`
 	// Old and New are the values before and after; nil is "not set here"
 	// — the first change has no Old, and a reset has no New.
 	Old    any    `json:"old"`
@@ -208,34 +227,37 @@ func (c *Client) SettingValue(ctx context.Context, namespace, name string) (*Set
 		return nil, err
 	}
 	out := &SettingValue{Name: d.Name, Type: d.Type, Value: d.Default, Default: d.Default, From: SettingFromDefault, Doc: d.Doc}
-	// the namespace's own row sorts before every namespace's
-	rows, err := c.db.Query(ctx, `
-		SELECT namespace, value, actor, reason, updated_at FROM loom_settings
-		WHERE service=$1 AND name=$2 AND namespace IN ($3, $4)
-		ORDER BY (namespace = $3) DESC
+	var (
+		ns, actor, reason *string // nil where nothing is set
+		at                *time.Time
+		raw               []byte
+	)
+	// One statement, so that the revision is never newer than the value. The
+	// namespace's own row sorts before every namespace's.
+	if err := c.db.QueryRow(ctx, `
+		SELECT r.revision, s.namespace, s.value, s.actor, s.reason, s.updated_at
+		FROM (
+			SELECT COALESCE(max(id), 0) AS revision FROM loom_setting_changes
+			WHERE service=$1 AND name=$2 AND namespace=$3
+		) r
+		LEFT JOIN loom_settings s ON s.service=$1 AND s.name=$2 AND s.namespace IN ($3, $4)
+		ORDER BY (s.namespace = $3) DESC
 		LIMIT 1`,
-		c.reg.Service, name, namespace, EveryNamespace)
-	if err != nil {
+		c.reg.Service, name, namespace, EveryNamespace).Scan(&out.Revision, &ns, &raw, &actor, &reason, &at); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	if rows.Next() {
-		var (
-			ns  string
-			raw []byte
-		)
-		if err := rows.Scan(&ns, &raw, &out.Actor, &out.Reason, &out.At); err != nil {
-			return nil, err
-		}
-		if out.Value, err = d.stored(raw); err != nil {
-			return nil, fmt.Errorf("loom: setting %s in %s: %w", name, ns, err)
-		}
-		out.From = SettingFromNamespace
-		if ns != namespace {
-			out.From = SettingFromEvery
-		}
+	if ns == nil {
+		return out, nil
 	}
-	return out, rows.Err()
+	if out.Value, err = d.stored(raw); err != nil {
+		return nil, fmt.Errorf("loom: setting %s in %s: %w", name, *ns, err)
+	}
+	out.Actor, out.Reason, out.At = *actor, *reason, *at
+	out.From = SettingFromNamespace
+	if *ns != namespace {
+		out.From = SettingFromEvery
+	}
+	return out, nil
 }
 
 // Setting reads a setting's value for a namespace: string (an enum's
@@ -326,14 +348,20 @@ type SettingUpdate struct {
 	Name      string `json:"name"`
 	Value     any    `json:"value"`
 	Reason    string `json:"reason"`
+	// ExpectedRevision, if set, is the revision the setting must be at when
+	// the command runs, else it is ErrSettingConflict. See ExpectRevision.
+	ExpectedRevision *int64 `json:"expected_revision,omitempty"`
 }
 
 // SettingReset is ResetSetting as a command, see SettingUpdate. Where the
-// namespace has no value of its own it changes and records nothing.
+// namespace has no value of its own it changes and records nothing, but
+// still checks ExpectedRevision.
 type SettingReset struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 	Reason    string `json:"reason"`
+	// ExpectedRevision — see SettingUpdate.
+	ExpectedRevision *int64 `json:"expected_revision,omitempty"`
 }
 
 // The names a setting's change goes by in the log. No name a schema
@@ -393,21 +421,80 @@ func newSettingCommand(name string) Command {
 	return nil
 }
 
+// SettingOption is a condition on SetSetting or ResetSetting.
+type SettingOption func(*settingOptions)
+
+type settingOptions struct{ expected *int64 }
+
+// ExpectRevision makes the change only if the setting is at this revision in
+// the namespace: the one a change returned, or SettingValue.Revision.
+// ExpectRevision(NoSettingHistory) asks that it was never changed there.
+// Otherwise nothing is written and the error is ErrSettingConflict.
+func ExpectRevision(revision int64) SettingOption {
+	return func(o *settingOptions) { o.expected = &revision }
+}
+
+func expectedRevision(opts []SettingOption) *int64 {
+	var o settingOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o.expected
+}
+
 // SetSetting sets a setting for a namespace (EveryNamespace for all that
 // have not set their own), and keeps the change: who (the context's
 // Metadata.Actor), when, the reason and the value before. An empty
 // reason is ErrNoReason; a value of the wrong type is refused. It is a
 // Dispatch of a SettingUpdate, so not for use inside a handler.
-func (c *Client) SetSetting(ctx context.Context, namespace, name string, value any, reason string) error {
-	return c.Dispatch(ctx, &SettingUpdate{Namespace: namespace, Name: name, Value: value, Reason: reason})
+//
+// revision is the setting's in the namespace after the change. With
+// ExpectRevision the change is made only if nobody changed it before.
+//
+// A repeat under an idempotency key (WithIdempotencyKey) changes nothing and
+// returns NoSettingHistory: the setting may have changed since the first, so
+// read it (SettingValue) before you change it again.
+func (c *Client) SetSetting(ctx context.Context, namespace, name string, value any, reason string, opts ...SettingOption) (revision int64, err error) {
+	return c.dispatchSetting(ctx, name, &SettingUpdate{Namespace: namespace, Name: name, Value: value, Reason: reason, ExpectedRevision: expectedRevision(opts)})
 }
 
 // ResetSetting takes a namespace's own value away, so it reads as set
 // for every namespace or by default again. The reset is kept as a
 // change, and needs a reason like any other. It is a Dispatch of a
-// SettingReset.
-func (c *Client) ResetSetting(ctx context.Context, namespace, name, reason string) error {
-	return c.Dispatch(ctx, &SettingReset{Namespace: namespace, Name: name, Reason: reason})
+// SettingReset. It returns a revision and takes ExpectRevision as SetSetting
+// does; with no value to take away, the revision stays as it was.
+func (c *Client) ResetSetting(ctx context.Context, namespace, name, reason string, opts ...SettingOption) (revision int64, err error) {
+	return c.dispatchSetting(ctx, name, &SettingReset{Namespace: namespace, Name: name, Reason: reason, ExpectedRevision: expectedRevision(opts)})
+}
+
+// dispatchSetting dispatches a change to the setting named, and answers the
+// revision it left. The unit still holds the log lock when that is read, so it
+// is the change's own.
+func (c *Client) dispatchSetting(ctx context.Context, name string, cmd Command) (revision int64, err error) {
+	namespace, _ := cmd.CommandTarget()
+	err = c.dispatch(ctx, nil, func(ctx context.Context, tx Tx) (err error) {
+		revision = NoSettingHistory
+		if i, ok := ctx.Value(idempotencyKey{}).(*idempotency); ok && i.replayed {
+			return nil
+		}
+		revision, err = c.settingRevision(ctx, tx, namespace, name)
+		return err
+	}, cmd)
+	if err != nil {
+		return NoSettingHistory, err
+	}
+	return revision, nil
+}
+
+// settingRevision is the revision a setting is at in a namespace: the id of
+// its latest history row. History is never deleted and ids are not reused, so
+// a revision never comes back.
+func (c *Client) settingRevision(ctx context.Context, tx Tx, namespace, name string) (revision int64, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(max(id), 0) FROM loom_setting_changes
+		WHERE service=$1 AND namespace=$2 AND name=$3`,
+		c.reg.Service, namespace, name).Scan(&revision)
+	return revision, err
 }
 
 // handleSettingCommand runs a SettingUpdate or SettingReset in a unit of
@@ -416,12 +503,13 @@ func (c *Client) handleSettingCommand(ctx context.Context, tx Tx, cmd Command, m
 	var (
 		name, reason string
 		value        any
+		expected     *int64
 	)
 	switch s := cmd.(type) {
 	case *SettingUpdate:
-		name, reason, value = s.Name, s.Reason, s.Value
+		name, reason, value, expected = s.Name, s.Reason, s.Value, s.ExpectedRevision
 	case *SettingReset:
-		name, reason = s.Name, s.Reason
+		name, reason, expected = s.Name, s.Reason, s.ExpectedRevision
 	default:
 		return nil, fmt.Errorf("loom: command %s is a %T, not a setting's", cmd.LoomCommand(), cmd)
 	}
@@ -434,13 +522,14 @@ func (c *Client) handleSettingCommand(ctx context.Context, tx Tx, cmd Command, m
 			return nil, err
 		}
 	}
-	return c.changeSetting(ctx, tx, d, cmd, value, reason, meta, nil)
+	return c.changeSetting(ctx, tx, d, cmd, value, reason, meta, expected, nil)
 }
 
 // changeSetting writes a value (nil for a reset), its history row and its
-// change event on tx. original is set for a value that is imported, which
+// change event on tx. expected, if set, is the revision the setting must be
+// at, also for a reset that has nothing to do. original is set for a value that is imported, which
 // writes nothing if the setting has a newer change.
-func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Command, value any, reason string, meta Metadata, original *SettingOriginal) ([]*Event, error) {
+func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Command, value any, reason string, meta Metadata, expected *int64, original *SettingOriginal) ([]*Event, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return nil, ErrNoReason
@@ -470,6 +559,15 @@ func (c *Client) changeSetting(ctx context.Context, tx Tx, d *SettingDef, cmd Co
 	}
 	if err := stalePlan(ctx, cmd, version); err != nil {
 		return nil, err
+	}
+	if expected != nil {
+		revision, err := c.settingRevision(ctx, tx, namespace, d.Name)
+		if err != nil {
+			return nil, err
+		}
+		if revision != *expected {
+			return nil, fmt.Errorf("%w: %s in %s is at %d, not the expected %d", ErrSettingConflict, d.Name, namespace, revision, *expected)
+		}
 	}
 	actor, importer := meta.Actor, ""
 	var at *time.Time // nil is now
@@ -545,7 +643,7 @@ func (c *Client) SettingHistory(ctx context.Context, namespace, name string, lim
 		limit = 100
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT old, new, actor, reason, at, imported_at, imported_by FROM loom_setting_changes
+		SELECT id, old, new, actor, reason, at, imported_at, imported_by FROM loom_setting_changes
 		WHERE service=$1 AND namespace=$2 AND name=$3
 		ORDER BY id DESC LIMIT $4`,
 		c.reg.Service, namespace, name, limit)
@@ -560,7 +658,7 @@ func (c *Client) SettingHistory(ctx context.Context, namespace, name string, lim
 			prev, next []byte
 			imported   *time.Time
 		)
-		if err := rows.Scan(&prev, &next, &ch.Actor, &ch.Reason, &ch.At, &imported, &ch.ImportedBy); err != nil {
+		if err := rows.Scan(&ch.Revision, &prev, &next, &ch.Actor, &ch.Reason, &ch.At, &imported, &ch.ImportedBy); err != nil {
 			return nil, err
 		}
 		if imported != nil {

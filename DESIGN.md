@@ -716,7 +716,10 @@ generated switches, folds from generated assignments.
   `Dispatch` of a built-in command, `SettingUpdate` or `SettingReset`,
   which can be dispatched with other commands to commit or fail with
   them. The log lock is taken before the setting's row, so changes to one
-  setting are in the order of its stream. `SeedSetting` imports a value
+  setting are in the order of its stream. A setting's revision in a
+  namespace is the id of its latest history row, 0 for none; a change
+  that expects another (`ExpectRevision`) is `ErrSettingConflict`,
+  checked under that lock and never retried. `SeedSetting` imports a value
   from before Loom kept it, with its original time, actor and reason, and
   records the import's own time and actor beside them; it writes nothing
   over a newer change, and is not a command a caller can send
