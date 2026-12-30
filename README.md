@@ -1284,20 +1284,15 @@ An instance that has only one of the two masters cannot read the keys of the oth
 either stop the service for it, or go in this order. The last two steps tell
 **when it is safe to retire the old master**:
 
-1. Deploy a `KeyWrapper` that wraps with the new master and opens keys of both:
+1. Deploy with both masters, first with the old one as the primary, so that new data keys still go under it:
 
    ```go
-   type rotating struct{ loom.KeyWrapper; old loom.KeyWrapper } // the new one embedded
-
-   func (k rotating) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
-       if dek, err := k.KeyWrapper.Unwrap(ctx, wrapped); err == nil {
-           return dek, nil
-       }
-       return k.old.Unwrap(ctx, wrapped)
-   }
+   keys := loom.MultiKeys(oldKeys, newKeys) // wraps with the first, opens keys of both
    ```
 
-   During that deploy the instances from before cannot read a stream that a new one has made a key for.
+   Once no instance from before is left, deploy again with `loom.MultiKeys(newKeys, oldKeys)`. If the new one
+   went first at once, an instance from before could not read a stream that a new one has made a key for.
+   [More than one master](#more-than-one-master) has the rules.
 2. Wait until the last instance that wraps with the old master has stopped. Until then
    it can make another key with it at any time.
 3. Run `loom rewrap`. It goes over the keys until it has wrapped every one of them with the new master itself, also if streams are
@@ -1308,6 +1303,26 @@ either stop the service for it, or go in this order. The last two steps tell
    `Rewrap` inside a `Rewrap` gets that error too.
 4. Once it has ended without an error after step 2, no key in this database needs the old master. Keep that
    for as long as you keep backups from before: their keys do. Then deploy the new wrapper alone.
+
+### More than one master
+
+`loom.MultiKeys(primary, older...)` takes wrappers of any kind, such as `LocalKeys` and `gkms.Keys` together. It wraps
+with the primary. It opens with the primary, then with each older one in order, and the first success counts.
+For Cloud KMS keys alone, `gkms.NewMulti` takes their names, for example from a list in the settings. It refuses a name that is
+empty or given twice, and `Close` closes the clients of all:
+
+```go
+keys, err := gkms.NewMulti(ctx, names[0], names[1:]...)
+```
+
+- **A refusal goes on to the next wrapper**: the key is another one, disabled or gone, or there is no right to use it. If all
+  refuse, the error has what each said.
+- **A failure that passes does not**: the key service is unavailable or too slow, a quota is used up, the context has ended. It is
+  returned as it is, so `errors.Is(err, loom.ErrKeysUnavailable)`, or the error of the context, says that a later try can
+  succeed. While one KMS is down, a data key of a wrapper after it does not open either, unless it is cached.
+- **A `KeyWrapper` of your own** tells the two apart by adding `loom.ErrKeysUnavailable` to an error that passes:
+  `fmt.Errorf("mykms: %w: %w", loom.ErrKeysUnavailable, err)`. One that does not still works, but its outage reads like a refusal.
+- Each data key of an older master costs a refused call to every wrapper before it, once per stream and process.
 
 ## Batches
 

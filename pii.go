@@ -39,7 +39,19 @@ import (
 const piiPrefix = "pii:v1:"
 
 // KeyWrapper protects per-stream data keys at rest. Implementations wrap
-// with a KMS or a local master key.
+// with a KMS or a local master key. To use several at once, see MultiKeys.
+//
+// Unwrap can fail in two ways, and an implementation should tell them apart:
+//
+//   - It refuses: this key does not open these bytes, and will not when asked again. The key is
+//     another one, or it is disabled, or the bytes are damaged. Return any error.
+//   - It could not find out: the service is unavailable or too slow, a quota is used up, ctx has
+//     ended. Return an error for which errors.Is finds ErrKeysUnavailable, or the
+//     error of the context.
+//
+// MultiKeys asks its next wrapper after a refusal, and returns the other kind to be tried again. In
+// doubt mark a failure as passing: then it hides no key that is sound. An implementation that
+// marks nothing works as well, but its outage reads like a refusal.
 type KeyWrapper interface {
 	Wrap(ctx context.Context, dek []byte) ([]byte, error)
 	Unwrap(ctx context.Context, wrapped []byte) ([]byte, error)
@@ -47,7 +59,7 @@ type KeyWrapper interface {
 
 // LocalKeys wraps data keys with a local AES-256-GCM master key (32 bytes).
 // Ship the master key from your secret manager; rotate by re-wrapping
-// loom_keys rows.
+// loom_keys rows, with MultiKeys in the services meanwhile. It calls nothing, so each of its errors is a refusal.
 func LocalKeys(masterKey []byte) (KeyWrapper, error) {
 	if len(masterKey) != 32 {
 		return nil, fmt.Errorf("loom: LocalKeys wants a 32-byte master key, got %d", len(masterKey))

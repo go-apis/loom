@@ -64,7 +64,8 @@ type Config struct {
 	Logger   *slog.Logger
 
 	// Keys wraps per-stream data keys for @pii fields. Required when the
-	// schema declares any @pii field; see LocalKeys.
+	// schema declares any @pii field; see LocalKeys, and MultiKeys to move
+	// from one master key to another.
 	Keys KeyWrapper
 
 	// Blobs stores uploaded files. Required when the schema declares any
