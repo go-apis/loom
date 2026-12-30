@@ -139,19 +139,14 @@ func (c *Client) migrateTables(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		existed := len(pre) > 0
+		if err := c.oweTableFill(ctx, ts, len(pre) > 0); err != nil {
+			return err
+		}
 		if _, err := c.db.Exec(ctx, def.DDL); err != nil {
 			return fmt.Errorf("loom: create %s: %w", def.Name, err)
 		}
 		if err := c.migrateMirrorVersion(ctx, ts); err != nil {
 			return err
-		}
-		// a @table aggregate's mirror created after the aggregate has
-		// history starts empty — replay every stream into it once
-		if !existed {
-			if err := c.backfillAggregateTable(ctx, ts); err != nil {
-				return err
-			}
 		}
 		live, err := c.liveColumns(ctx, def.Name)
 		if err != nil {
@@ -177,6 +172,11 @@ func (c *Client) migrateTables(ctx context.Context) error {
 		return fmt.Errorf(
 			"loom: incompatible table drift (the read model is rebuildable — drop the table, Migrate, then Rebuild the projection):\n  - %s",
 			strings.Join(drift, "\n  - "))
+	}
+	// every declared column is there by now, also on a table that an older
+	// build began to fill
+	if err := c.fillAggregateTables(ctx); err != nil {
+		return err
 	}
 	return c.backfillMirrorVersions(ctx)
 }
@@ -299,60 +299,6 @@ func indexValid(ctx context.Context, conn Conn, name string) (valid, exists bool
 		return false, false, err
 	}
 	return valid, true, nil
-}
-
-// backfillAggregateTable fills a freshly created @table aggregate mirror
-// from the event log: every stream of the aggregate type is loaded
-// (snapshot + events) and upserted, those with a former record's baseline
-// and no event included. One whose record is still to be migrated is left to
-// MigrateRecords. Entity tables are skipped — their remediation is
-// projection Rebuild.
-func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error {
-	agg := ts.agg
-	if agg == nil {
-		return nil
-	}
-	rows, err := c.db.Query(ctx, `
-		SELECT namespace, aggregate_id FROM loom_events WHERE service=$1 AND aggregate_type=$2
-		UNION
-		SELECT namespace, aggregate_id FROM loom_baselines WHERE service=$1 AND aggregate_type=$2`, c.reg.Service, agg.Name)
-	if err != nil {
-		return err
-	}
-	var streams []mirrorStream
-	for rows.Next() {
-		var s mirrorStream
-		if err := rows.Scan(&s.ns, &s.id); err != nil {
-			rows.Close()
-			return err
-		}
-		streams = append(streams, s)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, s := range streams {
-		state, version, err := c.loadState(ctx, c.db, agg, s.ns, s.id)
-		var pending *RecordNotMigratedError
-		if errors.As(err, &pending) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
-		}
-		if version == 0 {
-			continue
-		}
-		args, err := ts.mirrorArgs(c.reg.Service, s.ns, s.id, state, version)
-		if err != nil {
-			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
-		}
-		if _, err := c.db.Exec(ctx, ts.mirrorFill, args...); err != nil {
-			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
-		}
-	}
-	return nil
 }
 
 func (c *Client) liveColumns(ctx context.Context, table string) (map[string]string, error) {

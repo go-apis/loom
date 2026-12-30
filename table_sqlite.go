@@ -187,8 +187,8 @@ func (ts *tableSQL) upsertArgs(service, namespace string, id uuid.UUID, state En
 
 var reIndexNulls = regexp.MustCompile(`(?i)\s+NULLS\s+(FIRST|LAST)\b`)
 
-// migrateSQLiteTables is migrateTables on SQLite: create, backfill a new
-// aggregate mirror, then the same additive-only column diff.
+// migrateSQLiteTables is migrateTables on SQLite: create, the same
+// additive-only column diff, then the fills still owed.
 func (c *Client) migrateSQLiteTables(ctx context.Context) error {
 	var drift []string
 	for _, ts := range sortedTables(c.tables) {
@@ -197,16 +197,14 @@ func (c *Client) migrateSQLiteTables(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if err := c.oweTableFill(ctx, ts, len(pre) > 0); err != nil {
+			return err
+		}
 		if _, err := c.db.Exec(ctx, sqliteTableDDL(def)); err != nil {
 			return fmt.Errorf("loom: create %s: %w", def.Name, err)
 		}
 		if err := c.migrateMirrorVersion(ctx, ts); err != nil {
 			return err
-		}
-		if len(pre) == 0 {
-			if err := c.backfillAggregateTable(ctx, ts); err != nil {
-				return err
-			}
 		}
 		live, err := c.liveColumns(ctx, def.Name)
 		if err != nil {
@@ -233,6 +231,9 @@ func (c *Client) migrateSQLiteTables(ctx context.Context) error {
 		return fmt.Errorf(
 			"loom: incompatible table drift (the read model is rebuildable — drop the table, Migrate, then Rebuild the projection):\n  - %s",
 			strings.Join(drift, "\n  - "))
+	}
+	if err := c.fillAggregateTables(ctx); err != nil {
+		return err
 	}
 	return c.backfillMirrorVersions(ctx)
 }

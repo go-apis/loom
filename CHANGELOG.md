@@ -20,6 +20,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Migrate` resumes an interrupted fill of a new aggregate `@table`. It fills existing streams in batches and
+  keeps the progress in the new table `loom_table_fills`, marked complete only after the last batch. A rerun
+  loads only streams whose row is missing or behind, and never replaces a newer row. The first `Migrate` on
+  this version checks each existing aggregate table once, which repairs a fill that an older version left
+  unfinished ([guide](docs/notes/migrations.md#filling-a-new-aggregate-table)).
 - `read name @of(T) { args } -> Out` (or `-> [Out]`) declares a query that answers a type nothing stores.
   Loom finds the rows of `T` under its rules and the read's own, and a generated stub makes the output,
   reading other sources as it needs. It is served over GraphQL, REST and MCP and is in the OpenAPI document.

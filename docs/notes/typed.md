@@ -16,7 +16,8 @@ the command's transaction), projection batch folds, `Entity`,
   SQLite-targeted `tables_gen.sql`.
 - Migrate is additive like PostgreSQL: missing columns are added; a type
   change is reported as drift (drop the table, Migrate, Rebuild). A new
-  aggregate mirror is backfilled from the log.
+  aggregate mirror is [filled from the log](migrations.md#filling-a-new-aggregate-table)
+  in batches, and an interrupted fill resumes at the next Migrate.
 - Public typed entity projections can opt into
   [incremental reads](projection-paging.md) after migration. Enable each
   namespace with the application registry and keep its cursor with the

@@ -129,9 +129,29 @@ Catalog inspection cannot establish that Migrate will succeed or that a rollout 
 
 On plain PostgreSQL the planner checks partitioned parents, their range key and expected series BRIN indexes. Partition bounds, children and maintenance functions require separate inspection. With TimescaleDB it leaves hypertable conversion and retention policies unverified. SQLite uses a time index and row expiry. None of these checks estimates affected rows.
 
-If Migrate stopped partway through a deployment, inspect again. Earlier steps may already have committed. A table that exists after a failed backfill can have the correct shape and incomplete data. Check its contents separately before resuming.
+If Migrate stopped partway through a deployment, inspect again. Earlier steps may already have committed. A plan checks shape, so it can report `current` while an aggregate table is still partly filled. Run Migrate again to finish the fill.
 
 Review the plan for **each service**, rehearse Migrate on a restorable copy, and run the existing deployment migration under the intended role. Migrate still performs its normal locking, schema changes, backfills, index maintenance, series maintenance and stored-data compatibility checks. A plan is a snapshot. Another deployment can change the database before execution.
+
+## Filling a new aggregate table
+
+When `@table` is added to an aggregate that already has streams, Migrate fills the table from them, listing up to 500 streams at a time. `loom_table_fills` has a row for each service and aggregate table:
+
+| Column | Meaning |
+| --- | --- |
+| `rows_filled` | Rows written by the finished batches of all runs. |
+| `started_at`, `updated_at` | When the fill was recorded, and when its last batch finished. |
+| `completed_at` | Null until the last batch is done. |
+
+```sql
+SELECT service, table_name, rows_filled, updated_at FROM loom_table_fills WHERE completed_at IS NULL;
+```
+
+**If Migrate stops partway, run it again.** It passes over the streams whose row is at their last version and loads only the rest. That includes streams that an older build, which does not know the table, wrote after the interruption. A row is replaced only by a later version of its stream, so a command that writes during the fill wins.
+
+The first Migrate after upgrading to a loom that has `loom_table_fills` checks every existing aggregate table once, because an older loom kept no record of an interrupted fill. It loads only streams with no row or with one behind them.
+
+A completed fill is not repeated. To have Migrate check a table again, for example after an old build without the `@table` ran past the migration, delete its row from `loom_table_fills` and run Migrate.
 
 ## Turning a record into an aggregate
 

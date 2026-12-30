@@ -52,6 +52,19 @@ CREATE TABLE IF NOT EXISTS loom_baselines (
 	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
 );
 
+-- the fill of an aggregate's @table from the streams it already had
+-- (table_fill.go): rows_filled counts the finished batches', completed_at
+-- is null until the last one is done
+CREATE TABLE IF NOT EXISTS loom_table_fills (
+	service      text NOT NULL,
+	table_name   text NOT NULL,
+	rows_filled  bigint NOT NULL DEFAULT 0,
+	started_at   timestamp NOT NULL DEFAULT (now()),
+	updated_at   timestamp NOT NULL DEFAULT (now()),
+	completed_at timestamp,
+	PRIMARY KEY (service, table_name)
+);
+
 CREATE TABLE IF NOT EXISTS loom_outbox (
 	id           INTEGER PRIMARY KEY AUTOINCREMENT,
 	service      text NOT NULL,
