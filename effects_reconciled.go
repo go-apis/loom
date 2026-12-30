@@ -225,11 +225,11 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 	providerKey := hex.EncodeToString(digest[:])
 	e.c.mayClaim.Store(true)
 	tag, err := e.c.db.Exec(ctx, claimClock+`
-		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, submit_worker, submit_worker_until)
+		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, submit_worker, submit_worker_until, trace)
 		SELECT $1,$2,$3,'running',$4,$5,at + $6::bigint * interval '1 microsecond',
-			$7,at + $6::bigint * interval '1 microsecond'
+			$7,at + $6::bigint * interval '1 microsecond',$8
 		FROM claim_clock WHERE true
-		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.c.loopWorker)
+		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.c.loopWorker, storedTrace(ctx))
 	if err != nil {
 		return row, err
 	}
@@ -268,12 +268,12 @@ func (e *effectSubmission) reclaim(ctx context.Context, from string) error {
 	e.c.mayClaim.Store(true)
 	tag, err := e.c.db.Exec(ctx, claimClock+`
 		UPDATE loom_effects SET status='running', attempts=attempts+1, error='', started_at=now(),
-			settled_at=NULL, in_doubt_at=NULL, doubt_notified_at=NULL,
+			settled_at=NULL, in_doubt_at=NULL, doubt_notified_at=NULL, trace=$8,
 			submit_until=claim_clock.at + $6::bigint * interval '1 microsecond',
 			submit_worker=$7, submit_worker_until=claim_clock.at + $6::bigint * interval '1 microsecond'
 		FROM claim_clock
 		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status=$5`,
-		e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds(), e.c.loopWorker)
+		e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds(), e.c.loopWorker, storedTrace(ctx))
 	if err != nil {
 		return err
 	}

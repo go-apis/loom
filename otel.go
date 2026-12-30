@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -139,6 +140,56 @@ func injectTrace(ctx context.Context, env *Envelope) {
 
 func extractTrace(ctx context.Context, env *Envelope) context.Context {
 	return busPropagator.Extract(ctx, envelopeCarrier{env})
+}
+
+// storedTrace is ctx's trace context as a store's row keeps it, for a hook
+// that is told of the row later (hooks.go); nil without a span.
+func storedTrace(ctx context.Context) *string {
+	carrier := propagation.MapCarrier{}
+	busPropagator.Inject(ctx, carrier)
+	if len(carrier) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(carrier)
+	if err != nil {
+		return nil
+	}
+	text := string(raw)
+	return &text
+}
+
+// withStoredTrace puts the span storedTrace kept in ctx; ctx as it is when
+// the row has none.
+func withStoredTrace(ctx context.Context, stored *string) context.Context {
+	if stored == nil {
+		return ctx
+	}
+	carrier := propagation.MapCarrier{}
+	if json.Unmarshal([]byte(*stored), &carrier) != nil {
+		return ctx
+	}
+	return busPropagator.Extract(ctx, carrier)
+}
+
+// eventAt names an event in front of a runner.
+type eventAt struct {
+	runner string
+	seq    int64
+}
+
+// handling notes ctx's span as the one at work on an event, for OnRunnerLag.
+// The note stays until finished is told true: a runner that failed on the
+// event, or waits to try it again, still stands at it.
+func (c *Client) handling(ctx context.Context, runner string, seq int64) (finished func(bool)) {
+	at := eventAt{runner, seq}
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		c.atWork.Store(at, sc)
+	}
+	return func(done bool) {
+		if done {
+			c.atWork.Delete(at)
+		}
+	}
 }
 
 // --- gauges: the /stats numbers, observed on the SDK's collection cycle ---

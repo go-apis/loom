@@ -367,7 +367,10 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)
 		return c.fireSchedule(ctx, d)
 	}
-	fireErr := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta)
+	ctx, end := c.timerSpan(ctx, d.key, d.cmdType)
+	var fireErr error
+	defer func() { end(fireErr) }()
+	fireErr = c.dispatchTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -415,9 +418,17 @@ func (c *Client) releaseTimers(batch []dueTimer) {
 }
 
 func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte) (retErr error) {
-	ctx, end := c.tel.span(ctx, "loom.timer.fire",
-		attribute.String("loom.timer", key), attribute.String("loom.command", cmdType))
+	ctx, end := c.timerSpan(ctx, key, cmdType)
 	defer func() { end(retErr) }()
+	return c.dispatchTimer(ctx, key, cmdType, cmdVersion, cmdRaw, metaRaw)
+}
+
+func (c *Client) timerSpan(ctx context.Context, key, cmdType string) (context.Context, func(error)) {
+	return c.tel.span(ctx, "loom.timer.fire",
+		attribute.String("loom.timer", key), attribute.String("loom.command", cmdType))
+}
+
+func (c *Client) dispatchTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte) error {
 	c.tel.count(ctx, c.tel.timersFired, 1)
 	cmdRaw, err := c.openCommand(ctx, c.db, cmdType, cmdRaw)
 	if err != nil {
@@ -454,9 +465,9 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string, cmdVersion int, cmdRaw []byte, cause error) error {
 	envelope, _ := json.Marshal(map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": json.RawMessage(cmdRaw)})
 	_, err := q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
-		VALUES ($1,'timer',$2,$3,$4,$5)`,
-		c.reg.Service, envelope, cause.Error(), processRetries, c.firstRedrive("timer", cause))
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, trace)
+		VALUES ($1,'timer',$2,$3,$4,$5,$6)`,
+		c.reg.Service, envelope, cause.Error(), processRetries, c.firstRedrive("timer", cause), storedTrace(ctx))
 	return err
 }
 

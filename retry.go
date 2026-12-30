@@ -347,6 +347,8 @@ func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, 
 	if !json.Valid(envelope) {
 		envelope, _ = json.Marshal(map[string]string{"retry_key": d.key})
 	}
+	ctx, end := c.tel.span(ctx, "loom.retry.fire", attribute.String("loom.timer", d.key))
+	defer end(errors.New(cause))
 	c.log.ErrorContext(ctx, "parking unfireable durable retry", "key", d.key, "error", cause)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -354,9 +356,9 @@ func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, 
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts)
-		VALUES ($1,'retry',$2,$3,0)`,
-		c.reg.Service, envelope, cause); err != nil {
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, trace)
+		VALUES ($1,'retry',$2,$3,0,$4)`,
+		c.reg.Service, envelope, cause, storedTrace(ctx)); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {

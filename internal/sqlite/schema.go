@@ -592,3 +592,11 @@ const (
 	EffectSubmitWorkerDDL      = `ALTER TABLE loom_effects ADD COLUMN submit_worker text;`
 	EffectSubmitWorkerUntilDDL = `ALTER TABLE loom_effects ADD COLUMN submit_worker_until timestamp;`
 )
+
+// The trace context of the work a hook is told about (hooks.go).
+const (
+	CheckpointStepTraceDDL = `ALTER TABLE loom_checkpoints ADD COLUMN step_trace text;`
+	CheckpointStepSeqDDL   = `ALTER TABLE loom_checkpoints ADD COLUMN step_seq bigint NOT NULL DEFAULT 0;`
+	EffectTraceDDL         = `ALTER TABLE loom_effects ADD COLUMN trace text;`
+	DeadLetterTraceDDL     = `ALTER TABLE loom_dead_letters ADD COLUMN trace text;`
+)

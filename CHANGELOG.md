@@ -20,6 +20,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Each tick of a schedule or `Client.Every` runs in a `loom.schedule.tick` span, marked
+  failed when the tick returns an error or panics. The commands it dispatches and the log
+  of its failure share its trace. The context given to `OnDeadLetter`, `OnRunnerLag`,
+  `OnEffectInDoubt` and `OnLoopActing` carries the span of the work the hook is told
+  about; each loop look has a `loom.loop.look` span for that. Run `Migrate`: it adds
+  `loom_dead_letters.trace`, `loom_effects.trace`, `loom_checkpoints.step_trace` and
+  `loom_checkpoints.step_seq`.
+  Rows from before have no span to give.
 - Effect status `superseded`: when a delivery of an event succeeds without calling an
   effect that failed on an earlier try, such as after a redrive, that failure no longer
   counts in health, status or the `loom.effects.failed` gauge. The journal keeps its

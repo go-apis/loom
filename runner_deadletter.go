@@ -19,7 +19,7 @@ func (c *Client) park(ctx context.Context, runner string, evt *Event, cause erro
 }
 
 // parkOn is park on a given connection or transaction, with the attempts
-// the runner actually made.
+// the runner actually made. The letter keeps ctx's span for OnDeadLetter.
 func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event, cause error, attempts int) error {
 	raw := c.sealedEnvelope(ctx, q, evt)
 	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
@@ -29,9 +29,9 @@ func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event
 		return err
 	}
 	_, err = q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause), failureData)
+		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at, workflow_failure, trace)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		c.reg.Service, runner, raw, cause.Error(), attempts, c.firstRedrive(runner, cause), failureData, storedTrace(ctx))
 	return err
 }
 

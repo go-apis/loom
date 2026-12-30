@@ -76,6 +76,10 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_batch_items", "claimed_by_at", sqlitedialect.BatchClaimedByAtDDL},
 			{"loom_effects", "submit_worker", sqlitedialect.EffectSubmitWorkerDDL},
 			{"loom_effects", "submit_worker_until", sqlitedialect.EffectSubmitWorkerUntilDDL},
+			{"loom_checkpoints", "step_trace", sqlitedialect.CheckpointStepTraceDDL},
+			{"loom_checkpoints", "step_seq", sqlitedialect.CheckpointStepSeqDDL},
+			{"loom_effects", "trace", sqlitedialect.EffectTraceDDL},
+			{"loom_dead_letters", "trace", sqlitedialect.DeadLetterTraceDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err

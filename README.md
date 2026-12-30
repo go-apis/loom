@@ -729,8 +729,10 @@ err := cli.Every("githubBudget", time.Hour, func(ctx context.Context) error {
 
 Call it before `Start`. The function is called at the start and every
 interval after, on one instance of the newest generation alive, and
-again at the next interval whatever came of the last call. It is for
-work the service does once, wherever it runs. A cache each instance
+again at the next interval whatever came of the last call. Each call has
+a `loom.schedule.tick` span, marked failed when the function returns an
+error or panics; the commands it dispatches with `ctx`, and the log of the
+failure, share its trace. It is for work the service does once, wherever it runs. A cache each instance
 keeps in its own memory is not that: every instance refreshes its own,
 with a ticker of its own.
 
@@ -2129,8 +2131,10 @@ Spans cover every execution seam: `loom.dispatch` (the unit of work, with
 command names and correlation/causation ids), `loom.publish` (relay →
 bus), `loom.consume` (bus → process, dedup included), projection and
 process steps (only when there's work — idle polls are not traces),
-`loom.timer.fire`, `loom.effect` (outcome: executed / replayed / failed /
-in-doubt), batch items. Trace context rides the envelope (W3C
+`loom.timer.fire`, `loom.schedule.tick` (each tick of a schedule or
+`Client.Every`), `loom.loop.look`, `loom.effect` (outcome: executed /
+replayed / failed / in-doubt), batch items. A background-work hook's `ctx`
+carries the span of the work it is told about. Trace context rides the envelope (W3C
 `traceparent` in a `trace` field), so a consumer's reaction **joins the
 trace of the dispatch that published the event** — one trace from the
 originating command through the bus to every downstream effect, across

@@ -59,7 +59,8 @@ func saveCheckpoint(ctx context.Context, q executor, service, runner string, seq
 		INSERT INTO loom_checkpoints (service, runner, global_seq, updated_at)
 		VALUES ($1,$2,$3, now())
 		ON CONFLICT (service, runner) DO UPDATE SET global_seq = EXCLUDED.global_seq, updated_at = now(),
-			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = ''`,
+			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = '',
+			step_trace = NULL, step_seq = 0`,
 		service, runner, seq)
 	return err
 }

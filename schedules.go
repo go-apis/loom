@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // A schedule is a command the service dispatches every so often for as
@@ -43,7 +45,8 @@ const tickType = "loom:tick"
 // on one instance at a time, of the newest generation alive, and like a
 // schedule's command it is called again at the next interval whatever
 // came of the last call: an error is logged, and the next call is the
-// retry.
+// retry. Each call runs in a loom.schedule.tick span, which ctx carries: what
+// fn dispatches with ctx, and the log of its error, share its trace.
 //
 // It is for work the service does once, wherever it runs. A cache each
 // instance keeps in its own memory is not that: every instance must
@@ -171,33 +174,35 @@ func (c *Client) pruneSchedulesSQLite(ctx context.Context, keys []string) error 
 // fireSchedule fires one claimed schedule row and moves it on. The
 // command's failure is logged and counted, not parked: the next tick is
 // the retry, and a dead letter per failed tick would bury the ones that
-// need a person.
+// need a person. The tick and the log of its failure share one span.
 func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 	def := c.scheduleDef(d.key)
 	if def == nil {
 		// not in this build's schema: ensureSchedules removes it
 		return nil
 	}
-	var err error
+	ctx, end := c.tel.span(ctx, "loom.schedule.tick", attribute.String("loom.schedule", def.Name))
+	var tickErr error
+	defer func() { end(tickErr) }()
 	if def.Run != nil {
-		err = c.runTick(WithMeta(ctx, Metadata{Actor: "schedule:" + def.Name}), def)
+		tickErr = c.runTick(WithMeta(ctx, Metadata{Actor: "schedule:" + def.Name}), def)
 	} else {
 		meta, _ := json.Marshal(Metadata{Actor: "schedule:" + def.Name})
-		err = c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, meta)
+		tickErr = c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, meta)
 	}
-	if err != nil {
+	if tickErr != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		c.log.ErrorContext(ctx, "scheduled work failed; the next tick tries again",
-			"schedule", def.Name, "command", d.cmdType, "every", def.Every.String(), "error", err)
+			"schedule", def.Name, "command", d.cmdType, "every", def.Every.String(), "error", tickErr)
 	}
 	// a store's time is in whole microseconds: a shorter interval would
 	// round to none, and the row would never stop being due
 	every := max(def.Every, time.Microsecond)
 	// only if it is still the row the claim leased: ensureSchedules may
 	// have pulled it in meanwhile, and that time stands
-	_, err = c.db.Exec(ctx, `
+	_, err := c.db.Exec(ctx, `
 		UPDATE loom_timers SET fire_at = now() + make_interval(secs => $4)
 		WHERE service=$1 AND key=$2 AND fire_at=$3`,
 		c.reg.Service, d.key, d.leasedAt, every.Seconds())

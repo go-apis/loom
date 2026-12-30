@@ -82,6 +82,9 @@ ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS last_error text NOT NULL D
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS stalled_since timestamptz;
 -- OnRunnerLag has been told the runner is behind (hooks.go)
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS lag_notified_at timestamptz;
+-- the trace context of the last projection step known to stand at the event step_seq (hooks.go)
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS step_trace text;
+ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS step_seq bigint NOT NULL DEFAULT 0;
 -- what a concurrent process has finished past global_seq (process_flight.go)
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS ahead text NOT NULL DEFAULT '';
 
@@ -423,6 +426,8 @@ ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_until timestamptz;
 -- the client that submits; it counts only while submit_worker_until = submit_until
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_worker text;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_worker_until timestamptz;
+-- the trace context of the call that claimed the slot
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS trace text;
 
 CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -439,6 +444,8 @@ ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrives int NOT NULL DEF
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS notified_at timestamptz;
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
+-- the trace context of the work that parked it
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS trace text;
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
 
 -- A loop's held resources (specs/loom-held-resources.md, section 6.1).

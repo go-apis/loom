@@ -820,7 +820,18 @@ generated switches, folds from generated assignments.
   process stands for the lease too). Each hook is called at most once per
   occurrence, and "once" lives in the store — the row is claimed before
   the hook runs — so a change of leader does not repeat it. A hook runs
-  on the watchdog goroutine; a panic is recovered and logged.
+  on the watchdog goroutine; a panic is recovered and logged. Its context
+  carries the span of the work it is about, which the row keeps as W3C
+  trace context: the one that parked the letter, or that called the effect. A
+  lagging runner gives the span of the step at work on the event it stands
+  at, or that a projection last stalled in. Processes run where the watchdog
+  does, but a projection may run on another instance: its step writes its
+  span to the row (`step_trace`, for the event `step_seq`) once it has run
+  for 100ms. When no step is known, the watchdog claims the report under the
+  projection's step lock. If a step holds that lock, the report waits for a
+  later sweep, for 10s at most (a step of an older build writes no span).
+  With no step at work, the lag check has a
+  span of its own (`loom.runner.lag`).
   - **Redrive ladder** (`Config.RedriveLadder []time.Duration`): a
     process or timer letter parks with `redrive_at = now + ladder[0]`;
     the watchdog redrives due letters (`RedriveDeadLetter`), and each
@@ -847,11 +858,13 @@ generated switches, folds from generated assignments.
     submission claim clears both marks, and `ResolveEffect` can settle
     the journal after an operator verifies the outcome.
   Schema: `loom_dead_letters` gains `redrives`, `redrive_at`,
-  `notified_at`; `loom_checkpoints` gains `lag_notified_at`;
-  `loom_effects` gains `in_doubt_at`, `doubt_notified_at`. All additive.
+  `notified_at`, `trace`; `loom_checkpoints` gains `lag_notified_at`,
+  `step_trace`, `step_seq`; `loom_effects` gains `in_doubt_at`, `doubt_notified_at`,
+  `trace`. All additive.
   A fourth hook, `OnLoopActing`, is not the watchdog's. The loop runner
   calls it from the look that begins a spell of acting without progress
-  (see "A loop that keeps acting without progress is backed off").
+  (see "A loop that keeps acting without progress is backed off"), with
+  that look's `loom.loop.look` span.
 - **Metadata**: correlation ids propagate across dispatches and the bus;
   causation records the triggering event. Both are columns, not folklore.
 - **Observability**: OTel API only (no SDK dependency, no exporters, no

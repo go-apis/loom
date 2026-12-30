@@ -139,8 +139,8 @@ type Config struct {
 	// OnDeadLetter is called once for each dead letter, on the instance
 	// holding the process lease, when no redrive is left to heal it: its
 	// RedriveLadder is spent, it was parked with a Persistent error, or
-	// it has no redrive (a skipped projection event). Optional. See
-	// hooks.go.
+	// it has no redrive (a skipped projection event). ctx carries the
+	// span that parked it. Optional. See hooks.go.
 	OnDeadLetter func(ctx context.Context, letter DeadLetter)
 
 	// RedriveLadder is the delays, from the park and then from each failed
@@ -156,7 +156,9 @@ type Config struct {
 	// by more than RunnerLagThreshold: the oldest event of a type it
 	// subscribes to that it has not handled was appended longer ago than
 	// that. It is called again only after the runner has caught up to
-	// within the threshold. Optional.
+	// within the threshold. ctx carries the span of the step that stands at
+	// that event, or failed on it, and of the lag check when none is known.
+	// Optional.
 	OnRunnerLag func(ctx context.Context, lag RunnerLag)
 
 	// RunnerLagThreshold is OnRunnerLag's threshold. Default 1m.
@@ -171,14 +173,16 @@ type Config struct {
 	// else or nothing, changes what is recorded, or an event arrives that
 	// its own looks did not cause; it is called again
 	// only for a new spell after that. It runs on the instance that made
-	// the look. Optional; the spell is logged at WARN either way.
+	// the look, and ctx carries the look's span. Optional; the spell is
+	// logged at WARN either way.
 	OnLoopActing func(ctx context.Context, acting LoopActing)
 
 	// OnEffectInDoubt is called once, on the instance holding the process
 	// lease, for each Once effect a reaction found claimed and never
 	// settled (the call may or may not have happened) that neither
 	// @idempotent nor its Reconcile hook could settle. The effect stays in
-	// doubt for ResolveEffect. Optional.
+	// doubt for ResolveEffect. ctx carries the span of the call that is in
+	// doubt. Optional.
 	OnEffectInDoubt func(ctx context.Context, effect EffectRecord)
 
 	// SeriesPartitionAhead is how many days of @retain series partitions
@@ -405,6 +409,8 @@ type Client struct {
 	onRunnerLag     func(context.Context, RunnerLag)
 	onEffectInDoubt func(context.Context, EffectRecord)
 	onLoopActing    func(context.Context, LoopActing)
+	atWork          sync.Map // eventAt → trace.SpanContext (Client.handling)
+	lagWaits        sync.Map // runner → time.Time, since when its report waits (Client.claimLag)
 	ladder          []time.Duration
 	lagThreshold    time.Duration
 

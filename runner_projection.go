@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -94,6 +95,7 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 			end(retErr)
 			c.tel.step(ctx, runner, len(events), start, retErr)
 		}()
+		defer c.folding(ctx, runner, events[ignoredRun(events, p.Events):])()
 
 		if i, err := c.foldEvents(ctx, tx, p, events); err != nil {
 			// the failed statement may have aborted the transaction:
@@ -132,6 +134,53 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 	}
 }
 
+// folding notes ctx's span as the one of the step that stands at the first of
+// events, for OnRunnerLag, until ended is called. The watchdog may run on
+// another instance, and have the hook where this one has none, so a step that
+// takes longer than stepNoteAfter always writes the note on its checkpoint row
+// as well, beside its own transaction; until then its lock tells the watchdog
+// to wait for it (Client.claimLag).
+func (c *Client) folding(ctx context.Context, runner string, events []*Event) (ended func()) {
+	if len(events) == 0 {
+		return func() {}
+	}
+	first := events[0]
+	finished := c.handling(ctx, runner, first.GlobalSeq)
+	step := storedTrace(ctx)
+	if c.pool == nil { // a SQLite store has one instance
+		return func() { finished(true) }
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for wait := stepNoteAfter; ; wait = time.Second {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			_, err := c.db.Exec(ctx, `
+				UPDATE loom_checkpoints SET step_trace=$3, step_seq=$4
+				WHERE service=$1 AND runner=$2 AND global_seq < $4`,
+				c.reg.Service, runner, step, first.GlobalSeq)
+			if err == nil || ctx.Err() != nil {
+				return
+			}
+			c.log.WarnContext(ctx, "noting a projection step", "runner", runner, "error", err)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+		finished(true)
+	}
+}
+
+// stepNoteAfter is how long a step folds before it notes itself in the store:
+// short steps pay nothing for it.
+const stepNoteAfter = 100 * time.Millisecond
+
 // anySubscribed reports whether any of events is of a subscribed type.
 func anySubscribed(events []*Event, subscribed []string) bool {
 	return ignoredRun(events, subscribed) < len(events)
@@ -148,8 +197,9 @@ func (c *Client) tryRunnerLock(ctx context.Context, tx Tx, runner string) (bool,
 // events before the failing one, checkpoints just short of it, and
 // records the stall on the checkpoint row: failing_seq, attempts (reset
 // when a different event fails), last_error, and stalled_since, set on
-// the first failure only. The refold is the cost of a failure, not of
-// every step: the happy path pays no savepoint per event.
+// the first failure only, and step_trace, the span of the last. The
+// refold is the cost of a failure, not of every step: the happy path pays
+// no savepoint per event.
 //
 // from is where the step read from, persisted what the runner last knew
 // the row to hold: the stall is recorded only while the row still holds
@@ -182,17 +232,19 @@ func (c *Client) haltProjection(ctx context.Context, p *ProjectionDef, from, per
 	}
 	var attempts int
 	err = tx.QueryRow(ctx, `
-		INSERT INTO loom_checkpoints AS c (service, runner, global_seq, failing_seq, attempts, last_error, stalled_since, updated_at)
-		VALUES ($1,$2,$3,$4,1,$5, now(), now())
+		INSERT INTO loom_checkpoints AS c (service, runner, global_seq, failing_seq, attempts, last_error, stalled_since, step_trace, step_seq, updated_at)
+		VALUES ($1,$2,$3,$4,1,$5, now(), $6, $4, now())
 		ON CONFLICT (service, runner) DO UPDATE SET
 			global_seq    = EXCLUDED.global_seq,
 			attempts      = CASE WHEN c.failing_seq = EXCLUDED.failing_seq THEN c.attempts + 1 ELSE 1 END,
 			failing_seq   = EXCLUDED.failing_seq,
 			last_error    = EXCLUDED.last_error,
 			stalled_since = coalesce(c.stalled_since, now()),
+			step_trace    = EXCLUDED.step_trace,
+			step_seq      = EXCLUDED.step_seq,
 			updated_at    = now()
 		RETURNING attempts`,
-		c.reg.Service, runner, seq, failing.GlobalSeq, cause.Error()).Scan(&attempts)
+		c.reg.Service, runner, seq, failing.GlobalSeq, cause.Error(), storedTrace(ctx)).Scan(&attempts)
 	if err != nil {
 		return errors.Join(cause, err)
 	}
@@ -285,10 +337,11 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 	var failingSeq int64
 	var attempts int
 	var lastError string
+	var stall *string
 	err = tx.QueryRow(ctx, `
-		SELECT failing_seq, attempts, last_error FROM loom_checkpoints
+		SELECT failing_seq, attempts, last_error, CASE WHEN step_seq = failing_seq THEN step_trace END FROM loom_checkpoints
 		WHERE service=$1 AND runner=$2`,
-		c.reg.Service, runner).Scan(&failingSeq, &attempts, &lastError)
+		c.reg.Service, runner).Scan(&failingSeq, &attempts, &lastError, &stall)
 	if errors.Is(err, ErrNoRows) || (err == nil && failingSeq == 0) {
 		return 0, fmt.Errorf("%w: %s", ErrNotStalled, runner)
 	}
@@ -309,7 +362,7 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		raw.Data = json.RawMessage(raw.raw)
 		evt = &raw
 	}
-	if err := c.parkOn(ctx, tx, runner, evt, errors.New(lastError), attempts); err != nil {
+	if err := c.parkOn(withStoredTrace(ctx, stall), tx, runner, evt, errors.New(lastError), attempts); err != nil {
 		return 0, err
 	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, runner, failingSeq); err != nil {

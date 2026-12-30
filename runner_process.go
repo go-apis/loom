@@ -73,7 +73,10 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			subscribed: local,
 			leading:    func() bool { return c.leading() && c.newest() },
 			handle: func(ctx context.Context, evt *Event) error {
-				return c.deliverLocal(ctx, runner, p, evt)
+				finished := c.handling(ctx, runner, evt.GlobalSeq)
+				err := c.deliverLocal(ctx, runner, p, evt)
+				finished(err == nil)
+				return err
 			},
 			// an applied event is written at once, from where the runner
 			// last left the row

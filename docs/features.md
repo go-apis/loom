@@ -24,7 +24,8 @@ here and, where it can, an adopt rule (see the CHANGELOG).
 
 A command or a function run every so often, on one instance of the
 newest generation alive. A tick that fails is retried at the next tick:
-the series never ends because one link failed.
+the series never ends because one link failed. Each tick is a
+`loom.schedule.tick` span, which its commands and its failure log join.
 
 Makes unnecessary: a goroutine looping on `time.NewTicker` on every
 instance (each doing the work, or racing to); a singleton "tick"
@@ -390,6 +391,7 @@ once per occurrence, by the process lease holder, when a letter parks for
 good, a runner falls more than `RunnerLagThreshold` behind, or an effect
 is left in doubt. `Config.RedriveLadder` redrives a dead letter on a list
 of delays first; `loom.Persistent(err)` dead-letters a reaction at once.
+A hook's context carries the span of the work it is told about.
 
 Makes unnecessary: a job that polls `/dead_letters` and redrives them by
 hand; a settle sweep over unsettled effects; an alert on runner lag

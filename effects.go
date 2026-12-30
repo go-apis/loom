@@ -246,13 +246,14 @@ func effectName(key string) string {
 }
 
 // claimEffect wins, replays, or refuses one execution slot. The claim is
-// its own committed write so a crash mid-call leaves evidence.
+// its own committed write so a crash mid-call leaves evidence, the call's span
+// included (OnEffectInDoubt).
 func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key string) (replay json.RawMessage, run bool, err error) {
 	tag, err := c.db.Exec(ctx, `
-		INSERT INTO loom_effects (service, scope, key, status)
-		VALUES ($1,$2,$3,'running')
+		INSERT INTO loom_effects (service, scope, key, status, trace)
+		VALUES ($1,$2,$3,'running',$4)
 		ON CONFLICT DO NOTHING`,
-		c.reg.Service, scope, key)
+		c.reg.Service, scope, key, storedTrace(ctx))
 	if err != nil {
 		return nil, false, err
 	}
@@ -317,9 +318,9 @@ func (c *Client) claimEffect(ctx context.Context, p *ReactorDef, scope, key stri
 func (c *Client) reclaimEffect(ctx context.Context, scope, key, from string) (replay json.RawMessage, run bool, err error) {
 	tag, err := c.db.Exec(ctx, `
 		UPDATE loom_effects SET status='running', attempts=attempts+1, error='', started_at=now(), settled_at=NULL,
-			in_doubt_at=NULL, doubt_notified_at=NULL
+			in_doubt_at=NULL, doubt_notified_at=NULL, trace=$5
 		WHERE service=$1 AND scope=$2 AND key=$3 AND status=$4`,
-		c.reg.Service, scope, key, from)
+		c.reg.Service, scope, key, from, storedTrace(ctx))
 	if err != nil {
 		return nil, false, err
 	}
@@ -392,9 +393,12 @@ type EffectRecord struct {
 	InDoubtAt   *time.Time      `json:"in_doubt_at,omitempty"`
 }
 
-func scanEffectRecord(row ScanRow) (r EffectRecord, err error) {
+func scanEffectRecord(row ScanRow) (EffectRecord, error) { return scanEffectRecordWith(row) }
+
+// scanEffectRecordWith also scans the columns selected after a record's.
+func scanEffectRecordWith(row ScanRow, more ...any) (r EffectRecord, err error) {
 	var result []byte
-	err = row.Scan(&r.Scope, &r.Key, &r.Status, &result, &r.Error, &r.Attempts, &r.StartedAt, &r.SettledAt, &r.ProviderKey, &r.InDoubtAt)
+	err = row.Scan(append([]any{&r.Scope, &r.Key, &r.Status, &result, &r.Error, &r.Attempts, &r.StartedAt, &r.SettledAt, &r.ProviderKey, &r.InDoubtAt}, more...)...)
 	r.Result = result
 	return r, err
 }

@@ -534,7 +534,9 @@ func (f *processFlight) deliver(ctx context.Context, it *flightItem) (wait time.
 	ctx, end := f.c.tel.span(ctx, "loom.process.step",
 		attribute.String("loom.runner", f.pos.runner), attribute.Int("loom.events", 1))
 	start := nowUTC()
+	finished := f.c.handling(ctx, f.pos.runner, it.seq)
 	defer func() {
+		finished(err == nil && wait == 0)
 		end(err)
 		f.c.tel.step(ctx, f.pos.runner, 1, start, err)
 	}()

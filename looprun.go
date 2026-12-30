@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // The loop runner. A @loop aggregate's look is called for each live
@@ -475,7 +476,10 @@ func (c *Client) lookClaimClock(ctx context.Context, l dueLook) (time.Time, erro
 }
 
 // start is the database clock, entered the local time before the clock read.
-func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Time) error {
+func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Time) (retErr error) {
+	ctx, end := c.tel.span(ctx, "loom.loop.look", attribute.String("loom.aggregate", l.aggregate),
+		attribute.String("loom.namespace", l.namespace), attribute.String("loom.aggregate_id", l.id.String()))
+	defer func() { end(retErr) }()
 	if l.contention != nil && l.contention.Attempts >= HandoffContentionLimit {
 		if err := c.probeHandoff(ctx, l.contention.Target); err != nil {
 			if busy := asHandoffBusy(err); busy != nil {
