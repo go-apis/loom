@@ -69,6 +69,7 @@ func (c *Client) ingestProjection(ctx context.Context, def *EventDef, env *Envel
 	evt.AggregateType = "@" + env.Service + "/" + evt.AggregateType
 	evt.Service = c.reg.Service
 	evt.SchemaVersion = def.SchemaVersion // eventFromEnvelope already upcast
+	ctx, floors := c.trackFloors(ctx)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -96,6 +97,7 @@ func (c *Client) ingestProjection(ctx context.Context, def *EventDef, env *Envel
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	c.floorsCommitted(floors)
 	c.broadcastLog()
 	c.notifyLog()
 	return nil

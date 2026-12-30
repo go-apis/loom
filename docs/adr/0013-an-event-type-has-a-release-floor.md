@@ -30,9 +30,11 @@ generation.
   inserts `(service, event_type, release)` into `loom_event_floors` with
   `ON CONFLICT DO NOTHING`, on the transaction appending the event. The
   floor commits with the type's first event or not at all, and a later
-  release writing the same type does not move it. A client remembers the
-  types whose floor it has seen committed, so a type costs it two
-  inserts in its life, not one per append.
+  release writing the same type does not move it. A client remembers a
+  type's floor once a transaction that wrote or met the row has
+  committed, so a type costs it one insert in its life, not one per
+  append. A row that an insert meets proves nothing before that: it may
+  be the transaction's own, and roll back with it.
 - **`Start` checks.** A client whose release is older than any floor of
   its service returns a `*FloorError` before it starts a runner: the
   newest such floor, a type that release first wrote, and how many more

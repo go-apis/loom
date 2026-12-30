@@ -97,6 +97,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- **A dispatch that is rolled back no longer costs an event type its release floor.** If one dispatch appended a new
+  event type twice and then failed, or was only planned, the client took the floor as recorded and never wrote it, so
+  an older build could start on events that it does not know. This was so since `v0.101.0`. A client now remembers a floor
+  once a transaction that wrote or saw it has committed, and a plan writes none
+  ([ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md)).
 - **A stream that was shredded and then got new `@pii` data can be read and dispatched to.** The new data
   made a new key, and the older events failed under it (`message authentication failed`). `v0.223.0` hid this
   while a snapshot from after the shred existed; this release does not load that snapshot. What was sealed before

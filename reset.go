@@ -196,6 +196,7 @@ func (c *Client) resetOnce(ctx context.Context) ([]string, error) {
 	// the floors are gone too: each is written again when it is next needed
 	c.floors.mu.Lock()
 	c.floors.seen = nil
+	c.floors.forgets++
 	c.floors.mu.Unlock()
 
 	// the key rows are gone; a cached unwrapped key must not outlive them

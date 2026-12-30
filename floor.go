@@ -99,6 +99,8 @@ type floors struct {
 	kept int
 	// seen is the event types whose floor is known to be committed
 	seen map[string]bool
+	// forgets counts the times that seen was emptied (Reset)
+	forgets int
 }
 
 // floorsKept reports whether the store has the floors table, looking
@@ -122,15 +124,60 @@ func (c *Client) floorsKept(ctx context.Context, q querier) (bool, error) {
 	return there, nil
 }
 
+// floorUse is the event types whose floor one transaction wrote or saw. The
+// row that an insert meets may be of the transaction itself, so neither says
+// that the floor is committed until the transaction is.
+type floorUse struct {
+	types []string
+	// forgets is floors.forgets when the transaction began
+	forgets int
+}
+
+type floorUseKey struct{}
+
+// trackFloors begins the unit of work of one transaction: call it before the
+// transaction begins, and floorsCommitted once it has committed.
+func (c *Client) trackFloors(ctx context.Context) (context.Context, *floorUse) {
+	c.floors.mu.Lock()
+	use := &floorUse{forgets: c.floors.forgets}
+	c.floors.mu.Unlock()
+	return context.WithValue(ctx, floorUseKey{}, use), use
+}
+
+// floorsCommitted remembers the floors that a committed transaction wrote or
+// saw, unless a Reset may have deleted them since.
+func (c *Client) floorsCommitted(use *floorUse) {
+	if len(use.types) == 0 {
+		return
+	}
+	c.floors.mu.Lock()
+	defer c.floors.mu.Unlock()
+	if use.forgets != c.floors.forgets {
+		return
+	}
+	for _, typ := range use.types {
+		c.floors.sawLocked(typ)
+	}
+}
+
 // recordFloors writes the floor of each event type in evts that has
 // none, on the transaction appending them: the floor commits with the
 // type's first event or not at all. The first write wins, so a later
-// release appending the same type changes nothing.
+// release appending the same type changes nothing. A transaction asks once
+// for each type (trackFloors): it rolls back no append but with all of itself.
+// A plan's is never committed, so it writes no floor.
 func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
+	if Planning(ctx) {
+		return nil
+	}
+	use, _ := ctx.Value(floorUseKey{}).(*floorUse)
+	if use == nil {
+		use = new(floorUse) // nobody says when it commits: nothing is remembered
+	}
 	var fresh []string
 	c.floors.mu.Lock()
 	for _, e := range evts {
-		if !c.floors.seen[e.Type] && !contains(fresh, e.Type) {
+		if !c.floors.seen[e.Type] && !contains(use.types, e.Type) && !contains(fresh, e.Type) {
 			fresh = append(fresh, e.Type)
 		}
 	}
@@ -143,20 +190,14 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		return err
 	}
 	for _, typ := range fresh {
-		tag, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO loom_event_floors (service, event_type, release)
 			VALUES ($1,$2,$3)
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, typ, c.release)
-		if err != nil {
+			c.reg.Service, typ, c.release); err != nil {
 			return err
 		}
-		// no row written: one is committed already, and this client need
-		// not ask again. A row written here is not committed yet — the
-		// unit may still roll back — so the next append asks once more.
-		if tag.RowsAffected() == 0 {
-			c.floors.saw(typ)
-		}
+		use.types = append(use.types, typ)
 	}
 	return nil
 }
@@ -220,6 +261,10 @@ func (c *Client) keepPolicyFloor(ctx context.Context, tx Tx) error {
 func (f *floors) saw(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sawLocked(name)
+}
+
+func (f *floors) sawLocked(name string) {
 	if f.seen == nil {
 		f.seen = map[string]bool{}
 	}

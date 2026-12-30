@@ -111,6 +111,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
 	}
+	ctx, floors := c.trackFloors(ctx)
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
@@ -158,6 +159,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	c.floorsCommitted(floors)
 	c.broadcastLog() // local fast path
 	c.notifyLog()    // other instances, via LISTEN
 	if published {

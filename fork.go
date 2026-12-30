@@ -99,6 +99,7 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 	if err := c.keepVersionFloor(ctx); err != nil {
 		return nil, err
 	}
+	ctx, floors := c.trackFloors(ctx)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -230,6 +231,7 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	c.floorsCommitted(floors)
 	c.dropDEK(opts.ToNamespace, opts.ID.String())
 	c.broadcastLog()
 	c.notifyLog()
