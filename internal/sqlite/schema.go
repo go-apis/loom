@@ -574,3 +574,5 @@ const AgentOfferRetryAtColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_ret
 const AgentTimingColumnDDL = `ALTER TABLE loom_agents ADD COLUMN timing text;`
 const LoopWorkerColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker text;`
 const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker_until timestamp;`
+const ResourceErrorDetailColumnDDL = `ALTER TABLE loom_resources ADD COLUMN error_detail text NOT NULL DEFAULT '';`
+const ResourceArchiveErrorDetailColumnDDL = `ALTER TABLE loom_resource_archive ADD COLUMN error_detail text NOT NULL DEFAULT '';`

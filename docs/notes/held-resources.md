@@ -622,7 +622,7 @@ A rollback of the store itself is a [restore](#backup-restore-and-trust-reset).
 | Method | Must hold |
 | --- | --- |
 | `ValidateSpec` | Pure, with a closed schema (`loom.DecodeResourceSpec`) |
-| `Start` | `*loom.ResourceNotStarted` only as proof that nothing started and nothing is pending. Any other error leaves the start uncertain |
+| `Start` | `*loom.ResourceNotStarted` only as proof that nothing started and nothing is pending. Any other error leaves the start uncertain. Its `Detail` can say why, in words meant for the loop and its operators ([below](#operations)) |
 | `ReplaySafe` | True only if a start is atomic create-or-adopt and deduplicated for the whole attempt, also after exit and removal |
 | `Find` | An exact owned match, authoritative absence, or an error. Another owner is an error |
 | `Alive` | `running`, `exited` or `gone` only when confirmed. A timeout is an error, not a death |
@@ -694,7 +694,21 @@ otherwise.
   looks into the attempt. Another process cannot, and the attempt is `unknown`.
 
 `Error` on records and notes is one of `not_started`, `start_unresolved`,
-`stop_failed`, `driver_error` and `driver_missing`. A driver's own text is never shown.
+`stop_failed`, `driver_error` and `driver_missing`. The text of a driver's error
+is never shown or stored.
+
+A driver that refuses a start can say why on purpose, apart from its error:
+
+```go
+return loom.ResourceHandle{}, errors.Join(err, // stays private
+	&loom.ResourceNotStarted{Detail: "the template needs a GPU, and this host has none"})
+```
+
+Loom stores `Detail` with the attempt, cut to 512 bytes on one line, and shows it
+as `ErrorDetail` (`error_detail` in JSON, `detail` in `list`) beside the
+`Error` `not_started`. It stays on record for a `start_failed` attempt. The next
+try of the start clears it, and a new attempt begins without one. Put no secret
+and no raw backend text in it.
 
 Alert on these metrics. Their labels are the service, driver, operation and
 outcome only:

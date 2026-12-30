@@ -56,6 +56,7 @@ type resourceAttempt struct {
 	ref                       json.RawMessage
 	last                      *ResourceStatus
 	err                       string
+	detail                    string // the driver's public words on err
 	startTries, stopTries     int
 	retryAt                   *time.Time
 	firstStartAt, firstStopAt *time.Time
@@ -73,7 +74,7 @@ type resourceAttempt struct {
 }
 
 const resourceAttemptColumns = `installation, incarnation, aggregate_type, namespace, aggregate_id, name, attempt, seq,
-	driver, outside, owner_digest, spec_digest, spec, desired, status, handle, last, error, start_tries, stop_tries,
+	driver, outside, owner_digest, spec_digest, spec, desired, status, handle, last, error, error_detail, start_tries, stop_tries,
 	retry_at, first_start_at, first_stop_at, observed_at, observation_rev, uncertain_start,
 	claim_id, claim_epoch, claimed_by, lease_until, opened_at, started_at, ended_at, notes, barrier_generation`
 
@@ -81,7 +82,7 @@ func scanResourceAttempt(row ScanRow) (resourceAttempt, error) {
 	var a resourceAttempt
 	var spec, ref, last, notes []byte
 	if err := row.Scan(&a.installation, &a.incarnation, &a.instance.aggregate, &a.instance.namespace, &a.instance.id, &a.name, &a.attempt, &a.seq,
-		&a.driver, &a.outside, &a.ownerDigest, &a.specDigest, &spec, &a.desired, &a.status, &ref, &last, &a.err, &a.startTries, &a.stopTries,
+		&a.driver, &a.outside, &a.ownerDigest, &a.specDigest, &spec, &a.desired, &a.status, &ref, &last, &a.err, &a.detail, &a.startTries, &a.stopTries,
 		&a.retryAt, &a.firstStartAt, &a.firstStopAt, &a.observedAt, &a.observationRev, &a.uncertainStart,
 		&a.claimID, &a.claimEpoch, &a.claimedBy, &a.leaseUntil, &a.openedAt, &a.startedAt, &a.endedAt, &notes, &a.barrier); err != nil {
 		return a, err
@@ -285,12 +286,14 @@ func (c *Client) saveResourceAttempt(ctx context.Context, tx Tx, a resourceAttem
 			observation_rev=observation_rev+1,
 			claim_id=CASE WHEN $26 THEN NULL ELSE claim_id END,
 			claimed_by=CASE WHEN $26 THEN NULL ELSE claimed_by END,
-			lease_until=CASE WHEN $26 THEN NULL ELSE lease_until END
+			lease_until=CASE WHEN $26 THEN NULL ELSE lease_until END,
+			error_detail=$27
 		WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND observation_rev=$11 AND desired=$12
 		AND lease_until > clock_timestamp()`,
 		c.resourceAttemptArgs(a, a.claimID, a.claimEpoch, a.observationRev, a.desired,
 			a.status, jsonText(a.ref), jsonText(last), safeResourceError(a.err), a.startTries, a.stopTries,
-			a.retryAt, a.firstStartAt, a.firstStopAt, a.observedAt, a.uncertainStart, a.startedAt, a.endedAt, settle)...)
+			a.retryAt, a.firstStartAt, a.firstStopAt, a.observedAt, a.uncertainStart, a.startedAt, a.endedAt, settle,
+			safeResourceDetail(a.err, a.detail))...)
 	return err == nil && tag.RowsAffected() == 1, err
 }
 

@@ -56,10 +56,10 @@ func (c *Client) releaseResource(ctx context.Context, a resourceAttempt, now tim
 		key := claim.key(c.reg.Service)
 		h, found, err := c.findResource(ctx, d, key)
 		if err == nil && !found {
-			if late, ok := c.resourceLate.of(claim); ok && late == nil {
+			if late, ok := c.resourceLate.of(claim); ok && late.handle == nil {
 				return resourceAnswer{status: ResourceReleased}
-			} else if ok && verifyResourceHandle(key, *late) == nil {
-				h, found = *late, true
+			} else if ok && verifyResourceHandle(key, *late.handle) == nil {
+				h, found = *late.handle, true
 			}
 		}
 		switch {
@@ -149,10 +149,11 @@ type lateStart struct {
 	tries  int
 	first  *time.Time      // of those tries: a restored store may count the same number again
 	handle *ResourceHandle // nil if nothing started
+	detail string          // why not, if the driver said so
 	at     time.Time
 }
 
-func (l *lateStarts) add(claim resourceAttempt, handle *ResourceHandle) {
+func (l *lateStarts) add(claim resourceAttempt, answer resourceAnswer) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -164,7 +165,7 @@ func (l *lateStarts) add(claim resourceAttempt, handle *ResourceHandle) {
 	if l.starts == nil {
 		l.starts = map[string]lateStart{}
 	}
-	l.starts[claim.outside] = lateStart{claim.startTries, claim.firstStartAt, handle, now}
+	l.starts[claim.outside] = lateStart{claim.startTries, claim.firstStartAt, answer.handle, answer.detail, now}
 }
 
 func (l *lateStarts) drop(outside string) {
@@ -175,12 +176,12 @@ func (l *lateStarts) drop(outside string) {
 
 // of answers for the attempt's last start only. An earlier one says nothing
 // of those after it.
-func (l *lateStarts) of(claim resourceAttempt) (handle *ResourceHandle, ok bool) {
+func (l *lateStarts) of(claim resourceAttempt) (s lateStart, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s, ok := l.starts[claim.outside]
+	s, ok = l.starts[claim.outside]
 	same := s.first == nil && claim.firstStartAt == nil || s.first != nil && claim.firstStartAt != nil && s.first.Equal(*claim.firstStartAt)
-	return s.handle, ok && s.tries == claim.startTries && same
+	return s, ok && s.tries == claim.startTries && same
 }
 
 // --- the ending ---
@@ -356,7 +357,7 @@ func (c *Client) noteLateEnding(ctx context.Context, tx Tx, in loopInstance) (dr
 	}
 	a := left[0]
 	if len(a.ref) > 0 { // so that its next failure is not reported again
-		if _, err := tx.Exec(ctx, `UPDATE loom_resources SET error=$9 WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, ResourceStopFailed)...); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE loom_resources SET error=$9, error_detail='' WHERE `+resourceAttemptIs, c.resourceAttemptArgs(a, ResourceStopFailed)...); err != nil {
 			return "", err
 		}
 	}

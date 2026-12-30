@@ -481,6 +481,7 @@ CREATE TABLE IF NOT EXISTS loom_resources (
 	barrier_generation bigint NOT NULL DEFAULT 0,
 	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
 );
+ALTER TABLE loom_resources ADD COLUMN IF NOT EXISTS error_detail text NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS loom_resources_outside ON loom_resources (installation, service, driver, outside);
 CREATE INDEX IF NOT EXISTS loom_resources_work ON loom_resources (service, status, retry_at);
 CREATE INDEX IF NOT EXISTS loom_resources_launch ON loom_resources (installation, service, (coalesce(retry_at, opened_at)), seq) WHERE desired='hold' AND status='requested' AND NOT uncertain_start;
@@ -597,5 +598,6 @@ CREATE TABLE IF NOT EXISTS loom_resource_archive (
 	archived_at     timestamptz NOT NULL,
 	PRIMARY KEY (installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt)
 );
+ALTER TABLE loom_resource_archive ADD COLUMN IF NOT EXISTS error_detail text NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS loom_resource_archive_outside ON loom_resource_archive (installation, service, driver, outside);
 `

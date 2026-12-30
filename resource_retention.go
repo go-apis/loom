@@ -80,7 +80,7 @@ func (c *Client) archiveResources(ctx context.Context, aggregate string, cutoff 
 // made sure that they are released, and that the set cannot change.
 func moveResourcesToArchive(ctx context.Context, tx Tx, where string, args ...any) error {
 	const kept = `installation, incarnation, service, aggregate_type, namespace, aggregate_id, name, attempt, seq, driver, outside,
-		owner_digest, spec_digest, status, last, error, start_tries, stop_tries, claim_epoch, barrier_generation, notes, opened_at, started_at, ended_at`
+		owner_digest, spec_digest, status, last, error, error_detail, start_tries, stop_tries, claim_epoch, barrier_generation, notes, opened_at, started_at, ended_at`
 	if _, err := tx.Exec(ctx, `INSERT INTO loom_resource_archive (`+kept+`, archived_at)
 		SELECT `+kept+`, clock_timestamp() FROM loom_resources WHERE `+where, args...); err != nil {
 		return err

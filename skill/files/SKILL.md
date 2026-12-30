@@ -301,6 +301,8 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
   longer than `start_timeout`, and then run the job again only if it may run
   twice. Do not treat `running` as ready. `Restart` is refused while an attempt
   is unresolved. `Looking.Resource` returns the oldest attempt not released.
+- With the error `not_started`, `ErrorDetail` is what the driver chose to say about
+  it. Show it to people. Do not branch on it.
 - A spec names a trusted template. Never put a credential in it: use
   `loom.ResourceSecretRef` and `Config.ResourceSecretRefs`.
 - Nothing starts without `Config.ResourceDrivers`,

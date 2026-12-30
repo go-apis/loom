@@ -205,7 +205,7 @@ func (a resourceAttempt) record(queued, blocked bool) ResourceRecord {
 	}
 	return ResourceRecord{
 		Name: a.name, Attempt: a.attempt, Outside: a.outside, Queued: queued, Blocked: blocked, Status: status,
-		Last: a.last, Error: a.err, OpenedAt: a.openedAt, StartedAt: a.startedAt, EndedAt: a.endedAt,
+		Last: a.last, Error: a.err, ErrorDetail: a.detail, OpenedAt: a.openedAt, StartedAt: a.startedAt, EndedAt: a.endedAt,
 	}.public()
 }
 

@@ -109,6 +109,7 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 			sqlitedialect.AgentOfferUncertainColumnDDL + sqlitedialect.AgentOfferFailureColumnDDL + sqlitedialect.AgentOfferRetryAtColumnDDL +
 			sqlitedialect.AgentTimingColumnDDL +
 			sqlitedialect.EffectProviderKeyDDL + sqlitedialect.EffectIntentDDL + sqlitedialect.EffectSubmitUntilDDL +
+			sqlitedialect.ResourceErrorDetailColumnDDL + sqlitedialect.ResourceArchiveErrorDetailColumnDDL +
 			dedupDDL + shredEpochDDL + sqliteArchiveTableDDL + sqliteArchiveColumnDDL + ";"
 		if listIndexes {
 			core += sqlitedialect.ListIndexDDL

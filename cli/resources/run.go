@@ -597,6 +597,9 @@ func (c *command) table(list listed) error {
 		if r.Error != "" {
 			fmt.Fprintf(&b, " error=%q", r.Error)
 		}
+		if r.ErrorDetail != "" {
+			fmt.Fprintf(&b, " detail=%q", r.ErrorDetail)
+		}
 		if r.Queued {
 			b.WriteString(" queued")
 		}

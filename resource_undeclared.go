@@ -375,7 +375,7 @@ func (c *Client) doubtResource(ctx context.Context, a resourceAttempt) error {
 		if err != nil || b == nil || !b.Trusted {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE loom_resources SET status='unknown', error=$9, observation_rev=observation_rev+1
+		tag, err := tx.Exec(ctx, `UPDATE loom_resources SET status='unknown', error=$9, error_detail='', observation_rev=observation_rev+1
 			WHERE `+resourceAttemptIs+` AND claim_epoch=$10 AND observation_rev=$11 AND desired='hold' AND status=$12
 			AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
 			c.resourceAttemptArgs(a, ResourceDriverMissing, a.claimEpoch, a.observationRev, a.status)...)

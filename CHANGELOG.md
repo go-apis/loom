@@ -20,6 +20,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `ResourceNotStarted.Detail`: a driver that refuses a start can say why in public
+  words, kept with the attempt as `ResourceRecord.ErrorDetail`. The driver's error
+  itself stays private, and the next try clears the detail. Run `Migrate` before
+  this build serves: it adds `error_detail` to `loom_resources` and
+  `loom_resource_archive` ([guide](docs/notes/held-resources.md#operations)).
 - `LogQuery.BeforeSeq`, and `before_seq` on `GET /events`: an exclusive upper
   bound on the global sequence, to page the log newest first without losing or
   repeating events of one timestamp.

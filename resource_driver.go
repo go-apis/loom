@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -126,7 +127,13 @@ type ResourceStatus struct {
 
 // ResourceNotStarted proves that this start created nothing and no request is
 // still pending. Timeout and transport errors alone cannot provide that proof.
-type ResourceNotStarted struct{}
+//
+// Detail optionally says why, in words the driver means for the loop and for
+// whoever reads ResourceRecord.ErrorDetail. It must hold no secret and no raw
+// backend text. That goes into the error around this one, by errors.Join or
+// fmt.Errorf with %w, of which Loom shows and stores nothing. Loom keeps the
+// first 512 bytes, on one line.
+type ResourceNotStarted struct{ Detail string }
 
 func (*ResourceNotStarted) Error() string { return ResourceStartRefused }
 
@@ -187,20 +194,31 @@ func resourceErrorCode(err error) string {
 	return ResourceDriverError
 }
 
+// resourceErrorDetail is what a driver chose to say about a refused start.
+func resourceErrorDetail(err error) string {
+	if refused, ok := errors.AsType[*ResourceNotStarted](err); ok && refused != nil {
+		return safeResourceDetail(ResourceStartRefused, refused.Detail)
+	}
+	return ""
+}
+
 // ResourceRecord is the public view of one attempt. Specs and backend
 // identities belong to private controller state.
 type ResourceRecord struct {
-	Name      string          `json:"name"`
-	Attempt   int             `json:"attempt"`
-	Outside   string          `json:"outside"`
-	Queued    bool            `json:"queued"`
-	Blocked   bool            `json:"blocked"`
-	Status    string          `json:"status"`
-	Last      *ResourceStatus `json:"last,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	OpenedAt  time.Time       `json:"opened_at"`
-	StartedAt *time.Time      `json:"started_at,omitempty"`
-	EndedAt   *time.Time      `json:"ended_at,omitempty"`
+	Name    string          `json:"name"`
+	Attempt int             `json:"attempt"`
+	Outside string          `json:"outside"`
+	Queued  bool            `json:"queued"`
+	Blocked bool            `json:"blocked"`
+	Status  string          `json:"status"`
+	Last    *ResourceStatus `json:"last,omitempty"`
+	Error   string          `json:"error,omitempty"`
+	// ErrorDetail is the driver's ResourceNotStarted.Detail for the last try,
+	// with the Error ResourceStartRefused only. The next try clears it.
+	ErrorDetail string     `json:"error_detail,omitempty"`
+	OpenedAt    time.Time  `json:"opened_at"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
 }
 
 type ResourceNote struct {
@@ -216,6 +234,7 @@ type ResourceNote struct {
 // public sanitizes diagnostics when projecting an attempt into a look or read.
 func (r ResourceRecord) public() ResourceRecord {
 	r.Error = safeResourceError(r.Error)
+	r.ErrorDetail = safeResourceDetail(r.Error, r.ErrorDetail)
 	switch r.Status {
 	case ResourceRequested, ResourceStarting, ResourceRunning, ResourceUnknown, ResourceExited, ResourceGone, ResourceStartFailed, ResourceStopping, ResourceReleased:
 	default:
@@ -252,7 +271,7 @@ func (n ResourceNote) public() ResourceNote {
 	return n
 }
 
-// The fixed code set keeps public diagnostics well below 1 KiB.
+// The fixed code set keeps backend text out of public diagnostics.
 func safeResourceError(code string) string {
 	switch code {
 	case "", ResourceStartRefused, ResourceStartUnresolved, ResourceStopFailed, ResourceDriverError, ResourceDriverMissing:
@@ -260,6 +279,23 @@ func safeResourceError(code string) string {
 	default:
 		return ResourceDriverError
 	}
+}
+
+const maxResourceDetail = 512 // bytes
+
+// safeResourceDetail bounds the detail that goes with an error code, and
+// leaves out what no store or terminal should be given.
+func safeResourceDetail(code, detail string) string {
+	if code != ResourceStartRefused {
+		return ""
+	}
+	detail = strings.ToValidUTF8(detail[:min(len(detail), maxResourceDetail)], "")
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if !unicode.IsGraphic(r) {
+			return ' '
+		}
+		return r
+	}, detail))
 }
 
 // registeredResourceDrivers checks that every declared driver is registered,

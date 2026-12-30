@@ -314,7 +314,7 @@ func (c *Client) beginResourceStart(ctx context.Context, claim resourceAttempt) 
 		return claim, false, err
 	}
 	tag, err := tx.Exec(ctx, `
-		UPDATE loom_resources SET status='starting', uncertain_start=true, start_tries=start_tries+1,
+		UPDATE loom_resources SET status='starting', uncertain_start=true, start_tries=start_tries+1, error_detail='',
 			first_start_at=coalesce(first_start_at, clock_timestamp()), observation_rev=observation_rev+1
 		WHERE `+resourceAttemptIs+` AND claim_id=$9 AND claim_epoch=$10 AND observation_rev=$11 AND lease_until > clock_timestamp()
 		AND desired='hold' AND handle IS NULL AND (status='requested' OR uncertain_start) AND `+resourceLaunchIs,
@@ -339,6 +339,7 @@ type resourceAnswer struct {
 	handle    *ResourceHandle // nil keeps the recorded instance
 	last      *ResourceStatus // nil keeps the last confirmed observation
 	err       string          // a safe code
+	detail    string          // the driver's public words on err
 	uncertain bool            // a start may still take effect
 	retry     time.Duration   // until the attempt is due again; 0 is at once
 }
@@ -364,7 +365,7 @@ func (r resourceAnswer) apply(a resourceAttempt, service string, now time.Time) 
 		}
 		a.ref = r.handle.Ref
 	}
-	a.status, a.err, a.uncertainStart, a.retryAt = r.status, r.err, r.uncertain, nil
+	a.status, a.err, a.detail, a.uncertainStart, a.retryAt = r.status, r.err, r.detail, r.uncertain, nil
 	if r.retry > 0 {
 		at := now.Add(r.retry)
 		a.retryAt = &at
@@ -470,7 +471,7 @@ func (c *Client) recordResourceAnswer(ctx context.Context, tx Tx, claim resource
 	}
 	failed := next.status == ResourceStopping && answer.retry > 0 && c.paceStop(&next, ending, now)
 	if next.status == ResourceStopping && (failed || reported) {
-		next.err = ResourceStopFailed
+		next.err, next.detail = ResourceStopFailed, ""
 	}
 	if ok, err := c.saveResourceAttempt(ctx, tx, next, true); err != nil {
 		return false, "", err
@@ -552,7 +553,7 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	if !launched {
 		// It may not start now, by a barrier or a newer intent. Give the
 		// claim up rather than let it run out.
-		answer = resourceAnswer{status: ResourceRequested, err: claim.err}
+		answer = resourceAnswer{status: ResourceRequested, err: claim.err, detail: claim.detail}
 		if claim.uncertainStart {
 			answer = resourceAnswer{status: ResourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: LoopEvery}
 		}
@@ -569,7 +570,7 @@ func (c *Client) workResource(ctx context.Context, a resourceAttempt, worker str
 	defer done()
 	settled := launch && launched && !answer.uncertain
 	if settled {
-		c.resourceLate.add(claim, answer.handle)
+		c.resourceLate.add(claim, answer)
 	}
 	var cause error // why the last try that had its time failed
 	for try := 1; ; try++ {

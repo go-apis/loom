@@ -632,7 +632,8 @@ func resourceTestJSON(t *testing.T, a resourceAttempt) string {
 // The two dialects declare the same columns, keys and indexes.
 func TestResourceSchemasMatch(t *testing.T) {
 	pg, lite := newMigrationModel(), newMigrationModel()
-	if err := errors.Join(pg.readDDL(postgres.DDL), lite.readDDL(sqlitedialect.DDL)); err != nil {
+	if err := errors.Join(pg.readDDL(postgres.DDL), lite.readDDL(sqlitedialect.DDL+
+		sqlitedialect.ResourceErrorDetailColumnDDL+sqlitedialect.ResourceArchiveErrorDetailColumnDDL)); err != nil {
 		t.Fatal(err)
 	}
 	types := strings.NewReplacer("uuid", "text", "jsonb", "text", "timestamptz", "timestamp")

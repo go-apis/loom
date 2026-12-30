@@ -65,6 +65,8 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_effects", "provider_key", sqlitedialect.EffectProviderKeyDDL},
 			{"loom_effects", "intent", sqlitedialect.EffectIntentDDL},
 			{"loom_effects", "submit_until", sqlitedialect.EffectSubmitUntilDDL},
+			{"loom_resources", "error_detail", sqlitedialect.ResourceErrorDetailColumnDDL},
+			{"loom_resource_archive", "error_detail", sqlitedialect.ResourceArchiveErrorDetailColumnDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err

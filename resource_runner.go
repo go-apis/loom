@@ -248,11 +248,11 @@ func (c *Client) advanceResource(ctx context.Context, a resourceAttempt) (accept
 		if !spent {
 			return c.launchResource(ctx, a, end)
 		}
-		return c.workResource(ctx, a, c.loopWorker, resourceCallTimeout, false, func(context.Context, ResourceDriver, resourceAttempt) resourceAnswer {
+		return c.workResource(ctx, a, c.loopWorker, resourceCallTimeout, false, func(_ context.Context, _ ResourceDriver, claim resourceAttempt) resourceAnswer {
 			if budget > 0 { // it fails at its deadline, not before
-				return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: budget}
+				return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, detail: claim.detail, retry: budget}
 			}
-			return resourceAnswer{status: ResourceStartFailed, err: ResourceStartRefused}
+			return resourceAnswer{status: ResourceStartFailed, err: ResourceStartRefused, detail: claim.detail}
 		})
 	}
 
@@ -287,14 +287,14 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 		if err == nil && !found {
 			// What this process knows of exactly this try may not have
 			// reached the store.
-			if late, ok := c.resourceLate.of(claim); ok && late == nil {
+			if late, ok := c.resourceLate.of(claim); ok && late.handle == nil {
 				left := c.resourceStartTimeout(claim)
 				if claim.firstStartAt != nil {
 					left -= now.Sub(*claim.firstStartAt)
 				}
-				return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: max(min(LoopBackoff(claim.startTries), left), time.Millisecond)}
-			} else if ok && verifyResourceHandle(key, *late) == nil {
-				h, found = *late, true
+				return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, detail: late.detail, retry: max(min(LoopBackoff(claim.startTries), left), time.Millisecond)}
+			} else if ok && verifyResourceHandle(key, *late.handle) == nil {
+				h, found = *late.handle, true
 			}
 		}
 		switch {
@@ -304,7 +304,7 @@ func (c *Client) reconcileResource(ctx context.Context, a resourceAttempt, now t
 			return resourceAnswer{status: ResourceUnknown, err: resourceErrorCode(err), uncertain: true, retry: wait}
 		case !found && replay && d.ReplaySafe():
 			missing = &claim
-			return resourceAnswer{status: ResourceStarting, err: claim.err, uncertain: true}
+			return resourceAnswer{status: ResourceStarting, err: claim.err, detail: claim.detail, uncertain: true}
 		case !found:
 			return resourceAnswer{status: ResourceUnknown, err: ResourceStartUnresolved, uncertain: true, retry: wait}
 		}
@@ -348,9 +348,9 @@ func (c *Client) launchResource(ctx context.Context, a resourceAttempt, end time
 		case resourceErrorCode(err) == ResourceStartRefused && !a.uncertainStart:
 			// This proves nothing about an earlier try that is not settled.
 			// Due no later than the end of the budget, to report the failure.
-			return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, retry: max(min(backoff, c.clock.Until(end)), time.Millisecond)}
+			return resourceAnswer{status: ResourceRequested, err: ResourceStartRefused, detail: resourceErrorDetail(err), retry: max(min(backoff, c.clock.Until(end)), time.Millisecond)}
 		}
-		return resourceAnswer{status: ResourceStarting, err: resourceErrorCode(err), uncertain: true, retry: backoff}
+		return resourceAnswer{status: ResourceStarting, err: resourceErrorCode(err), detail: resourceErrorDetail(err), uncertain: true, retry: backoff}
 	})
 }
 
@@ -440,7 +440,7 @@ func abandoned(ctx context.Context) bool { return errors.Is(ctx.Err(), context.C
 // unsettled gives a claim up with nothing learned: the attempt stays as it
 // is, and is due again.
 func unsettled(claim resourceAttempt) resourceAnswer {
-	return resourceAnswer{status: claim.status, err: claim.err, uncertain: claim.uncertainStart}
+	return resourceAnswer{status: claim.status, err: claim.err, detail: claim.detail, uncertain: claim.uncertainStart}
 }
 
 func (c *Client) resourceStartTimeout(a resourceAttempt) time.Duration {

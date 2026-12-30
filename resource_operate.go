@@ -349,7 +349,7 @@ func (c *Client) findUnresolved(ctx context.Context, r ResourceResolution) (a re
 		return a, false, false, fmt.Errorf("loom: resource driver %q is not registered", a.driver)
 	}
 	if a.desired == resourceRelease {
-		if late, ok := c.resourceLate.of(a); ok && late != nil {
+		if late, ok := c.resourceLate.of(a); ok && late.handle != nil {
 			return a, true, true, nil
 		}
 	}
