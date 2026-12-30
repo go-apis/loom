@@ -129,7 +129,7 @@ func (s *rest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var hidden *gateway.HiddenError
 		if errors.As(err, &hidden) {
-			writeError(w, http.StatusForbidden, err.Error(), map[string]any{"code": FieldHidden})
+			writeError(w, http.StatusForbidden, err.Error(), hidden.Extensions())
 			return
 		}
 		writeError(w, http.StatusBadRequest, err.Error(), nil)

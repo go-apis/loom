@@ -1266,7 +1266,9 @@ The gateway serves agents too. `graphql.New` builds the MCP server
 (package `mcp`: search, describe, dispatch, get, list) over its own
 executor, and the handler answers any path ending in `/mcp` with it and
 any path under `/.well-known/oauth-protected-resource` with the RFC 9728
-sign-in document naming `Config.Issuer`; every other path is GraphQL.
+sign-in document naming `Config.Issuer` and `Config.Issuers`; every other
+path is GraphQL. `MCPOptions.MetadataURL` moves the document: the 401 names
+that URL, and its path is answered too.
 Mount it at the root (`mux.Handle("/", gateway)`) and a service serves
 MCP with no wiring of its own; `MCPOptions.Off` opts out (both paths
 404). Each tool call is one in-process operation of the same gateway,
@@ -1274,6 +1276,12 @@ so Auth, Policy, `@role`, `@allow`, the depth limit and redaction apply
 exactly as to an HTTP caller. The Executor contract lives in
 `internal/gateway` so `graphql` can import `mcp` without a cycle;
 `graphql.Executor` and `graphql.Result` are aliases of it.
+`MCPOptions.Operations` gives chosen operations a typed tool each
+(`mcp/operations.go`). Its handler fills in the name and calls what the
+generic tool calls, so there is one path to the rules and one to a refusal,
+whose errors are structured content with the extensions GraphQL sends. A
+caller that could never run such a tool is not listed it, but calling it is
+refused as `dispatch` refuses, not as an unknown tool.
 The SDK refuses a public `Host` that arrives over loopback (DNS
 rebinding), and can only turn that off whole. `MCPOptions.TrustedHosts`
 therefore routes a listed `Host` to a second SDK handler without the
@@ -1283,7 +1291,7 @@ The MCP server speaks MCP 2026-07-28 (go-sdk v1.8.0, stateless
 streamable HTTP): no `initialize`, no `Mcp-Session-Id`, `server/discover`,
 the version in each request's `_meta`, `resultType` on every result.
 Clients on 2025-11-25 and earlier, with `initialize` and a session id,
-are still served. It advertises tools (no `listChanged`: the five never
+are still served. It advertises tools (no `listChanged`: they never
 change) and nothing else. Not yet mapped: an approval or wait a command
 opens answering `input_required`, and a loop instance's work as a task
 (`io.modelcontextprotocol/tasks`) — both need the dispatch to wait on a

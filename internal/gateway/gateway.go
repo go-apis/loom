@@ -15,6 +15,10 @@ import (
 type Result struct {
 	Data   map[string]any
 	Errors []string
+	// Extensions is what each of Errors carries beside its message, at the
+	// same index: the `extensions` a GraphQL client is sent. Nil for an
+	// error with none.
+	Extensions []map[string]any
 	// Hidden is those of Errors that only say a field was hidden from the
 	// caller, each once: the rest of the answer stands.
 	Hidden []string

@@ -1,7 +1,10 @@
 package graphql
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/go-apis/loom/mcp"
@@ -9,10 +12,12 @@ import (
 
 // The gateway serves its MCP server itself. A request whose path ends
 // in /mcp reaches the generated MCP server (package mcp: search,
-// describe, dispatch, get, list), each call run as one operation of
-// this gateway under the caller's Auth, Policy, @role and @allow gates;
-// a request under /.well-known/oauth-protected-resource reads the
-// sign-in document naming Config.Issuer (RFC 9728). Every other path is
+// describe, dispatch, get, list, and MCPOptions.Operations), each call
+// run as one operation of this gateway under the caller's Auth, Policy,
+// @role and @allow gates; a request under
+// /.well-known/oauth-protected-resource, or at the path of
+// MCPOptions.MetadataURL, reads the sign-in document naming
+// Config.Issuer and Config.Issuers (RFC 9728). Every other path is
 // GraphQL, as before. Mount the gateway at the root (or a prefix) for
 // /mcp to reach it: mux.Handle("/", gateway).
 
@@ -34,7 +39,22 @@ type MCPOptions struct {
 	// request's own origin and path — behind a proxy that rewrites
 	// either: https://api.example.com/mcp.
 	Resource string
-	// Scopes are the scopes a client should ask the Issuer for, if it
+	// MetadataURL is the sign-in document's public URL, when it is not at
+	// the well-known path of Resource's origin — behind a proxy that
+	// gives the service only the paths under a prefix:
+	// https://api.example.com/platform/.well-known/oauth-protected-resource/mcp.
+	// A 401 names it, and the gateway answers the document at its path. A
+	// proxy that takes the prefix off must leave a path under
+	// /.well-known/oauth-protected-resource. It needs Resource, which
+	// cannot be told from the request there, and an issuer.
+	MetadataURL string
+	// Operations are commands and reads that get a tool of their own,
+	// beside the generic five: "placeOrder". Such a tool takes the
+	// operation's arguments under a schema of their own, runs as dispatch,
+	// get or list would run it, and is listed only to a caller that could
+	// run it (see mcp.Config.Operations).
+	Operations []string
+	// Scopes are the scopes a client should ask an issuer for, if it
 	// uses them.
 	Scopes []string
 	// TrustedHosts are the public names a proxy on this machine may pass
@@ -46,22 +66,34 @@ type MCPOptions struct {
 }
 
 type agents struct {
-	mcp    http.Handler
-	issuer string
-	opts   MCPOptions
+	mcp     http.Handler
+	issuers []string
+	opts    MCPOptions
+	// metadata is the path of MCPOptions.MetadataURL
+	metadata string
 }
 
 func (h *handler) mountMCP(cfg Config) error {
 	if cfg.MCP.Off {
 		return nil
 	}
-	a := &agents{issuer: cfg.Issuer, opts: cfg.MCP}
+	a := &agents{opts: cfg.MCP}
+	for _, issuer := range append([]string{cfg.Issuer}, cfg.Issuers...) {
+		if issuer != "" && !slices.Contains(a.issuers, issuer) {
+			a.issuers = append(a.issuers, issuer)
+		}
+	}
+	if cfg.MCP.MetadataURL != "" {
+		if err := a.placeMetadata(); err != nil {
+			return err
+		}
+	}
 	name := cfg.MCP.Name
 	if name == "" {
 		name = cfg.Services[0].Registry().Service
 	}
 	srv, err := mcp.New(mcp.Config{Gateway: h, Name: name, Version: cfg.MCP.Version, Unauthenticated: a.refuse,
-		TrustedHosts: cfg.MCP.TrustedHosts})
+		TrustedHosts: cfg.MCP.TrustedHosts, Operations: cfg.MCP.Operations})
 	if err != nil {
 		return err
 	}
@@ -70,13 +102,33 @@ func (h *handler) mountMCP(cfg Config) error {
 	return nil
 }
 
+// placeMetadata takes the sign-in document's path from
+// MCPOptions.MetadataURL.
+func (a *agents) placeMetadata() error {
+	if a.opts.Resource == "" {
+		return fmt.Errorf("graphql: MCPOptions.MetadataURL needs MCPOptions.Resource: the endpoint's own public URL")
+	}
+	in := a.signIn(nil, "")
+	path, err := in.MetadataPath()
+	if err != nil {
+		return fmt.Errorf("graphql: MCPOptions.MetadataURL: %w", err)
+	}
+	// Resource parsed, or MetadataPath would have failed
+	resource, _ := url.Parse(a.opts.Resource)
+	if path == resource.Path || (strings.HasSuffix(path, MCPPath) && !strings.Contains(path, wellKnownResource)) {
+		return fmt.Errorf("graphql: MCPOptions.MetadataURL %q is where the MCP endpoint itself is", a.opts.MetadataURL)
+	}
+	a.metadata = path
+	return nil
+}
+
 // serveMCP answers the MCP endpoint and its sign-in document, and
 // reports whether r was one of them.
 func (h *handler) serveMCP(w http.ResponseWriter, r *http.Request) bool {
 	path := r.URL.Path
 	switch {
-	case strings.Contains(path, wellKnownResource):
-		if h.agents == nil || h.agents.issuer == "" {
+	case strings.Contains(path, wellKnownResource), h.agents != nil && h.agents.metadata != "" && path == h.agents.metadata:
+		if h.agents == nil || len(h.agents.issuers) == 0 {
 			http.NotFound(w, r)
 			return true
 		}
@@ -116,14 +168,14 @@ func (a *agents) signIn(r *http.Request, path string) mcp.SignIn {
 		}
 		resource = strings.TrimSpace(scheme) + "://" + r.Host + path
 	}
-	return mcp.SignIn{Resource: resource, AuthorizationServers: []string{a.issuer}, Scopes: a.opts.Scopes}
+	return mcp.SignIn{Resource: resource, AuthorizationServers: a.issuers, Scopes: a.opts.Scopes, DocumentURL: a.opts.MetadataURL}
 }
 
 // refuse answers an MCP request the gateway's Auth refused: 401, and
-// with an Issuer, a challenge naming the sign-in document.
+// with an issuer, a challenge naming the sign-in document.
 func (a *agents) refuse(w http.ResponseWriter, r *http.Request) {
 	challenge := "Bearer"
-	if a.issuer != "" {
+	if len(a.issuers) > 0 {
 		if c, err := a.signIn(r, r.URL.Path).Challenge(); err == nil {
 			challenge = c
 		}

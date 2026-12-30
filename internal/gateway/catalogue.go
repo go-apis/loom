@@ -342,6 +342,9 @@ func (v *View) leave(typ, field, when string) {
 	v.Left = append(v.Left, fmt.Sprintf("%s (shown when %s)", key, when))
 }
 
+// FieldHidden is the `extensions.code` of a refusal to show a field.
+const FieldHidden = "FIELD_HIDDEN"
+
 // HiddenError refuses a field asked for by name that is hidden from the
 // caller.
 type HiddenError struct{ Type, Field, When string }
@@ -349,6 +352,9 @@ type HiddenError struct{ Type, Field, When string }
 func (e *HiddenError) Error() string {
 	return fmt.Sprintf("%s.%s is hidden from you: it is shown when %s. Leave it out", e.Type, e.Field, e.When)
 }
+
+// Extensions says the same to a program (gqlerrors.ExtendedError).
+func (e *HiddenError) Extensions() map[string]any { return map[string]any{"code": FieldHidden} }
 
 func needsArgs(f Field) bool {
 	for _, a := range f.Args {

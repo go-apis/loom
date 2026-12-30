@@ -2142,6 +2142,39 @@ graphql.Config{MCP: graphql.MCPOptions{TrustedHosts: []string{"api.example.com"}
 and a `host:port` on that port alone. There are no wildcards,
 `X-Forwarded-Host` is not read, and every name not listed is still refused.
 
+The gateway also serves its MCP server itself, at `/mcp`, with the sign-in
+document beside it, shaped by `graphql.Config`:
+
+```go
+graphql.Config{
+    Issuers: []string{"https://auth.example.com", "https://login.example.com"},
+    MCP: graphql.MCPOptions{
+        Resource:    "https://api.example.com/platform/mcp",
+        MetadataURL: "https://api.example.com/platform/.well-known/oauth-protected-resource/mcp",
+        Operations:  []string{"placeOrder"},
+    },
+}
+```
+
+`Issuers` are the authorization servers whose tokens `Auth` accepts;
+`Issuer` is enough for one, and comes first when both are set.
+`MetadataURL` is for a proxy that gives the service only the paths under a
+prefix: the 401 names that URL and the gateway answers the document at its
+path. It needs `Resource`. A proxy that takes the prefix off must leave a
+path under `/.well-known/oauth-protected-resource`. With `mcp.Mount`, the
+same address is `SignIn.DocumentURL`.
+
+`Operations` (also on `mcp.Config`) gives each command or read it names a
+tool of that name, beside the five. Its input is `args`, typed by the
+schema, with `fields` and, for a command, `key`. It runs as `dispatch`,
+`get` or `list` would run it, so the same rules decide. `tools/list` shows
+it only to a caller that could run it.
+
+A refused call, by any of the tools, says why in its text and carries the
+errors as structured content, `{"errors": [{"message", "extensions"}]}`.
+The `extensions` are those a GraphQL client is sent, such as `code` and
+`retryAfter`; an error with none has none here.
+
 `search` and `describe` show a caller only what it could run. Each
 operation is put to the gateway's own `Policy` as a probe — a
 `Decision` with `Probe` set, the operation's `@role` and `@allow`

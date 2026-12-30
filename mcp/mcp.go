@@ -1,6 +1,7 @@
 // Package mcp serves a loom gateway to agents over the Model Context
 // Protocol: five tools that reach every command and every read the
-// composed GraphQL schema has, and nothing it has not.
+// composed GraphQL schema has, and nothing it has not. Config.Operations
+// gives the few an agent uses most a tool each, beside the five.
 //
 // The gateway graphql.New returns serves this at /mcp itself (see
 // graphql.MCPOptions); New and Mount are for mounting it by hand:
@@ -27,6 +28,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -61,6 +63,14 @@ type Config struct {
 	// trusted on that port alone; there are no wildcards. Only Host is
 	// read, never X-Forwarded-Host.
 	TrustedHosts []string
+	// Operations are the commands and reads that get a tool of their own,
+	// named after them, beside the generic five. Such a tool states its
+	// arguments' types, so an agent calls it without search and describe.
+	// It is otherwise dispatch, get or list with the name filled in: the
+	// same rules decide a call and a refusal reads the same. tools/list
+	// shows it only to a caller that could run it. New fails on a name the
+	// schema has not, or one named twice.
+	Operations []string
 }
 
 // New is the MCP endpoint for the gateway (streamable HTTP, stateless:
@@ -82,7 +92,11 @@ func New(cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{ex: ex, cat: cat, hosts: hosts, impl: &sdk.Implementation{Name: cfg.Name, Version: cfg.Version}, refuse: cfg.Unauthenticated}
+	own, err := ownTools(cat, cfg.Operations)
+	if err != nil {
+		return nil, err
+	}
+	s := &server{ex: ex, cat: cat, own: own, hosts: hosts, impl: &sdk.Implementation{Name: cfg.Name, Version: cfg.Version}, refuse: cfg.Unauthenticated}
 	if s.impl.Name == "" {
 		s.impl.Name = "loom"
 	}
@@ -111,6 +125,7 @@ func New(cfg Config) (http.Handler, error) {
 type server struct {
 	ex      gateway.Executor
 	cat     *gateway.Catalogue
+	own     []ownTool
 	impl    *sdk.Implementation
 	refuse  func(w http.ResponseWriter, r *http.Request)
 	hosts   trustedHosts
@@ -153,7 +168,7 @@ type callIn struct {
 }
 
 func (s *server) serverFor(ctx context.Context) *sdk.Server {
-	// tools, and nothing else: the five never change while the server
+	// tools, and nothing else: they never change while the server
 	// runs, so there is no list change to listen for, and no log is
 	// sent to a client (Logging is deprecated as of MCP 2026-07-28)
 	srv := sdk.NewServer(s.impl, &sdk.ServerOptions{Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}}})
@@ -178,11 +193,7 @@ func (s *server) serverFor(ctx context.Context) *sdk.Server {
 		Description: "Run a command: an operation that changes something. Refused when the caller may not run it, exactly as the API refuses it. Some commands do not run at once: they answer a plan of what they would do, with an id. Show the plan, then run it with the runPlan command (args: namespace, id).",
 		Annotations: &sdk.ToolAnnotations{DestructiveHint: &yes, OpenWorldHint: &no},
 	}, func(_ context.Context, _ *sdk.CallToolRequest, in dispatchIn) (*sdk.CallToolResult, any, error) {
-		keyed := ctx
-		if in.Key != "" {
-			keyed = gateway.WithIdempotencyKey(ctx, in.Key)
-		}
-		return s.call(keyed, in.callIn, gateway.KindCommand, false), nil, nil
+		return s.dispatch(ctx, in), nil, nil
 	})
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "get",
@@ -198,6 +209,7 @@ func (s *server) serverFor(ctx context.Context) *sdk.Server {
 	}, func(_ context.Context, _ *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
 		return s.call(ctx, in, gateway.KindRead, true), nil, nil
 	})
+	s.addOwn(ctx, srv)
 	return srv
 }
 
@@ -259,6 +271,13 @@ func (s *server) toolFor(op *gateway.Operation) string {
 	}
 }
 
+func (s *server) dispatch(ctx context.Context, in dispatchIn) *sdk.CallToolResult {
+	if in.Key != "" {
+		ctx = gateway.WithIdempotencyKey(ctx, in.Key)
+	}
+	return s.call(ctx, in.callIn, gateway.KindCommand, false)
+}
+
 func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool) *sdk.CallToolResult {
 	op := s.cat.Ops[in.Name]
 	if op == nil {
@@ -270,12 +289,22 @@ func (s *server) call(ctx context.Context, in callIn, kind string, wantList bool
 	v := &gateway.View{Hidden: func(typ string) map[string]string { return s.ex.Hidden(ctx, typ) }}
 	doc, err := s.cat.Document(op, in.Args, in.Fields, v)
 	if err != nil {
-		return refused(err.Error())
+		no := refusal{Message: err.Error()}
+		var hidden *gateway.HiddenError
+		if errors.As(err, &hidden) {
+			no.Extensions = hidden.Extensions()
+		}
+		return refusedWith(no)
 	}
 	res := s.ex.Exec(gateway.WithMCP(ctx), doc, in.Args)
-	refusals := slices.DeleteFunc(slices.Clone(res.Errors), func(msg string) bool { return slices.Contains(res.Hidden, msg) })
+	var refusals []refusal
+	for i, msg := range res.Errors {
+		if !slices.Contains(res.Hidden, msg) {
+			refusals = append(refusals, refusal{Message: msg, Extensions: res.Extensions[i]})
+		}
+	}
 	if len(refusals) > 0 {
-		return refused(strings.Join(refusals, "\n"))
+		return refusedWith(refusals...)
 	}
 	out := answer(res.Data[op.Name])
 	// the data is as asked; what was left out because it is not this
@@ -298,8 +327,24 @@ func answer(v any) *sdk.CallToolResult {
 	return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(raw)}}}
 }
 
-func refused(msg string) *sdk.CallToolResult {
-	return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: msg}}}
+// refusal is one error of a refused call, as a GraphQL client is sent it.
+type refusal struct {
+	Message    string         `json:"message"`
+	Extensions map[string]any `json:"extensions,omitempty"`
+}
+
+func refused(msg string) *sdk.CallToolResult { return refusedWith(refusal{Message: msg}) }
+
+// refusedWith is every refusal: the messages as text for the agent to
+// read, and the errors whole, with their extensions, as structured
+// content for a program.
+func refusedWith(errs ...refusal) *sdk.CallToolResult {
+	said := make([]string, len(errs))
+	for i, e := range errs {
+		said[i] = e.Message
+	}
+	return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: strings.Join(said, "\n")}},
+		StructuredContent: map[string]any{"errors": errs}}
 }
 
 func firstLine(s string) string {

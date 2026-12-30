@@ -95,7 +95,7 @@ func withActor(ctx context.Context, access Access) context.Context {
 func (h *handler) Exec(ctx context.Context, query string, variables map[string]any) Result {
 	res, refused := h.run(ctx, query, variables)
 	if refused != nil {
-		return Result{Errors: []string{refused.msg}}
+		return Result{Errors: []string{refused.msg}, Extensions: []map[string]any{refused.extensions}}
 	}
 	return result(res)
 }
@@ -179,6 +179,9 @@ func result(r *gql.Result) Result {
 		if e.Extensions["code"] == FieldHidden && !slices.Contains(out.Hidden, e.Message) {
 			out.Hidden = append(out.Hidden, e.Message)
 		}
+	}
+	for _, e := range publicErrors(r.Errors) {
+		out.Extensions = append(out.Extensions, e.Extensions)
 	}
 	return out
 }

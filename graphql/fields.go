@@ -8,6 +8,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/gateway"
 )
 
 // A field's @allow says which callers are shown it. A caller no rule
@@ -33,7 +34,7 @@ import (
 
 // FieldHidden is the `extensions.code` of the error a hidden field
 // resolves with.
-const FieldHidden = "FIELD_HIDDEN"
+const FieldHidden = gateway.FieldHidden
 
 // hiddenError is what a field hidden from its caller resolves with.
 type hiddenError struct {

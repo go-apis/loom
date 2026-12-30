@@ -139,6 +139,11 @@ type Config struct {
 	// protected-resource metadata at /.well-known/oauth-protected-resource).
 	// It only points: Auth still reads the bearer and decides who it is.
 	Issuer string
+	// Issuers are the authorization servers, when Auth accepts the tokens
+	// of more than one. The sign-in document names them all, in this
+	// order, after Issuer if that is set too. A blank one is none, and one
+	// named twice is named once.
+	Issuers []string
 	// MCP is the MCP server the gateway serves at /mcp (see mcp.go).
 	MCP MCPOptions
 }

@@ -597,15 +597,20 @@ expires, and a status row kept only to show an operation's progress.
 **Since** the release after v0.127.0 · **adopt rule** none yet
 
 The gateway `graphql.New` returns serves its MCP server at `/mcp` and,
-with `Config.Issuer`, the OAuth protected-resource document naming the
-issuer, with no wiring of the service's own. A caller may do through MCP
+with `Config.Issuer` or `Config.Issuers`, the OAuth protected-resource
+document naming the issuers, with no wiring of the service's own. A caller may do through MCP
 exactly what it may do through GraphQL: each tool call is one gateway
 operation under the same Auth, roles and `@allow` rules.
 `MCPOptions.Off` opts out. Behind a proxy on the same machine,
 `MCPOptions.TrustedHosts` lists the public hosts it may pass on.
+`MCPOptions.MetadataURL` publishes the document at another address, as
+under a path prefix. `MCPOptions.Operations` gives the operations it names
+a typed tool each, beside the generic five. A refused tool call carries
+the error's GraphQL `extensions` as structured content.
 
 Makes unnecessary: a hand-mounted `mcp.New`/`mcp.Mount` and a
-hand-written `SignIn` beside every gateway.
+hand-written `SignIn` beside every gateway, a route that rewrites the
+sign-in document, and a second MCP server for a few named tools.
 
 ### MCP 2026-07-28
 

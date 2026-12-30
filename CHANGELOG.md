@@ -20,6 +20,16 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `graphql.Config.Issuers` names more than one authorization server in the MCP sign-in document. `Issuer`
+  still works alone, and comes first when both are set. `graphql.MCPOptions.MetadataURL` (and
+  `mcp.SignIn.DocumentURL`) places that document at a public address of its own, as under a path prefix;
+  the 401 names it and the gateway answers it there
+  ([guide](README.md#agents-the-gateway-over-mcp)).
+- `graphql.MCPOptions.Operations` (and `mcp.Config.Operations`) gives the commands and reads it names an
+  MCP tool each, with typed arguments, beside the five generic tools. The same rules decide a call.
+- A refused MCP tool call carries its errors as structured content, `{"errors": [{message, extensions}]}`,
+  with the `extensions` a GraphQL client is sent: a code, `retryAfter`, or what a `Policy` error adds. The
+  text is unchanged.
 - `graphql.MCPOptions.TrustedHosts` (and `mcp.Config.TrustedHosts`) lists the public hosts a proxy on
   the same machine may pass on to `/mcp`. A request over loopback with any other public `Host` is still
   answered 403 ([guide](README.md#agents-the-gateway-over-mcp)).

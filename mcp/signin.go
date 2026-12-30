@@ -29,27 +29,57 @@ type SignIn struct {
 	// Scopes are the scopes a client should ask for, if the
 	// authorization server uses them.
 	Scopes []string
+	// DocumentURL is the sign-in document's public URL, when it is not
+	// where RFC 9728 places it on Resource's origin (MetadataPath) —
+	// behind a proxy that serves only the paths under a prefix:
+	// https://api.example.com/platform/.well-known/oauth-protected-resource/mcp.
+	DocumentURL string
 }
 
-// MetadataPath is where the sign-in document is served, on the same
-// origin as Resource: /.well-known/oauth-protected-resource followed by
-// Resource's own path, as RFC 9728 places it.
+// MetadataPath is where the sign-in document is served: DocumentURL's
+// path or, without one, /.well-known/oauth-protected-resource followed by
+// Resource's own path, on the same origin, as RFC 9728 places it.
 func (s SignIn) MetadataPath() (string, error) {
 	u, err := s.resource()
 	if err != nil {
 		return "", err
 	}
+	if s.DocumentURL != "" {
+		doc, err := s.document()
+		if err != nil {
+			return "", err
+		}
+		return doc.Path, nil
+	}
 	return "/.well-known/oauth-protected-resource" + strings.TrimSuffix(u.Path, "/"), nil
 }
 
-// MetadataURL is MetadataPath on Resource's origin: what a 401 names.
+// MetadataURL is DocumentURL or, without one, MetadataPath on Resource's
+// origin: what a 401 names.
 func (s SignIn) MetadataURL() (string, error) {
 	u, err := s.resource()
 	if err != nil {
 		return "", err
 	}
-	path, _ := s.MetadataPath()
+	path, err := s.MetadataPath()
+	if err != nil {
+		return "", err
+	}
+	if s.DocumentURL != "" {
+		return s.DocumentURL, nil
+	}
 	return u.Scheme + "://" + u.Host + path, nil
+}
+
+// document is DocumentURL, which a client is given as it is written and
+// which must have a path to serve the document at.
+func (s SignIn) document() (*url.URL, error) {
+	u, err := url.Parse(s.DocumentURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.Trim(u.Path, "/") == "" ||
+		s.DocumentURL != u.Scheme+"://"+u.Host+u.Path {
+		return nil, fmt.Errorf("mcp: SignIn.DocumentURL %q is not an absolute http or https URL with a plain path and nothing after it", s.DocumentURL)
+	}
+	return u, nil
 }
 
 func (s SignIn) resource() (*url.URL, error) {
@@ -92,7 +122,7 @@ func (s SignIn) Challenge() (string, error) {
 }
 
 // Mount serves the gateway's MCP endpoint at path on mux and, when cfg
-// has a SignIn, its sign-in document at the well-known path beside it.
+// has a SignIn, its sign-in document at SignIn.MetadataPath.
 // path must be the path of cfg.SignIn.Resource.
 func Mount(mux *http.ServeMux, path string, cfg Config) error {
 	h, err := New(cfg)
@@ -111,7 +141,13 @@ func Mount(mux *http.ServeMux, path string, cfg Config) error {
 		if err != nil {
 			return err
 		}
-		at, _ := cfg.SignIn.MetadataPath()
+		at, err := cfg.SignIn.MetadataPath()
+		if err != nil {
+			return err
+		}
+		if at == path {
+			return fmt.Errorf("mcp: SignIn.DocumentURL %q is where the MCP endpoint itself is", cfg.SignIn.DocumentURL)
+		}
 		mux.Handle(at, meta)
 	}
 	mux.Handle(path, h)
