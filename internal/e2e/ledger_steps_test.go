@@ -400,6 +400,11 @@ func testStepStored(t *testing.T, b *ledgerBooks) {
 	waitFor(t, t.Context(), "the return that a timer reports", func() bool {
 		return b.lines(`SELECT COUNT(*) FROM loom_events WHERE type='PayoutsReturned'`)[0] == "2"
 	})
+	// the policy of the service writes this beside the test, so not between the two looks of b.same. The first
+	// transfer settled before Start, which a new policy does not go back to.
+	waitFor(t, t.Context(), "the payment of the settled transfer to be marked as paid", func() bool {
+		return len(b.lines(`SELECT 1 FROM loom_events WHERE type='PaymentPaid' AND CAST(aggregate_id AS text)='`+two.PaymentID.String()+`'`)) == 1
+	})
 	b.same(back, noReason)
 	if got := b.allCounters(booksgen.PayoutsPayee(payee)); got != "0 0 0 0 0 0" {
 		t.Errorf("the receiver has %s", got)

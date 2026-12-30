@@ -194,12 +194,20 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   `Start` refuse a build that declares another one under the same name. Loom carries the time zones itself, so each process gives the same year. They add about 0.4 MB to a binary.
 - **`loom ledger rebuild`**, and `Client.RebuildLedgers`, fill a total that was declared after transfers were posted. Until then, reading it is a
   `*loom.TotalNotFilledError`. It takes one account at a time while transfers go on, and goes on where it was when it is stopped and run again.
+- **`loom ledger verify` proves the balances**, as does `Client.VerifyLedgers`: it compares the log, each entry, each balance and each yearly total in one snapshot, and checks that the balances of each unit add
+  up to zero. It only reads, beside a busy service too, keeps one page in memory however many units an account has, prints each difference and ends with an error (`loom.ErrLedgerDiffers`) if there is any, also if an entry is wrong and the balance is right.
+- **`loom ledger rebuild` repairs what differs**: entries, the list of what is pending, balances and yearly totals, from the log and while transfers go on. It runs only on request. It first holds each account that differs: until the
+  balance of one with a `min` is right, a new transfer out of it is a `*loom.AccountHeldError` (`ACCOUNT_HELD` outside, status 409). Stopped at any moment, it leaves them held, and the next run goes on. Entries whose step is gone
+  from the log stay, and their accounts stay held, unless you say `--drop-lost`, which takes only those of a transfer of which the log has no event at all. A step in the log is sound only if it is what Loom itself would have written, and agrees with the other steps of its transfer. If one step of a ledger is not, or is missing, nothing is written in that ledger and no account of it is let go until the log is restored, also with `--drop-lost`.
+  `Migrate` keeps each form in which a transfer was ever declared, with the values of its enums (`loom_ledger_transfers`), so the command line judges a step as the service does. Run it before a build that changes a transfer posts.
+  Neither command goes by `loom_ledgers.totals`: both look at the rules and totals that are there, report a flag that is wrong, and a rebuild sets it right.
+  It also finds and repairs values that SQLite keeps and Loom never writes, such as an id in capitals. A run that ends while another one still holds accounts ends with an error.
 - **REST, GraphQL and MCP serve the ledgers**: balance, statement, yearly total and transfer. `@role` and `@allow` on an account say who may read it, and a
   transfer is shown to who may read both of its accounts. A caller who may not read an account gets the same answer whatever it has, also in an error, and also if they may read the other account of the transfer.
   Behind `graphql.Protect`, the service's own `HTTPHandler` obeys the same rules, and gives what goes by no account, such as `/events`, only to a caller who may read
   all of them, in every namespace, and no role is enough while the store has an account that the build does not declare, also if it declares no ledger. A custom surface gets all of this from `Client.LedgerGateway`.
 - **The commands of a ledger are closed to callers from outside unless the schema opens them** with `@role` or `@allow` on the transfer, or with `settle @role(…)`,
-  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`,
+  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`, `ACCOUNT_HELD`,
   `TRANSFER_NOT_FOUND` or `TRANSFER_REFUSED`, also in the failures of a batch (`BatchFailure.Code`) and in the answer to `POST /batches`. Amounts and balances are strings of digits on every surface, and an amount that is sent as a number is refused.
 - **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
   `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through

@@ -169,7 +169,7 @@ func outsideAnswer(ctx context.Context, status int, err error) (int, map[string]
 		switch said.Code {
 		case CodeTransferNotFound:
 			status = http.StatusNotFound
-		case CodeTransferState, CodeTransferMismatch, CodeTotalNotFilled:
+		case CodeTransferState, CodeTransferMismatch, CodeTotalNotFilled, CodeAccountHeld:
 			status = http.StatusConflict
 		default:
 			status = http.StatusUnprocessableEntity

@@ -106,7 +106,7 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 	// What a ledger counts in, its minimums and its totals are its schema, not
 	// data: a transfer after the reset still obeys them.
 	tables = slices.DeleteFunc(tables, func(t string) bool {
-		return t == "loom_ledgers" || t == "loom_ledger_accounts" || t == "loom_ledger_total_rules"
+		return t == "loom_ledgers" || t == "loom_ledger_accounts" || t == "loom_ledger_transfers" || t == "loom_ledger_total_rules"
 	})
 
 	paging := slices.Contains(tables, "loom_page_scopes")

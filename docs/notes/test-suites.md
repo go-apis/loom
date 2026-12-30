@@ -42,9 +42,13 @@ and some more:
 | | PostgreSQL run: seen | allowed | `LOOM_TEST_STORE=sqlite`: seen | allowed |
 |---|---|---|---|---|
 | root shards, the widest first | 67, 40, 20, 14, 10 | 70, 43, 23, 17, 13 | 43, the others 21 or fewer | 47, the others 25 |
-| e2e shards, the widest first | 62, 46, 39 | 65, 49, 42 | 34, 21, 21 | 38, 25, 25 |
+| `e2e-0` to `e2e-2`, the widest first | 41, 38, 30 | 65, 49, 42 | 20, 20, 14 | 38, 25, 25 |
+| `e2e-3` and `e2e-4`, which begin later | 50, 37 | 54, 45 | 49, 16 | 53, 20 |
 | rest | 16 | 20 | 10 | 12 |
-| all at once | 173 | 342 | 54 | 247 |
+| all at once, when e2e had three shards | 173 | 342 | 54 | 247 |
+
+e2e has five shards. All five beside the root shards would need more than the 600, so `e2e-3` and `e2e-4` begin when the
+root shards are over, and have the connections that those held. What a full run holds is the same as with three.
 
 Which shard is the widest changes with the tests. So with `JOBS` the first of a package, whichever it is, is allowed what the
 widest is, the second what the next one is, and so on: any two root shards are allowed 113, and the two widest opened 107.
@@ -82,6 +86,9 @@ and the times alone say little. Its 96 processors had the load in the last row; 
 After these runs only the limits in four tests of resources, and a comment, were changed. A run since then took no longer in any shard.
 
 The ten slowest tests of the root package are dealt out over its shards first, by the list `slow` in `suite.sh`.
+
+The table is from when e2e had three shards. With the tests of the ledger two of them did not end within the 9 minutes of a
+shard under `-race`, so there are five now, and `slow_e2e` deals out their ten longest tests first.
 
 ## Tests that waited
 

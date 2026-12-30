@@ -95,10 +95,12 @@ var ledgerStatements = map[string]map[string]int{
 
 // waitingStatements is what loom_ledger_pending has added since, for a ledger with a total and without
 // one: its table and index, its row when a transfer is posted that waits, and the end of that row. The
-// last of each Migrate is the table loom_ledger_batch_refusals.
+// last of each Migrate is the table loom_ledger_batch_refusals. The first Migrate also makes the index of
+// the balances that loom ledger rebuild holds. loom_ledger_transfers is a table on PostgreSQL, where each is a statement, and
+// a row for the one transfer. No transfer and no step sends a statement more for that.
 var waitingStatements = map[string]map[string]int{
-	"sqlite":   {"first post": 1, "post": 1, "settle": 1, "fail": 1},
-	"postgres": {"migrate": 3, "migrate again": 2, "first post": 1, "post": 1, "settle": 1, "fail": 1},
+	"sqlite":   {"migrate": 1, "migrate again": 1, "first post": 1, "post": 1, "settle": 1, "fail": 1},
+	"postgres": {"migrate": 6, "migrate again": 4, "first post": 1, "post": 1, "settle": 1, "fail": 1},
 }
 
 // TestLedgerTotals: a ledger without a total sends no more statements than before there were any.

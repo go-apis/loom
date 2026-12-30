@@ -8,7 +8,7 @@ summary: "A ledger is declared in the schema. Each transfer is a stream of its o
 # ADR 0023 — a transfer is a stream, and balances are written with it
 
 This records the decision of [section 5 of the specification](../../specs/loom-ledger.md). The work is done
-in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them, yearly totals and serving them are built.
+in steps. The schema, the generated code, posting a transfer, its later steps, its timeout, reading them, yearly totals, serving them, and proving and repairing them are built.
 
 ## Context
 
@@ -75,8 +75,8 @@ at 8 decimals. An account that only gets or only pays reaches half of that with 
 transfer reads them after it has that lock. It obeys what it reads there, whatever its own build declares. A build whose unit or scale differs is refused at
 its first transfer, and by `Migrate` and `Start` once a transfer is posted. `Start` lets a build in that `Migrate` has not run for, since
 `Migrate` may be called through the running service; it posts nothing until then. `Migrate` of a build with an older
-`Config.Release` leaves the minimums alone, so a rollback does not remove one. `Reset` keeps both tables.
-A service without a ledger gets none of the five tables.
+`Config.Release` leaves the minimums alone, so a rollback does not remove one. `Reset` keeps both tables, and
+`loom_ledger_transfers`, by which verify judges the steps (see below). A service without a ledger gets none of the tables.
 
 ### The later steps
 
@@ -273,11 +273,53 @@ takes the log lock, deletes the account's rows, computes them from its entries, 
 the rows, so none is missed or counted twice. A step that takes off from a transfer which is not counted yet does nothing: the rebuild finds both. The rebuild can stop anywhere, and two of them share the
 work. A read asks in one statement for the rows and whether the total is filled.
 
+### Proving and repairing
+
+**The event alone says what a step wrote.** It has both accounts, the amount and the dates, so `loom ledger verify` works out both entries of a step from it and compares them with what is there. It does not trust a table because
+another one agrees with it: an entry can be wrong while the balance is right, and two entries can be wrong by the same amount.
+
+**One snapshot, read page by page.** Verify is a transaction that only reads, `REPEATABLE READ` on PostgreSQL. In it every step has its entries, so a busy service gives no false alarm and no lock is needed. Steps and entries are read in the same order
+side by side, 500 at a time, and the units of accounts 2000 at a time: an account may have any number of them, so a page of accounts would not do. The steps of a yearly total are compared by their sums and by a fingerprint which does not depend on their order, so an account with a million of them takes no more memory than one with ten.
+No statement of it joins the entries with themselves. Until PostgreSQL has statistics, as after a restore, it may read a whole ledger again for each row of such a join.
+
+**A repair never lowers its guard.** While a balance is wrong, a check of the minimum against it is worth nothing. So `loom ledger rebuild` marks each account that differs (`held` in `loom_ledger_balances`) before it changes anything, and the statement that adds to a balance refuses to
+take from one that is marked and has a minimum. That costs a transfer no statement. Only what is new is refused: a step that is reported has happened. The entries are written next, and a balance only from entries that are right. The same statement that writes the balance ends the hold.
+A rebuild that dies leaves the marks, and each run takes over what it finds. The mark is the id of the run that set it, and no other run ends the hold: that one may have seen a difference which came after this one had compared the entries. So a run that
+ends while there are marks of another one ends with an error, and does not say that all is well.
+
+**The form of each value is checked first, in the database.** SQLite keeps an id in capitals or a name as a blob, which Go reads as the right one and no statement finds. Compared in Go alone, such an entry looks right and is missing in the sum, so a repair would give back
+what was spent. A row with such a value is a difference, and to all that is compared after it the row is not there, as it is not there for a transfer. PostgreSQL has the types, but also dates like `infinity`, which cannot be read, and they are treated the same way.
+The log is checked like that too, all of it on SQLite: a step whose namespace is a blob is in no namespace that a transfer looks into. An entry that no step wrote goes only if the step at its place in the log can be read, and so be written again. Constraints in the tables would not do: a disk does not obey them.
+
+**Each piece is computed and written in one transaction under the log lock.** What was read before the lock only says where to look. So a transfer that commits in between is in the sum, and one after it adds to the new row.
+
+**What the log no longer has is not made up, and not thrown away.** An entry without a step is what an older build leaves that has deleted the stream of a transfer. It also keeps the id from being posted again. So the entry stays and its account stays held until an operator
+says `--drop-lost`. It is lost only if the log has no event with the id of its transfer. An event may have been given another type, aggregate type, service or content, and a list of such damages never ends, so none of these is asked for: any event with that id
+means that the ledger is not sound. That also refuses to forget one step of a transfer whose others are there.
+
+**A step is sound only if Loom would have written it.** `json.Unmarshal` makes a zero of what is missing: a step without `from_id` would move the money of the account zero, and a repair would give the real payer the money back. A list of what may be wrong never ends, so there is none. The step is read, written
+again by the code that posts a step (`posting.own`, `goesOn`, `ledgerContent`), and compared as JSON values, where missing is not null. A later step is written from the first one and what came back so far, so the steps of a transfer have to agree.
+Under the log lock a step comes after the one before it, so its place in the log has to be higher, and the first place is 1. A statement and a total begin to read after 0, so they would leave out a step before that. A transfer that is replaced has to have been over at a lower place than the step that replaces it. For each page one query reads the last step of the transfers that are replaced there, and nothing of it is kept for the next one.
+
+**The store keeps how a transfer was declared.** What Loom would have written depends on the schema of that time: from where to where the transfer goes, whether its first step is `pending` or `settled`, and which fields it has, with the values of each enum. The schema of today does not say that, and the command line has none. So `Migrate` writes each form into `loom_ledger_transfers`
+and never changes or removes one, and a step has to be right by one of the forms of its transfer. Which one it was posted by is not kept: any does. It has to do so as a whole. The event has all fields of all transfers of the ledger, and those without a value are null, so a form also lists the fields that only the other transfers have, and a step without one of its fields is damaged. Only a form from before a field was declared lets a step lack it. A step whose transfer the store does not know is not sound. That costs a transfer nothing.
+
+**A ReturnID that comes twice is found by the database.** A transfer may come back in any number of parts. Within a page their ids are compared in memory. For a transfer that goes on after a page, one query finds the first step that has the id of one before it.
+
+**A log that is broken stops the repair of its ledger.** Which accounts a step moved cannot be known once it is not sound, neither from it nor from its entries, since one of these can be missing or have the id of another account. So nothing is written in that ledger, in no namespace and with no option, and no account
+is let go. That also stops the repair of accounts which have nothing to do with the step. It is the safe side, and ends when the log is restored. The mark is still set on what differs: it changes no number, and without it a balance that is too high could be spent for as long as the log is broken.
+
+**A step can be sound and still not be the one that was written.** Verify reports that its entries say something else, and cannot say which of them was changed. A repair has to know. The balance was written with both: if it is the sum by the log, the entries were changed and are written again. If not, the step counts as not sound. With entries and
+balances changed to match, nothing is left that could tell. An entry that agrees with the step beside one that is missing counts for the step: an entry and a balance that are both damaged have to be repairable.
+
+**No table says of itself that it is not there.** A ledger is looked at if any of `loom_ledgers`, `loom_ledger_accounts`, `loom_ledger_transfers` and `loom_ledger_total_rules` names it, and its totals if their tables are there, whatever `loom_ledgers.totals` says. A row that is missing or cannot be right is a difference of its own kind. A rebuild repairs only the
+flag, which follows from the rules: nothing else says what the declaration was.
+
 ## Consequences
 
 - An append already waits for the log lock, so a busy account adds no second queue. That lock is also
   the limit: transfers of one service are written one after another.
-- Entries and balances are copies of what the log says. They can be compared with it, and written again.
+- Entries and balances are copies of what the log says. They can be compared with it, and written again. That happens only on request.
 - A stream that holds a transfer can never be deleted, archived or thinned out.
 - A build that does not know a ledger cannot read its events. The release floor stops such a build from starting once a
   transfer is posted.
@@ -286,6 +328,9 @@ work. A read asks in one statement for the rows and whether the total is filled.
 
 ## Alternatives
 
+- **Repairing whatever is found, by the service itself.** The difference is the trace of what went wrong, and a repair wipes it out.
+- **Stopping all transfers during a repair, or none.** The first stops a service for one bad row, and with the second an account spends what it does not have.
+- **Verifying under the log lock.** It would need no snapshot, and hold up every transfer for as long as it reads.
 - **The leader looks for transfers whose time is up.** It would need its own claims, retries, dead letters and share of the pool, all of which timers have.
 - **Balances as a projection.** It runs after the commit, so a minimum could only be checked against an old
   number, and two transfers could spend the same money.

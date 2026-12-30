@@ -187,7 +187,7 @@ func oaLedgers(s *schema.Schema, components, paths map[string]any) {
 	components["LedgerRefusal"] = object(map[string]any{
 		"error": text, "details": map[string]any{"type": "object", "additionalProperties": text},
 		"code": map[string]any{"type": "string", "enum": []string{
-			"INSUFFICIENT", "LEDGER_RANGE", "TOTAL_NOT_FILLED", "TRANSFER_MISMATCH", "TRANSFER_NOT_FOUND", "TRANSFER_REFUSED", "TRANSFER_STATE",
+			"ACCOUNT_HELD", "INSUFFICIENT", "LEDGER_RANGE", "TOTAL_NOT_FILLED", "TRANSFER_MISMATCH", "TRANSFER_NOT_FOUND", "TRANSFER_REFUSED", "TRANSFER_STATE",
 		}},
 	})
 	query := func(name string, required bool, of map[string]any) any {

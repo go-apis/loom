@@ -36,7 +36,7 @@ code_tree() {
 }
 if [ "$out" = --code-tree ]; then code_tree; exit; fi
 : "${LOOM_TEST_PG:?provide an isolated PostgreSQL test database}"
-jobs=${JOBS:-root-0 root-1 root-2 root-3 root-4 e2e-0 e2e-1 e2e-2 rest}
+jobs=${JOBS:-root-0 root-1 root-2 root-3 root-4 e2e-0 e2e-1 e2e-2 rest e2e-3 e2e-4}
 skip=''
 case "${WITHOUT_SQLITE:-}" in
 '') ;;
@@ -61,16 +61,18 @@ lanes() { # name of the list: how many of the three processes have a test
 # Both stores together come to less than the 600 of the server that they run on. With
 # -parallel it is the same on every machine. The processes of `again` have any of the
 # tests, so each of them is allowed as many as the widest.
+# e2e-3 and e2e-4 begin when the root shards are over, and have the connections of those.
 if [ -z "${LOOM_SUITE_HOLDS:-}" ]; then
 	if [ "${LOOM_TEST_STORE:-}" = sqlite ]; then
-		root='47 25 25 25 25' e2e='38 25 25' rest=12
+		root='47 25 25 25 25' e2e='38 25 25' late='53 20' rest=12
 	else
-		root='70 43 23 17 13' e2e='65 49 42' rest=20
+		root='70 43 23 17 13' e2e='65 49 42' late='54 45' rest=20
 	fi
-	need=0
+	need=0 roots=0 later=0
 	for job in $jobs; do
 		case "$job" in
-		root-*) need=$((need + ${root%% *})) && root=${root#* } ;;
+		root-*) roots=$((roots + ${root%% *})) && root=${root#* } ;;
+		e2e-[34]) later=$((later + ${late%% *})) && late=${late#* } ;;
 		e2e-*) need=$((need + ${e2e%% *})) && e2e=${e2e#* } ;;
 		rest) need=$((need + rest)) ;;
 		again)
@@ -81,6 +83,7 @@ if [ -z "${LOOM_SUITE_HOLDS:-}" ]; then
 			;;
 		esac
 	done
+	need=$((need + (roots > later ? roots : later)))
 	export LOOM_SUITE_HOLDS=$need
 	exec go run ./internal/e2e/pgroom "$need" sh "$0" "$@"
 fi
@@ -96,8 +99,11 @@ go build $race -o /dev/null ./...
 slow='TestALetterKeepsTheVersionOfItsDelivery TestWorkflowVersionsCountsOldLetters TestTimersAndStepsShareThePool
 	TestDismissRacesARedrive TestWorkflowVersionLegacyDelivery TestResourceDueQueryPlan TestWorkflowVersionDeliveryKeepsItsVersion
 	TestResourceLaunchClaims TestTimerPollsReadNoBacklogAgain TestTwoLettersOfADeliveryMakeOneCall'
+# The same for e2e.
+slow_e2e='TestLedgerVerify TestAHeldResourceWithoutALoopIsReported TestAHeldResourceWithALoopRaisesNoAlarm TestLedgerPost TestLedgerTotals
+	TestDeleteStreamBeforeTheResourceMigration TestLedgerSteps TestACrashDuringStartWaitsForItsClaim TestARenamedDriverIsNotSilent TestLedgerGateway'
 deal() { # list, number of shards, shard
-	awk -v n="$2" -v i="$3" -v slow="$(echo $slow)" '
+	awk -v n="$2" -v i="$3" -v slow="$(case "$1" in */e2e.list) echo $slow_e2e ;; *) echo $slow ;; esac)" '
 		BEGIN { for (k = split(slow, names, " "); k > 0; k--) { at = (k - 1) % n; shard[names[k]] = int((k - 1) / n) % 2 ? n - 1 - at : at } }
 		($1 in shard ? shard[$1] : ++others % n) == i' "$1"
 }
@@ -147,15 +153,22 @@ again() {
 		[ -z "$tests" ] || { one_by_one $tests & pids="$pids $!"; }
 	done
 }
+later='' roots=''
 for job in $jobs; do
 	case "$job" in
 	again) again ;;
-	root-[0-4]) shard "$job" . 5 ;;
-	e2e-[0-2]) shard "$job" ./internal/e2e 3 ;;
+	root-[0-4]) shard "$job" . 5 && roots="$roots $!" ;;
+	e2e-[0-2]) shard "$job" ./internal/e2e 5 ;;
+	e2e-[34]) later="$later $job" ;;
 	rest) run rest $(go list ./... | grep -vxF -e "$module" -e "$module/internal/e2e") ;;
 	*) echo "no job $job" >&2; exit 1 ;;
 	esac
 done
+others=$pids pids=$roots
+for pid in $roots; do others=$(echo " $others " | sed "s/ $pid / /"); done
+[ -z "$later" ] || finish
+pids="$pids $others"
+for job in $later; do shard "$job" ./internal/e2e 5; done
 finish
 
 cat "$out"/json/* > "$out/all.json"

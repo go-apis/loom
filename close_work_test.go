@@ -387,7 +387,7 @@ var closeOther = strings.Fields(`
 	Reactions ReadProjectionPage ReadTrustedProjectionPage RebuildOperationView Record Registry
 	RehearseRestoreStream ResourceBarrier ResourceBinding ResourceControllerElsewhere Resources Retries
 	RunnersBehind ServeFile Setting SettingBool SettingFloat SettingHistory SettingInt SettingString
-	SettingValue Settings Statement Status Total TotalChanges Totals Transfer VerifyArchiveScope VerifyArchives VerifyReplaySample Watch WatchReplay
+	SettingValue Settings Statement Status Total TotalChanges Totals Transfer VerifyArchiveScope VerifyArchives VerifyLedgers VerifyReplaySample Watch WatchReplay
 	WorkflowInbox WorkflowRecords WorkflowVersions
 
 	Close Every ClearAggregateCache ClearArchiveCache

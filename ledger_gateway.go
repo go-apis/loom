@@ -673,6 +673,8 @@ func refusingAccount(err error) *LedgerAccount {
 		return &err.Account
 	case *LedgerRangeError:
 		return &err.Account
+	case *AccountHeldError:
+		return &err.Account
 	}
 	return nil
 }
@@ -742,6 +744,8 @@ const (
 	CodeTransferMismatch = "TRANSFER_MISMATCH"
 	// CodeLedgerRange — see LedgerRangeError.
 	CodeLedgerRange = "LEDGER_RANGE"
+	// CodeAccountHeld — see AccountHeldError.
+	CodeAccountHeld = "ACCOUNT_HELD"
 	// CodeTotalNotFilled — see TotalNotFilledError.
 	CodeTotalNotFilled = "TOTAL_NOT_FILLED"
 	// CodeTransferNotFound: there is no transfer with this id that the caller may read.
@@ -819,6 +823,7 @@ func LedgerOutside(ctx context.Context, err error) error {
 	var state *TransferStateError
 	var mismatch *TransferMismatchError
 	var tooLarge *LedgerRangeError
+	var held *AccountHeldError
 	var notFilled *TotalNotFilledError
 	if !inCommand {
 		// a query, or what the caller says is wrong by itself
@@ -863,6 +868,11 @@ func LedgerOutside(ctx context.Context, err error) error {
 			return refused
 		}
 		return refusal(CodeLedgerRange, tooLarge, accountDetails(tooLarge.Account, "unit", tooLarge.Unit, "amount", amountText(tooLarge.Amount), "total", tooLarge.Total)...)
+	case errors.As(failed.err, &held):
+		if !g.readsAll(ctx, failed.namespace, held.Account) {
+			return refused
+		}
+		return refusal(CodeAccountHeld, held, accountDetails(held.Account, "unit", held.Unit)...)
 	case errors.As(failed.err, &state):
 		if state.State == "" || !failed.readsTransfer(ctx, state.TransferID) {
 			return failed.notFound(ctx, state.TransferID)
@@ -907,10 +917,11 @@ func LedgerOutside(ctx context.Context, err error) error {
 func byLedger(err error) bool {
 	var short *InsufficientError
 	var tooLarge *LedgerRangeError
+	var held *AccountHeldError
 	var state *TransferStateError
 	var mismatch *TransferMismatchError
 	var ask *ledgerAskError
-	return errors.As(err, &short) || errors.As(err, &tooLarge) || errors.As(err, &state) || errors.As(err, &mismatch) ||
+	return errors.As(err, &short) || errors.As(err, &tooLarge) || errors.As(err, &held) || errors.As(err, &state) || errors.As(err, &mismatch) ||
 		errors.As(err, &ask) || errors.Is(err, errNotPosted)
 }
 

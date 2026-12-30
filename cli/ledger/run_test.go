@@ -3,16 +3,19 @@ package ledger_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/cli/ledger"
@@ -115,7 +118,7 @@ func TestLedgerRebuild(t *testing.T) {
 
 		for want, args := range map[string][]string{
 			"ledger rebuild [--ledger NAME]": nil,
-			`no command "verify"`:            {"verify"},
+			`no command "prove"`:             {"prove"},
 			`takes no "now"`:                 {"rebuild", "now"},
 			"no such total":                  {"rebuild", "--total", "earnings"},
 			"not defined: -service":          {"rebuild", "--service", "Books"},
@@ -195,22 +198,121 @@ func TestLedgerLists(t *testing.T) {
 	})
 }
 
+// TestLedgerVerify damages an entry and a balance. verify prints what differs and fails, as the loom binary does
+// too, which changes nothing. rebuild repairs it, and keeps an entry that only it knows of until it is told to drop it.
+func TestLedgerVerify(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		c := open(t, store, books.NewRegistry())
+		service := c.Registry().Service
+		customer := uuid.New()
+		bought := &booksgen.PostPurchase{Namespace: "eu", TransferID: uuid.New(), Customer: booksgen.CreditsCustomer(customer), Amount: 9007199254740993}
+		if err := c.Dispatch(t.Context(), bought); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range printed(t, c, "rebuild") {
+			if !strings.Contains(l, `"done":true`) {
+				t.Errorf("filling the totals printed %s", l)
+			}
+		}
+		exec := func(stmt string) {
+			t.Helper()
+			if store.Postgres() {
+				if _, err := store.DB.Exec(t.Context(), stmt); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			db, err := sql.Open("sqlite", store.SQLitePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		verify := func(what string, differs bool, want ...string) {
+			t.Helper()
+			for _, client := range []*loom.Client{c, nil} {
+				args := []string{"verify"}
+				if client == nil {
+					args = append(append(args, "--service", service), alone(t, store)...)
+				}
+				var out bytes.Buffer
+				err := ledger.Run(t.Context(), client, args, &out)
+				lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+				if errors.Is(err, loom.ErrLedgerDiffers) != differs || !differs && err != nil || len(lines) != len(want) {
+					t.Fatalf("%s: verify printed\n%s%v", what, out.String(), err)
+				}
+				for i, text := range want {
+					if !strings.Contains(lines[i], text) {
+						t.Errorf("%s: line %d is\n%s\nwant it with %s", what, i+1, lines[i], text)
+					}
+				}
+			}
+		}
+		verify("sound", false, `{"steps":1,"balances":2,"totals":0,"differences":0}`)
+		exec(`UPDATE loom_ledger_entries SET available=available+1 WHERE account='customer'`)
+		verify("an entry", true, `"kind":"entry"`, `"kind":"balance"`, `"differences":2}`)
+		exec(`UPDATE loom_ledger_balances SET available=available+1000 WHERE account='customer'`)
+		verify("a balance", true, `"kind":"entry"`, `"kind":"balance"`, `"differences":2}`)
+		got := printed(t, c, "rebuild", "--ledger", "Credits")
+		if want := []string{
+			`{"ledger":"Credits","held":1,"accounts":0,"done":false}`,
+			`{"ledger":"Credits","held":1,"steps":1,"accounts":1,"done":true}`,
+		}; !slices.Equal(got, want) {
+			t.Errorf("rebuild printed\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		verify("repaired", false, `"differences":0}`)
+
+		exec(`DELETE FROM loom_events WHERE aggregate_id='` + bought.TransferID.String() + `'`)
+		verify("lost", true, `"kind":"entry"`, `"kind":"entry"`, `"differences":2}`)
+		if err := ledger.Run(t.Context(), c, []string{"rebuild"}, io.Discard); err == nil || !strings.Contains(err.Error(), "--drop-lost") {
+			t.Errorf("rebuild of a step that is gone: %v", err)
+		}
+		verify("lost, and held", true, `"kind":"entry"`, `"kind":"entry"`, `"kind":"held"`, `"kind":"held"`, `"differences":4}`)
+		printed(t, c, "rebuild", "--drop-lost")
+		verify("dropped", false, `{"steps":0,"balances":0,"totals":0,"differences":0}`)
+
+		if err := ledger.Run(t.Context(), c, []string{"verify"}, &closedPipe{}); !errors.Is(err, errPipe) {
+			t.Errorf("an output that fails: %v", err)
+		}
+		service = "Boks"
+		if err := ledger.Run(t.Context(), nil, append([]string{"verify", "--service", service}, alone(t, store)...), io.Discard); err == nil || !strings.Contains(err.Error(), "no ledger of service Boks") {
+			t.Errorf("another service: %v", err)
+		}
+	})
+}
+
+// printed runs a command that must succeed, and has the lines that it prints.
+func printed(t *testing.T, c *loom.Client, args ...string) []string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := ledger.Run(t.Context(), c, args, &out); err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, out.String())
+	}
+	return strings.Split(strings.TrimSpace(out.String()), "\n")
+}
+
+// alone is how the loom binary is told of the store.
+func alone(t *testing.T, store e2e.ResourceStore) []string {
+	if !store.Postgres() {
+		return []string{"--sqlite", store.SQLitePath}
+	}
+	cfg := store.DB.Config().ConnConfig
+	t.Setenv("PGHOST", cfg.Host)
+	t.Setenv("PGPORT", strconv.Itoa(int(cfg.Port)))
+	t.Setenv("PGUSER", cfg.User)
+	t.Setenv("PGPASSWORD", cfg.Password)
+	t.Setenv("PGDATABASE", cfg.Database)
+	return []string{"--postgres"}
+}
+
 // TestLedgerRebuildAlone runs it as the loom binary does, which has none of the service's code.
 func TestLedgerRebuildAlone(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		c, one := paid(t, store, 3)
-		args := []string{"rebuild", "--service", c.Registry().Service}
-		if !store.Postgres() {
-			args = append(args, "--sqlite", store.SQLitePath)
-		} else {
-			cfg := store.DB.Config().ConnConfig
-			t.Setenv("PGHOST", cfg.Host)
-			t.Setenv("PGPORT", strconv.Itoa(int(cfg.Port)))
-			t.Setenv("PGUSER", cfg.User)
-			t.Setenv("PGPASSWORD", cfg.Password)
-			t.Setenv("PGDATABASE", cfg.Database)
-			args = append(args, "--postgres")
-		}
+		args := append([]string{"rebuild", "--service", c.Registry().Service}, alone(t, store)...)
 		var out bytes.Buffer
 		if err := ledger.Run(t.Context(), nil, args, &out); err != nil || strings.Count(out.String(), `"accounts":3,"done":true`) != 2 {
 			t.Fatalf("%v\n%s", err, out.String())

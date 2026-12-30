@@ -625,6 +625,11 @@ func testGatewayCodes(t *testing.T, o *outside) {
 	o.who["customer"].Attrs["kind"] = "customer"
 	all("customer", "PostUnlock", step(uuid.New(), fmt.Sprintf(`,"customer":%q,"amount":"9007199254740993"`, o.buyer)), "INSUFFICIENT", 422,
 		`"available":"5"`, `"asked":"9007199254740993"`, `"min":"0"`, "all in smallest parts", `"account_id":"`+o.buyer.String()+`"`)
+	hold := func(id string) { o.exec(`UPDATE loom_ledger_balances SET held=` + id + ` WHERE account='customer'`) }
+	hold(`'` + uuid.NewString() + `'`)
+	all("customer", "PostUnlock", step(uuid.New(), fmt.Sprintf(`,"customer":%q,"amount":"1"`, o.buyer)), "ACCOUNT_HELD", 409,
+		`"account":"customer"`, `"unit":"credit"`, `"account_id":"`+o.buyer.String()+`"`)
+	hold("NULL")
 	all("finance", "ReturnPayouts", step(paid.TransferID, fmt.Sprintf(`,"return_id":%q,"reason":"r","amount":"1"`, uuid.New())), "TRANSFER_STATE", 409, `"state":"pending"`, `"asked":"returned"`)
 	none := uuid.New()
 	all("finance", "SettlePayouts", step(none, ""), "TRANSFER_NOT_FOUND", 404, none.String())
@@ -648,7 +653,7 @@ func testGatewayNothingLearned(t *testing.T, o *outside) {
 			if answer != answers[0] {
 				t.Errorf("%s: one answer is\n%s\nand another\n%s", what, answers[0], answer)
 			}
-			for _, word := range []string{"available", "INSUFFICIENT", "MISMATCH", "STATE", "RANGE", "differs", "pending", "settled", "-1152"} {
+			for _, word := range []string{"available", "INSUFFICIENT", "MISMATCH", "STATE", "RANGE", "held", "HELD", "differs", "pending", "settled", "-1152"} {
 				if strings.Contains(answer, word) {
 					t.Errorf("%s: %q is said: %s", what, word, answer)
 				}
@@ -672,14 +677,17 @@ func testGatewayNothingLearned(t *testing.T, o *outside) {
 	same("settle over MCP", tool...)
 	o.says("settle", rest[0], "404 ", "TRANSFER_NOT_FOUND")
 
-	// post: the id is taken, the org has too little, the balance has no room. The org keeps
+	// post: the id is taken, the org has too little, it is held, the balance has no room. The org keeps
 	// -2^60 or more
 	o.exec(`UPDATE loom_ledger_accounts SET minimum=-10 WHERE ledger='Payouts' AND account='org'`)
 	taken, short := o.pays("clerk", settled.TransferID, `"5"`), o.pays("clerk", uuid.Nil, `"9"`)
+	o.exec(`UPDATE loom_ledger_balances SET held='` + uuid.NewString() + `' WHERE account='org'`)
+	held := o.pays("clerk", uuid.Nil, `"5"`)
+	o.exec(`UPDATE loom_ledger_balances SET held=NULL`)
 	o.exec(`UPDATE loom_ledger_accounts SET minimum=NULL WHERE ledger='Payouts' AND account='org'`)
 	full := o.pays("clerk", uuid.Nil, `"4611686018427387903"`)
 	for what := range taken {
-		same("post over "+what, taken[what], short[what], full[what])
+		same("post over "+what, taken[what], short[what], held[what], full[what])
 		o.says("post over "+what, taken[what], "TRANSFER_REFUSED")
 	}
 	// what is wrong by itself is said, and the same if the id is taken

@@ -65,7 +65,14 @@ limits separate from normal project loading. For schema branches see
 | Unit, scale and minimums as the store keeps them | [ledger store](../../ledger_store.go) | `migrateLedgers` |
 | Yearly totals: what a step adds or takes off, and their rules as the store keeps them | [totals](../../ledger_total.go) | `countStep` |
 | Reads of a total, now and as recorded by a position | [reads](../../ledger_total_read.go) | `TotalChanges` |
-| Filling a total that was declared later | [rebuild](../../ledger_total_rebuild.go) | `RebuildLedgers` |
+| Comparing the log, entries, balances and totals | [verify](../../ledger_verify.go) | `VerifyLedgers` |
+| What a step in the log has to have written | [logged steps](../../ledger_verify_steps.go) | `loggedEntries` |
+| Whether a step in the log is what Loom would have written | [step reader](../../ledger_step_reader.go) | `stepReader` |
+| How each transfer was declared, as the store keeps it | [transfer forms](../../ledger_transfer_form.go) | `transferForm` |
+| Sound steps that their entries contradict | [doubts](../../ledger_doubts.go) | `ledgerDoubts` |
+| What the store declares of a ledger, and whether it can be right | [declared](../../ledger_declared.go) | `declaredLedgers` |
+| Holding accounts that differ, and writing them again | [rebuild](../../ledger_rebuild.go) | `RebuildLedgers` |
+| Filling a total that was declared later | [totals](../../ledger_total_rebuild.go) | `rebuildAccountTotal` |
 | Who outside may read a ledger or move money, and what an error tells them | [ledger gateway](../../ledger_gateway.go) | `LedgerOutside` |
 | What a ledger refused of a batch | [batch refusals](../../ledger_batch.go) | `batchRefusals` |
 | Ledgers over HTTP, and which routes show nothing of one | [ledger API](../../api_ledger.go) | `showsNoLedger` |

@@ -40,10 +40,7 @@ func (t *transferTimeout) CommandTarget() (string, uuid.UUID) { return t.Namespa
 // startsWaiting notes that a transfer was posted and is pending. Its time runs from when it was
 // recorded, and a timeout that is declared later is not for it.
 func (c *Client) startsWaiting(ctx context.Context, tx Tx, p *posting, evt *Event) error {
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_ledger_pending (service, namespace, ledger, transfer_id, transfer, global_seq, recorded_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		c.reg.Service, p.namespace, p.ledger.Name, p.id, p.transfer.Name, evt.GlobalSeq, evt.At); err != nil {
+	if err := c.addPending(ctx, tx, p.ledger.Name, p.transfer.Name, evt); err != nil {
 		return err
 	}
 	if p.transfer.Timeout <= 0 {
@@ -53,6 +50,14 @@ func (c *Client) startsWaiting(ctx context.Context, tx Tx, p *posting, evt *Even
 		Command: &transferTimeout{Ledger: p.ledger.Name, Namespace: p.namespace, TransferID: p.id},
 		at:      evt.At.Add(p.transfer.Timeout),
 	}, evt.Meta)
+}
+
+func (c *Client) addPending(ctx context.Context, tx Tx, ledger, transfer string, first *Event) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO loom_ledger_pending (service, namespace, ledger, transfer_id, transfer, global_seq, recorded_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		c.reg.Service, first.Namespace, ledger, first.AggregateID, transfer, first.GlobalSeq, first.At)
+	return err
 }
 
 // endsWaiting notes that a pending transfer has settled or failed. Its timer goes too, if this build

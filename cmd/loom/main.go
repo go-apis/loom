@@ -8,7 +8,8 @@
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
 //	loom rewrap           re-wrap sealed data keys under a new KeyWrapper
 //	loom resources list   list a running service's held resources, redacted
-//	loom ledger rebuild   fill the yearly totals that were declared after transfers were posted
+//	loom ledger verify    compare the log, the entries, the balances and the yearly totals; exit 1 if anything differs
+//	loom ledger rebuild   write again what differs, and fill the yearly totals that were declared after transfers were posted
 //	loom ledger balances|pending|overdrawn   what the accounts have, what waits, and what is below its minimum
 //	loom workflow         inspect workflow status, one instance or its waiting reactions within a namespace, and versions in use
 package main
@@ -105,7 +106,8 @@ func usage() {
 func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "usage: loom init <service>")
 	fmt.Fprintln(out, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
-	fmt.Fprintln(out, "       loom ledger rebuild --service NAME (--sqlite FILE | --postgres) [--ledger NAME] [--total NAME] [--all]")
+	fmt.Fprintln(out, "       loom ledger verify --service NAME (--sqlite FILE | --postgres)")
+	fmt.Fprintln(out, "       loom ledger rebuild --service NAME (--sqlite FILE | --postgres) [--ledger NAME] [--total NAME] [--all] [--drop-lost]")
 	fmt.Fprintln(out, "       loom ledger balances|pending|overdrawn --service NAME (--sqlite FILE | --postgres) [--older-than AGE]")
 	fmt.Fprintln(out, "       loom workflow <status|inspect|retries|versions> --help")
 	fmt.Fprintln(out, "       loom workflow <migrate|redrive> --help (application-bound operator command)")

@@ -540,11 +540,14 @@ it was counted. `Client.Total` and `Client.Totals` read it, also as it was known
 
 REST, GraphQL and MCP serve balances, statements, totals and transfers. `@role` and `@allow` on an account say who may read it, and on a transfer who may post
 one: without them, its command is closed to callers from outside. Amounts travel as strings of digits, and a refusal has a code ([more](../README.md#serving-a-ledger)).
+
+`loom ledger verify` proves every entry, balance and total against the log while the service runs, and fails if anything differs. `loom ledger rebuild` writes what differs again, and until an
+account is right nothing new is taken from it if it has a `min`. If a step in the log is not what Loom would have written, it leaves that ledger alone ([more](../README.md#proving-the-balances)).
 The console, `loom ledger balances`, `pending` and `overdrawn` show an operator what the accounts have, what waits and what is below its minimum.
 
 Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
 changes the other side of a transfer; a list of the transfers that were counted already; a job that looks for
-payments that got stuck; a resolver that turns a balance into text; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service.
+payments that got stuck; a resolver that turns a balance into text; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service; a script that adds up the entries at night and compares them with the balances.
 
 ```
 // before: one number, changed by hand

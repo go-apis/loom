@@ -720,6 +720,9 @@ func testTotalsBetween(t *testing.T, b *ledgerBooks) {
 		}
 	}
 	b.Client = wagesBuild(t, b.store, declares)
+	if err := b.Migrate(t.Context()); err != nil { // or the store does not know that such a step is right
+		t.Fatal(err)
+	}
 	gift := *lend
 	gift.TransferID, gift.Amount = uuid.New(), 1000
 	b.must(&gift)

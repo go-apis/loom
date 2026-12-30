@@ -411,6 +411,11 @@ return loom.Issue(&loomgen.PostPay{
   @role(clerk) { … }`, `settle @role(clerk)`, `fail @role(…)`, `return @role(…)`.
 - Outside, an amount is a string of digits, `"1250"`, in both directions. Never turn it into a JavaScript number: use
   `BigInt`. A refusal has a code, such as `INSUFFICIENT`: decide on that, and not on the text.
+- Never write to a `loom_ledger_*` table. `loom ledger verify`, or `Client.VerifyLedgers` in
+  a nightly `Client.Every`, proves them against the log, and fails if anything differs. `loom ledger rebuild` repairs them, and is an
+  operator's decision. Until then a transfer out of such an account may be a `*loom.AccountHeldError` (`ACCOUNT_HELD`): try it again later.
+  If one step in the log is not as Loom wrote it, a rebuild writes nothing in that ledger until the log is restored.
+- Run `Migrate` before a build that adds or changes a transfer or its `fields` posts: it keeps how each was declared, and verify judges the steps by that. The values of its enums are kept with it.
 - Do not change a ledger's unit or scale: the old numbers would mean
   other amounts. Declare another ledger.
 

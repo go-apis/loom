@@ -705,6 +705,7 @@ settle @role(clerk, finance)
 | `LEDGER_RANGE` | 422 | `*loom.LedgerRangeError` |
 | `TRANSFER_STATE` | 409 | `*loom.TransferStateError` |
 | `TRANSFER_MISMATCH` | 409 | `*loom.TransferMismatchError` |
+| `ACCOUNT_HELD` | 409 | `*loom.AccountHeldError`: [a rebuild](#proving-the-balances) has not put its balance right yet |
 | `TOTAL_NOT_FILLED` | 409 | `*loom.TotalNotFilledError` |
 | `TRANSFER_NOT_FOUND` | 404 | no transfer with this id that the caller may read |
 | `TRANSFER_REFUSED` | 422 | refused, for a reason that this caller may not read |
@@ -738,9 +739,60 @@ After the zone come the step that counts, `pending` or `settled`, and the transf
   `Migrate` and `Start` refuse others under the same name. Declare another total instead. One that is no longer declared stays in the store, and is still kept.
 - **A total that is declared after transfers were posted has to be filled**: run `loom ledger rebuild --service NAME --postgres` (it takes the PG environment variables), or
   `--sqlite FILE`, as `loom ledger balances`, `pending` and `overdrawn` do, which list what their names say. In the service, `cli/ledger.Run` and `Client.RebuildLedgers` do the same. Until it is done, a read is a `*loom.TotalNotFilledError`. Transfers go on
-  meanwhile, and it can be stopped and run again: it goes on with the next account. `--all` also writes the totals again that are filled.
+  meanwhile, and it can be stopped and run again: it goes on with the next account. Of a total that is filled it writes only the accounts that [differ](#proving-the-balances), and with `--all` every one.
 - **A total refuses a new transfer only if what a year has counted would not fit 64 bits**: a `*loom.LedgerRangeError` with the `Total`. It never refuses a later step. If one
   finds that something other than Loom has changed the rows of a total, the step is recorded, an error is logged, and the total is not read until a rebuild.
+
+### Proving the balances
+
+The log says what is right. Entries, balances and yearly totals are written with it, and only something other than Loom, such as SQL by hand, a disk or a restore of some of the tables, makes them differ.
+
+**`loom ledger verify --service NAME (--postgres | --sqlite FILE)`** compares each entry with its step in the log, each balance with the sum of its entries, and each yearly total with the entries that it
+counts, and checks that the balances of each unit in a namespace add up to zero. It prints one JSON line for each difference, then one with what it has compared, and ends with an error if there was any difference, also if an entry is wrong and the balance is right.
+
+- **It changes nothing and runs beside a busy service.** It reads one snapshot and takes no lock, so a transfer that commits meanwhile is no difference. It keeps a page of steps or units in memory, whatever the size of the ledger, however many units an account has and however often a transfer came back.
+  On PostgreSQL a snapshot keeps `VACUUM` from cleaning up for as long as it is open, so run it when that is no trouble.
+- **In the service** it is `Client.VerifyLedgers`, which gives each `loom.LedgerDifference` to a function, and whose error is then `loom.ErrLedgerDiffers`. Run it regularly, and raise an alert if it fails.
+
+| `kind` | What differs |
+| --- | --- |
+| `entry` | an entry is not what its step says, is missing, belongs to no step, or is in a form that Loom does not write |
+| `pending` | the list of what is pending has a transfer too many, too few, or a wrong one |
+| `balance` | a balance is not the sum of its entries |
+| `unit` | the balances of a unit do not add up to zero |
+| `total` | a yearly total or its steps are not what the entries say, or it is not filled yet |
+| `held` | a rebuild holds the account, or was stopped |
+| `log` | the log itself lacks a step or has one that is not sound (see below). With an account it is an entry of such a step. Nothing repairs that but a backup |
+| `declaration` | what the store declares of the ledger cannot be right: a row of `loom_ledgers`, `loom_ledger_accounts` or `loom_ledger_transfers` is missing, a value is one that Loom does not write, a unit, scale or total is not that of this build, or `loom_ledgers.totals` does not say whether the ledger has totals |
+
+**A step in the log is sound only if it is what Loom itself would have written.** It is read, written again by the code that posts a step, and the two are compared as JSON values: no field may be missing, null, extra, of another type or in another spelling. Its columns are checked too, and the steps of
+one transfer have to follow each other without a gap, stand in the log in that order, none before its first place, which is 1, and agree in amount, unit, accounts, transfer name and declared fields. If a step `replaces` a transfer, that one has to be of the same ledger and namespace, and has to have failed or come back in full earlier in the log.
+
+- **The store keeps how each transfer was declared**: `Migrate` writes its accounts, whether it is instant, and its fields with their types and the values of each enum, and keeps every earlier form beside the new one. A step has to be right by one of these. So the standalone command finds the same as `Client.VerifyLedgers` in the service, a field that no transfer ever had is
+  an error in both, and a schema that adds, drops or changes a field, or makes a transfer instant, causes no false alarm. Run `Migrate` before such a build posts: a step whose transfer the store does not know as it was posted is not sound until then.
+- **One thing only the service knows**: what this build itself declares. It compares that with the store if its `Config.Release` is not older than the newest that the store has seen.
+- **A step fits one kept form as a whole**: all fields of that form are there and none more, each with its type. Loom writes every field into a step, `null` if it has no value or belongs to another transfer of the ledger, so a field that is missing is damage, also if all steps of a transfer lack it, or its only one.
+  A step may lack a field only if an earlier form lacked it, as that of a build from before the field was declared.
+- **What it cannot see.** The log is what all is compared with. So a step that was changed into another sound step, with its entries changed to match, is not found by verify. If the entry that would contradict it is only taken out, verify finds that, and a rebuild believes the step. Neither is a change found to what no table repeats, if the step stays sound: the reason, the id of a return, or the value of a declared field of a transfer that has only one step, also if it is
+  made null. A field that is taken out of all steps of a transfer is found, unless the steps then fit an earlier form of it, from before the field was declared. Nor is a step whose event has another id, name and place, once its entries are gone too. The checks named here are all that there are: damage that keeps every one of these rules is not seen.
+
+**`loom ledger rebuild`** writes again what differs, and nothing in Loom runs it by itself. `--ledger` leaves out the others. Find out first what has changed the tables: the difference is the trace of it.
+
+- **An account that differs is held first.** Until its balance is right, a new transfer out of it is refused with a `*loom.AccountHeldError` if the account has a `min`, since nobody knows what it may spend. What comes in, later steps, accounts
+  without a `min` and all other accounts go on.
+- **It can be stopped at any moment.** What was held stays held, and the next run goes on with it. Each balance is computed and written in one transaction under the log lock, so no transfer is lost or counted twice. An account with very many entries holds up
+  all transfers of the service for as long as it takes to add these up.
+- **An entry whose transfer is gone from the log stays**, its account stays held, and the run ends with an error: it is the last trace of a transfer. Restore the log if you can. `--drop-lost` removes such entries, and a transfer with the same id can then be posted
+  again. An entry is lost only if the log has no event at all with the id of its transfer. If it has one, of whatever type, aggregate type, service or content, that may be the step, and without the entry money that was spent would come back. So the ledger is then not sound: `verify` names the event, and see the next point.
+- **If one step of a ledger is not sound or is missing, nothing is written in that ledger**, in no namespace, also with `--drop-lost` or `--ledger`: no entry, balance or total, and no account is let go. The run names the steps and ends with an error. Nobody can know which accounts such a step moved, so a repair could give money back that
+  was spent. That is stricter than some accounts need, and money that comes from a wrong repair is worse. Only the hold is still set on the accounts there that differ, so that a balance that is too high is not spent. Other ledgers are repaired. Restore the log and run it again.
+- **The same goes for a `declaration`**, but for `loom_ledgers.totals`: a rebuild sets that right by the rules that the store has, before it writes the totals.
+- **A step that its entries contradict** may have been changed itself, though it is sound: both say one and the same other step, or none that is left says this one. If the balances agree with the log, the entries are written again. If not, the step counts as not sound. If you are sure that the log is right, delete the two entries by hand and run the rebuild again: an entry that is missing contradicts nothing.
+- **A value that Loom does not write counts as missing.** SQLite takes any value in any column, so an id in capitals or a name stored as a blob looks right and is found by no transfer. Verify names such a row, and what should be there as missing. A rebuild
+  removes the row and writes the right one from the log. A step in the log with such a value is not sound. An entry like that whose step is gone stays as well, and then every account that differs in its ledger and namespace stays held, unless you say `--drop-lost`.
+- **Two runs may overlap.** Each takes over the accounts that it finds held. One that ends while another run, or one that was stopped, still holds an account ends with an error: start it again once no other one runs.
+- **Rows that belong to nothing go**: a total of an account that no transfer has paid, or one that the store does not declare.
+- **SQLite has one writer at a time.** Stop the service before you run it on its file, or call `Client.RebuildLedgers` in the service.
 
 ## Series: time-series observations
 

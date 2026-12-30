@@ -30,6 +30,19 @@ func (e *InsufficientError) Error() string {
 	return fmt.Sprintf("%s has %d %s available and must keep %d: %d is too much, all in smallest parts", e.Account, e.Available, e.Unit, e.Min, e.Asked)
 }
 
+// AccountHeldError refuses a new transfer out of an account that has a minimum, while loom ledger
+// rebuild (Client.RebuildLedgers) holds it: its balance was not the sum of its entries, so what
+// it has is not known until it is put right. If a rebuild was stopped, run it again. Nothing of the unit
+// of work is kept. The later steps of a transfer, and what is paid in, are not refused.
+type AccountHeldError struct {
+	Account LedgerAccount
+	Unit    string
+}
+
+func (e *AccountHeldError) Error() string {
+	return fmt.Sprintf("%s is held in %s: its balance was not right, and nothing is taken from it until loom ledger rebuild has written it again", e.Account, e.Unit)
+}
+
 // TransferMismatchError refuses a transfer whose TransferID another one has. It also
 // refuses a step that the transfer has taken already, if it was reported in another way:
 // with another date or reason, or a return of another amount under the same ReturnID. The
@@ -191,19 +204,30 @@ func readPosting(l *LedgerDef, t *LedgerTransferDef, cmd Command) (*posting, err
 		return nil, errNoTransferID
 	}
 	// what is left are the declared fields
-	said := map[string]any{
-		"transfer": t.Name, "from": p.from.Name, "from_id": p.from.ID, "to": p.to.Name, "to_id": p.to.ID,
-		"amount": p.amount, "unit": p.unit,
+	return p, writeFields(p.content, p.own())
+}
+
+// own is what Loom itself writes of a transfer in its first step, besides the dates. Verify writes a step
+// again with it (stepReader).
+func (p *posting) own() map[string]any {
+	own := map[string]any{
+		"transfer": p.transfer.Name, "from": p.from.Name, "from_id": p.from.ID, "to": p.to.Name, "to_id": p.to.ID,
+		"amount": p.amount, "unit": p.unit, "replaces": nil,
 	}
 	if p.replaces != uuid.Nil {
-		said["replaces"] = p.replaces
+		own["replaces"] = p.replaces
 	}
-	for field, v := range said {
-		if p.content[field], err = json.Marshal(v); err != nil {
-			return nil, err
+	return own
+}
+
+// writeFields writes fields of a step into its content, over those of the same name.
+func writeFields(content map[string]json.RawMessage, fields map[string]any) (err error) {
+	for field, v := range fields {
+		if content[field], err = json.Marshal(v); err != nil {
+			return err
 		}
 	}
-	return p, nil
+	return nil
 }
 
 // problem is why a new transfer cannot be posted, whatever the balances are.
@@ -336,14 +360,11 @@ func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, me
 	}
 
 	at, recorded := c.stepDates(p.at)
-	event, step := l.Pending, "pending"
-	payer := ledgerCounters{Available: -p.amount, Balance: -p.amount, PendingOut: p.amount, MovedOut: p.amount}
-	receiver := ledgerCounters{Balance: p.amount, PendingIn: p.amount, MovedIn: p.amount}
+	event, step := l.Pending, TransferPending
 	if p.transfer.Instant {
-		event, step = l.Settle.Event, "settled"
-		payer = ledgerCounters{Available: -p.amount, Balance: -p.amount, MovedOut: p.amount}
-		receiver = ledgerCounters{Available: p.amount, Balance: p.amount, MovedIn: p.amount}
+		event, step = l.Settle.Event, TransferSettled
 	}
+	payer, receiver := stepCounters(step, true, p.amount)
 	payload, err := c.ledgerEvent(event, p.content, at, at)
 	if err != nil {
 		return nil, err
@@ -363,7 +384,7 @@ func (c *Client) postNew(ctx context.Context, tx Tx, p *posting, cmd Command, me
 	}
 
 	changes := []ledgerChange{{account: p.from, by: payer, minimum: minimum}, {account: p.to, by: receiver}}
-	entry := ledgerEntry{evt: evt, transfer: p.transfer.Name, step: step, unit: p.unit, at: at, countsFrom: at}
+	entry := ledgerEntry{evt: evt, transfer: p.transfer.Name, step: string(step), unit: p.unit, at: at, countsFrom: at}
 	err = c.writeLedgerStep(ctx, tx, entry, changes)
 	var refused refusedAccounts
 	if errors.As(err, &refused) {
@@ -397,11 +418,7 @@ func (c *Client) ledgerEvent(event string, content map[string]json.RawMessage, a
 		return nil, &UnknownEventError{Type: event}
 	}
 	content = maps.Clone(content)
-	var err error
-	if content["at"], err = json.Marshal(at); err != nil {
-		return nil, err
-	}
-	if content["counts_from"], err = json.Marshal(countsFrom); err != nil {
+	if err := writeFields(content, map[string]any{"at": at, "counts_from": countsFrom}); err != nil {
 		return nil, err
 	}
 	raw, err := json.Marshal(content)

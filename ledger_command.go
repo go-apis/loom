@@ -28,14 +28,14 @@ func (r *Registry) storedJSON(cmd Command) ([]byte, error) {
 	return json.Marshal(content)
 }
 
-// ledgerContent is what a ledger's command says, by the names that its fields have
+// ledgerContent is what a ledger's command says, or the declared fields of its event, by the names that its fields have
 // in JSON. A field that the caller did not set is left out, and is read back the
 // same. So a build that does not have the field may run the command, or compare a
 // transfer with it. Text, a list or a pointer to a zero that was set is not left out.
 //
 // A command that cannot be written down is an error: it has no content that could be
 // stored, or compared with that of a transfer.
-func ledgerContent(cmd Command) (map[string]json.RawMessage, error) {
+func ledgerContent(cmd any) (map[string]json.RawMessage, error) {
 	content := map[string]json.RawMessage{}
 	fields := reflect.Indirect(reflect.ValueOf(cmd))
 	for i := range fields.NumField() {

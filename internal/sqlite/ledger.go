@@ -16,8 +16,17 @@ CREATE TABLE IF NOT EXISTS loom_ledger_accounts (
 	service text NOT NULL,
 	ledger  text NOT NULL,
 	account text NOT NULL,
+	has_id  boolean NOT NULL,
 	minimum bigint,
 	PRIMARY KEY (service, ledger, account)
+);
+
+CREATE TABLE IF NOT EXISTS loom_ledger_transfers (
+	service  text NOT NULL,
+	ledger   text NOT NULL,
+	transfer text NOT NULL,
+	form     text NOT NULL,
+	PRIMARY KEY (service, ledger, transfer, form)
 );
 
 CREATE TABLE IF NOT EXISTS loom_ledger_entries (
@@ -59,8 +68,11 @@ CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	pending_out bigint NOT NULL DEFAULT 0,
 	moved_in    bigint NOT NULL DEFAULT 0,
 	moved_out   bigint NOT NULL DEFAULT 0,
+	held        text,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, unit)
 );
+
+CREATE INDEX IF NOT EXISTS loom_ledger_balances_held ON loom_ledger_balances (service, held, namespace, ledger, account, account_id, unit) WHERE held IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_ledger_pending (
 	service     text NOT NULL,

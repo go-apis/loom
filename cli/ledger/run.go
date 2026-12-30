@@ -17,16 +17,23 @@ import (
 	"github.com/go-apis/loom"
 )
 
-const usage = `ledger rebuild [--ledger NAME] [--total NAME] [--all]   fill the yearly totals that were declared after transfers were posted
+const usage = `ledger verify                                           compare the log, the entries, the balances and the yearly totals
+ledger rebuild [--ledger NAME] [--total NAME] [--all] [--drop-lost]
+                                                        write again what differs, and fill totals that were declared later
 ledger balances                                         what each account has
 ledger pending [--older-than 36h]                       the transfers that have neither settled nor failed
 ledger overdrawn                                        the accounts with less available than their minimum`
 
 // Run runs a command of `ledger`. balances, pending and overdrawn only read, and print one JSON line for
 // each that there is, with its amounts as strings of digits in the smallest part, and the scale that the store has for
-// them (loom.AccountBalance). rebuild fills the yearly totals that cannot be read yet, and prints
-// one JSON line for each hundred accounts and one for each total that is done. Stopped at any
-// moment, it goes on where it was when it is run again.
+// them (loom.AccountBalance).
+//
+// verify only reads too (loom.Client.VerifyLedgers). It prints one JSON line for each difference and one at the
+// end with what it has compared, and its error is loom.ErrLedgerDiffers if there was any.
+//
+// rebuild writes again what differs, and fills the yearly totals that cannot be read yet (loom.Client.RebuildLedgers).
+// It prints one JSON line once the accounts that differ are held, one for each hundred accounts, and one for each ledger or
+// total that is done. Stopped at any moment, it goes on where it was when it is run again.
 //
 // It goes by what the store says, so it needs none of the service's code: without a client,
 // --service names the service and --postgres (the PG environment) or --sqlite FILE the store.
@@ -36,7 +43,7 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 	}
 	what := args[0]
 	switch what {
-	case "rebuild", "balances", "pending", "overdrawn":
+	case "verify", "rebuild", "balances", "pending", "overdrawn":
 	default:
 		if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 			_, err := fmt.Fprintln(out, usage)
@@ -52,7 +59,8 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 	case "rebuild":
 		fs.StringVar(&o.Ledger, "ledger", "", "the ledger (default all)")
 		fs.StringVar(&o.Total, "total", "", "the total (default all)")
-		fs.BoolVar(&o.All, "all", false, "write the totals again that are filled already, too")
+		fs.BoolVar(&o.All, "all", false, "write the totals again that are right already, too")
+		fs.BoolVar(&o.DropLost, "drop-lost", false, "remove entries of transfers that are gone from the log, which has no event with their id: these can then be posted again")
 	case "pending":
 		fs.DurationVar(&olderThan, "older-than", 0, "only those that were recorded so long ago or before, such as 36h")
 	}
@@ -89,7 +97,11 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 			if err != nil {
 				return err
 			}
-			cfg.SQLitePath = (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}).String()
+			mode := "mode=rw"
+			if what == "verify" {
+				mode = "mode=ro"
+			}
+			cfg.SQLitePath = (&url.URL{Scheme: "file", Path: path, RawQuery: mode}).String()
 		}
 		c, err := loom.New(cfg)
 		if err != nil {
@@ -101,6 +113,12 @@ func Run(ctx context.Context, client *loom.Client, args []string, out io.Writer)
 	enc := json.NewEncoder(out)
 	const page = 1000
 	switch what {
+	case "verify":
+		proof, err := client.VerifyLedgers(ctx, func(d loom.LedgerDifference) error { return enc.Encode(d) })
+		if err != nil && !errors.Is(err, loom.ErrLedgerDiffers) {
+			return err
+		}
+		return errors.Join(enc.Encode(proof), err)
 	case "balances":
 		return each(enc, func(after loom.AccountBalance) ([]loom.AccountBalance, error) {
 			return client.AccountBalances(ctx, after, page)

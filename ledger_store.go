@@ -47,6 +47,10 @@ type ledgerChange struct {
 	minimum *int64
 }
 
+// guarded is a change that a held account refuses: a new transfer out of one that has a
+// minimum. Whether it has enough is not known until loom ledger rebuild has put its balance right.
+func (ch ledgerChange) guarded() bool { return ch.minimum != nil && ch.by.Available < 0 }
+
 // byKey is the order in which every transaction changes balances.
 func byKey(a, b ledgerChange) int {
 	return cmp.Or(cmp.Compare(a.account.Name, b.account.Name), bytes.Compare(a.account.ID[:], b.account.ID[:]))
@@ -75,7 +79,14 @@ const addToBalanceSQL = `
 	WHERE ` + ledgerBalanceKey + `
 	  AND available BETWEEN $13 AND $14 AND balance BETWEEN $15 AND $16
 	  AND pending_in BETWEEN $17 AND $18 AND pending_out BETWEEN $19 AND $20
-	  AND moved_in BETWEEN $21 AND $22 AND moved_out BETWEEN $23 AND $24`
+	  AND moved_in BETWEEN $21 AND $22 AND moved_out BETWEEN $23 AND $24
+	  AND (held IS NULL OR $25)`
+
+const insertEntrySQL = `
+	INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
+		available, balance, pending_in, pending_out, moved_in, moved_out,
+		global_seq, transfer_id, transfer, version, step, at, counts_from, recorded_at)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`
 
 // writeLedgerStep writes the entries of a step and adds them to the balances. The caller
 // holds the log lock and has appended the event. The changes are made in the order of
@@ -120,6 +131,7 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 			}
 			args = append(args, low, high)
 		}
+		args = append(args, !ch.guarded())
 		tag, err := tx.Exec(ctx, addToBalanceSQL, args...)
 		if err != nil {
 			return err
@@ -131,11 +143,7 @@ func (c *Client) writeLedgerStep(ctx context.Context, tx Tx, e ledgerEntry, chan
 			}
 			continue
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO loom_ledger_entries (service, namespace, ledger, account, account_id, unit,
-				available, balance, pending_in, pending_out, moved_in, moved_out,
-				global_seq, transfer_id, transfer, version, step, at, counts_from, recorded_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+		if _, err := tx.Exec(ctx, insertEntrySQL,
 			append(args[:12:12], e.evt.GlobalSeq, e.evt.AggregateID, e.transfer, e.evt.Version, e.step, e.at, e.countsFrom, e.evt.At)...); err != nil {
 			return err
 		}
@@ -160,11 +168,15 @@ func ledgerRoom(by, limit int64) (low, high int64) {
 // the log lock, so the row is as the statement found it.
 func (c *Client) ledgerRefusal(ctx context.Context, tx Tx, key []any, e ledgerEntry, ch ledgerChange) error {
 	if e.reported {
-		return fmt.Errorf("the balance of %s has no room for a step that was reported: it is not the sum of its entries, as something other than Loom has changed it", ch.account)
+		return fmt.Errorf("the balance of %s has no room for a step that was reported: it is not the sum of its entries, as something other than Loom has changed it. Run loom ledger verify, and loom ledger rebuild", ch.account)
 	}
 	var available int64
-	if err := tx.QueryRow(ctx, `SELECT available FROM loom_ledger_balances WHERE `+ledgerBalanceKey, key...).Scan(&available); err != nil {
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT available, held IS NOT NULL FROM loom_ledger_balances WHERE `+ledgerBalanceKey, key...).Scan(&available, &held); err != nil {
 		return fmt.Errorf("the balance of %s was not changed: %w", ch.account, err)
+	}
+	if held && ch.guarded() {
+		return &AccountHeldError{Account: ch.account, Unit: e.unit}
 	}
 	// a minimum is zero or more, so what is above it is a number that fits
 	if ch.minimum != nil && (available < *ch.minimum || available-*ch.minimum < -ch.by.Available) {
@@ -311,11 +323,14 @@ func (c *Client) migrateLedger(ctx context.Context, tx Tx, l *LedgerDef) error {
 			c.log.WarnContext(ctx, "loom: Migrate lowers or removes the minimum of an account", "ledger", l.Name, "account", a.Name, "was", *minimum)
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO loom_ledger_accounts (service, ledger, account, minimum) VALUES ($1,$2,$3,$4)
-			ON CONFLICT (service, ledger, account) DO UPDATE SET minimum=EXCLUDED.minimum`,
-			c.reg.Service, l.Name, a.Name, a.Min); err != nil {
+			INSERT INTO loom_ledger_accounts (service, ledger, account, has_id, minimum) VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT (service, ledger, account) DO UPDATE SET has_id=EXCLUDED.has_id, minimum=EXCLUDED.minimum`,
+			c.reg.Service, l.Name, a.Name, a.HasID, a.Min); err != nil {
 			return err
 		}
+	}
+	if err := c.migrateTransfers(ctx, tx, l); err != nil {
+		return err
 	}
 	return c.migrateTotals(ctx, tx, l)
 }

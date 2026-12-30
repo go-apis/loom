@@ -5,10 +5,12 @@ package postgres
 //
 // loom_ledgers and loom_ledger_accounts are the declaration that every transfer
 // obeys, whatever its own build declares. release is the newest Config.Release
-// that wrote it, and totals is set once a total was declared. loom_ledger_entries has one row for each account and step,
+// that wrote it, and totals is set once a total was declared. has_id is false for an account that is declared without an id. loom_ledger_transfers has a row for each
+// form in which a transfer was ever declared, by which verify and rebuild judge its steps. loom_ledger_entries has one row for each account and step,
 // and is only ever added to: what the step adds to each counter of the
 // account. Its key is the order of a statement. loom_ledger_balances has the
-// sums. account_id is all zeros for an account that is declared without an id.
+// sums, and held is set while loom ledger rebuild has not put a row right that was not the sum:
+// it is the id of the rebuild that will. account_id is all zeros for an account that is declared without an id.
 // loom_ledger_pending has one row for each transfer that is pending, and only for as long.
 // loom_ledger_batch_refusals has the code of each batch item that a ledger refused.
 const LedgerDDL = `
@@ -26,8 +28,17 @@ CREATE TABLE IF NOT EXISTS loom_ledger_accounts (
 	service text NOT NULL,
 	ledger  text NOT NULL,
 	account text NOT NULL,
+	has_id  boolean NOT NULL,
 	minimum bigint,
 	PRIMARY KEY (service, ledger, account)
+);
+
+CREATE TABLE IF NOT EXISTS loom_ledger_transfers (
+	service  text NOT NULL,
+	ledger   text NOT NULL,
+	transfer text NOT NULL,
+	form     text NOT NULL,
+	PRIMARY KEY (service, ledger, transfer, form)
 );
 
 CREATE TABLE IF NOT EXISTS loom_ledger_entries (
@@ -69,8 +80,11 @@ CREATE TABLE IF NOT EXISTS loom_ledger_balances (
 	pending_out bigint NOT NULL DEFAULT 0,
 	moved_in    bigint NOT NULL DEFAULT 0,
 	moved_out   bigint NOT NULL DEFAULT 0,
+	held        uuid,
 	PRIMARY KEY (service, namespace, ledger, account, account_id, unit)
 );
+
+CREATE INDEX IF NOT EXISTS loom_ledger_balances_held ON loom_ledger_balances (service, held, namespace, ledger, account, account_id, unit) WHERE held IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_ledger_pending (
 	service     text NOT NULL,

@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -166,6 +164,8 @@ type transferStep struct {
 	Reason     string    `json:"reason"`
 	ReturnID   uuid.UUID `json:"return_id"`
 	Replaces   uuid.UUID `json:"replaces"`
+	Returned   int64     `json:"returned"`
+	Left       int64     `json:"left"`
 
 	evt *Event
 }
@@ -184,6 +184,38 @@ func (was *transferSoFar) left() int64 {
 		return 0
 	}
 	return was.steps[0].Amount - was.returned
+}
+
+// goesOn is what a later step says otherwise than the first one, or besides it, by its amount, date, reason and
+// ReturnID. It sets the date from which the step counts. takeStep writes a step with it, and verify writes it again.
+func (was *transferSoFar) goesOn(to TransferState, s *transferStep) map[string]any {
+	first, last := &was.steps[0], &was.steps[len(was.steps)-1]
+	s.CountsFrom = s.At
+	if last.CountsFrom.After(s.At) {
+		s.CountsFrom = last.CountsFrom
+	}
+	more := map[string]any{"amount": s.Amount, "at": s.At, "counts_from": s.CountsFrom}
+	switch to {
+	case TransferFailed:
+		more["reason"] = s.Reason
+	case TransferReturned:
+		more["reason"], more["return_id"] = s.Reason, s.ReturnID
+		more["returned"], more["left"] = was.returned+s.Amount, first.Amount-was.returned-s.Amount
+	}
+	return more
+}
+
+// goOn is the content of a later step: all that the first one says, and more. A field of the transfer that this
+// build does not have stays.
+func goOn(first json.RawMessage, more map[string]any) (json.RawMessage, error) {
+	content := map[string]json.RawMessage{}
+	if err := json.Unmarshal(first, &content); err != nil {
+		return nil, err
+	}
+	if err := writeFields(content, more); err != nil {
+		return nil, err
+	}
+	return json.Marshal(content)
 }
 
 // readTransfer reads a transfer from the log. Its state is worked out from the steps
@@ -261,17 +293,7 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 
 	first, last := was.steps[0], was.steps[len(was.steps)-1]
 	amount := first.Amount
-	var payer, receiver ledgerCounters // the table of section 1 of the spec
-	more := map[string]any{}
-	switch s.to {
-	case TransferSettled:
-		payer = ledgerCounters{PendingOut: -amount}
-		receiver = ledgerCounters{Available: amount, PendingIn: -amount}
-	case TransferFailed:
-		payer = ledgerCounters{Available: amount, Balance: amount, PendingOut: -amount, MovedOut: -amount}
-		receiver = ledgerCounters{Balance: -amount, PendingIn: -amount, MovedIn: -amount}
-		more["reason"] = s.Reason
-	case TransferReturned:
+	if s.to == TransferReturned {
 		amount = s.Amount
 		if amount <= 0 {
 			return nil, &ledgerAskError{fmt.Errorf("what comes back is above zero, not %d", amount)}
@@ -279,18 +301,12 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 		if amount > was.left() {
 			return nil, s.refusal(was)
 		}
-		payer = ledgerCounters{Available: amount, Balance: amount, MovedOut: -amount}
-		receiver = ledgerCounters{Available: -amount, Balance: -amount, MovedIn: -amount}
-		more["reason"], more["return_id"] = s.Reason, s.ReturnID
-		more["returned"], more["left"] = was.returned+amount, was.left()-amount
 	}
 
+	payer, receiver := stepCounters(s.to, false, amount)
 	at, recorded := c.stepDates(s.at)
-	countsFrom := at
-	if last.CountsFrom.After(at) {
-		countsFrom = last.CountsFrom
-	}
-	more["amount"], more["at"], more["counts_from"] = amount, at, countsFrom
+	step := transferStep{Amount: amount, At: at, Reason: s.Reason, ReturnID: s.ReturnID}
+	more := was.goesOn(s.to, &step)
 	evt := &Event{
 		Service: c.reg.Service, Namespace: s.Namespace, AggregateType: l.Name, AggregateID: s.TransferID, Version: last.evt.Version + 1,
 		At: recorded, Meta: meta, Command: s.def.Command,
@@ -298,7 +314,7 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	if err := c.appendStep(ctx, tx, evt, s.def.Event, first.evt.raw, more); err != nil {
 		return nil, err
 	}
-	entry := ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: countsFrom, reported: true}
+	entry := ledgerEntry{evt: evt, transfer: first.Transfer, step: string(s.to), unit: first.Unit, at: at, countsFrom: step.CountsFrom, reported: true}
 	err = c.writeLedgerStep(ctx, tx, entry, []ledgerChange{
 		{account: LedgerAccount{Ledger: l.Name, Name: first.From, ID: first.FromID}, by: payer},
 		{account: LedgerAccount{Ledger: l.Name, Name: first.To, ID: first.ToID}, by: receiver},
@@ -315,23 +331,35 @@ func (c *Client) takeStep(ctx context.Context, tx Tx, s *laterStep, cmd Command,
 	return evt, nil
 }
 
-// appendStep appends the event of a later step: all that the first one says, and more. A
+// stepCounters is what a step adds to the two accounts of its transfer: the table of section 1 of
+// the spec. first is the step that posts it. One that settles in that step is instant.
+func stepCounters(step TransferState, first bool, amount int64) (payer, receiver ledgerCounters) {
+	switch {
+	case step == TransferPending:
+		payer = ledgerCounters{Available: -amount, Balance: -amount, PendingOut: amount, MovedOut: amount}
+		receiver = ledgerCounters{Balance: amount, PendingIn: amount, MovedIn: amount}
+	case step == TransferSettled && first:
+		payer = ledgerCounters{Available: -amount, Balance: -amount, MovedOut: amount}
+		receiver = ledgerCounters{Available: amount, Balance: amount, MovedIn: amount}
+	case step == TransferSettled:
+		payer = ledgerCounters{PendingOut: -amount}
+		receiver = ledgerCounters{Available: amount, PendingIn: -amount}
+	case step == TransferFailed:
+		payer = ledgerCounters{Available: amount, Balance: amount, PendingOut: -amount, MovedOut: -amount}
+		receiver = ledgerCounters{Balance: -amount, PendingIn: -amount, MovedIn: -amount}
+	case step == TransferReturned:
+		payer = ledgerCounters{Available: amount, Balance: amount, MovedOut: -amount}
+		receiver = ledgerCounters{Available: -amount, Balance: -amount, MovedIn: -amount}
+	}
+	return payer, receiver
+}
+
+// appendStep appends the event of a later step (goOn). A
 // field of the transfer that this build does not have is written all the same, so any
 // build can record what has happened, and nothing of the transfer is lost. Its policies
 // get the event as this build knows it.
 func (c *Client) appendStep(ctx context.Context, tx Tx, evt *Event, event string, first json.RawMessage, more map[string]any) error {
-	content := map[string]json.RawMessage{}
-	if err := json.Unmarshal(first, &content); err != nil {
-		return err
-	}
-	for _, field := range slices.Sorted(maps.Keys(more)) {
-		raw, err := json.Marshal(more[field])
-		if err != nil {
-			return err
-		}
-		content[field] = raw
-	}
-	raw, err := json.Marshal(content)
+	raw, err := goOn(first, more)
 	if err != nil {
 		return err
 	}

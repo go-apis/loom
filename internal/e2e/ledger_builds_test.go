@@ -81,6 +81,8 @@ func (b *ledgerBooks) olderBooks() *loom.Client {
 		switch e.Name {
 		case "PayoutsPending":
 			e.New = func() any { return &olderPending{} }
+		case "PayoutsSettled":
+			e.New = func() any { return &olderSettled{} }
 		case "StockPending":
 			e.New = func() any { return &olderStockPending{} }
 		}
