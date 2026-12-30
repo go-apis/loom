@@ -62,7 +62,8 @@ This does not replace idempotent effects for simultaneous process deliveries.
 ## SQLite
 
 - `Client.Entities` chunks IDs in groups of 512. It omits absent rows, scopes
-  by namespace and works on document and typed projections. See also
+  by namespace and works on document and typed projections, and on `@table`
+  aggregates without a projection. See also
   [projection waits](waits.md), [typed tables](typed.md) and [series](series.md).
 - Set `loom.Config{SQLitePath: path, SQLiteListIndexes: true, Registry: reg}`
   before `Migrate` to create `loom_entities_newest` and `loom_records_newest`.

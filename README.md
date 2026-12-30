@@ -506,6 +506,19 @@ back. Projections are rebuildable, so switching storage (or fixing drift)
 is: drop table, `Migrate`, `Rebuild`. `@table` and `@pii` are incompatible
 by design — sealed ciphertext in a typed column would serve neither.
 
+An aggregate takes `@table` too: its commands write the row in their own
+transaction, and it needs no entity or projection. Read many rows by id at
+once with the aggregate's name:
+
+```go
+parcels, err := cli.Entities(ctx, "Parcel", ns, ids) // map[uuid.UUID]loom.EntityState
+```
+
+Each value is the aggregate's generated state, without its `@pii` fields,
+which the table does not hold (`Load` has them). An id with no row in the
+namespace is absent from the map, as for an entity. `Entity` reads one, and
+answers `nil` for it.
+
 A list read that always filters and sorts the same way declares its index
 in the entity block, columns in the order written:
 

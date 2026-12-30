@@ -20,6 +20,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Client.Entities` reads the rows of a `@table` aggregate by id in one batch, with no projection, and
+  `Client.Entity` and `loom.GetEntity` read one. An id with no row in the namespace is absent from the
+  batch, as for an entity ([guide](README.md#execution-semantics-there-are-exactly-three)).
 - `Migrate` resumes an interrupted fill of a new aggregate `@table`. It fills existing streams in batches and
   keeps the progress in the new table `loom_table_fills`, marked complete only after the last batch. A rerun
   loads only streams whose row is missing or behind, and never replaces a newer row. The first `Migrate` on
