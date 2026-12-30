@@ -111,13 +111,19 @@ Each started client reserves:
   timers, HTTP requests and notifications.
 
 So a client keeps up to three connections for as long as it runs or leads.
-With `Config.ResourceRunner`, `Start` refuses a pool that is not larger than what
-that client may keep, and names the smallest `MaxConns` that works: 4 for one that
-can hold both leases, 3 for one that never contests the process lease. That is the
-least at which nothing hangs, not a recommended size: all work then takes turns on
-one connection. The check knows of one client. If several share a pool, add up what
-each keeps. A client without `ResourceRunner` is not checked: it keeps up to two,
-and needs at least 3.
+`Start` adds one connection for background work and one for foreground work to what
+that client may keep. It refuses a smaller pool before any worker starts, and names
+the smallest `MaxConns` it accepts:
+
+| The client can hold | Least `MaxConns` |
+| --- | --- |
+| neither lease | 3 |
+| the process lease or the resource lease | 4 |
+| both leases | 5 |
+
+That is a minimum, not a recommended size: all work then takes turns on two
+connections, and neither is set aside for one kind of work. The check knows of one
+client. If several share a pool, add up what each needs.
 
 `StepConcurrency` limits projection/process steps only. It is not a
 reservation for HTTP traffic and does not limit all background loops.

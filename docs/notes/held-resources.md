@@ -361,12 +361,13 @@ On PostgreSQL a client keeps these connections of its pool, and works with the r
 | One for the resource lease | while it leads the resource work. It can with `ResourceRunner` and no local driver in use |
 
 If a pool has no more than that, everything in the client waits for ever. So `Start`
-of a client with `ResourceRunner` refuses such a pool and names the smallest
-`MaxConns` that works: **4** for a runner that can hold both leases, **3** for one that
-can hold one of them. A runner whose service has no resources yet is counted as if it
-had. This is the least that works, not a good size, because all work then takes turns
-on one connection. The check knows of one client: if several share a pool, add up
-what each keeps. Other clients are not checked.
+of every client counts what that client may keep, adds one connection for background
+work and one for foreground work, refuses a smaller pool and names the smallest
+`MaxConns` it accepts: **5** for a client that can hold both leases, **4** for one that
+can hold one of them, **3** for one that can hold none. A runner whose service has no
+resources yet is counted as if it had. This is the least that works, not a good size,
+because all work then takes turns on two connections. The check knows of one client: if
+several share a pool, add up what each needs.
 
 **If no runner is there,** a client without `ResourceRunner` logs
 `resource work is due and no client does it` as a warning, one to two minutes

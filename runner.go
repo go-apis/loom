@@ -35,6 +35,8 @@ var ErrStarted = errors.New("loom: client start in progress or already started")
 // Safe on every instance: advisory locks elect active workers per service.
 // Call once per client with an application-lifetime context, not a request
 // context. Cancel that context to stop work; use a new client to restart.
+// On PostgreSQL it refuses a pool whose MaxConns is too small for what this
+// client keeps and works with, and names the least that is enough.
 func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if !c.started.CompareAndSwap(false, true) {
 		return ErrStarted

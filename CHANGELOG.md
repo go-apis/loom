@@ -112,9 +112,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   one that knew at `Start`. It matters if a first rollout is taken back while the old
   replicas go on. A service that never has resources pays one indexed query a minute
   ([guide](docs/notes/held-resources.md#turn-it-on)).
-- `Start` of a client with `Config.ResourceRunner` refuses a PostgreSQL pool that is not
-  larger than the connections this client may keep, and names the smallest `MaxConns`
-  that works. It hung without a word before. Other clients start as before
+- `Start` of every client refuses a PostgreSQL pool that is too small, before any worker
+  starts, and names the smallest `MaxConns` it accepts: the connections this client may
+  keep, one for background work and one for foreground work. That is 3 without a lease,
+  4 with the process or the resource lease and 5 with both. Such a pool could hang
+  without a word before. **Check `MaxConns` before you upgrade:** a client that contests
+  the process lease on a pool of 3 started before and is refused now, and pgx's default of
+  `max(NumCPU, 4)` is too small on a small host for a client that can hold both leases
   ([connections](docs/notes/held-resources.md#connections)).
 - A leading resource runner that finds held attempts of a driver it does not register
   gives up the lead for two polls, so that one with the driver can take it. If none

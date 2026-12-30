@@ -3,7 +3,6 @@ package loom
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -139,27 +138,3 @@ func (c *Client) registersLocalDriver() bool {
 // driver that learned of resources only after Start has no controller lock, so
 // it may not, and is as one without Config.ResourceRunner.
 func (c *Client) runsResources() bool { return c.resourceRunner && !c.resourcesBarred }
-
-// refuseSmallPool is Client.Start's check that a client with the resource
-// runner has a connection left to work with, beside those it keeps for as long
-// as it runs or leads. Without one everything in it waits for ever, and nothing
-// says so. A client that may find resources later counts the lease for them.
-func (c *Client) refuseSmallPool(stands bool) error {
-	if c.pool == nil || !c.resourceRunner {
-		return nil
-	}
-	keeps, what := 1, "one to LISTEN"
-	if stands {
-		keeps++
-		what += ", one for the process lease"
-	}
-	if c.runsResources() && !c.localResources() {
-		keeps++
-		what += ", one for the resource lease"
-	}
-	if have := int(c.pool.Config().MaxConns); have <= keeps {
-		return fmt.Errorf("loom: a client with Config.ResourceRunner may keep %d connections of its pool (%s) and needs one more to work with: MaxConns is %d, set it to at least %d",
-			keeps, what, have, keeps+1)
-	}
-	return nil
-}

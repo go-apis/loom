@@ -61,6 +61,7 @@ projection that can lag the log.
 | Change | Source | Symbol |
 | --- | --- | --- |
 | Startup | [runners](../../runner.go) | `Start` |
+| The least pool that `Start` accepts | [pool](../../pool.go) | `refuseSmallPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
@@ -98,7 +99,7 @@ Do not carry a database transaction across a process reaction's dispatch.
 | The lead for resource work, apart from the process lease | [election](../../election.go) | `resourceLead` |
 | Warning that no client does resource work | [unworked](../../resource_unworked.go) | `watchUnworkedResources` |
 | Attempts whose resource or driver a build does not know | [undeclared](../../resource_undeclared.go) | `findResourcesAtStart` |
-| Clients that learn of resources while they run, and the least pool | [late](../../resource_late.go) | `learnResources` |
+| Clients that learn of resources while they run | [late](../../resource_late.go) | `learnResources` |
 | Offering the resource lead when a driver is missing | [undeclared](../../resource_undeclared.go) | `offerResourceLead` |
 | Held attempts that no loop will release | [loopless](../../resource_loopless.go) | `checkLooplessResources` |
 | Probes, watcher hints and refreshes before a look | [observation](../../resource_watch.go) | `watchResources` |

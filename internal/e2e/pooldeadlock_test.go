@@ -162,13 +162,20 @@ func TestSealedReadsHoldOneConnection(t *testing.T) {
 
 	t.Run("a runner catches up through readLog on a full pool", func(t *testing.T) {
 		// A started client parks two connections (LISTEN and the process
-		// lease), so three leaves the runners exactly one. A lagging
+		// lease). Start asks for two more, and the test holds one of them,
+		// which leaves the runners exactly one. A lagging
 		// projection reads the log directly (readLog) and opens each
 		// PayeeRegistered's TIN; holding that one connection while the key
 		// read waited for another stalled the projection for good.
 		rctx, rcancel := context.WithCancel(ctx)
 		defer rcancel()
-		c := cold(t, tight(t, 3))
+		p := tight(t, 4)
+		c := cold(t, p)
+		held, err := p.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Release()
 		if err := c.Start(rctx, 50*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
