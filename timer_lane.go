@@ -464,11 +464,16 @@ type timersOfLane struct {
 	// and of the others the first that is due before a time and key, if these are given. It
 	// may answer more of them behind that. It is nil for a lane that has only one row.
 	first func(before, so string) string
+
+	// On PostgreSQL, the conditions that a row is one of it that was ever claimed, and one that was not.
+	marked, waits string
+	// over is the condition that a row is one of those that are passed over (timer_locked.go), if there are any.
+	over string
 }
 
 // ofLane has the SQL for a lane. The service is $1, and bind adds an argument to the statement and
-// answers its placeholder.
-func (c *Client) ofLane(lane string, bind func(any) string) (timersOfLane, error) {
+// answers its placeholder. The rows in over are not among its first.
+func (c *Client) ofLane(lane string, bind func(any) string, over []timerRow) (timersOfLane, error) {
 	parts, ok := laneParts(lane)
 	if !ok {
 		return timersOfLane{}, fmt.Errorf("loom: %q is no lane of timers", lane)
@@ -476,7 +481,11 @@ func (c *Client) ofLane(lane string, bind func(any) string) (timersOfLane, error
 	if len(parts) == 2 && parts[0] == "tick" { // the only row of its lane
 		return timersOfLane{is: `command_type = ` + bind(tickType) + ` AND key = ` + bind(parts[1])}, nil
 	}
-	const from = `SELECT key FROM loom_timers WHERE service = $1 AND `
+	from, isOver := `SELECT key FROM loom_timers WHERE service = $1 AND `, ``
+	if len(over) > 0 {
+		isOver = overTimers(over, bind)
+		from += `NOT (` + isOver + `) AND `
+	}
 	asks := c.timerSQL()
 	inOrder := c.timerOrder(`fire_at`, `key`)
 	var id, namespace, kind string
@@ -490,7 +499,7 @@ func (c *Client) ofLane(lane string, bind func(any) string) (timersOfLane, error
 		waits := func(before string) string {
 			return from + is + c.timerOrdered() + ` AND ` + asks.claimText + ` = 'waits' AND (` + inOrder + `) < (` + before + `) ORDER BY ` + inOrder + ` LIMIT 1`
 		}
-		return timersOfLane{is, func(before, so string) string {
+		return timersOfLane{is: is, over: isOver, marked: asks.until + ` IS NOT NULL AND ` + is, waits: is + c.timerOrdered() + ` AND ` + asks.claimText + ` = 'waits'`, first: func(before, so string) string {
 			// With the order PostgreSQL takes the index of the claimed rows. It expects many of them.
 			claimed := from + asks.until + ` IS NOT NULL AND ` + is + ` AND ` + so + ` ORDER BY fire_at`
 			if before == "" {
@@ -515,7 +524,7 @@ func (c *Client) ofLane(lane string, bind func(any) string) (timersOfLane, error
 		waits := func(before string) string {
 			return from + is + c.timerOrdered() + ` AND ` + asks.claimText + ` = 'waits' AND (` + inOrder + `) < (` + before + `) ORDER BY ` + inOrder + ` LIMIT 1`
 		}
-		return timersOfLane{is, func(before, so string) string {
+		return timersOfLane{is: is, first: func(before, so string) string {
 			claimed := from + is + ` AND ` + asks.claimText + ` < 'waits' AND ` + so
 			if before == "" {
 				return claimed
@@ -528,7 +537,7 @@ func (c *Client) ofLane(lane string, bind func(any) string) (timersOfLane, error
 	// It has no figures for the instance either, but for the hash. It takes a plain condition on that for one that hardly any row
 	// meets, and the order is worth nothing then.
 	hashed := timerHash + ` = hashtextextended($1::text || ' ' || ` + id + `::text || ' ' || ` + namespace + `::text, 0) AND COALESCE(` + instance + `, false) AND ` + kind
-	return timersOfLane{is, func(before, so string) string {
+	return timersOfLane{is: is, over: isOver, marked: hashed + ` AND ` + timerClaimText + ` < 'waits'`, waits: hashed + ` AND ` + timerClaimText + ` = 'waits'`, first: func(before, so string) string {
 		end := `'claimed', ` + c.timerOrder(`'-infinity'`, `''`) // between the digits and 'waits'
 		if before != "" {
 			end = `'waits', ` + before
@@ -540,7 +549,8 @@ func (c *Client) ofLane(lane string, bind func(any) string) (timersOfLane, error
 
 // firstOf is the condition, on a row with the key $2 that is due at $3, that nothing of
 // its lane goes before it: no row that is claimed, and none that is due before it.
-// isMarked is what was read of the row (timerRow.marked).
+// isMarked is what was read of the row (timerRow.marked). Those that are passed over do not count, for as long as
+// they are locked.
 func (c *Client) firstOf(lane timersOfLane, isMarked bool) string {
 	if lane.first == nil {
 		return `true`
@@ -553,7 +563,11 @@ func (c *Client) firstOf(lane timersOfLane, isMarked bool) string {
 		is, waits, goes = marked, ``, marked+` AND (fire_at > now() OR `+before+`)`
 	}
 	// EXISTS would drop the order.
-	return is + ` AND (` + lane.first(waits, `(`+goes+`) AND key <> $2`) + ` LIMIT 1) IS NULL`
+	first := is + ` AND (` + lane.first(waits, `(`+goes+`) AND key <> $2`) + ` LIMIT 1) IS NULL`
+	if lane.over != "" {
+		first += ` AND (SELECT key FROM loom_timers WHERE service = $1 AND ` + lane.over + ` AND (` + goes + `) AND key <> $2 LIMIT 1 FOR SHARE SKIP LOCKED) IS NULL`
+	}
+	return first
 }
 
 // claimTimer leases one due row and commits that, if the row is still as it was read,
@@ -576,7 +590,7 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, 
 		args = append(args, arg)
 		return "$" + strconv.Itoa(len(args))
 	}
-	lane, err := c.ofLane(row.lane, bind)
+	lane, err := c.ofLane(row.lane, bind, row.over)
 	if err != nil {
 		return d, false, err
 	}
@@ -633,7 +647,7 @@ func (c *Client) timerBefore(ctx context.Context, row timerRow) *timerRow {
 	lane, err := c.ofLane(row.lane, func(arg any) string {
 		args = append(args, arg)
 		return "$" + strconv.Itoa(len(args)+1) // after the service
-	})
+	}, nil)
 	if err != nil || lane.first == nil {
 		return nil
 	}

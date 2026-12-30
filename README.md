@@ -714,15 +714,19 @@ loom.After(&CancelOrder{...}, 5*time.Second)   // schedule (keyed, idempotent)
 loom.CancelTimer(&CancelOrder{...})            // delete the pending timer
 ```
 
-A runner fires due timers; a firing that keeps failing parks to dead
+A runner fires due timers; a firing that keeps failing, or panics, parks to dead
 letters. Three-year W-8 expiries and 200ms test timers use the same
 mechanism.
 
-Due timers, schedules, `Client.Every` functions and `@retry` reactions fire
-side by side, up to `Config.TimerConcurrency` at a time (half the pool, at
-most 8, unless set, and fewer if a small pool has to be
-[shared with process steps](docs/cloud-run.md#postgres-connections)). One that hangs takes one of those and delays none of the
-others, until as many hang as there are: give every outside call a deadline.
+**One client fires one timer at a time**: due commands, schedules, `Client.Every` functions and `@retry` reactions
+together, on every pool and on both stores, unless `Config.TimerConcurrency` is set. So a slow one delays all the
+rest, and one that hangs holds them up: give every outside call a deadline. The reactions of processes run beside it.
+
+Set `TimerConcurrency` above 1 to fire that many side by side. One that hangs then takes one of those and delays none of the
+others, until as many hang as there are. Functions and reactions that run at once must guard what they share, and must not wait
+in a transaction for something that another timer or a process has to do first: the store cannot see such a wait. On PostgreSQL
+a pool that has no room for that many fires fewer, and `Start` warns
+([the rule](docs/cloud-run.md#postgres-connections)).
 What waits for a free slot is not claimed, so it spends none of its 5-minute
 lease and another instance may take it.
 
@@ -732,7 +736,8 @@ aggregate instance that one process retries. (Another instance can tell only
 while all run this release, and on PostgreSQL only for the 5 minutes of the
 lease. It cannot if a timer's key is armed again or cancelled after the timer was claimed: the earlier command still
 runs, and may do so beside the next one.) A key never overlaps itself in a process. On PostgreSQL a timer whose row
-another transaction holds locked waits until that ends
+another transaction holds locked, such as one that cancels it and is not done, cannot fire until that ends. Later commands to
+the same instance wait for it for 30 seconds at most. Then the next poll fires them before it, and one warning names its key
 ([known limits](docs/adr/0002-no-transaction-across-a-dispatch.md)).
 
 Instances take turns, so one with a large backlog delays no other for long. However many
@@ -2289,6 +2294,28 @@ One shared topic, a durable subscription per consumer group, ordering keys
 per aggregate, nack-for-redelivery (loom's dedup and parking absorb
 at-least-once). Runs against the Pub/Sub emulator with ordering disabled —
 the emulator's ordered backlog is broken.
+
+If a codec of your own reads another system's messages, fill in `Service` and `GlobalSeq` of the `Envelope`: **together they
+name the event**, and one with a name that a process has handled counts as delivered again. If every message has the
+number 0, a process handles only the first one of each service. Without data an event is parked as a dead
+letter, since it cannot be decoded, and a redrive leaves it there. (A JSON `null` is data, and is read as an empty event. So is
+the missing data in a letter that `v0.223.0` parked: dismiss that one.) Any other field may be missing, and the reaction gets it empty. Without
+`SchemaVersion` it counts as version 1, and its data is upcast from there.
+
+An event that waits for a `@retry`, or lies in the dead letters after its reaction failed, is stored with its data as upcast and the version of that, so no upcast runs on
+it twice. A known limit: `v0.223.0` stored the old version beside such data, for events of the service's own too, and nothing tells those rows
+apart. What it left there is upcast once more when it is retried or redriven. That matters only to an upcast that changes its own result.
+
+The dead letter of an event that cannot be decoded has all that its envelope said but for `Trace`, so a redrive decodes it as it came. The trace
+is not kept, as in `v0.223.0`: the redrive starts a trace of its own, or is part of that of the request that asks for it, and does not join that of the event's sender. What else the letter
+cannot hold is named in its field `unkept`, and **a redrive of it is refused with that reason**: an `AggregateID` that is no UUID, an `At` that is no
+time, data that is not JSON, or on PostgreSQL a text with a zero byte (`\u0000`). Send such an event again with a number of its own, and dismiss the letter.
+
+**Projections need more of an event than processes do**, and their inbox parks nothing. A known limit, as in `v0.223.0`:
+
+- An event without `Service`, or from another service than the schema declares, is acknowledged and not folded, without a word in the log.
+- One that lacks `GlobalSeq`, `AggregateID`, `AggregateType`, `Version` or `At`, or that cannot be decoded, is answered with an error. The bus delivers it
+  again and again, until it is mended or dropped there. With ordering keys it can hold up those behind it.
 
 `Config.SQLitePath` runs the same Storage interface against a single
 SQLite file instead — no server, no pool, pure Go (modernc.org/sqlite, no

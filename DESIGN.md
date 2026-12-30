@@ -748,8 +748,11 @@ generated switches, folds from generated assignments.
   the dispatches queued on the lock hold the pool, and a policy read on
   the pool hung mesh-api on 2026-10-30. A service's own handler can still
   read through a client that it holds, and an `Every` function can open a
-  transaction, so timers and process reactions share a bounded part of the
-  pool that always leaves one connection (`pool_shares.go`).
+  transaction. So one timer fires at a time, unless `Config.TimerConcurrency` asks for more, and beside it as many processes
+  react as in v0.223.0. Neither ever waits for the other's place. More timers fire at once only on a pool with room for all
+  that they and the reactions may hold (`pool_shares.go`, [the rule](docs/cloud-run.md#postgres-connections)). That is not
+  the default on any pool: two timers may also wait for each other through what their own code waits for, and
+  no count of connections can rule that out.
 - **The log lock is waited for with a deadline** (`Config.LogLockWait`,
   default 15s). A unit holds it for milliseconds; one that holds it for
   longer is stuck on something outside its transaction, and unbounded,
@@ -866,7 +869,8 @@ generated switches, folds from generated assignments.
   on the watchdog goroutine; a panic is recovered and logged.
   - **Redrive ladder** (`Config.RedriveLadder []time.Duration`): a
     process or timer letter parks with `redrive_at = now + ladder[0]`;
-    the watchdog redrives due letters (`RedriveDeadLetter`), and each
+    the watchdog redrives due letters (`RedriveDeadLetter`), looks just before each
+    reaction whether it still has the lease it began the sweep with, and leaves the rest to the next leader if not. Each
     failure bumps `redrives` and sets the next step, or `NULL` when the
     ladder is spent (or the error is Persistent). A live submission lease
     moves `redrive_at` to lease expiry without spending the step. A letter
@@ -993,9 +997,9 @@ generated switches, folds from generated assignments.
   + target) so redelivered reactions overwrite; `loom.CancelTimer` deletes
   by the same key. The runner (`timer_runner.go`) goes **claim -> commit ->
   fire**, and no transaction is open while it dispatches (ADR 0002). It fires
-  up to `Config.TimerConcurrency` rows side by side, so one whose call hangs
-  holds only its own slot. A row is claimed by the goroutine that fires it,
-  once it has a slot and a share of the pool (`pool_shares.go`): one
+  one row at a time, or up to `Config.TimerConcurrency` side by side if that is
+  set, and then one whose call hangs holds only its own slot. A row is claimed by the goroutine that fires it,
+  once it has a slot (`pool_shares.go`): one
   autocommitted statement moves its `fire_at` 5 minutes on, if the row is
   still as it was read and the first of its lane (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
   separates concurrent pollers only while that statement runs; after it, the
@@ -1004,6 +1008,8 @@ generated switches, folds from generated assignments.
   fires one at a time in due order, also across processes; lanes take turns.
   The claim is what keeps that order (`timer_lane.go`): a row's lane is that of
   the command it has now, also after its key was armed again for another one.
+  On Postgres a row that another transaction holds locked holds up its lane for 30 seconds, and is
+  passed over then (`timer_locked.go`).
   All timers of an aggregate share one lane if one of its commands is written by hand with
   a `CommandTarget` or JSON methods of its own.
   What is due is read a page at a time and a bounded part is remembered, so

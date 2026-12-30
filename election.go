@@ -119,6 +119,13 @@ func (c *Client) Leading() bool { return c.leader.Load() }
 
 func (c *Client) leading() bool { return c.Leading() }
 
+// leadsSince reports whether this instance is of the newest build, and still leads in the term of the lease
+// that it began with. If the lease was lost and taken again, another instance may have reacted
+// meanwhile. newest comes first, since it may wait for the log to be written. After it nothing waits.
+func (c *Client) leadsSince(term int64) bool {
+	return c.newest() && c.leading() && c.leader.term.Load() == term
+}
+
 // leaseChannel carries "<service> <generation>" from a newer follower to
 // the leader it asks to yield. The dot keeps it apart from the per-service
 // "loom_<service>" log channels.

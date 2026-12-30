@@ -51,18 +51,27 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		defer c.procSteps.Add(-1)
 		pos.mu.Lock()
 		defer pos.mu.Unlock()
-		if !c.leading() || !c.newest() {
+		// The lead of this step is one term of the lease. If that was lost and taken again
+		// meanwhile, another instance may have stepped.
+		term := c.leader.term.Load()
+		leads := func() bool { return c.leadsSince(term) }
+		if !leads() {
 			pos.forget()
 			return 0, nil // a follower or stale generation: leave the checkpoint
 		}
 		pos.begin()
 		again = again || !pos.known
-		if err := c.resumeDeliveries(ctx); err != nil {
-			pos.forget()
-			return 0, err
-		}
-		if pos.known && pos.exists {
-			if err := c.dropDismissed(ctx, p.Name, pos.persisted); err != nil {
+		// Whatever may wait for a row that a command has locked is done with a share, as a
+		// reaction is (pool_shares.go).
+		if c.deliveries.unread(term, p.Name, pos) {
+			ok, err := c.withShare(ctx, leads, func() error {
+				if err := c.resumeDeliveries(ctx); err != nil || !pos.known || !pos.exists {
+					return err
+				}
+				return c.dropDismissed(ctx, p.Name, pos.persisted)
+			})
+			if err != nil || !ok {
+				pos.forget()
 				return 0, err
 			}
 		}
@@ -77,9 +86,12 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 		if len(events) == 0 {
 			return 0, c.idle(ctx, pos)
 		}
-		if err := c.resumeForks(ctx, events); err != nil {
-			pos.forget()
-			return 0, err
+		if c.deliveries.newForks(events) {
+			ok, err := c.withShare(ctx, leads, func() error { return c.resumeForks(ctx, events) })
+			if err != nil || !ok {
+				pos.forget()
+				return 0, err
+			}
 		}
 		ctx, end := c.tel.span(ctx, "loom.process.step",
 			attribute.String("loom.runner", runner), attribute.Int("loom.events", len(events)))
@@ -89,24 +101,26 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			c.tel.step(ctx, runner, len(events), start, retErr)
 		}()
 		var finished *attempt // at the one handled last, if there is a row of it
+		share := func() {}    // that of the event under way, until its checkpoint is written
+		defer func() { share() }()
 		n, err = processWalk{
 			subscribed: local,
-			leading:    func() bool { return c.leading() && c.newest() },
+			leading:    leads,
 			handle: func(ctx context.Context, evt *Event) error {
 				finished = nil
-				d := delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}
-				open, known := c.deliveries.find(d)
-				if open.parked || (!known || open.waits) && p.onlyCarried(evt.Type) {
-					return nil // its dead letter or retry has or had it, or only another version reacts to it
-				}
-				end, ok, err := c.reactionShare(ctx)
+				end, ok, err := c.reactionShare(ctx, leads)
 				if err != nil {
 					return err
 				}
 				if !ok {
 					return errProcessGone
 				}
-				defer end()
+				share = end
+				d := delivery{process: p.Name, service: evt.Service, seq: evt.GlobalSeq}
+				open, known := c.deliveries.find(d)
+				if open.parked || (!known || open.waits) && p.onlyCarried(evt.Type) {
+					return nil // its dead letter or retry has or had it, or only another version reacts to it
+				}
 				// same as the projection: decode this process's own types
 				// only, and into a copy of the shared event
 				decoded, err := c.decodeEvent(evt)
@@ -174,7 +188,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 					// where no row was: finishLogged has to look. One without versions
 					// has looked above, and what is left since is marked (touchCheckpoint).
 					a.fresh, a.tried, a.logged = a.fresh && !before, tried, true
-					if err = c.runDelivery(ctx, runner, at, a, decoded); err == nil && a.done {
+					if err = c.runDelivery(whileLeading(ctx, leads), runner, at, a, decoded); err == nil && a.done {
 						finished = a
 						return nil
 					}
@@ -196,6 +210,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 			// handled, and the next leader would do it again (recording)
 			save: func(ctx context.Context, seq int64) (bool, error) {
 				ctx = recording(ctx)
+				defer share()
 				if finished != nil {
 					defer finished.leave(ctx)
 					return c.finishLogged(ctx, pos, finished)
@@ -221,9 +236,22 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 	}
 }
 
-// errProcessGone ends a walk before an event that this instance waited too long
-// to react to: the process is another one's by now.
+// errProcessGone ends a walk at an event that this instance waited too long to
+// react to: the process is another one's by now. The event is left as it is.
 var errProcessGone = errors.New("loom: the process went to another instance")
+
+type leadsKey struct{}
+
+// whileLeading has every reaction under ctx ask leads just before it begins (react), whatever it
+// waited for until then. Without it a reaction needs no lead, as an operator's redrive or one from the bus.
+func whileLeading(ctx context.Context, leads func() bool) context.Context {
+	return context.WithValue(ctx, leadsKey{}, leads)
+}
+
+func stillLeads(ctx context.Context) bool {
+	leads, _ := ctx.Value(leadsKey{}).(func() bool)
+	return leads == nil || leads()
+}
 
 // reactWithRetry counts reaction attempts that can proceed. A reaction
 // blocked by a live submission lease can resume without spending one.
@@ -250,7 +278,7 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
 		_, classified := workflowRetryAt(err)
-		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) || errors.Is(err, ErrDeliveryLost) {
+		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) || errors.Is(err, ErrDeliveryLost) || errors.Is(err, errProcessGone) {
 			return attempt + 1, err
 		}
 		if err := c.pauseRetry(ctx, attempt); err != nil {
@@ -289,11 +317,17 @@ func (c *Client) pauseRetry(ctx context.Context, attempt int) error {
 	}
 }
 
+// react runs one reaction, and dispatches what it answers. The log runner may have waited for a
+// lot since it had the lead: a share, its turn, the store, the pause after a failed attempt. So this is
+// where it is asked for the lead, with nothing left to wait for.
 func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 	ctx = withReader(ctx, c)
 	ctx = withEffectScope(ctx, c, p, evt)
 	if err := ctx.Err(); err != nil { // it may have ended while the store was asked about the delivery
 		return err
+	}
+	if !stillLeads(ctx) {
+		return errProcessGone
 	}
 	cmds, err := p.React(ctx, evt)
 	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil && es.refused != nil {
@@ -392,7 +426,6 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			return nil // a durable retry owns it, and marks it processed
 		}
 
-		bare := &Event{Type: env.Type, Service: env.Service, GlobalSeq: env.GlobalSeq}
 		begins := stored.version
 		if begins == 0 && stored.traced {
 			begins = 1
@@ -419,7 +452,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		}
 		if undecodable != nil {
 			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", undecodable)
-			return c.parkNow(withAttempt(ctx, a), "process:"+p.Name, bare, undecodable, processRetries, a.version)
+			return c.parkUndecoded(withAttempt(ctx, a), "process:"+p.Name, env, undecodable, a.version)
 		}
 		if err = c.runDelivery(ctx, "process:"+p.Name, at, a, evt); err == nil && a.done {
 			err = c.finishForeign(ctx, a)

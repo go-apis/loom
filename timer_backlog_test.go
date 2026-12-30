@@ -119,6 +119,7 @@ func TestTimerBacklogKeepsFiring(t *testing.T) {
 				fired, behind := 0, 0 // behind: how many had when the last one did
 				last := map[uuid.UUID]int{}
 				cfg := timerConfig(store.Another(t))
+				cfg.TimerConcurrency = 4
 				notes := cfg.Registry.Aggregates[0].Commands
 				notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
 					note := cmd.(*timerNote)

@@ -91,8 +91,9 @@ projection that can lag the log.
 | Background work and its end | [close](../../close.go) | `Close` |
 | Due timers side by side, and their order | [timers](../../timer_runner.go) | `timerRunner` |
 | Which rows keep an order, and the claim that keeps it | [lanes](../../timer_lane.go) | `claimTimer` |
+| How long a locked row holds up what is behind it | [locked rows](../../timer_locked.go) | `lockedTimers` |
 | Which due timer is next, whatever the backlog | [backlog](../../timer_backlog.go) | `timerBacklog` |
-| How timers and process steps share the pool, and the least one | [shares](../../pool_shares.go) | `planPool` |
+| How many timers and process steps a pool lets run, and the least one | [shares](../../pool_shares.go) | `planPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
@@ -131,11 +132,12 @@ Loom's own, so open, make and remove none without it.
 Rows that must keep an order share a lane (`timerLane`). The statement that claims a row
 checks that order (`firstOf`), for all instances of the service. Sizes of pages are fields (`timerSizes`) so that a test can have small ones. What a runner knows of the lanes
 only tells it what to try, and only its own goroutine touches that. Pages are read beside it, and what happened meanwhile (`timerRead`) is
-weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane (`fireOn`),
+weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane, or of any if there is one slot (`fireOn`),
 but a schedule's tick may not, since its row stays. Anything new that a client
 keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`
 counts against the pool. Anything new that may keep one while it waits for another, many
-at a time, takes a share first (`poolShares`), and holds no connection while it waits for it.
+at a time, takes a share first (`poolShares`), and holds no connection while it waits for it. A timer and a reaction never
+wait for a share of each other: one may be waiting for what the other does.
 
 ## Storage
 

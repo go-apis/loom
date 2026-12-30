@@ -53,11 +53,11 @@ must refresh its own, and its ticker stays.
 
 **Since** the next release (`Config.TimerConcurrency`)
 
-One client fires up to `Config.TimerConcurrency` due timers, schedules,
-`Client.Every` functions and `@retry` reactions at a time: half the pool, at
-most 8, unless set, and fewer on a small pool, which they share with the steps of
-processes. A call that hangs delays none of the others while a slot is
-free. Commands to the same aggregate instance keep their due order, and instances take
+One client fires one timer at a time, on every pool and on both stores: due commands, schedules,
+`Client.Every` functions and `@retry` reactions together. Set `Config.TimerConcurrency` above 1 to fire that many
+side by side. A call that hangs then delays none of the others while a slot is
+free. Functions and reactions that run at once must guard what they share, and must not wait in a transaction for something that
+another timer or a process has to do first: the store cannot see such a wait. Commands to the same aggregate instance keep their due order, and instances take
 turns, so a large backlog of one delays no other for long. On SQLite, what
 a killed process was firing is fired again at the next process's first poll.
 
@@ -69,7 +69,7 @@ for it); a second service for the slow ones.
 loom.New(loom.Config{DB: pool, Registry: reg, TimerConcurrency: 4})
 ```
 
-`Start` refuses a pool that is too small for it
+`Start` lowers it, with a warning, on a pool that is too small for it
 ([connections](cloud-run.md#postgres-connections),
 [measurements](measurements/timers.md)).
 

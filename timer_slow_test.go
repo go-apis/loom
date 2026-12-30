@@ -138,6 +138,7 @@ func TestASlowTimerDoesNotDelayOthers(t *testing.T) {
 		evt := &Event{Service: "Lease", Namespace: "ns", AggregateType: "Lease", AggregateID: uuid.New(), GlobalSeq: 1000,
 			Version: 1, Type: "LeaseNoted", SchemaVersion: 1, Data: &intentEvent{}}
 		cfg := timerConfig(store)
+		cfg.TimerConcurrency = 4
 		react := &ReactorDef{Name: "react", Events: []string{"LeaseNoted"}, Retry: &RetryPolicy{Max: 3, Min: time.Second, MaxBackoff: time.Second},
 			React: func(_ context.Context, got *Event) ([]Command, error) {
 				if got.AggregateID == evt.AggregateID {

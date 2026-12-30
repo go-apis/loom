@@ -9,6 +9,7 @@ import (
 
 // Envelope is the wire form of a published integration event. Ordering key
 // = aggregate identity, so per-aggregate order survives the bus.
+// Service and GlobalSeq name the event: a consumer handles each name once.
 type Envelope struct {
 	Service       string   `json:"service"`
 	Namespace     string   `json:"namespace"`

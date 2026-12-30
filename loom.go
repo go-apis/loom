@@ -109,6 +109,8 @@ type Event struct {
 	// key is the one that raw or Data was opened with, if it has @pii fields:
 	// they must not be sealed under another one (pii_unit.go).
 	key *dataKey
+	// unkept is what a dead letter of the event cannot hold, and why (parkUndecoded).
+	unkept string
 }
 
 // ConflictError is returned when an append loses an optimistic-concurrency

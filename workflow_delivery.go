@@ -193,12 +193,7 @@ func (c *Client) dropDismissed(ctx context.Context, process string, passed int64
 	o := &c.deliveries
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	var due []string
-	for id, open := range o.local {
-		if open.parked && !open.dropped && open.process == process && open.seq <= passed {
-			due = append(due, id)
-		}
-	}
+	due := o.undropped(process, passed)
 	if len(due) == 0 {
 		return nil
 	}
@@ -211,6 +206,16 @@ func (c *Client) dropDismissed(ctx context.Context, process string, passed int64
 		o.local[id] = open
 	}
 	return nil
+}
+
+// undropped are the deliveries that dropDismissed has yet to ask the store for. The caller has the lock.
+func (o *openDeliveries) undropped(process string, passed int64) (due []string) {
+	for id, open := range o.local {
+		if open.parked && !open.dropped && open.process == process && open.seq <= passed {
+			due = append(due, id)
+		}
+	}
+	return due
 }
 
 // markDelivery notes in the envelope of a dead letter which version its delivery
@@ -498,7 +503,19 @@ func (c *Client) runOpenDeliveries(ctx context.Context, poll time.Duration) {
 		if !c.leading() || !c.newest() {
 			continue
 		}
-		if err := c.resumeDeliveries(ctx); err != nil && ctx.Err() == nil {
+		if !c.deliveries.unread(c.leader.term.Load(), "", &runnerPos{}) {
+			continue
+		}
+		// It takes a share, as in processStep, but none of those that only reactions have.
+		end, err := c.shares.forTimer(ctx, func() func() { return func() {} })
+		if err != nil {
+			return
+		}
+		if c.newest() && c.leading() {
+			err = c.resumeDeliveries(ctx)
+		}
+		end()
+		if err != nil && ctx.Err() == nil {
 			c.log.ErrorContext(ctx, "reading the open deliveries failed", "error", err)
 		}
 	}
@@ -545,12 +562,7 @@ func (c *Client) tookOverLately() bool {
 // and its copies have open deliveries at the versions of their effects. The
 // events were read before, so the store has the rows of all of them by now.
 func (c *Client) resumeForks(ctx context.Context, events []*Event) error {
-	var last int64
-	for _, evt := range events {
-		if strings.HasPrefix(evt.Meta.CausationID, forkCause) {
-			last = evt.GlobalSeq
-		}
-	}
+	last := lastForked(events)
 	o := &c.deliveries
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -562,6 +574,32 @@ func (c *Client) resumeForks(ctx context.Context, events []*Event) error {
 	}
 	o.forked = last
 	return nil
+}
+
+// lastForked is the last of the events that is a fork's copy, or 0.
+func lastForked(events []*Event) (last int64) {
+	for _, evt := range events {
+		if strings.HasPrefix(evt.Meta.CausationID, forkCause) {
+			last = evt.GlobalSeq
+		}
+	}
+	return last
+}
+
+// newForks says whether resumeForks has anything to do for events.
+func (o *openDeliveries) newForks(events []*Event) bool {
+	last := lastForked(events)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return last > o.forked
+}
+
+// unread says whether resumeDeliveries has anything to do in that term, or dropDismissed
+// for a process that is at pos.
+func (o *openDeliveries) unread(term int64, process string, pos *runnerPos) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.term != term+1 || pos.known && pos.exists && len(o.undropped(process, pos.persisted)) > 0
 }
 
 // readDeliveries is resumeDeliveries without the question whether it is due. The

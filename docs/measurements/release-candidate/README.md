@@ -162,7 +162,8 @@ and the order changed each round. For `ms` less is better, for `timers/s` more.
 | Timers/sqlite/wait=5ms | timers/s | 55.50 (44.61 to 64.28, 13%) | 47.02 (43.21 to 56.80, 11%) | -15% |
 
 - **Timers on PostgreSQL** fire 2.2 times as fast, and 4.5 times with a 5 ms wait in each. The client uses up to 10
-  connections for it, where it used 6 ([why](../timers.md)).
+  connections for it, where it used 6 ([why](../timers.md)). That was with 5 at a time, which Loom chose by the pool then. Since 2026-12-30 one
+  fires at a time unless `Config.TimerConcurrency` is set, and that is 6 to 9 percent slower than v0.223.0 ([measured](../timers.md#one-at-a-time-by-default)).
 - **Dispatch and snapshots** differ by less than they vary. `SnapshotDispatch` and the `PerfDispatch` pair are on PostgreSQL.
 - Two SQLite rows looked slower, so they were run again, 20 rounds of the first and 8 of the second. The
   difference did not hold:

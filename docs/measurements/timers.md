@@ -1,11 +1,16 @@
 # Timers side by side
 
+**One timer fires at a time unless `Config.TimerConcurrency` is set above 1.** What that costs against v0.223.0 is in
+[One at a time by default](#one-at-a-time-by-default). The other tables were measured while Loom still chose the number by the pool: with 10 connections, 5 at a time in
+the sections before "[The rule since 2026-12-29](#the-rule-since-2026-12-29)", and 4 without processes in that one. A service gets that only if it sets `TimerConcurrency`, and
+`BenchmarkTimers` and `BenchmarkTimerBacklog` now set it to 4.
+
 What `Config.TimerConcurrency` changes in throughput and in connections, before
 (commit `42b7bfc`, one timer after the other) and after.
 
 `BenchmarkTimers` starts a client on 500 due commands, each to an aggregate instance
-of its own, with a pool of 10 connections and nothing else to do. So 5 fire at a
-time by default. "5 ms" is a command that waits that long before its transaction,
+of its own, with a pool of 10 connections and nothing else to do. So 5 fired at a
+time. "5 ms" is a command that waits that long before its transaction,
 as one does that calls another service.
 
 | Store | Each timer waits | Before, timers/s | After, timers/s | Connections in use at most, before | after |
@@ -162,18 +167,87 @@ rounds, and of 9 for many instances in memory:
   that run for longer than all of them. It also has another instance fire a timer between each read and the claim that follows, with 40 and 101 due.
   A runner that loses all of its claims that way reads about 3 pages for each on PostgreSQL and 7 on SQLite, and every timer fires once.
 
+## The rule since 2026-12-29
+
+With `TimerConcurrency` above 1 a pool fires more than one timer at a time only if it has room for them beside as many processes as reacted at once in
+v0.223.0 ([the rule](../cloud-run.md#postgres-connections)). With a pool of 10 that is 4 without processes (5 before) and 1 beside 8 processes (up to 5
+before). The earlier rule let a timer and a reaction, and two functions, wait for each other for ever where v0.223.0 did not. Beside more than one timer each reaction
+counts as two connections too, since it can hold two. Counted as one, two timers and two reactions took all 9 connections of a pool and stopped for ever
+(`TestFunctionsCannotDeadlockThePool`), and so did three timers and two reactions with a pool of 11.
+
+`BenchmarkTimers`, median of 3 rounds, and v0.223.0 from the table above:
+
+| Each timer waits | Processes | v0.223.0, timers/s | Now, timers/s |
+| --- | --- | --- | --- |
+| 0 | none | 1,644 | 3,083 |
+| 0 | 8 | 1,500 | 1,219 (0.99 of v0.223.0 where both ran at the same moment, below) |
+| 5 ms | none | 140 | 593 |
+| 5 ms | 8 | 145 | 149 |
+
+`BenchmarkTimerBacklog` gave 2,931 and 3,547 timers/s with 20,000 due to as many instances, and 3,114 and 3,331 with 100,000.
+
+### One at a time by default
+
+Since 2026-12-30 one timer fires at a time for every client that does not set `TimerConcurrency`, as in v0.223.0. The statement that removes the one that has fired also claims the
+next, of whichever instance has its turn. Before that such a pool was about 20% slower than v0.223.0, which claimed 50 at once.
+
+**With a `MaxConns` of 20, one timer at a time is about 6 percent slower than v0.223.0 without processes, and 7 percent beside 8 of them.** 2,500 timers were due to
+as many instances, each run on a database of its own, and the builds took turns in 10 pairs, each first in half of them. Median (lowest to highest):
+
+| `MaxConns` | Processes | v0.223.0, timers/s | Now, timers/s | Now, against v0.223.0 in the same pair |
+| --- | --- | --- | --- | --- |
+| 20 | none | 1,621 (1,581 to 1,662) | 1,534 (1,513 to 1,561) | 0.94 (0.93 to 0.97) |
+| 20 | 8 | 1,376 (1,347 to 1,411) | 1,280 (1,243 to 1,316) | 0.93 (0.90 to 0.96) |
+
+The runs of one build vary by 1 to 2 percent (standard deviation), and the ranges of the two builds do not meet. That is about 0.03 and 0.05 ms for each timer. Every service on PostgreSQL that
+leaves the setting alone has this. The share is smaller if a timer does more than these, which only write one event. Measured on 2026-12-30 with the server on the same machine as above, `fsync` off. `BenchmarkOneTimer` is this workload. For both builds it was one file that needs none
+of the other tests, as v0.223.0 lacks most of what they use:
+
+```sh
+go test -run '^$' -bench '^BenchmarkOneTimer$' -benchtime 1x .
+```
+
+A day before, on smaller pools, both beside 8 processes:
+
+| `MaxConns` | How | v0.223.0, timers/s | Now, timers/s | Now, against v0.223.0 |
+| --- | --- | --- | --- | --- |
+| 4 | in turns, 10 pairs | 1,051 (1,003 to 1,088) | 958 (916 to 987) | 0.91 (0.87 to 0.94) |
+| 10 | at the same moment, 9 rounds | | | 0.99 (0.97 to 0.99) |
+
+The values are the median (lowest to highest). **On a pool of 4 this is really slower**, by about 9 percent: the runs of one build vary by 2 percent (standard deviation), and
+the two ranges do not meet. Both builds spend about as long in their statements for each timer. What is new is that each claim checks that nothing of the same instance goes
+before the row. That takes about 30 microseconds for each timer (a claim takes 228 with it and 198 without, median of 1,150 each on one connection), of about 1 millisecond in all.
+With both builds and one without the check at the same moment, 10 rounds, the build as it is came to 0.98 (0.97 to 0.99) of v0.223.0, and the one without the check
+to 0.99 (0.99 to 1.00). So the check is most of the difference there. Three clients at once share the load of the server, so the difference is smaller than in turns, and what the
+rest of the 9 percent is was not found. The check reads two pages of an index, and its plan is kept. The way from one timer
+to the next (6 microseconds) made no difference when v0.223.0 was given it too. No cheap change was found.
+
+`TestTimersAndStepsShareThePool` takes 11.9 s on 4 connections and 7.3 to 8.1 s on 5, 6, 7, 10 and 16, which all fire one timer beside 8 processes, where v0.223.0 took 5.8 to 5.9 s from 7 on. The machine was
+busier than for v0.223.0: the same pools of 5 to 10 took 6.5 to 7.1 s in an earlier run. On 4, 5 and 6 with the
+default settings the commands of its reactions read in their own transaction there. If they read through the client, it stops for ever on these three, as v0.223.0 does.
+
+**Where handlers can still stop each other** ([limits](../cloud-run.md#limits-of-a-small-pool)): a timer's command has run and its row is to be deleted, a reaction has canceled that timer and
+then reads through the client, and the other processes cancel it as well. With the default settings v0.223.0 and this code did the same on each size:
+
+| `MaxConns` | 1 process | as many as react at once |
+| --- | --- | --- |
+| 4 | stops for ever, all 4 connections taken | stops for ever (2 processes) |
+| 5 | goes on | stops for ever, all 5 taken (2) |
+| 6 | goes on | stops for ever, all 6 taken (3) |
+| 7 to 10 | goes on | goes on (3 to 5) |
+
 ## The smallest pool
 
-A client without processes needs the connections it keeps for good, one for each timer that
-fires at once, and one more ([the count](../cloud-run.md#postgres-connections)). For timers beside
+A client without processes needs the connections it keeps for good, one for a timer or two for each if more
+fire at once, and one more ([the count](../cloud-run.md#postgres-connections)). For timers beside
 process steps see `TestStartRefusesAPoolThatStepsAndTimersCanFill`.
 `TestTimerConcurrencyIsBounded` shows that this is enough and not too much, with
-functions that each keep a transaction open on the pool and then call `Dispatch`:
+functions that each keep a transaction open on the pool and then call `Dispatch`. A pool with too little room for four lets three fire:
 
 | Timers at once | Kept | `MaxConns` | Outcome |
 | --- | --- | --- | --- |
 | 1 | 2 | 3 | refused by `Start` |
 | 1 | 2 | 4 | all finish, and the lease and the listener have their connections |
-| 4 | 2 | 6 | refused by `Start` |
-| 4 | 2 | 7 | all finish, and the lease and the listener have their connections |
+| 4 | 2 | 10 | lowered to 3 by `Start`, with a warning |
+| 4 | 2 | 11 | all finish, and the lease and the listener have their connections |
 | 3 | 0 | 3 | without the one more: each waits for the others until its own deadline |

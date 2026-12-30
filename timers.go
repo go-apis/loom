@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -179,6 +180,9 @@ type dueTimer struct {
 // Once ctx has ended nothing starts, and the claim is to be given back. What has begun by
 // then and runs to its end is recorded all the same (recording). What it answers with an error
 // after the stop may be the stop's doing (cutOff), so it is given back too, and runs again.
+//
+// A panic of the service's code is an error like any other: the command is parked, a retry goes on by
+// its policy, a schedule has its next tick (caught).
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -190,6 +194,17 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 		return c.fireSchedule(ctx, d)
 	}
 	return c.settleFired(ctx, d, c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt}))
+}
+
+var errPanicked = errors.New("panicked")
+
+// caught has a panic in a timer's work end that work with an error (errPanicked), and not the process. A
+// process that has gone would leave the row, and the next one would come to the same panic. Defer it as it is.
+func (c *Client) caught(ctx context.Context, what string, err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("loom: %s %w: %v", what, errPanicked, r)
+		c.log.ErrorContext(ctx, "a timer's work panicked", "work", what, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+	}
 }
 
 // settleFired records how the command of a leased timer ended.
@@ -295,13 +310,18 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 	c.tel.count(ctx, c.tel.timersFired, 1)
 	var cmd Command
 	opened := ctx // with the key of the command
-	open := func() error {
+	open := func() (err error) {
+		defer c.caught(ctx, "reading the command of a timer", &err)
 		opened, _ = c.trackKeys(ctx)
 		raw, err := c.openCommand(opened, c.db, cmdType, cmdRaw, sealed)
 		if err == nil {
 			cmd, err = c.decodeStoredCommand(cmdType, cmdVersion, raw)
 		}
 		return err
+	}
+	send := func(meta Metadata) (err error) {
+		defer c.caught(ctx, "the command of a timer", &err)
+		return c.Dispatch(WithMeta(opened, meta), cmd)
 	}
 	if err := open(); err != nil {
 		return err
@@ -314,12 +334,12 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		lastErr = c.Dispatch(WithMeta(opened, meta), cmd)
+		lastErr = send(meta)
 		for again := 1; errors.Is(lastErr, errKeyReplaced) && again < keyAttempts; again++ {
 			if err := open(); err != nil {
 				return err
 			}
-			lastErr = c.Dispatch(WithMeta(opened, meta), cmd)
+			lastErr = send(meta)
 		}
 		if lastErr == nil {
 			return nil

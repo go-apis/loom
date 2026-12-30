@@ -29,7 +29,7 @@ func cancelTimerKey(id uuid.UUID) string { return "CancelOrder/default/" + id.St
 // timerOrders starts orders with the auto-cancel timer shortened and
 // extra reactors added, the harness pool
 // handed to them so a reactor can probe the database mid-dispatch.
-func timerOrders(t *testing.T, ctx context.Context, extra func(reg *loom.Registry, pool *pgxpool.Pool)) (*pgxpool.Pool, *loom.Client) {
+func timerOrders(t *testing.T, ctx context.Context, extra func(reg *loom.Registry, pool *pgxpool.Pool), set ...func(*loom.Config)) (*pgxpool.Pool, *loom.Client) {
 	t.Helper()
 	old := orders.AutoCancelAfter
 	orders.AutoCancelAfter = 200 * time.Millisecond
@@ -40,7 +40,11 @@ func timerOrders(t *testing.T, ctx context.Context, extra func(reg *loom.Registr
 	if extra != nil {
 		extra(reg, pool)
 	}
-	cli, err := loom.New(loom.Config{DB: pool, Registry: reg, Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")})
+	cfg := loom.Config{DB: pool, Registry: reg, Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")}
+	for _, set := range set {
+		set(&cfg)
+	}
+	cli, err := loom.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +271,8 @@ func TestGeneratedTimersDoNotWaitForOtherInstances(t *testing.T) {
 				}
 			}
 		}
+	}, func(cfg *loom.Config) {
+		cfg.TimerConcurrency = 2
 	})
 	placeUnpaidOrder(t, ctx, cli)
 	placeUnpaidOrder(t, ctx, cli)

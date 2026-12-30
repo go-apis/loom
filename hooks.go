@@ -89,6 +89,9 @@ func (c *Client) firstRedrive(runner string, cause error) *time.Time {
 	if len(c.ladder) == 0 || !redrivable(runner) || IsPersistent(cause) || classified {
 		return nil
 	}
+	if errors.Is(cause, errPanicked) && runner != "timer" {
+		return nil // nothing catches a reaction's panic in a redrive, and here that would end the process
+	}
 	at := c.workflowNow().Add(c.ladder[0])
 	return &at
 }
@@ -103,15 +106,22 @@ func (c *Client) runWatchdog(ctx context.Context, poll time.Duration) {
 			return
 		case <-t.C:
 		}
-		if !c.leading() || !c.newest() {
-			continue
-		}
-		for _, sweep := range []func(context.Context) error{
-			c.redriveDue, c.notifyDeadLetters, c.checkLag, c.notifyInDoubt,
-		} {
-			if err := sweep(ctx); err != nil && ctx.Err() == nil {
-				c.log.ErrorContext(ctx, "loom watchdog sweep failed", "error", err)
-			}
+		c.watch(ctx)
+	}
+}
+
+// watch is one sweep of the watchdog, if this instance leads.
+func (c *Client) watch(ctx context.Context) {
+	term := c.leader.term.Load()
+	leads := func() bool { return c.leadsSince(term) }
+	if !leads() {
+		return
+	}
+	for _, sweep := range []func(context.Context) error{
+		func(ctx context.Context) error { return c.redriveDue(whileLeading(ctx, leads)) }, c.notifyDeadLetters, c.checkLag, c.notifyInDoubt,
+	} {
+		if err := sweep(ctx); err != nil && ctx.Err() == nil {
+			c.log.ErrorContext(ctx, "loom watchdog sweep failed", "error", err)
 		}
 	}
 }
@@ -143,7 +153,8 @@ func collectRows[T any](rows Rows, scan func(ScanRow) (T, error)) ([]T, error) {
 
 // redriveDue redrives the letters whose ladder step is due. A live
 // submission lease defers the same step. Other failures take the next
-// step or leave the letter for notifyDeadLetters.
+// step or leave the letter for notifyDeadLetters. If the lead is lost meanwhile (whileLeading),
+// no reaction begins, and what is due is left to the next leader.
 func (c *Client) redriveDue(ctx context.Context) error {
 	if len(c.ladder) == 0 {
 		return nil
@@ -169,6 +180,9 @@ func (c *Client) redriveDue(ctx context.Context) error {
 	}
 	for _, d := range letters {
 		cause := c.RedriveDeadLetter(ctx, d.id)
+		if errors.Is(cause, errProcessGone) {
+			return nil
+		}
 		if errors.Is(cause, ErrDeadLetterRedriving) || errors.Is(cause, ErrDeadLetterDismissed) || errors.Is(cause, ErrNoDeadLetter) {
 			continue // an operator was faster: no step of the ladder was taken
 		}

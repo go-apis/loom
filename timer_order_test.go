@@ -317,6 +317,7 @@ func TestTimersPastTheFirstPageFire(t *testing.T) {
 			fired := map[int]int{}
 			all := make(chan struct{})
 			cfg := timerConfig(store)
+			cfg.TimerConcurrency = 4
 			notes := cfg.Registry.Aggregates[0].Commands
 			notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
 				n, err := strconv.Atoi(cmd.(*timerNote).Name)
@@ -648,7 +649,7 @@ func TestTimerOrderSurvivesARelease(t *testing.T) {
 			fired := 0
 			cfg := func(pool *pgxpool.Pool) Config {
 				cfg := timerConfig(store)
-				cfg.DB = pool
+				cfg.DB, cfg.TimerConcurrency = pool, 4
 				notes := cfg.Registry.Aggregates[0].Commands
 				notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
 					note := cmd.(*timerNote)

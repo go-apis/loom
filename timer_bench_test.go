@@ -11,7 +11,7 @@ import (
 	"github.com/go-apis/loom/internal/e2e"
 )
 
-// BenchmarkTimers measures a started client on a backlog of due commands, each
+// BenchmarkTimers measures a started client that fires up to four timers side by side on a backlog of due commands, each
 // to an instance of its own, and the most connections it had in use. With a
 // wait, each command waits that long before its transaction, as one does that
 // asks another service. With processes, each of them reacts to every command's
@@ -34,7 +34,7 @@ func BenchmarkTimers(b *testing.B) {
 			b.Run(name, func(b *testing.B) {
 				on := e2e.BenchmarkStore(b, store)
 				cfg := timerConfig(on)
-				cfg.DB = timerPool(b, on, conns)
+				cfg.DB, cfg.TimerConcurrency = timerPool(b, on, conns), 4
 				for i := range is.processes {
 					cfg.Registry.Processes = append(cfg.Registry.Processes, &ReactorDef{
 						Name: fmt.Sprint("reacts", i), Events: []string{"LeaseNoted"},
@@ -100,7 +100,7 @@ func BenchmarkTimers(b *testing.B) {
 	}
 }
 
-// BenchmarkTimerBacklog measures a started client on a large backlog of due
+// BenchmarkTimerBacklog measures a started client that fires up to four timers side by side on a large backlog of due
 // commands, all to one instance or each to one of its own, for a few seconds.
 // The commands to one instance take turns, so only one of them runs at a time.
 // The results are in docs/measurements/timers.md.
@@ -118,7 +118,7 @@ func BenchmarkTimerBacklog(b *testing.B) {
 					for range b.N {
 						on := e2e.BenchmarkStore(b, store)
 						cfg := timerConfig(on)
-						cfg.DB = timerPool(b, on, conns)
+						cfg.DB, cfg.TimerConcurrency = timerPool(b, on, conns), 4
 						var n atomic.Int64
 						all := make(chan struct{})
 						notes := cfg.Registry.Aggregates[0].Commands
@@ -156,5 +156,57 @@ func BenchmarkTimerBacklog(b *testing.B) {
 				})
 			}
 		}
+	}
+}
+
+// BenchmarkOneTimer measures a started client with nothing set, so that it fires one timer at a time, on 2,500 due commands on
+// PostgreSQL, each to an instance of its own. With processes, each of them reacts to every command's event meanwhile.
+// The results are in docs/measurements/timers.md.
+//
+//	go test -run '^$' -bench '^BenchmarkOneTimer$' -benchtime 1x .
+func BenchmarkOneTimer(b *testing.B) {
+	const timers, conns = 2500, 20
+	for _, processes := range []int{0, 8} {
+		b.Run(fmt.Sprintf("processes=%d", processes), func(b *testing.B) {
+			var spent time.Duration
+			for range b.N {
+				on := e2e.BenchmarkStore(b, "postgres")
+				cfg := timerConfig(on)
+				cfg.DB = timerPool(b, on, conns)
+				for i := range processes {
+					cfg.Registry.Processes = append(cfg.Registry.Processes, &ReactorDef{
+						Name: fmt.Sprint("reacts", i), Events: []string{"LeaseNoted"},
+						React: func(context.Context, *Event) ([]Command, error) { return nil, nil },
+					})
+				}
+				var fired atomic.Int64
+				all := make(chan struct{})
+				notes := cfg.Registry.Aggregates[0].Commands
+				notes[len(notes)-1].Handle = func(context.Context, AggregateState, Command) ([]any, error) {
+					if fired.Add(1) == timers {
+						close(all)
+					}
+					return []any{&intentEvent{}}, nil
+				}
+				c := openResourceTest(b, cfg)
+				if err := c.Migrate(b.Context()); err != nil {
+					b.Fatal(err)
+				}
+				timerBacklogOf(b, c, timers, timers, nowUTC().Add(-time.Hour))
+				if _, err := c.db.Exec(b.Context(), `ANALYZE loom_timers`); err != nil {
+					b.Fatal(err)
+				}
+				began := time.Now()
+				if err := c.Start(context.Background(), 0); err != nil {
+					b.Fatal(err)
+				}
+				<-all
+				spent += time.Since(began)
+				if err := c.Close(context.Background()); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.N*timers)/spent.Seconds(), "timers/s")
+		})
 	}
 }

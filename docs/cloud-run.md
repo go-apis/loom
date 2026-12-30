@@ -114,62 +114,91 @@ Each started client reserves:
 
 So a client keeps up to three connections for as long as it runs or leads.
 
-Timers and process steps can keep more, and need a second one meanwhile. A command's
+**One timer fires at a time**, for every client, on every pool and on both stores, as in `v0.223.0`, unless
+`Config.TimerConcurrency` is set above 1. Timers are commands that are due, schedules, `Client.Every` functions
+and `@retry` reactions together. A slow one delays all the rest, and `Start` logs a line that says so and how to change it.
+
+**Side by side is what a service asks for by setting `TimerConcurrency`, and it takes something on with it**: functions and
+reactions that run at once must guard what they share, and must not wait in a transaction for something that another timer or a
+process has to do first. The store cannot see such a wait, and no number of connections ends it. An example is a function that
+waits in its transaction until `Client.RunnersBehind` has nothing left, while what is behind waits for a row of that transaction.
+
+Timers and process steps can keep more connections, and need a second one meanwhile. A command's
 handler runs in its transaction, and may read through the client (`Client.Load`, where
 `loom.Load` reads in the transaction). A `Client.Every` function may open a transaction on
 the pool, then `Dispatch`. If as many do that at once as there are connections, each
-waits for the others for ever. So commands that are due, schedules, `Client.Every` functions, `@retry`
-reactions and the reactions of processes to the service's own events all **share the
-pool**: each takes a share before its first connection, and waits its turn for one while it
-holds none. The smallest pool for a number of them is
+waits for the others for ever. So their number goes by these rules:
+
+- **As many processes react at once as in `v0.223.0`**: `StepConcurrency`, or half of `MaxConns` and at least 2 if it is not
+  set, and no more than there are processes of the service's own events.
+- **Beside them one timer fires**. A timer and a reaction never wait for each other's place, so
+  either may wait for what the other does. The writing of the schedules to the timer table, at the start and once a minute, counts as a timer and takes
+  turns with them.
+- **More fire at once only if `TimerConcurrency` is above 1 and the pool has room for all of it.** Each timer and each process step then counts as two connections: a function
+  or a reaction can hold two at once, a transaction of its own and that of a command that it dispatches. The one more is for whoever
+  the others wait for, so one of them can always go on. That is from this size on:
 
 ```
-MaxConns = kept (1 to 3) + timers + process steps + 1
+MaxConns = kept (1 to 3) + 2 x (process steps + timers) + 1
 ```
 
-With that, every lease gets its connection even while all of them hang, and of those
-that wait for a second connection one always gets it. `timers` is `TimerConcurrency`, and
-`process steps` is `StepConcurrency` or the number of processes that react to the service's own events,
-whichever is less, since a process reacts to one event at a time. One that is not set
-counts as 1. Without such processes, only the timers count. **One timer and one process
-step can also take turns**, and then count as 1 together:
+This is what each client needs. The last two columns count only if `TimerConcurrency` is set to 2 and to 8:
 
-| The client | Kept | 1 timer and 1 step in turn | 1 and 1 side by side | 4 timers, 3 steps |
-| --- | --- | --- | --- | --- |
-| has no local process, hook or resource runner | 1 | 3 (it has no steps) | no steps | no steps |
-| can take the process lease, or the resource lease | 2 | 4 | 5 | 10 |
-| can take both | 3 | 5 | 6 | 11 |
+| The client | Kept | Least that `Start` accepts | No [limit](#limits-of-a-small-pool) from | Room for 2 timers from | Room for 8 timers from |
+| --- | --- | --- | --- | --- | --- |
+| has no local process, hook or resource runner | 1 | 3 | 3 | 6 | 18 |
+| has hooks, and no local process | 2 | 4 | 4 | 7 | 19 |
+| has one local process | 2 | 4 | 5 | 9 | 21 |
+| has two local processes | 2 | 4 | 6 | 11 | 23 |
+| has three local processes | 2 | 4 | 7 | 13 | 25 |
+| has eight local processes | 2 | 4 | 7 | 23 | 35 |
+| has 20 local processes | 2 | 4 | 7 | 47 | 59 |
 
-`Start` refuses a pool that is too small for what is set, and names the smallest one that
-works. What is not set is made to fit, so with the default settings only a pool below the column "in turn"
-is refused. By default there are half of `MaxConns` + 1 shares, as many as timers and process
-steps could hold before timers fired side by side, or fewer if the pool has no
-room for them. Timers can take half of `MaxConns` of them, at most 8, and process
-steps half of `MaxConns`, but each leaves one for the other if there are two. For a client that
-keeps two connections and has eight processes:
+With many processes a lower `StepConcurrency` leaves room for two timers on a smaller pool: with 2 from 11 on.
 
-| `MaxConns` | Shares | Timers at most | Process steps at most | Left for other work |
-| --- | --- | --- | --- | --- |
-| 4 | 1 | 1 | 1 | 1 |
-| 5 | 2 | 1 | 1 | 1 |
-| 6 | 3 | 2 | 2 | 1 |
-| 7 | 4 | 3 | 3 | 1 |
-| 10 | 6 | 5 | 5 | 2 |
-| 16 | 9 | 8 | 8 | 5 |
+A client that can also take the lease for held resources keeps one more, and `Start` accepts 5 at least.
 
-With one share, a slow timer delays the other timers and every reaction, and a slow
-reaction delays every timer. **A `Client.Every` function or a timer's command that waits for a reaction then
-waits for ever**, since the reaction cannot start before it ends: give it a deadline, or the pool one more connection. `Start` then logs a warning that names the `MaxConns` at which they run side by
-side, and it also warns if only one timer can fire at a time. These are the least at which nothing hangs,
+A `TimerConcurrency` that does not fit is lowered to what does, and never takes a place from the processes: a reaction may wait for a timer that waits for
+another reaction. `Start` then logs one warning with the number that was asked for, the one that fires, and the `MaxConns` that has room
+(`enough_for_asked`). With `MaxConns: 8`, `TimerConcurrency: 2` and eight processes, four processes react and one timer fires at a time, and 23 would do for two.
+
+`Start` refuses a pool that is below the least in the table, or too small for a `StepConcurrency` above 1, and names the smallest one that
+works. For the second that is kept + process steps + 1 for the timer + 1, as each counts as one connection beside a single timer. These are the least at which nothing hangs,
 not recommended sizes.
 
+### Limits of a small pool
+
+**On a pool of 4, 5 or 6 handlers can still take every connection and wait for each other for ever**, with the default settings, as in `v0.223.0`. There is no room there for all that
+reacts, one timer, and one connection to work with. It takes handlers that read through the client in their transaction, or a reaction that cancels a timer
+just as that has fired and then reads. `Start` logs a warning that names the `MaxConns` that ends this: for a client with the process lease 7 with
+three processes or more, 6 with two and 5 with one. With the lease for held resources as well it is one or two more. `StepConcurrency: 1` is enough on a pool of 5, but then a reaction must not wait for another one.
+Reading with `loom.Load` in handlers needs no second connection.
+
+**Where one timer fires at a time, it and each reaction count as one connection, and can need more.** Say a `Client.Every` function has a transaction open on the
+pool and dispatches a command that arms or cancels a timer. Meanwhile a reaction has just cancelled the same timer, and a later command of
+that reaction reads through the client. The function then waits for the reaction's lock, and the reaction for a connection. If the pool has none left, both wait for
+ever. This is rare, and it is so in `v0.223.0` too. It cannot happen where two timers fire at once and nothing reacts outside the count. Elsewhere give the function a deadline, let it dispatch after its transaction has ended, or read with
+`loom.Load` in handlers.
+
+### What reacts outside the count
+
 **The count is of timers and process steps only.** A projection step needs one
-connection and no second one, so it ends by itself. What else dispatches takes from
-what is left, and is not bounded: your own requests, deliveries from the bus, the items of a batch
-and the looks of a loop. If their handlers also read through the client, add one connection for
-each that can run at the same time, or read with `loom.Load`, which needs no second one. The check knows of
+connection and no second one, so it ends by itself. These react or dispatch as well, take from what is left, and wait for nobody's place:
+
+- **deliveries from the bus**, to processes that react to events of another service. The bus says how many come at once, so no pool is large enough for all;
+- **redrives of `Config.RedriveLadder`**, one at a time;
+- **the looks of loops**, one at a time.
+
+With one timer at a time they have the connections that they had in `v0.223.0`. If you set `TimerConcurrency` above 1, as many
+timers fire as the formula has room for, and these come on top: **add 2 to `MaxConns` for each that can run at the same
+time**, one for each delivery at once and one each for the ladder and for loops, or all can
+wait for each other for ever. `Start` logs a line that names them and the number (`add_for_each`).
+
+Your own requests, the items of a batch (one at a time) and redrives by hand are not in the count either, and `Start` does not name them, since nothing tells it that they will come. Where more than one timer fires
+they have fewer connections left than in `v0.223.0`. If their handlers also read through the client, add one connection for
+each that can run at the same time, give them a deadline, read with `loom.Load`, which needs no second one, or leave `TimerConcurrency` unset. The check knows of
 one client. If several share a pool, add up what each needs. It cannot know what your
-code does either: a timer that holds two connections and waits for a third needs more.
+code does either: a timer or a reaction that holds more than two connections while it waits needs more.
 
 `StepConcurrency` limits projection and process steps only. It is not a
 reservation for HTTP traffic and does not limit all background loops.

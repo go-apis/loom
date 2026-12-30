@@ -87,7 +87,7 @@ func (r *RetryPolicy) allowed() int {
 // An attempt that lost its delivery meanwhile does neither, and answers
 // ErrDeliveryLost.
 func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
-	if errors.Is(cause, ErrDeliveryLost) {
+	if errors.Is(cause, ErrDeliveryLost) || errors.Is(cause, errProcessGone) {
 		return cause
 	}
 	if c.refusedCall(cause) {
@@ -178,7 +178,26 @@ func (c *Client) retryArmed(ctx context.Context, p *ReactorDef, evt *Event) (boo
 // clears a successful delivery, re-arms a lease wait or a retry with
 // backoff, or parks the failed delivery and clears the row. Timer writes
 // are conditional on the row still being the version the claim leased.
-func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
+//
+// If the reaction panics, that is a failed attempt. A panic anywhere else would come again
+// each time, so then the event is parked with it.
+func (c *Client) fireRetry(ctx context.Context, d dueTimer) error {
+	var panicked error
+	err := func() (err error) {
+		defer c.caught(ctx, "a durable retry", &panicked)
+		return c.fireRetryRow(ctx, d)
+	}()
+	if panicked == nil {
+		return err
+	}
+	var rec retryRecord
+	if json.Unmarshal(d.cmd, &rec) != nil || len(rec.Event) == 0 {
+		rec.Event = d.cmd
+	}
+	return c.parkRetryRaw(recording(ctx), d, rec.Event, panicked.Error())
+}
+
+func (c *Client) fireRetryRow(ctx context.Context, d dueTimer) (retErr error) {
 	var rec retryRecord
 	if err := json.Unmarshal(d.cmd, &rec); err != nil {
 		return c.parkRetryRaw(ctx, d, d.cmd, "unreadable retry record: "+err.Error())
@@ -202,7 +221,10 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	// Before the store is asked about the delivery, since it can take long, and another
 	// attempt can settle the delivery meanwhile. That it fails counts only if there is a reaction to run.
-	evt, undecodable := c.openEnvelope(ctx, c.db, rec.Event, envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
+	evt, undecodable := func() (evt *Event, err error) {
+		defer c.caught(ctx, "decoding the event of a retry", &err)
+		return c.openEnvelope(ctx, c.db, rec.Event, envelopeSealed(rec.Event, sealedWhen{at: d.storedAt}))
+	}()
 	// Whatever began it, and also if this build declares no version: the delivery
 	// may have been moved to another one, or settled, since the retry was armed.
 	at, a, err := c.resumeDelivery(ctx, p, *of, envelopeType(rec.Event), rec.Version, d.claimed)
@@ -229,8 +251,10 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		limit = processRetries
 	}
 	defer a.leave(ctx)
-	attempts, cause := func() (int, error) {
+	attempts, cause := func() (n int, err error) {
 		defer a.rest()
+		n = 1 // if it panics
+		defer c.caught(ctx, "a reaction", &err)
 		return c.reactWithRetry(withAttempt(ctx, a), p, evt, limit)
 	}()
 	if cutOff(ctx, cause) && !IsNotYet(cause) { // which is an answer, and no error

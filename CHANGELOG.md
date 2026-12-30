@@ -22,9 +22,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 - Both suites pass on PostgreSQL and SQLite, with and without `-race`, a store of `v0.223.0` migrates
   on both, and both builds work on one PostgreSQL database at the same time. Dispatch and
-  snapshots cost what they did ([report](docs/measurements/release-candidate/README.md)). With a
-  pool of 10, timers on PostgreSQL fire 2.2 times as fast as in `v0.223.0`, and 5.3 times with a 5 ms wait
-  in each. Beside 8 busy processes it is 1.9 and 4.9 times ([measurements](docs/measurements/timers.md)).
+  snapshots cost what they did ([report](docs/measurements/release-candidate/README.md)). By default
+  PostgreSQL fires 6 to 9 percent fewer timers a second than in `v0.223.0`. With `TimerConcurrency: 4`, a pool of 10 and no processes, timers
+  fire 1.9 times as fast as there, and 4.2 times with a 5 ms wait in each ([measurements](docs/measurements/timers.md)).
 
 - **A workflow that v0.223.0 left open goes on after the upgrade as it would have**, on a build with new
   versions too, and after a rollback: the same commands, deadlines, effects with their keys, and repairs. A service that
@@ -35,37 +35,38 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 - A stream is loaded without the times of its events if no event has `@pii` data, which
   alone needs them. That makes a long stream load faster.
-- Due timers, schedules, `Client.Every` functions and `@retry` reactions now fire side
-  by side, up to the new `Config.TimerConcurrency` at a time: half the pool, at most 8,
-  unless set, or fewer if a small pool has no room for them beside the process steps, and 5 on SQLite. One call that hung held up all of them before. A row is
-  claimed only once it can start, so one that waits no longer uses up its lease and
+- **Due timers, schedules, `Client.Every` functions and `@retry` reactions still fire one at a time, for every client, on every pool and on both stores.
+  The new `Config.TimerConcurrency` fires them side by side**, if a service sets it above 1. Then one call that hangs no longer holds up all the
+  others. Functions and reactions that run at once must guard what they share, and must not wait in a transaction for something that another timer or a process has
+  to do first: the store cannot see such a wait. As many processes react at once as before, whatever it says. If it asks for more than the pool has room for
+  beside them, `Start` lowers it, and one warning says to what and which `MaxConns` would do ([the rule](docs/cloud-run.md#postgres-connections)). Reactions to another service's
+  events, redrives of `Config.RedriveLadder` and looks of loops are not in that count, so add 2 to `MaxConns` for each that can run at once
+  ([why](docs/cloud-run.md#what-reacts-outside-the-count)). If it is not set, `Start` logs that a slow timer delays the rest.
+- **A timer is claimed only once it can start**, so one that waits no longer uses up its lease and
   is not fired twice for it. Commands to the same aggregate instance keep their due
   order, also among several clients and when a key is armed again for another instance or namespace, and instances take turns.
-  While `v0.223.0` runs beside this release, that order holds only among the clients of this one. With 20,000 and 100,000 due,
-  timers to many instances fire more than twice as fast on PostgreSQL as in `v0.223.0`, and those to a single one about 6% slower,
-  since each claim checks the order. If a command type has a `CommandTarget` or JSON methods written by hand,
-  the timers of its whole aggregate fire one at a time, as before. A timer whose key is armed again or cancelled after it was claimed, and one whose row another
-  transaction holds, have [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md), as in `v0.223.0`. Due rows are read a page at a time beside the fires. `Migrate` adds three indexes to
-  `loom_timers` for it, and keeps the old one. **Functions and reactions that share memory now have to guard it**, or set
-  `TimerConcurrency: 1` to fire everything in turn as before
-  ([timers](README.md#timers), [measurements](docs/measurements/timers.md)).
+  While `v0.223.0` runs beside this release, that order holds only among the clients of this one. If a command type has a `CommandTarget` or JSON methods written by hand,
+  the timers of its whole aggregate fire one at a time, whatever `TimerConcurrency` says. On PostgreSQL a timer whose row another transaction
+  holds locked holds up later commands to the same instance for 30 seconds at most. Then they fire before it, as they do at once in `v0.223.0`, and one warning names its key.
+  That, and a timer whose key is armed again or cancelled after it was claimed, are among the [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md). Due rows are read a page at a time beside the fires. `Migrate` adds three indexes to
+  `loom_timers` for it, and keeps the old one ([timers](README.md#timers)).
+- **Timers on PostgreSQL are a little slower one at a time**, which is every service that does not set `TimerConcurrency`, since each claim checks the order.
+  With 2,500 due, each to an instance of its own, and a `MaxConns` of 20 it was 6 percent without processes and 7 percent beside 8 of them. On a pool of 4 beside 8
+  processes it was 9 percent. For a timer that calls another service the share is smaller. With `TimerConcurrency: 4` and
+  20,000 or 100,000 due to as many instances they fire about twice as fast as in `v0.223.0`, and those to a single instance about 6% slower
+  ([measurements](docs/measurements/timers.md#one-at-a-time-by-default)).
 - **`Start` refuses a PostgreSQL pool in which timers and process steps could block each
   other or a lease for ever**, for every client and not only with `Config.ResourceRunner`. With the
   default settings the least `MaxConns` is 3, 4 for a client that can take the
   process lease or the resource lease, and 5 for one that can take both (it was 4).
   pgx's default is 4 on a host with up to four CPUs, so set it for the last of
-  these before you upgrade. If you set `TimerConcurrency` or `StepConcurrency` above 1, the least is
-  the connections that the client keeps (1 to 3) + timers + process steps + 1. One that is
-  not set counts as 1, and process steps count up to the number of processes of
+  these before you upgrade. If you set `StepConcurrency` above 1, the least is
+  the connections that the client keeps (1 to 3) + 1 for a timer + process steps + 1. Process steps count up to the number of processes of
   the service's own events. The error names the number
   ([the count](docs/cloud-run.md#postgres-connections)).
-- **Timers and process steps share the pool.** Each takes one of a bounded number of shares
-  before its first connection, so one connection is always left for a handler that reads
-  through the client in its transaction. With the default settings a pool of 4, 5 or 6 could stop for ever
-  in `v0.223.0` under such handlers, and now does not. **On the least pool there is one share**: a timer
-  and a reaction take turns, so a slow one delays all others, where `v0.223.0` ran up to two
-  reactions and a timer at once. **A `Client.Every` function or a timer's command that waits for a reaction then waits
-  for ever**, unless it has a deadline: the reaction cannot start before it ends. `Start` logs a warning that names the `MaxConns` that ends this, one more.
+- **`Start` warns of a pool on which handlers can stop each other.** With the default settings and processes, a pool of 4, 5 or 6 can stop for ever
+  under handlers that read through the client in their transaction, as in `v0.223.0`. The warning names the
+  `MaxConns` that ends this, 7 at most for a client that keeps two connections ([limits of a small pool](docs/cloud-run.md#limits-of-a-small-pool)).
 
 - On SQLite, timers, schedules, `Client.Every` functions and `@retry` reactions that a
   killed process was firing are fired again at the next process's first poll, at their
@@ -101,6 +102,19 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
+  panic as its reason, a schedule or a `Client.Every` function has its next tick, and a reaction that panics in a `@retry` has used one
+  attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
+- **An instance that lost the process lease while it waited starts no reaction.** It could wait for its turn beside other processes, or
+  between two attempts, and then react to an event that the next leader reacts to as well. The same goes for what `Config.RedriveLadder` redrives.
+- **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The
+  letter had only the type, the service and the number, and a redrive had the reaction see an empty event. One that came without data stays parked. If the letter cannot
+  hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that.
+- **An event without data never comes to an upcast.** One that fills in defaults made up an event of it, and one that expects data could panic. The event is
+  parked now, as without upcasts.
+- **An upcast runs once on an event that is retried or redriven.** A durable `@retry` and a dead letter stored the data as upcast with the version from before, so the
+  next attempt upcast it again, and one that does not leave its own result alone changed the data. What `v0.223.0` stored that way is still upcast once more
+  ([limits](README.md#storage-schema-v2)).
 - **A stream that was shredded and then got new `@pii` data can be read and dispatched to.** The new data
   made a new key, and the older events failed under it (`message authentication failed`). `v0.223.0` hid this
   while a snapshot from after the shred existed; this release does not load that snapshot. What was sealed before

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +85,7 @@ func TestAStopLeavesNoTimerClaimed(t *testing.T) {
 		for stop := range 20 {
 			cfg := timerConfig(store)
 			cfg.DB = timerPool(t, store, 10)
+			cfg.TimerConcurrency = 4 * (stop % 2) // one at a time, or side by side
 			c := openCloseTest(t, cfg)
 			if _, err := c.db.Exec(t.Context(), `DELETE FROM loom_timers`); err != nil {
 				t.Fatal(err)
@@ -453,6 +455,133 @@ func TestATimerArmedAgainForTheEndOfItsLease(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+}
+
+// claimsAlone counts the claims that no fired timer was deleted with.
+type claimsAlone struct {
+	Storage
+	n atomic.Int64
+}
+
+func (s *claimsAlone) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	if strings.Contains(sql, "UPDATE loom_timers t SET fire_at") && !handsOver(ctx) {
+		s.n.Add(1)
+	}
+	return s.Storage.QueryRow(ctx, sql, args...)
+}
+
+// With one slot a fire goes on with whichever instance has its turn, so that each of its timers takes no more
+// round trips than in v0.223.0. The instances still take turns, each keeps its due order, and a function between them has its turn too.
+func TestOneSlotGoesFromInstanceToInstance(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // SQLite hands nothing over
+		}
+		const instances, each = 4, 10
+		cfg := timerConfig(store)
+		cfg.TimerConcurrency = 1
+		c := openCloseTest(t, cfg)
+		alone := &claimsAlone{Storage: c.db}
+		c.db = alone
+		var mu sync.Mutex
+		var ran []string
+		runs := func(name string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			ran = append(ran, name)
+			return nil
+		}
+		past := nowUTC().Add(-time.Hour)
+		for i := range instances {
+			note := timerNoteTo(t, runs)
+			for n := range each {
+				name := fmt.Sprintf("%d %d", i, n)
+				timerSchedule(t, c, note(name), past.Add(time.Duration(i*each+n)*time.Second), name)
+			}
+		}
+		if err := c.Every("function", time.Hour, func(context.Context) error { return runs("function") }); err != nil {
+			t.Fatal(err)
+		}
+		startCloseTest(t, c)
+		eventually(t, "all to have fired", func() bool {
+			return countResource(t, c, `SELECT count(*) FROM loom_timers WHERE key NOT LIKE '`+scheduleKeyPrefix+`%'`) == 0
+		})
+		if err := c.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		next := map[int]int{}
+		last := -1
+		for _, name := range ran {
+			if name == "function" {
+				continue
+			}
+			var i, n int
+			if _, err := fmt.Sscan(name, &i, &n); err != nil {
+				t.Fatal(err)
+			}
+			if n != next[i] {
+				t.Fatalf("instance %d fires %d, want %d: %q", i, n, next[i], ran)
+			}
+			if i == last {
+				t.Fatalf("instance %d has two turns in a row: %q", i, ran)
+			}
+			next[i]++
+			last = i
+		}
+		if len(ran) != instances*each+1 {
+			t.Errorf("%d have run, want %d: %q", len(ran), instances*each+1, ran)
+		}
+		if n := alone.n.Load(); n > 5 {
+			t.Errorf("%d claims in a round trip of their own", n)
+		}
+	})
+}
+
+// Writing the schedules takes a slot. None is free as long as timers are due, since a fire goes on with the
+// next one. So once the schedules are to be written, the first fire to end leaves its slot to that.
+func TestSchedulesAreWrittenWhileTimersAreAlwaysDue(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for _, slots := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%d slots", slots), func(t *testing.T) {
+				c := openCloseTest(t, timerConfig(store.Another(t)))
+				if err := c.Every("function", time.Hour, func(context.Context) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+				const each = 6
+				past := nowUTC().Add(-time.Hour)
+				for i := range slots { // a backlog for each slot
+					note := timerNoteTo(t, func(string) error { return nil })
+					for n := range each {
+						name := fmt.Sprintf("%d %d", i, n)
+						timerSchedule(t, c, note(name), past.Add(time.Duration(n)*time.Second), name)
+					}
+				}
+				written := func() bool {
+					return countResource(t, c, `SELECT count(*) FROM loom_timers WHERE key = $1`, scheduleKeyPrefix+"function") == 1
+				}
+				r := timersOf(t, c, slots)
+				r.step()
+				full := len(r.firing) == slots // on SQLite commands have one slot
+				if !full && store.Postgres() {
+					t.Fatalf("%d timers fire, want %d", len(r.firing), slots)
+				}
+				r.unwritten = true
+				r.refill()
+				if written() == full {
+					t.Fatalf("with %d of %d slots taken, written: %t", len(r.firing), slots, !full)
+				}
+				r.ends()
+				if !written() {
+					t.Fatal("the schedules have no turn")
+				}
+				if n := countResource(t, c, `SELECT count(*) FROM loom_timers`); n < slots*each-slots {
+					t.Fatalf("only %d timers were left", n)
+				}
+			})
 		}
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -79,8 +80,15 @@ func (c *Client) parkOn(ctx context.Context, q dbStore, runner string, evt *Even
 // or a durable retry — with its @pii payload fields re-sealed. openEnvelope
 // reads it back.
 func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []byte {
+	def := c.reg.eventDef(evt.Type)
+	if _, raw := evt.Data.(json.RawMessage); !raw && evt.Data != nil && def != nil {
+		// Decoded data has the shape of this build, so it is not upcast again when it is read back.
+		current := *evt
+		current.SchemaVersion = def.SchemaVersion
+		evt = &current
+	}
 	parked := evt
-	if def := c.reg.eventDef(evt.Type); def != nil && len(def.PII) > 0 && evt.Data != nil {
+	if def != nil && len(def.PII) > 0 && evt.Data != nil {
 		if dataRaw, err := json.Marshal(evt.Data); err == nil {
 			if evt.key != nil {
 				// With the key it was opened with, also if that is shredded by now:
@@ -99,16 +107,77 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 			}
 		}
 	}
-	raw, err := json.Marshal(parked)
+	// Data that is missing stays so: a null would be read back as an empty event.
+	data := parked.Data
+	if raw, ok := data.(json.RawMessage); ok && len(raw) == 0 {
+		data = nil
+	}
+	written := func(evt *Event, data any, unkept string) ([]byte, error) {
+		return json.Marshal(struct {
+			*Event
+			Data   any    `json:"data,omitempty"`
+			Unkept string `json:"unkept,omitempty"`
+		}{evt, data, unkept})
+	}
+	raw, err := written(parked, data, evt.unkept)
 	if err != nil {
 		// It cannot be redriven, but a dismissal has to know which delivery it was (letterDelivery).
-		of := map[string]any{"type": evt.Type, "service": evt.Service, "global_seq": evt.GlobalSeq, "aggregate_id": evt.AggregateID}
-		if at, err := evt.At.MarshalJSON(); err == nil {
-			of["at"] = json.RawMessage(at)
+		rest := *parked
+		if _, err := rest.At.MarshalJSON(); err != nil {
+			rest.At = time.Time{}
 		}
-		raw, _ = json.Marshal(of)
+		raw, _ = written(&rest, nil, also(evt.unkept, "its data or its time: "+err.Error()))
 	}
 	return raw
+}
+
+func also(unkept, more string) string {
+	if unkept == "" {
+		return more
+	}
+	return unkept + ", and " + more
+}
+
+// parkUndecoded parks an event from the bus that cannot be decoded, with all that its envelope says but for the
+// trace, so that a redrive decodes it as it came. What else the letter cannot hold is left out and named there, and then no redrive
+// takes it (openEnvelope). That it cannot hold something must not keep the bus delivering it.
+func (c *Client) parkUndecoded(ctx context.Context, runner string, env *Envelope, cause error, version int) error {
+	evt := bareEvent(env)
+	if len(env.Data) > 0 {
+		evt.Data = env.Data
+	}
+	if _, err := uuid.Parse(env.AggregateID); err != nil && env.AggregateID != "" {
+		evt.unkept = fmt.Sprintf("its aggregate_id %q, which is no UUID", env.AggregateID)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, env.At); err != nil && env.At != "" {
+		evt.unkept = also(evt.unkept, fmt.Sprintf("its at %q, which is no time", env.At))
+	}
+	const data, texts = 1, 2 // what is left out
+	var refused error
+	for without := 0; ; without++ {
+		try := *evt
+		if without&data != 0 {
+			try.Data, try.unkept = nil, also(try.unkept, "its data")
+		}
+		if without&texts != 0 {
+			try.Namespace, try.AggregateType, try.Meta = "", "", Metadata{}
+			try.unkept = also(try.unkept, "its namespace, aggregate_type and meta")
+		}
+		if without != 0 {
+			try.unkept += ": " + refused.Error()
+		}
+		err := c.parkNow(ctx, runner, &try, cause, processRetries, version)
+		if !refusedValue(err) || without == data|texts {
+			return err
+		}
+		refused = err
+	}
+}
+
+// refusedValue says whether PostgreSQL has no way to hold a value, as a zero byte in a jsonb, which SQLite takes.
+func refusedValue(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "54"))
 }
 
 // envelopeSeal is what an envelope says of when its @pii fields were sealed. It
@@ -162,10 +231,14 @@ func (c *Client) letterSealed(id int64, raw []byte) sealedWhen {
 func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte, when sealedWhen) (*Event, error) {
 	var parked struct {
 		Event
-		Data json.RawMessage `json:"data"`
+		Data   json.RawMessage `json:"data"`
+		Unkept string          `json:"unkept"`
 	}
 	if err := json.Unmarshal(raw, &parked); err != nil {
 		return nil, err
+	}
+	if parked.Unkept != "" {
+		return nil, fmt.Errorf("loom: this event cannot be redriven, since its dead letter could not hold %s", parked.Unkept)
 	}
 	evt := parked.Event
 	ctx, _ = c.trackKeys(ctx)

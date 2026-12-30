@@ -63,7 +63,7 @@ import (
 // every claim sees all of them fire (TestTimersPastTheFirstPageFire).
 //
 // Only while another transaction holds a row locked on PostgreSQL is a claim lost at each poll and nothing fires for it. Such a
-// row cannot start, and there is no bound but the end of that transaction (docs/adr/0002).
+// row cannot start before that transaction ends. What is behind it in its lane waits for timerLockedWait, and then fires (timer_locked.go).
 //
 // So the first sweep reads each due row once. A sweep from the start again has
 // to be saved up for: timerSweepEvery fires pay for a page, and each poll gives
@@ -142,6 +142,9 @@ type timerQueue struct {
 	// so nothing starts until that is known.
 	head string
 
+	locked []lockedTimer // the first rows, if they were found locked (timer_locked.go)
+	over   []timerRow    // those of them that are passed over until the next poll
+
 	sweep  int  // the last sweep that found it
 	closed bool // which has no more to add: a refill does
 
@@ -170,7 +173,7 @@ func (q *timerQueue) halt() {
 // had is halt for a lane of which somebody else has a row, or had it.
 func (q *timerQueue) had(key string) {
 	q.halt()
-	q.head = key
+	q.head, q.over = key, nil
 }
 
 // timerBacklog is what is known of the due rows that share slots.
@@ -183,6 +186,7 @@ type timerBacklog struct {
 	lanes   map[string]*timerQueue
 	turns   []*timerQueue // those with rows. The first that can start is next
 	rows    int           // how many those have
+	locked  int           // how many locked rows are counted
 	refills []*timerQueue // those without that have more
 	checks  []*timerQueue // those whose head may be due again
 
@@ -205,16 +209,24 @@ func newTimerBacklog(has func(bool) bool, slots int, sizes timerSizes) *timerBac
 	return b
 }
 
-// reset forgets all but which lanes are busy.
+// reset forgets all but which lanes are busy, and since when rows are locked.
 func (b *timerBacklog) reset() {
 	lanes := map[string]*timerQueue{}
 	for lane, q := range b.lanes {
 		if q.busy {
 			lanes[lane] = &timerQueue{lane: lane, busy: true}
 		}
+		if len(q.locked) > 0 {
+			lanes[lane] = &timerQueue{lane: lane, busy: q.busy, locked: q.locked, more: true, from: q.locked[0].row.pos(), closed: true}
+		}
 	}
 	b.lanes, b.turns, b.rows, b.refills, b.checks = lanes, nil, 0, nil, nil
 	b.begin()
+	for _, q := range lanes {
+		if q.more {
+			b.settle(q)
+		}
+	}
 }
 
 func (b *timerBacklog) begin() {
@@ -241,6 +253,13 @@ func (b *timerBacklog) poll() {
 	b.goOn()
 	b.back = b.started
 	for _, q := range b.lanes {
+		if q.over != nil { // it begins again with the rows that were passed over
+			from := q.over[0].pos()
+			if q.more && q.from.at.Before(from.at) {
+				from = q.from
+			}
+			q.rows, q.over, q.more, q.from, q.closed, q.waits = nil, nil, true, from, true, true
+		}
 		if q.waits {
 			q.waits = false
 			b.settle(q)
@@ -266,7 +285,9 @@ func (b *timerBacklog) settle(q *timerQueue) {
 	set(&b.turns, &q.inTurns, known && len(q.rows) > 0)
 	set(&b.refills, &q.inRefills, known && len(q.rows) == 0 && q.more)
 	set(&b.checks, &q.inChecks, !q.waits && q.head != "")
-	if known && len(q.rows) == 0 && !q.more && !q.busy {
+	if known && len(q.rows) == 0 && !q.more && !q.busy && q.over == nil {
+		b.locked -= len(q.locked)
+		q.locked = nil
 		delete(b.lanes, q.lane)
 	} else {
 		b.lanes[q.lane] = q
@@ -298,7 +319,7 @@ func (b *timerBacklog) first() int {
 func (b *timerBacklog) take(i int) (row timerRow) {
 	q := b.turns[i]
 	row, q.rows = q.rows[0], q.rows[1:]
-	q.busy = true
+	row.over, q.busy = q.over, true
 	if q.inTurns = false; i == 0 {
 		b.turns[0], b.turns = nil, b.turns[1:]
 	} else {
@@ -319,6 +340,9 @@ func (b *timerBacklog) finished(row timerRow, lost bool) {
 	q.busy = false
 	if lost {
 		q.had(row.key)
+	} else if len(row.over) == 0 { // it was the first, so none before it is locked any more
+		b.locked -= len(q.locked)
+		q.locked = nil
 	}
 	b.settle(q)
 	if !lost && len(b.turns)+len(b.refills)+len(b.checks) == 0 {
@@ -450,6 +474,7 @@ func (r *timerRunner) read(ctx context.Context) {
 	polls := p.heads != nil || p.back || p.sweeps() && !p.of.started
 	r.c.goClocked(ctx, "timers", func(ctx context.Context) {
 		defer func() { r.pages <- p }()
+		defer r.c.caught(ctx, "reading the due timers", &p.err)
 		p.err = r.c.readTimers(ctx, p, polls)
 	})
 }
@@ -546,6 +571,7 @@ func (r *timerRunner) took(p *timerRead) error {
 		b := r.backlogOf(lane)
 		q := b.queue(lane)
 		q.had(key)
+		b.claimed(q, key)
 		b.settle(q)
 	}
 	fires := map[string]bool{}

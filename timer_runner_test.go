@@ -420,7 +420,7 @@ func TestTimerConcurrencyIsBounded(t *testing.T) {
 				t.Fatal("a negative limit was accepted")
 			}
 			if !store.Postgres() {
-				for asked, want := range map[int]int{0: 5, 1: 1, 40: 40} {
+				for asked, want := range map[int]int{0: 1, 1: 1, 40: 40} {
 					cfg.TimerConcurrency = asked
 					if got, err := openResourceTest(t, cfg).planPool(t.Context(), true); err != nil || got.timers != want {
 						t.Errorf("asked for %d: %+v, %v", asked, got, err)
@@ -436,22 +436,29 @@ func TestTimerConcurrencyIsBounded(t *testing.T) {
 			}{
 				{conns: 2, least: 3},
 				{conns: 3, want: 1},
-				{conns: 4, want: 2},
+				{conns: 4, want: 1},
+				{conns: 5, want: 1},
+				{conns: 6, want: 1},
+				{conns: 50, want: 1},
+				{conns: 6, asked: 8, want: 2}, // each could hold two
 				{conns: 3, leads: true, least: 4},
 				{conns: 4, leads: true, want: 1},
 				{conns: 4, leads: true, runner: true, least: 5},
 				{conns: 5, leads: true, runner: true, want: 1},
-				{conns: 10, leads: true, want: 5},
-				{conns: 50, leads: true, want: 8},
-				{conns: 9, asked: 8, least: 10},
-				{conns: 10, asked: 8, want: 8},
-				{conns: 40, asked: 30, leads: true, want: 30},
+				{conns: 10, asked: 8, leads: true, want: 3},
+				{conns: 50, asked: 8, leads: true, want: 8},
+				{conns: 17, asked: 8, want: 7}, // lowered to what fits
+				{conns: 18, asked: 8, want: 8},
+				{conns: 63, asked: 30, leads: true, want: 30},
 			} {
 				var out strings.Builder
 				cfg.DB, cfg.TimerConcurrency = timerPool(t, store, is.conns), is.asked
 				cfg.Logger = slog.New(slog.NewTextHandler(&out, nil))
 				c := openResourceTest(t, cfg)
 				c.resourceRunner = is.runner
+				if err := c.Every("function", time.Hour, func(context.Context) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
 				plan, err := c.planPool(t.Context(), is.leads)
 				got := plan.timers
 				if got != is.want || (err == nil) != (is.least == 0) ||
@@ -513,11 +520,15 @@ func TestTimerConcurrencyIsBounded(t *testing.T) {
 			}
 			return c
 		}
-		for _, timers := range []int{1, 4} {
-			least := int32(timers + 3) // LISTEN, the lease, and one to work with
+		// LISTEN, the lease, and one to work with. Each may hold two, unless it is alone.
+		for timers, least := range map[int]int32{1: 4, 4: 11} {
 			t.Run(fmt.Sprintf("the smallest pool for %d", timers), func(t *testing.T) {
-				if err := client(t, least-1, timers).Start(t.Context(), closePoll); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("at least %d", least)) {
-					t.Fatalf("a smaller one: %v", err)
+				if timers == 1 {
+					if err := client(t, least-1, timers).Start(t.Context(), closePoll); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("at least %d", least)) {
+						t.Fatalf("a smaller one: %v", err)
+					}
+				} else if plan, err := client(t, least-1, timers).planPool(t.Context(), true); err != nil || plan.timers != timers-1 {
+					t.Fatalf("a smaller one: %+v, %v", plan, err)
 				}
 				c := client(t, least, timers)
 				ended := hold(t, c, timers, 30*time.Second)
@@ -551,5 +562,132 @@ func TestTimerConcurrencyIsBounded(t *testing.T) {
 				t.Fatalf("%d got a second connection", n)
 			}
 		})
+	})
+}
+
+// With nothing set one timer fires at a time, as in v0.223.0, however large the pool is and on SQLite too:
+// functions that share memory need no guard, and one never waits for another that runs beside it. The reactions of processes run
+// beside it, and here neither ends before the other has begun.
+func TestOneTimerFiresAtATimeByDefault(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for _, processes := range []int{0, 3} {
+			t.Run(fmt.Sprintf("%d processes", processes), func(t *testing.T) {
+				const each = 4 // of functions, commands and, beside processes, of durable retries
+				own := store.Another(t)
+				var running, together, began, ended, reacting atomic.Int64
+				until := func(ctx context.Context, n *atomic.Int64) error {
+					for n.Load() == 0 {
+						if err := pollClose(ctx, "the other"); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				fires := func(ctx context.Context) error {
+					if running.Add(1) > 1 {
+						together.Add(1)
+					}
+					defer running.Add(-1)
+					began.Add(1)
+					if processes > 0 {
+						if err := until(ctx, &reacting); err != nil {
+							return err
+						}
+					}
+					for range 3 { // so that another one would begin meanwhile
+						if err := pollClose(ctx, "the timer"); err != nil {
+							return err
+						}
+					}
+					ended.Add(1)
+					return nil
+				}
+				note := func() Command { return timerNoteTo(t, func(string) error { return fires(t.Context()) })("") }
+				retried := map[uuid.UUID]bool{}
+				cfg := timerConfig(own)
+				cfg.DB = timerPool(t, own, 40)
+				scheduled := note()
+				cfg.Registry.Schedules = []*ScheduleDef{{Name: "scheduled", Every: time.Hour, New: func() Command { return scheduled }}}
+				want := int64(2*each + 1)
+				for i := range processes {
+					cfg.Registry.Processes = append(cfg.Registry.Processes, &ReactorDef{Name: fmt.Sprint("reacts", i), Events: []string{"LeaseNoted"}, From: FromOrigin,
+						Retry: &RetryPolicy{Max: 3, Min: time.Millisecond, MaxBackoff: time.Millisecond},
+						React: func(ctx context.Context, evt *Event) ([]Command, error) {
+							if retried[evt.AggregateID] {
+								return nil, fires(ctx)
+							}
+							reacting.Add(1)
+							return nil, until(ctx, &began)
+						}})
+				}
+				c := openCloseTest(t, cfg)
+				for i := range each {
+					if err := errors.Join(c.Every(fmt.Sprint("function ", i), time.Hour, fires), c.Schedule(t.Context(), At(note(), nowUTC().Add(-time.Hour)))); err != nil {
+						t.Fatal(err)
+					}
+					if processes > 0 {
+						evt := &Event{Service: "Lease", Namespace: "ns", AggregateType: "Lease", AggregateID: uuid.New(), GlobalSeq: int64(1000 + i),
+							Version: 1, Type: "LeaseNoted", SchemaVersion: 1, Data: &intentEvent{}}
+						retried[evt.AggregateID] = true
+						if err := c.exhausted(t.Context(), "process:reacts0", cfg.Registry.Processes[0], evt, errors.New("scripted"), 3); err != nil {
+							t.Fatal(err)
+						}
+						want++
+					}
+				}
+				var begin sync.Once
+				poolRun(t, c, func() bool {
+					begin.Do(func() {
+						if err := c.Dispatch(context.Background(), noteLease()); err != nil {
+							t.Error(err)
+						}
+					})
+					return ended.Load() >= want
+				})
+				if n := together.Load(); n != 0 || ended.Load() != want {
+					t.Errorf("%d of %d timers began beside another one, want none of %d", n, ended.Load(), want)
+				}
+			})
+		}
+	})
+}
+
+// Start says once that a slow timer delays the rest, and how to change that, if there is anything to fire and nothing is set.
+func TestStartSaysThatOneTimerFiresAtATime(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		function := func(c *Client) error {
+			return c.Every("function", time.Hour, func(context.Context) error { return nil })
+		}
+		for _, is := range []struct {
+			name  string
+			asked int
+			conns int32
+			with  func(*Client) error
+			says  bool
+		}{
+			{"nothing", 0, 40, func(*Client) error { return nil }, false},
+			{"a function", 0, 40, function, true},
+			{"a function on a small pool", 0, 3, function, true},
+			{"a timer in the store", 0, 40, func(c *Client) error { return c.Schedule(t.Context(), After(noteLease(), time.Hour)) }, true},
+			{"a setting of 1", 1, 40, function, false},
+			{"a setting of 2", 2, 40, function, false},
+		} {
+			var out strings.Builder
+			own := store.Another(t)
+			cfg := timerConfig(own)
+			cfg.DB, cfg.TimerConcurrency, cfg.Logger = timerPool(t, own, is.conns), is.asked, slog.New(slog.NewTextHandler(&out, nil))
+			c := openCloseTest(t, cfg)
+			if err := is.with(c); err != nil {
+				t.Fatal(err)
+			}
+			out.Reset()
+			if _, err := c.planPool(t.Context(), false); err != nil {
+				t.Fatal(err)
+			}
+			said := strings.Count(out.String(), "a slow one delays the rest: set Config.TimerConcurrency above 1")
+			if said != map[bool]int{true: 1}[is.says] || strings.Count(out.String(), "\n") != said {
+				t.Errorf("%s: logged %q", is.name, out.String())
+			}
+		}
 	})
 }

@@ -47,9 +47,10 @@ const tickType = "loom:tick"
 // instance keeps in its own memory is not that: every instance must
 // refresh its own, and a plain ticker in the instance is the right tool.
 //
-// fn may run at the same time as other functions, commands and reactions,
-// up to Config.TimerConcurrency, but never as itself. One that hangs keeps
-// its slot, so give what it calls a deadline.
+// Functions, schedules, due commands and @retry reactions run one after
+// the other, unless Config.TimerConcurrency is set above 1. Then fn may run at
+// the same time as others of them, but never as itself. One that hangs keeps
+// its slot, the only one by default, so give what it calls a deadline.
 //
 // ctx ends when the client is closed. No call begins after that, and one that then
 // returns nil counts as made. One that returns an error counts as cut off, and
@@ -95,7 +96,8 @@ func (c *Client) scheduleDef(key string) *ScheduleDef {
 // (plus the claim's lease, so a row being fired is left alone). One the
 // schema no longer declares loses its row. Only the newest generation
 // alive does this: an older build's registry is not the schedule.
-func (c *Client) ensureSchedules(ctx context.Context) error {
+func (c *Client) ensureSchedules(ctx context.Context) (err error) {
+	defer c.caught(ctx, "a schedule's command", &err)
 	keys := make([]string, 0, len(c.reg.Schedules)+len(c.every))
 	for _, s := range c.allSchedules() {
 		// a function's row holds nothing to dispatch: the function is in
@@ -131,7 +133,7 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 	if c.pool == nil {
 		return c.pruneSchedulesSQLite(ctx, keys)
 	}
-	_, err := c.db.Exec(ctx, `
+	_, err = c.db.Exec(ctx, `
 		DELETE FROM loom_timers
 		WHERE service=$1 AND key LIKE $2 AND NOT (key = ANY($3))`,
 		c.reg.Service, scheduleKeyPrefix+"%", keys)

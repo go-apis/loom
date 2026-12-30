@@ -89,26 +89,34 @@ type Config struct {
 	// connection. Default: half the pool's MaxConns, floor 2.
 	//
 	// A process step that reacts may hold a connection and wait for another, as
-	// a timer may, so the two share the pool (TimerConcurrency, docs/cloud-run.md).
-	// By default fewer processes react at once than this if the pool is small. If
-	// it is set, Start refuses a pool without room for that many beside a timer.
+	// a timer may (docs/cloud-run.md). If this is set above 1, Start refuses a pool without room
+	// for that many beside one timer.
 	// Only as many count as there are processes of the service's own events.
 	StepConcurrency int
 
 	// TimerConcurrency is how many due timers one client fires at a time:
 	// commands from At and After, schedules, Every functions and @retry
-	// reactions together. One that hangs takes one of these and delays none
-	// of the others while another is free. Commands to the same aggregate
+	// reactions together. Zero (the default) is one, on every pool and on both
+	// stores: each waits until the one before it has ended, so one that hangs
+	// delays all the rest.
+	//
+	// Set it above 1 to fire them side by side. One that hangs then takes one of
+	// these and delays none of the others while another is free. Functions and
+	// reactions that run at once must guard what they share, and must not wait in
+	// a transaction for something that another timer or a process has to do
+	// first: the store cannot see such a wait. Commands to the same aggregate
 	// instance keep their due order, and so do an instance's events that one
 	// process retries. On SQLite, which has one writer, commands take turns
-	// whatever this says. 1 fires everything in turn.
+	// whatever this says.
 	//
-	// Each timer that fires may hold a connection, so Start refuses a pool
-	// with fewer than this many, one for a process step, one more to work with,
-	// and those the client keeps for as long as it runs (docs/cloud-run.md). At
-	// 1 the timer and the process steps can take turns, and need one less. Zero
-	// (the default) takes half the pool's MaxConns, at most 8, and no more than
-	// fit. On SQLite, where Loom opens the connections, that is 5.
+	// As many processes react at once as Config.StepConcurrency says, whatever
+	// this is. If more than one timer fires, each of them and each reaction may
+	// hold two connections. What does not fit beside one connection to work with,
+	// and those the client keeps for as long as it runs, is lowered, to 1 at the
+	// least: Start logs a warning that says to what, and which MaxConns would do
+	// (docs/cloud-run.md). Reactions to events of another service, redrives of
+	// RedriveLadder and the looks of loops come on top: add 2 to MaxConns for each
+	// that can run at once. On SQLite Loom opens the connections, and any number fits.
 	TimerConcurrency int
 
 	// RunnerIdlePoll is how long a projection or process runner with
@@ -146,7 +154,8 @@ type Config struct {
 	// redrive, at which a process or timer dead letter is redriven before
 	// OnDeadLetter is called: []time.Duration{time.Minute, 10 *
 	// time.Minute} redrives a letter a minute after it parks and ten
-	// minutes after that, then reports it. Empty (the default) redrives
+	// minutes after that, then reports it. A reaction that panicked in its
+	// last @retry attempt is reported at once. Empty (the default) redrives
 	// nothing on its own.
 	RedriveLadder []time.Duration
 
@@ -344,7 +353,7 @@ type Client struct {
 	stepSem          chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
 	stepsAsked       bool          // Config.StepConcurrency was set, and not taken from the pool
 	shares           *poolShares   // what timers and reactions may take of the pool; nil until Start (pool_shares.go)
-	timerConcurrency int           // Config.TimerConcurrency; 0 for what fits the pool
+	timerConcurrency int           // Config.TimerConcurrency; 0 for one
 	runnerIdlePoll   time.Duration // Config.RunnerIdlePoll
 	checkpointEvery  time.Duration // Config.CheckpointEvery
 	posMu            sync.Mutex    // guards positions

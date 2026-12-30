@@ -75,6 +75,11 @@ command that reads the same. The upsert takes the mark of the claim out of `meta
 up to v0.223.0 the delete did not look at the mark, and such a timer was lost.) The park and the delete for a failed fire commit
 together.
 
+A panic is a failure too, in a handler, in a reaction, or in what decodes a command or an event. (Changed 2026-12-29: up to v0.223.0
+it ended the process, and the next one came to the same row and the same panic.) A command is parked with it, a schedule or a
+`Client.Every` function has its next tick, and a reaction that panics has used one attempt of its `@retry`. The log has the stack. This holds for the work of
+timers. A reaction whose last attempt panicked is parked, and `Config.RedriveLadder` leaves it to an operator: in a redrive nothing catches the panic. A panic in the first attempts at a reaction, or in a projection, still ends the process.
+
 We chose the lease over the goal statement's `DELETE … RETURNING` claim,
 which would delete the rows and commit before firing. With that claim, a
 process that died after the commit and before the fire would lose those
@@ -91,7 +96,7 @@ original `fire_at`, conditional on the lease, so a deploy does not hold them
 for the full lease. A leased row shows on `GET /timers` with its lease expiry
 as `fire_at`.
 
-**Changed 2026-12-26:** timers now fire side by side (`timer_runner.go`), so there is
+**Changed 2026-12-26:** timers can fire side by side (`timer_runner.go`), if `Config.TimerConcurrency` is set above 1, so there is
 no batch. A row is read without a lock, and claimed by the same kind of statement, for
 one key and only if `fire_at` is still what was read, once a slot is free for it. What
 waits for a slot is not leased. The claim also writes the lease into the row's `meta`
@@ -160,8 +165,15 @@ Known limits of when a timer fires, and of the order. v0.223.0 has each of them 
 ([what it does](../measurements/release-candidate/results/timer-limits-v0.223.0.txt)):
 
 - On PostgreSQL a due row that another transaction holds locked, such as one that arms or cancels the same key and does not
-  end, is passed over at each poll until that transaction ends. It has no bound but that. Later commands to the
-  same instance wait for it as well, to keep the order. v0.223.0 passes over the row too, but fires those behind it meanwhile.
+  end, cannot fire until that transaction ends. Later commands to the same instance wait for it for 30 seconds, to keep the order, counted from when the runner
+  first found the row locked. At the next poll after that it passes over that row, logs one warning with its key, and fires what is behind it. So a transaction that itself waits for one of
+  those, such as one that cancels a due timer and whose next command waits until a later one has fired, goes on after that time. If the lock ends
+  first, the order is kept. If it ends later without a commit, the row that was passed over fires after those behind it. v0.223.0 passes over such a row at once, and fires those behind it.
+  The runner keeps the count in memory. It ends when the row is found unlocked, claimed, gone or armed anew, and another client, or this one after a restart, counts from the start.
+  It counts 500 locked rows at most. What is behind one that it does not count waits until the lock ends (`timer_locked.go`).
+- A row that is claimed is not passed over, since its command may be under way. If a transaction cancels that timer, or arms it again, and does not end, the
+  client that fired it cannot delete the row, and that fire keeps its slot until the transaction ends. With one timer at a time nothing else fires in that client
+  meanwhile, as in v0.223.0. Other clients fire later commands to the same instance once the lease of 5 minutes and then the 30 seconds are over. In v0.223.0 they do not wait.
 - The row of a claimed timer is what tells other clients that its command is under way. If the key is armed again
   after the claim, the row is that of a new firing, and if it is cancelled (`CancelTimer`), the row is gone. The claimed command still
   runs. So another client can start the next command to that instance beside it, or even before it has begun. In one client they keep

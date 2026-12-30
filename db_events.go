@@ -14,11 +14,15 @@ type storedEvent struct {
 // decode turns a stored payload into the typed current-version struct,
 // chaining upcast hops when the stored schema_version is behind. Events
 // with no declared upcasts keep the permissive behavior: any version
-// unmarshals as-is (additive changes stay free).
+// unmarshals as-is (additive changes stay free). An upcast never gets an
+// event without data: it could make one up.
 func (c *Client) decode(eventType string, storedVersion int, data []byte) (any, error) {
 	def := c.reg.eventDef(eventType)
 	if def == nil {
 		return nil, &UnknownEventError{Type: eventType}
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("decode %s: the event has no data", eventType)
 	}
 	if len(def.Upcasts) > 0 {
 		v := storedVersion
