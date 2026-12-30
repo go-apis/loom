@@ -475,6 +475,9 @@ func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
 	if cmd := newSettingCommand(cmdType); cmd != nil {
 		return cmd, json.Unmarshal(raw, cmd)
 	}
+	if cmdType == SeriesAppendCommand {
+		return c.reg.decodeSeriesAppend(raw)
+	}
 	for _, agg := range c.reg.Aggregates {
 		for _, def := range agg.Commands {
 			if def.Name == cmdType {

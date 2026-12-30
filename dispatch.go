@@ -277,6 +277,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	if seed, ok := cmd.(*settingSeed); ok {
 		return c.handleSettingSeed(ctx, tx, seed, meta)
 	}
+	if rows, ok := cmd.(*SeriesAppend); ok {
+		return nil, c.handleSeriesAppend(ctx, tx, rows)
+	}
 	if newSettingCommand(cmdName) != nil {
 		return c.handleSettingCommand(ctx, tx, cmd, meta)
 	}

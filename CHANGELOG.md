@@ -20,6 +20,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- Series rows can be appended in the same transaction as events: pass a `loom.SeriesAppend` to
+  `Dispatch` beside other commands. If any command rejects, neither the events nor the rows stay,
+  and a retry stores each row once. It can also be put in a timer, a batch or a plan ([guide](README.md#series-time-series-observations)).
 - `Config.SeriesRetention` overrides how long a series keeps its rows, by series name and to the
   second. `MaintainSeries` deletes what is older on SQLite, PostgreSQL and TimescaleDB; series it
   does not name keep the schema's `@retain`. Run `Migrate` with the same map after a change. It

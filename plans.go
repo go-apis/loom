@@ -201,6 +201,9 @@ func (c *Client) planOnce(ctx context.Context, cmd Command) ([]PlannedEvent, int
 func (c *Client) targetVersion(ctx context.Context, q dbConn, cmd Command) (version int, err error) {
 	name := cmd.LoomCommand()
 	ns, id := cmd.CommandTarget()
+	if name == SeriesAppendCommand {
+		return 0, nil // it has no stream that could move
+	}
 	if newSettingCommand(name) != nil {
 		return c.settingVersion(ctx, q, ns, id)
 	}

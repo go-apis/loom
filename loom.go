@@ -314,8 +314,9 @@ type SeriesRow interface {
 
 // SeriesDef backs a `series`: append-only time-series observations in a
 // typed per-series table. Rows never touch the log, the outbox, or the
-// global sequence — AppendSeries writes them directly with ON CONFLICT
-// DO NOTHING on the identity columns, so re-appending a batch converges.
+// global sequence — AppendSeries, and SeriesAppend in a Dispatch, write them
+// directly with ON CONFLICT DO NOTHING on the identity columns, so
+// re-appending a batch converges.
 // Unlike @table read models, series data is NOT rebuildable: the table
 // is the only copy.
 type SeriesDef struct {

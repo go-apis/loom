@@ -1101,6 +1101,10 @@ generated switches, folds from generated assignments.
   `AppendSeries` bulk-inserts with `ON CONFLICT DO NOTHING` on
   `(service, namespace, dims-or-keys, time)`, so any batch replays
   idempotently — the crawler's retry story is the insert itself.
+  `SeriesAppend` (`series_dispatch.go`) is the same insert as a built-in
+  command, on the transaction of the `Dispatch` it is passed to, for
+  rows that must commit with events. It emits none itself. A missing day
+  partition is created on that transaction too, under a savepoint.
   Queries are the raw time-range read (filters on real columns) and
   `date_trunc` buckets (count/avg/min/max/last, grouped by dims) —
   date_trunc rather than time_bucket so the SQL is engine-portable.

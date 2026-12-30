@@ -17,6 +17,12 @@ Code is in `series_sqlite.go`, and `series.go` hands off to it when
 | Filters | text value cast by PostgreSQL | value parsed to the column type in Go (RFC 3339 times, ints, floats, bools); a bad value is an error. `like` is `loom_lower(col) LIKE loom_lower(?)` |
 | Buckets | `date_trunc`, `array_agg`, `percentile_cont` | UTC bucket starts from `strftime`/`date` (weeks start Monday); count, avg, min, max, last and `percentile_cont`-style interpolation folded in Go from rows streamed in bucket order |
 
+`SeriesAppend` in a `Dispatch` runs the same append SQL on the dispatch's
+transaction, on both stores. On PostgreSQL a row on a day with no partition
+creates it on that transaction, which locks the series, for readers too, until
+the dispatch ends. Maintenance makes `Config.SeriesPartitionAhead` days in
+advance, so this is for backfills and rows further ahead.
+
 ## Limitations
 
 - Buckets and percentiles are computed in Go. Each bucket's values are

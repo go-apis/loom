@@ -582,6 +582,23 @@ converges (`inserted` counts only what was new):
 inserted, err := cli.AppendSeries(ctx, "prices", rows...)   // rows: generated *PricePoint
 ```
 
+To write rows with events, or neither, dispatch a `loom.SeriesAppend`
+beside the other commands. Its rows are inserted in the dispatch's own
+transaction, so if any command rejects, no row and no event stays:
+
+```go
+err := cli.Dispatch(ctx,
+	&loomgen.RecordSale{ /* … */ },
+	&loom.SeriesAppend{Namespace: "prices", Rows: []loom.SeriesRow{ask, bid}})   // generated *PricePoint
+```
+
+Do not call `AppendSeries` in a handler: it commits on its own. A generated
+policy or process cannot return a `SeriesAppend`, which the schema does not
+list among the commands it dispatches.
+A row older than a partitioned series' `@retain` fails the whole dispatch.
+A dispatch holds the log lock from its first event to its commit, so keep
+bulk loads on `AppendSeries`.
+
 Reads are the raw time-range query (filters compile to real columns)
 and `date_trunc` buckets:
 

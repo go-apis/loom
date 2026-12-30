@@ -342,8 +342,10 @@ func createSeriesPartition(ctx context.Context, db dbConn, table string, day tim
 }
 
 // ensureSeriesPartitionsFor creates the day partitions the rows need,
-// skipping days past retention.
-func (c *Client) ensureSeriesPartitionsFor(ctx context.Context, ss *seriesSQL, rows []SeriesRow) error {
+// skipping days past retention. It takes MaintainSeries' lock until tx ends:
+// a partition another transaction has yet to commit is not seen, and creating
+// it again fails.
+func (c *Client) ensureSeriesPartitionsFor(ctx context.Context, tx Tx, ss *seriesSQL, rows []SeriesRow) error {
 	timeIdx := -1
 	for i, col := range ss.def.Columns {
 		if col.Name == ss.def.Time {
@@ -378,19 +380,25 @@ func (c *Client) ensureSeriesPartitionsFor(ctx context.Context, ss *seriesSQL, r
 			days[day] = true
 		}
 	}
-	viaFunc, err := c.haveSeriesFuncs(ctx, c.db)
+	if len(days) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('loom_series_retain_' || $1))`, c.reg.Service); err != nil {
+		return err
+	}
+	viaFunc, err := c.haveSeriesFuncs(ctx, tx)
 	if err != nil {
 		return err
 	}
 	for day := range days {
 		if viaFunc {
-			if _, err := c.db.Exec(ctx, `SELECT `+c.seriesFuncName("partition")+`($1, $2::date)`,
+			if _, err := tx.Exec(ctx, `SELECT `+c.seriesFuncName("partition")+`($1, $2::date)`,
 				ss.def.Table, day.Format("2006-01-02")); err != nil {
 				return fmt.Errorf("loom: partition %s %s: %w", ss.def.Table, day.Format("2006-01-02"), err)
 			}
 			continue
 		}
-		if err := createSeriesPartition(ctx, c.db, ss.def.Table, day); err != nil {
+		if err := createSeriesPartition(ctx, tx, ss.def.Table, day); err != nil {
 			return err
 		}
 	}
@@ -425,11 +433,17 @@ const seriesAppendChunk = 500
 // no unit of work, no dispatch, no events. Rows may mix series; each
 // series' batch inserts with ON CONFLICT DO NOTHING on the identity
 // columns, so re-appending a batch (a retried load, an overlapping
-// crawl) converges. Returns how many rows were actually new.
+// crawl) converges. Returns how many rows were actually new. To append with
+// the events of a Dispatch, pass it a SeriesAppend.
 func (c *Client) AppendSeries(ctx context.Context, namespace string, rows ...SeriesRow) (int64, error) {
 	if namespace == "" {
 		return 0, fmt.Errorf("loom: AppendSeries needs a namespace")
 	}
+	return c.appendSeries(ctx, nil, namespace, rows)
+}
+
+// appendSeries appends rows on tx, or on the pool when tx is nil.
+func (c *Client) appendSeries(ctx context.Context, tx Tx, namespace string, rows []SeriesRow) (int64, error) {
 	var order []string
 	grouped := map[string][]SeriesRow{}
 	for _, row := range rows {
@@ -444,7 +458,7 @@ func (c *Client) AppendSeries(ctx context.Context, namespace string, rows ...Ser
 	}
 	var inserted int64
 	for _, name := range order {
-		n, err := c.appendSeriesRows(ctx, c.series[name], namespace, grouped[name])
+		n, err := c.appendSeriesRows(ctx, tx, c.series[name], namespace, grouped[name])
 		inserted += n
 		if err != nil {
 			return inserted, err
@@ -453,7 +467,7 @@ func (c *Client) AppendSeries(ctx context.Context, namespace string, rows ...Ser
 	return inserted, nil
 }
 
-func (c *Client) appendSeriesRows(ctx context.Context, ss *seriesSQL, namespace string, rows []SeriesRow) (int64, error) {
+func (c *Client) appendSeriesRows(ctx context.Context, tx Tx, ss *seriesSQL, namespace string, rows []SeriesRow) (int64, error) {
 	cols := []string{"service", "namespace"}
 	for _, col := range ss.def.Columns {
 		cols = append(cols, quoteIdent(col.Name))
@@ -485,24 +499,58 @@ func (c *Client) appendSeriesRows(ctx context.Context, ss *seriesSQL, namespace 
 			args = append(append(args, c.reg.Service, namespace), values...)
 		}
 		b.WriteString(ss.conflict)
-		tag, err := c.db.Exec(ctx, b.String(), args...)
-		if err != nil && isMissingPartition(err) && ss.def.RetainDays > 0 && !c.seriesTimescale {
-			// A day in this chunk has no partition yet (maintenance has not
-			// run since midnight, or the rows are a backfill): create the
-			// partitions for the chunk's days that are inside retention
-			// and retry once. Rows older than retention keep failing —
-			// they would be dropped at the next sweep anyway.
-			if merr := c.ensureSeriesPartitionsFor(ctx, ss, chunk); merr != nil {
-				return inserted, merr
-			}
-			tag, err = c.db.Exec(ctx, b.String(), args...)
-		}
+		tag, err := c.insertSeriesChunk(ctx, tx, ss, chunk, b.String(), args)
 		if err != nil {
 			return inserted, fmt.Errorf("loom: append %s: %w", ss.def.Name, err)
 		}
 		inserted += tag.RowsAffected()
 	}
 	return inserted, nil
+}
+
+// insertSeriesChunk runs the INSERT of one chunk of rows, on tx or, when tx
+// is nil, on the pool.
+//
+// A day in the chunk may have no partition yet (maintenance has not run since
+// midnight, or the rows are a backfill): it creates the partitions for the
+// chunk's days that are inside retention and retries once. Rows older than
+// retention keep failing — they would be dropped at the next sweep anyway.
+func (c *Client) insertSeriesChunk(ctx context.Context, tx Tx, ss *seriesSQL, chunk []SeriesRow, sql string, args []any) (CommandTag, error) {
+	partitioned := c.pool != nil && ss.def.RetainDays > 0 && !c.seriesTimescale
+	if tx == nil {
+		tag, err := c.db.Exec(ctx, sql, args...)
+		if err == nil || !partitioned || !isMissingPartition(err) {
+			return tag, err
+		}
+		if err := c.inTx(ctx, func(tx Tx) error { return c.ensureSeriesPartitionsFor(ctx, tx, ss, chunk) }); err != nil {
+			return nil, err
+		}
+		return c.db.Exec(ctx, sql, args...)
+	}
+	if !partitioned {
+		return tx.Exec(ctx, sql, args...)
+	}
+	// The failed INSERT would abort the unit of work: a savepoint undoes it
+	// alone. The partitions are created on tx too. Another connection would
+	// wait for the locks this one holds on the table.
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tag, err := sp.Exec(ctx, sql, args...)
+	if err == nil {
+		return tag, sp.Commit(ctx)
+	}
+	if !isMissingPartition(err) {
+		return nil, err // left aborted: dispatch reads a deadlock off it
+	}
+	if err := sp.Rollback(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.ensureSeriesPartitionsFor(ctx, tx, ss, chunk); err != nil {
+		return nil, err
+	}
+	return tx.Exec(ctx, sql, args...)
 }
 
 func isMissingPartition(err error) bool {
