@@ -475,6 +475,18 @@ command that cannot be undone.
 Makes unnecessary: hand-written resolvers, REST handlers and MCP tools
 over the same commands, and the access checks repeated in each.
 
+### Aggregate versions in the gateway
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+Every aggregate the gateway returns, read singly, listed or pushed to a
+subscription, has a `version`: the stream version its state was folded
+to. A `@table` aggregate's row stores it, and `Migrate` stamps the rows
+written before it did.
+
+Makes unnecessary: a revision counter kept in the state, and a second read
+to learn which version a list row was.
+
 ### Every gateway serves MCP
 
 **Since** the release after v0.127.0 · **adopt rule** none yet

@@ -111,6 +111,9 @@ func rowDocs(rows []loom.Row, orderBy string) []map[string]any {
 		_ = json.Unmarshal(r.Data, &doc)
 		doc["id"] = r.ID
 		doc["namespace"] = r.Namespace
+		if r.Version > 0 {
+			doc[versionKey] = r.Version
+		}
 		doc["updatedAt"] = r.UpdatedAt.Format(time.RFC3339Nano)
 		if c, err := r.Cursor(orderBy); err == nil {
 			doc["cursor"] = encodeCursor(c)

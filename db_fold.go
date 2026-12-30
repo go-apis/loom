@@ -49,8 +49,9 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		return nil
 	}
 
-	combined := agg.SnapshotEvery > 0 && nativePGTx(q) != nil
-	if agg.SnapshotEvery > 0 && !combined {
+	snapshots := agg.SnapshotEvery > 0 && (source == nil || source.each == nil)
+	combined := snapshots && nativePGTx(q) != nil
+	if snapshots && !combined {
 		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id).Scan(&snapVersion, &snap)
 		switch {
 		case err == nil:
@@ -157,6 +158,11 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 			return nil, 0, fmt.Errorf("fold %s at version %d: %w", e.typ, e.v, err)
 		}
 		version = e.v
+		if source != nil && source.each != nil {
+			if err := source.each(state, version); err != nil {
+				return nil, 0, err
+			}
+		}
 	}
 	if !start.IsZero() {
 		p.workload(agg.Name, PerfWorkload{Replays: 1, Events: int64(len(evts)), ReplayMS: float64(time.Since(start)) / float64(time.Millisecond)})

@@ -852,7 +852,8 @@ generated switches, folds from generated assignments.
   drift a loud error, never an `ALTER TYPE` or drop (the remediation is
   drop table → `Migrate` → `Rebuild`; a storage swap is exactly the same
   move — a perf change, not a semantic one). `@table` + `@pii` is a
-  validation error.
+  validation error. An aggregate's table also stores the stream version
+  each row was folded to, in a column the runtime owns.
 - **Incremental projection reads**: an application can enable revision
   tracking per service, projection and namespace for eligible public
   document and `@table` entities. Database triggers update the revision

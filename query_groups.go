@@ -99,6 +99,7 @@ func (c *Client) QueryEntityGroups(ctx context.Context, entity, via string, valu
 		var query string
 		var args []any
 		var err error
+		q.versioned = table != nil && table.agg != nil
 		if table != nil {
 			query, args, err = tableGroupsSQL(table.def, c.reg.Service, via, chunk, q, sqlite)
 		} else {
@@ -107,7 +108,7 @@ func (c *Client) QueryEntityGroups(ctx context.Context, entity, via string, valu
 		if err != nil {
 			return nil, err
 		}
-		if err := c.scanGroups(ctx, query, args, func(group string, r Row) error {
+		if err := c.scanGroups(ctx, query, args, q.versioned, func(group string, r Row) error {
 			v, ok := canon[group]
 			if !ok {
 				v, ok = canon[strings.ToLower(group)]
@@ -276,7 +277,7 @@ func tableGroupsSQL(def *TableDef, service, via string, values []string, q Query
 	for _, col := range def.Columns {
 		colType[col.Name] = col.Type
 	}
-	doc := "to_jsonb(t) - 'service' - 'namespace' - 'id' - 'updated_at'"
+	doc := tableDoc(q.versioned)
 	from := def.Name + " t"
 	if sqlite {
 		doc, from = sqliteTableDoc(def), def.Name
@@ -309,12 +310,16 @@ func tableGroupsSQL(def *TableDef, service, via string, values []string, q Query
 	var b strings.Builder
 	var args []any
 	viaCol := quoteIdent(via)
+	version := ""
+	if q.versioned {
+		version = ", " + mirrorVersionColumn
+	}
 	groupExpr := viaCol + "::text"
 	if sqlite {
 		groupExpr = viaCol
 	}
-	fmt.Fprintf(&b, `SELECT %s AS loom_group, id, namespace, updated_at, %s AS loom_doc, row_number() OVER (PARTITION BY %s ORDER BY %s) AS loom_rn FROM %s WHERE service=$1`,
-		groupExpr, doc, viaCol, order, from)
+	fmt.Fprintf(&b, `SELECT %s AS loom_group, id, namespace, updated_at, %s AS loom_doc%s, row_number() OVER (PARTITION BY %s ORDER BY %s) AS loom_rn FROM %s WHERE service=$1`,
+		groupExpr, doc, version, viaCol, order, from)
 	args = append(args, service)
 	if !q.AllNamespaces {
 		args = append(args, q.Namespace)
@@ -357,11 +362,11 @@ func tableGroupsSQL(def *TableDef, service, via string, values []string, q Query
 		fmt.Fprintf(&b, " AND %s %s $%d", quoteIdent(f.Field), op, len(args))
 	}
 	groupIn(&b, &args, viaCol, values)
-	return groupWrap(b.String(), "loom_doc", limit), args, nil
+	return groupWrap(b.String(), "loom_doc"+version, limit), args, nil
 }
 
 // scanGroups runs a grouped read and hands each (group, row) to fn.
-func (c *Client) scanGroups(ctx context.Context, query string, args []any, fn func(string, Row) error) error {
+func (c *Client) scanGroups(ctx context.Context, query string, args []any, versioned bool, fn func(string, Row) error) error {
 	rows, err := c.db.Query(ctx, query, args...)
 	if err != nil {
 		return err
@@ -370,11 +375,19 @@ func (c *Client) scanGroups(ctx context.Context, query string, args []any, fn fu
 	for rows.Next() {
 		var group string
 		var r Row
+		var version *int // null until Migrate has stamped the row
 		var data []byte
-		if err := rows.Scan(&group, &r.ID, &r.Namespace, &r.UpdatedAt, &data); err != nil {
+		dest := []any{&group, &r.ID, &r.Namespace, &r.UpdatedAt, &data}
+		if versioned {
+			dest = append(dest, &version)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return err
 		}
 		r.Data = data
+		if version != nil {
+			r.Version = *version
+		}
 		if err := fn(group, r); err != nil {
 			return err
 		}

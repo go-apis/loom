@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,7 +26,9 @@ func (b *builder) addSub(name string, f *gql.Field) error {
 // (once it exists), then a fresh copy on every change — the same
 // semantics as the services' SSE doc streams, driven by the same log
 // wake-ups. graphql-go re-executes the selection per emitted payload.
-func docChanged(cli *loom.Client, obj *gql.Object, g gate, load func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error)) *gql.Field {
+// version names an aggregate's version field: an event that moves only the
+// version is a change to a caller that selected it, and to no other.
+func docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, load func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error)) *gql.Field {
 	return &gql.Field{
 		Type: gql.NewNonNull(obj),
 		Args: nsIDArgs(),
@@ -37,6 +40,7 @@ func docChanged(cli *loom.Client, obj *gql.Object, g gate, load func(ctx context
 			if err != nil {
 				return nil, err
 			}
+			asksVersion := version != "" && slices.Contains(selectedFields(p), version)
 			ctx := p.Context
 			out := make(chan any)
 			go func() {
@@ -51,6 +55,9 @@ func docChanged(cli *loom.Client, obj *gql.Object, g gate, load func(ctx context
 					doc, err := load(ctx, ns, id)
 					if err != nil || doc == nil {
 						return err == nil // absent row: keep waiting; error: end
+					}
+					if !asksVersion {
+						delete(doc, versionKey)
 					}
 					raw, err := json.Marshal(doc)
 					if err != nil || bytes.Equal(raw, last) {

@@ -32,3 +32,31 @@ the command's transaction), projection batch folds, `Entity`,
   <table> ...`). Timestamps render as `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
 - Batch folds read all touched rows in one statement (keys bound as one
   JSON parameter) and upsert each changed row in the same transaction.
+
+## Aggregate versions
+
+On both stores an aggregate mirror has a column the runtime owns,
+`loom_version bigint`: the stream version the row's state was folded to
+(`table_version.go`). It is not in `TableDef.Columns` or `tables_gen.sql`,
+so generated code does not change.
+
+- `Dispatch` writes state and version in one statement, and a list read
+  selects both from one row, so `Row.Version` is always that of `Row.Data`.
+- `Migrate` adds the column, nullable, then stamps every row that has none
+  with the last version whose fold is the state the row holds. That is
+  nearly always the stream's head. A row that fell behind its stream keeps
+  its state, at the version it stopped at. If no version folds to the row,
+  because the fold or the columns changed since it was written, it takes the
+  head's state and version together. `updated_at` is kept. The stamp applies
+  only while the row has no version, so a command that writes the row
+  meanwhile wins, and running `Migrate` again finds nothing left to do.
+- A mirror row whose stream has no events is no state of any aggregate, so
+  no version is true of it. `DeleteStream` removes the two together; only a
+  hand edit leaves one. `Migrate` stamps every other row, then fails naming
+  these and leaves them as they are. Delete them or restore their events,
+  then migrate again. Until then `Row.Version` is 0 and the gateway serves
+  their `version` as null.
+- An instance of an older release does not know the column. Two triggers on
+  each mirror give its writes the last version in `loom_events`, which its
+  transaction has already appended to. A write that carries its version does
+  not run them.

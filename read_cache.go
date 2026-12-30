@@ -66,6 +66,9 @@ func (c *Client) ClearAggregateCache() { c.stateCache.clear() }
 type foldSource struct {
 	last      int64
 	protected bool
+	// each, when set, folds the stream from its first event, whatever its
+	// snapshot, and sees the state at every version on the way.
+	each func(state AggregateState, version int) error
 }
 
 // Every public read checks the authoritative stream head. global_seq is a

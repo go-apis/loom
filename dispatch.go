@@ -312,14 +312,14 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, err
 	}
 
-	// @table aggregate: mirror the folded state into the typed row in the
+	// @table aggregate: mirror the folded state and its version into the typed row in the
 	// same transaction — the read model can never lag the command
 	if ts := c.tables[agg.Name]; ts != nil {
-		args, err := ts.upsertArgs(c.reg.Service, namespace, id, state)
+		args, err := ts.mirrorArgs(c.reg.Service, namespace, id, state, version)
 		if err != nil {
 			return nil, fmt.Errorf("loom: %s table mirror: %w", agg.Name, err)
 		}
-		if _, err := tx.Exec(ctx, ts.upsert, args...); err != nil {
+		if _, err := tx.Exec(ctx, ts.mirrorUpsert, args...); err != nil {
 			return nil, fmt.Errorf("loom: %s table mirror: %w", agg.Name, err)
 		}
 	}

@@ -16,6 +16,9 @@ import (
 type typeEntry struct {
 	obj    *gql.Object
 	fields []string // sorted json field names, for collision checks
+	// version is the field an aggregate's stream version is served under
+	// (versionField); empty on every other type.
+	version string
 }
 
 type builder struct {
@@ -44,6 +47,9 @@ type builder struct {
 	services []*loom.Client
 	// planned is every @plan command, by command name (plan.go).
 	planned map[string]plannedOp
+	// joinFields is every join's {type, field}, known before the types are
+	// built: the names versionField leaves to them.
+	joinFields map[[2]string]bool
 }
 
 // gated records root fields' gates for probes.
@@ -155,18 +161,19 @@ func (b *builder) service(cli *loom.Client) error {
 		if err != nil {
 			return err
 		}
+		version := b.versionField(agg.Name)
 		aggGate := gate{roles: agg.ReadRoles, rules: agg.ReadAllow, fields: agg.FieldAllow}
 		b.gated("query", aggGate, true, lowerFirst(agg.Name), lowerFirst(agg.Name)+"s")
 		if err := b.addQuery(lowerFirst(agg.Name), b.described(aggregateGet(cli, agg, aggGate, obj), "One "+agg.Name+" by id.", agg.Name)); err != nil {
 			return err
 		}
 		name, secrets := agg.Name, agg.StateSecret
-		if err := b.addSub(lowerFirst(agg.Name)+"Changed", docChanged(cli, obj, aggGate, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+		if err := b.addSub(lowerFirst(agg.Name)+"Changed", docChanged(cli, obj, aggGate, version, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
 			state, version, err := cli.Load(ctx, name, ns, id)
 			if err != nil || version == 0 {
 				return nil, err
 			}
-			return toDoc(loom.RedactSecrets(state, secrets), ns, id.String())
+			return toDoc(versioned{loom.RedactSecrets(state, secrets), version}, ns, id.String())
 		})); err != nil {
 			return err
 		}
@@ -272,7 +279,7 @@ func (b *builder) service(cli *loom.Client) error {
 		if err := b.addSub(lowerFirst(entity)+"sChanged", listChanged(cli, obj, entGate, entityQuery, entityNarrow)); err != nil {
 			return err
 		}
-		if err := b.addSub(lowerFirst(entity)+"Changed", docChanged(cli, obj, entGate, func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
+		if err := b.addSub(lowerFirst(entity)+"Changed", docChanged(cli, obj, entGate, "", func(ctx context.Context, ns string, id uuid.UUID) (map[string]any, error) {
 			state, err := cli.Entity(ctx, entity, ns, id)
 			if err != nil || state == nil {
 				return nil, err

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -124,6 +125,33 @@ func (b *builder) objectFor(name string, sample any) (*gql.Object, error) {
 	obj := gql.NewObject(gql.ObjectConfig{Name: name, Fields: gqlFields, Description: b.docs[name]})
 	b.types[name] = &typeEntry{obj: obj, fields: sig}
 	return obj, nil
+}
+
+// versionKey is where a document keeps its stream version: no state field
+// can be named this, so an aggregate with a "version" of its own keeps it.
+const versionKey = "@version"
+
+// versionField adds the stream version to an aggregate's type and returns
+// the field's name: version, or the first of aggregateVersion,
+// aggregateVersion2, ... that neither the state nor a join has taken.
+func (b *builder) versionField(name string) string {
+	e := b.types[name]
+	if e.version != "" {
+		return e.version // two services composing the same aggregate type
+	}
+	state := e.obj.Fields()
+	taken := func(f string) bool { return state[f] != nil || b.joinFields[[2]string{name, f}] }
+	f := "version"
+	for n := 1; taken(f); n++ {
+		f = "aggregateVersion"
+		if n > 1 {
+			f += strconv.Itoa(n)
+		}
+	}
+	e.version = f
+	e.obj.AddFieldConfig(f, &gql.Field{Type: scalarLong, Resolve: mapField(versionKey),
+		Description: "The version of the aggregate's stream this state was folded to: the two always belong together."})
+	return f
 }
 
 func signature(fields []fieldInfo) []string {

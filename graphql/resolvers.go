@@ -15,9 +15,20 @@ import (
 
 // --- resolvers ---
 
+// versioned is an aggregate's state with the stream version it was folded
+// to, as one load returned them.
+type versioned struct {
+	state   any
+	version int
+}
+
 // toDoc renders any state as the resolver source: a map keyed by the json
 // (snake) field names, with row identity injected.
 func toDoc(state any, ns string, id string) (map[string]any, error) {
+	v, hasVersion := state.(versioned)
+	if hasVersion {
+		state = v.state
+	}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return nil, err
@@ -31,6 +42,9 @@ func toDoc(state any, ns string, id string) (map[string]any, error) {
 	}
 	if id != "" {
 		doc["id"] = id
+	}
+	if hasVersion {
+		doc[versionKey] = v.version
 	}
 	return doc, nil
 }
@@ -102,7 +116,8 @@ func selectedFields(p gql.ResolveParams) []string {
 // was narrowed.
 func (b *builder) narrower(typeName string, table *loom.TableDef) func([]string) []string {
 	own := map[string]bool{}
-	if e, ok := b.types[typeName]; ok {
+	e, ok := b.types[typeName]
+	if ok {
 		for _, f := range e.fields {
 			own[f] = true
 		}
@@ -118,6 +133,9 @@ func (b *builder) narrower(typeName string, table *loom.TableDef) func([]string)
 		var out []string
 		for _, f := range asked {
 			if !own[f] {
+				if e != nil && e.version != "" && f == camelToSnake(e.version) {
+					continue // rides every Row, like the meta fields
+				}
 				return nil
 			}
 			if columns != nil && !columns[f] {
@@ -219,7 +237,7 @@ func aggregateGet(cli *loom.Client, agg *loom.AggregateDef, g gate, obj *gql.Obj
 		if err != nil || version == 0 {
 			return nil, err
 		}
-		return loom.RedactSecrets(state, agg.StateSecret), nil
+		return versioned{loom.RedactSecrets(state, agg.StateSecret), version}, nil
 	})
 }
 

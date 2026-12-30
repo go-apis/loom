@@ -32,6 +32,9 @@ func declaredJoin(jd *loom.JoinDef, target entityReader) Join {
 					return nil, err
 				}
 				doc["id"], doc["namespace"] = r.ID, r.Namespace
+				if r.Version > 0 {
+					doc[versionKey] = r.Version
+				}
 				out = append(out, doc)
 			}
 			return out, nil

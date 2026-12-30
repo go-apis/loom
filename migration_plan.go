@@ -129,6 +129,9 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 		}
 		if rel.Mirror {
 			table.createDetail = "create aggregate mirror; Migrate may backfill from history"
+			if err := table.column(mirrorVersionColumn+" bigint", true); err != nil {
+				return migrationModel{}, MigrationPlan{}, err
+			}
 		}
 		for _, idx := range rel.Indexes {
 			source := idx.DDL

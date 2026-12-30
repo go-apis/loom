@@ -1415,7 +1415,7 @@ func (s *Schema) Validate() error {
 			}
 			hasPlain = true
 			switch name {
-			case "service", "namespace", "id", "updated_at":
+			case "service", "namespace", "id", "updated_at", "loom_version":
 				fail("aggregate %s: state field %s collides with a meta column of its @table — rename the field", a.Name, name)
 			}
 		}

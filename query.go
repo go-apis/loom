@@ -52,6 +52,9 @@ type Query struct {
 	// NULL silently drops rows with a NULL value past the first page —
 	// they neither sort nor compare the same way again.
 	OrderNotNull bool
+	// versioned selects each row's stream version after its document:
+	// set for an aggregate mirror, the only rows that have one.
+	versioned bool
 }
 
 // Row is one query hit: the entity/record id plus its state document.
@@ -60,6 +63,10 @@ type Row struct {
 	Namespace string          `json:"namespace"`
 	UpdatedAt time.Time       `json:"updated_at"`
 	Data      json.RawMessage `json:"data"`
+	// Version is the stream version Data was folded to, on the rows of a
+	// @table aggregate. Zero on entities and records, which have none, and
+	// on a mirror row Migrate has not versioned.
+	Version int `json:"version,omitempty"`
 }
 
 // Cursor marks a page boundary for keyset pagination: the OrderBy
@@ -399,6 +406,11 @@ func buildObjectSQL(pairs []string) string {
 // scanRows runs a list read and scans its (id, namespace, updated_at, doc)
 // rows.
 func (c *Client) scanRows(ctx context.Context, query string, args []any) ([]Row, error) {
+	return c.scanRowList(ctx, query, args, false)
+}
+
+// scanRowList is scanRows, with the version column of a versioned query.
+func (c *Client) scanRowList(ctx context.Context, query string, args []any, versioned bool) ([]Row, error) {
 	rows, err := c.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -408,13 +420,21 @@ func (c *Client) scanRows(ctx context.Context, query string, args []any) ([]Row,
 	var out []Row
 	for rows.Next() {
 		var r Row
+		var version *int // null until Migrate has stamped the row
 		// database/sql converts both SQLite TEXT expressions and stored
 		// BLOB JSON to []byte, but not to the named json.RawMessage type.
 		var data []byte
-		if err := rows.Scan(&r.ID, &r.Namespace, &r.UpdatedAt, &data); err != nil {
+		dest := []any{&r.ID, &r.Namespace, &r.UpdatedAt, &data}
+		if versioned {
+			dest = append(dest, &version)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		r.Data = data
+		if version != nil {
+			r.Version = *version
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()

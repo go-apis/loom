@@ -285,6 +285,20 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - Background status now exposes `here_generation_stale` and
   `here_last_beat` (and their GraphQL counterparts), distinguishing a
   paused generation check from a known newer deployment.
+- The gateway returns the stream version with every aggregate it serves:
+  `version` on `{x}`, on each item of `{x}s` and its groups, and on
+  `{x}Changed` and `{x}sChanged`. It is always the version of the state
+  beside it. A state field or a join named `version` keeps the name, and the
+  stream version is `aggregateVersion`. `loom.Row.Version` carries it for
+  `QueryEntities` and `QueryEntityGroups` on an aggregate mirror. Run
+  `Client.Migrate`: it adds a nullable `loom_version` column and two triggers
+  to each mirror, on PostgreSQL and SQLite, and gives each row already there
+  the version whose fold is the state it holds. It fails, naming them, on
+  mirror rows whose stream has no events, which only a hand edit leaves: delete
+  those rows or restore their events. An instance of the previous release may keep
+  writing meanwhile; the triggers version its rows. An aggregate `@table`
+  state field can no longer be named `loom_version`.
+  [How it is stored](docs/notes/typed.md#aggregate-versions)
 
 ### Changed
 

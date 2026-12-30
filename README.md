@@ -1432,7 +1432,7 @@ name: `the client asks query parcels, which is refused as org admin`.
 One GraphQL endpoint over any number of loom services, built at boot from
 their registries — no gqlgen build step, no resolver boilerplate, and it
 matches the SDL contracts `loom graphql` emits (plus `id`/`namespace`/
-`updatedAt` on rows):
+`updatedAt` on rows, and `version`, the stream version, on aggregates):
 
 ```go
 gateway, _ := loomgraphql.New(loomgraphql.Config{
@@ -1445,6 +1445,11 @@ gateway, _ := loomgraphql.New(loomgraphql.Config{
 mux.Handle("/graphql", gateway)
 mux.Handle("/files", loomgraphql.Files(recipientsCli, filingsCli)) // FileRef.downloadUrl points here
 ```
+
+An aggregate's `version` is that of exactly the state returned with it,
+from `{x}`, `{x}s` and both subscriptions. A state field or a join named
+`version` keeps the name, and the stream version is `aggregateVersion`
+(then `aggregateVersion2`, and so on, if that is taken too).
 
 Mutations dispatch commands (`placeOrder(input: {...}) { status }`),
 queries serve aggregates and filtered read-model lists. Cross-entity

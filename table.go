@@ -7,8 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/google/uuid"
-
 	"github.com/go-apis/loom/internal/migrationmode"
 )
 
@@ -26,6 +24,12 @@ type tableSQL struct {
 	// sqlite marks SQL built by buildSQLiteTable (table_sqlite.go): no
 	// upsertBatch, keys bound as JSON, values adapted by values().
 	sqlite bool
+	// agg is set on an aggregate's mirror, whose rows carry the stream
+	// version of their state; the SQL below writes both (table_version.go).
+	agg          *AggregateDef
+	mirrorUpsert string // the command's write
+	mirrorFill   string // a new mirror's backfill: insert, or replace an older row
+	mirrorStamp  string // version a row that has none
 }
 
 func buildTables(reg *Registry, sqlite bool) map[string]*tableSQL {
@@ -33,14 +37,17 @@ func buildTables(reg *Registry, sqlite bool) map[string]*tableSQL {
 	for _, def := range reg.Tables {
 		if sqlite {
 			out[def.Entity] = buildSQLiteTable(def)
-			continue
+		} else {
+			out[def.Entity] = &tableSQL{
+				def:         def,
+				upsert:      tableUpsert(def),
+				selectDoc:   tableSelectDoc(def),
+				selectBatch: tableSelectBatch(def),
+				upsertBatch: tableUpsertBatch(def),
+			}
 		}
-		out[def.Entity] = &tableSQL{
-			def:         def,
-			upsert:      tableUpsert(def),
-			selectDoc:   tableSelectDoc(def),
-			selectBatch: tableSelectBatch(def),
-			upsertBatch: tableUpsertBatch(def),
+		if agg := reg.aggregateDef(def.Entity); agg != nil {
+			out[def.Entity].mirror(agg)
 		}
 	}
 	return out
@@ -51,8 +58,8 @@ func buildTables(reg *Registry, sqlite bool) map[string]*tableSQL {
 // typed Entity reads reuse the same unmarshal path as the doc store.
 func tableSelectDoc(def *TableDef) string {
 	return fmt.Sprintf(
-		`SELECT to_jsonb(t) - 'service' - 'namespace' - 'id' - 'updated_at' FROM %s t WHERE service=$1 AND namespace=$2 AND id=$3`,
-		def.Name)
+		`SELECT %s FROM %s t WHERE service=$1 AND namespace=$2 AND id=$3`,
+		tableDoc(false), def.Name)
 }
 
 // tableSelectBatch reads every row a fold batch touches at once, locked for
@@ -136,6 +143,9 @@ func (c *Client) migrateTables(ctx context.Context) error {
 		if _, err := c.db.Exec(ctx, def.DDL); err != nil {
 			return fmt.Errorf("loom: create %s: %w", def.Name, err)
 		}
+		if err := c.migrateMirrorVersion(ctx, ts); err != nil {
+			return err
+		}
 		// a @table aggregate's mirror created after the aggregate has
 		// history starts empty — replay every stream into it once
 		if !existed {
@@ -168,7 +178,7 @@ func (c *Client) migrateTables(ctx context.Context) error {
 			"loom: incompatible table drift (the read model is rebuildable — drop the table, Migrate, then Rebuild the projection):\n  - %s",
 			strings.Join(drift, "\n  - "))
 	}
-	return nil
+	return c.backfillMirrorVersions(ctx)
 }
 
 // indexAttempts bounds how many times Migrate creates one declared index
@@ -296,12 +306,7 @@ func indexValid(ctx context.Context, conn Conn, name string) (valid, exists bool
 // (snapshot + events) and upserted. Entity tables are skipped — their
 // remediation is projection Rebuild.
 func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error {
-	var agg *AggregateDef
-	for _, a := range c.reg.Aggregates {
-		if a.Name == ts.def.Entity {
-			agg = a
-		}
-	}
+	agg := ts.agg
 	if agg == nil {
 		return nil
 	}
@@ -311,13 +316,9 @@ func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error
 	if err != nil {
 		return err
 	}
-	type stream struct {
-		ns string
-		id uuid.UUID
-	}
-	var streams []stream
+	var streams []mirrorStream
 	for rows.Next() {
-		var s stream
+		var s mirrorStream
 		if err := rows.Scan(&s.ns, &s.id); err != nil {
 			rows.Close()
 			return err
@@ -336,11 +337,11 @@ func (c *Client) backfillAggregateTable(ctx context.Context, ts *tableSQL) error
 		if version == 0 {
 			continue
 		}
-		args, err := ts.upsertArgs(c.reg.Service, s.ns, s.id, state)
+		args, err := ts.mirrorArgs(c.reg.Service, s.ns, s.id, state, version)
 		if err != nil {
 			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
 		}
-		if _, err := c.db.Exec(ctx, ts.upsert, args...); err != nil {
+		if _, err := c.db.Exec(ctx, ts.mirrorFill, args...); err != nil {
 			return fmt.Errorf("loom: backfill %s %s/%s: %w", agg.Name, s.ns, s.id, err)
 		}
 	}
@@ -396,11 +397,12 @@ func (c *Client) queryTable(ctx context.Context, ts *tableSQL, q Query) ([]Row, 
 	if ts.sqlite {
 		build = sqliteTableListSQL
 	}
+	q.versioned = ts.agg != nil
 	query, args, err := build(ts.def, c.reg.Service, q)
 	if err != nil {
 		return nil, err
 	}
-	return c.scanRows(ctx, query, args)
+	return c.scanRowList(ctx, query, args, q.versioned)
 }
 
 // tableListSQL builds the @table list read. Pure, so the SQL shape is
@@ -417,7 +419,7 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 		colType[col.Name] = col.Type
 	}
 
-	doc := "to_jsonb(t) - 'service' - 'namespace' - 'id' - 'updated_at'"
+	doc := tableDoc(q.versioned)
 	if len(q.Fields) > 0 {
 		var pairs []string
 		for _, f := range q.Fields {
@@ -430,6 +432,9 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 			pairs = append(pairs, fmt.Sprintf("'%s', %s", f, quoteIdent(f)))
 		}
 		doc = buildObjectSQL(pairs)
+	}
+	if q.versioned {
+		doc += ", " + mirrorVersionColumn
 	}
 
 	var b strings.Builder

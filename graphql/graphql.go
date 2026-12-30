@@ -130,8 +130,18 @@ func New(cfg Config) (http.Handler, error) {
 		queries: gql.Fields{},
 		muts:    gql.Fields{},
 		subs:    gql.Fields{},
+
+		joinFields: map[[2]string]bool{},
 	}
 	b.services = cfg.Services
+	for _, cli := range cfg.Services {
+		for _, jd := range cli.Registry().Joins {
+			b.joinFields[[2]string{jd.OnEntity, jd.Field}] = true
+		}
+	}
+	for _, j := range cfg.Joins {
+		b.joinFields[[2]string{j.OnType, j.Field}] = true
+	}
 	for _, cli := range cfg.Services {
 		if err := b.service(cli); err != nil {
 			return nil, err

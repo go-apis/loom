@@ -200,6 +200,9 @@ func (c *Client) migrateSQLiteTables(ctx context.Context) error {
 		if _, err := c.db.Exec(ctx, sqliteTableDDL(def)); err != nil {
 			return fmt.Errorf("loom: create %s: %w", def.Name, err)
 		}
+		if err := c.migrateMirrorVersion(ctx, ts); err != nil {
+			return err
+		}
 		if len(pre) == 0 {
 			if err := c.backfillAggregateTable(ctx, ts); err != nil {
 				return err
@@ -231,7 +234,7 @@ func (c *Client) migrateSQLiteTables(ctx context.Context) error {
 			"loom: incompatible table drift (the read model is rebuildable — drop the table, Migrate, then Rebuild the projection):\n  - %s",
 			strings.Join(drift, "\n  - "))
 	}
-	return nil
+	return c.backfillMirrorVersions(ctx)
 }
 
 // migrateSQLiteIndexes creates each declared index. SQLite has no
@@ -324,6 +327,9 @@ func sqliteTableListSQL(def *TableDef, service string, q Query) (string, []any, 
 			cols = append(cols, col)
 		}
 		doc = sqliteDocSQL(cols)
+	}
+	if q.versioned {
+		doc += ", " + mirrorVersionColumn
 	}
 
 	var b strings.Builder
