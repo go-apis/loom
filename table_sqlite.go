@@ -150,30 +150,24 @@ func (ts *tableSQL) batchArgs(service string, nss []string, ids []uuid.UUID) ([]
 	return []any{service, string(raw)}, nil
 }
 
-// values is def.Values made bindable on the table's store. Postgres binds
+// values is columnValues made bindable on the table's store. Postgres binds
 // them unchanged. SQLite would store a json.RawMessage (a []byte) as a
 // BLOB, which json() then reads as binary JSONB, so it binds as text.
 func (ts *tableSQL) values(state EntityState) ([]any, error) {
-	vals := ts.def.Values(state)
-	if !ts.sqlite {
-		return vals, nil
+	vals, err := ts.columnValues(state)
+	if err != nil || !ts.sqlite {
+		return vals, err
 	}
-	out := make([]any, len(vals))
 	for i, v := range vals {
-		switch v := v.(type) {
-		case error: // JSONValue's marshal failure: fail loudly
-			return nil, fmt.Errorf("loom: %s.%s: %w", ts.def.Name, ts.def.Columns[i].Name, v)
-		case json.RawMessage:
-			if v == nil {
-				out[i] = nil
+		if raw, ok := v.(json.RawMessage); ok {
+			if raw == nil {
+				vals[i] = nil
 			} else {
-				out[i] = string(v)
+				vals[i] = string(raw)
 			}
-		default:
-			out[i] = v
 		}
 	}
-	return out, nil
+	return vals, nil
 }
 
 // upsertArgs is the single-row upsert's arguments.

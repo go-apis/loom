@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -286,18 +285,9 @@ func (c *Client) stampMirrorVersion(ctx context.Context, ts *tableSQL, row mirro
 // whether the state was folded or read back from a row: times to the
 // microsecond a column holds, JSON object keys in order.
 func (ts *tableSQL) columnJSON(state EntityState) ([]byte, error) {
-	vals := slices.Clone(ts.def.Values(state))
-	for i, v := range vals {
-		switch v := v.(type) {
-		case error: // JSONValue's marshal failure
-			return nil, fmt.Errorf("loom: %s.%s: %w", ts.def.Name, ts.def.Columns[i].Name, v)
-		case time.Time:
-			vals[i] = v.UTC().Truncate(time.Microsecond)
-		case *time.Time:
-			if v != nil {
-				vals[i] = v.UTC().Truncate(time.Microsecond)
-			}
-		}
+	vals, err := ts.columnValues(state)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(vals)
 	if err != nil {

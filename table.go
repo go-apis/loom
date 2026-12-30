@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-apis/loom/internal/migrationmode"
 )
@@ -102,6 +104,28 @@ func tableUpsertBatch(def *TableDef) string {
 		 ON CONFLICT (service, namespace, id) DO UPDATE SET %s, updated_at = now()`,
 		def.Name, strings.Join(insertCols, ", "), strings.Join(selectCols, ", "),
 		strings.Join(fields, ", "), strings.Join(sets, ", "))
+}
+
+// columnValues is def.Values as the columns hold them, for every write of a
+// row: times truncated to the microsecond of a timestamptz. The driver
+// truncates a bound time but Postgres rounds one it parses from text, as
+// upsertBatch's JSON is, so left alone the two would store different
+// instants.
+func (ts *tableSQL) columnValues(state EntityState) ([]any, error) {
+	vals := slices.Clone(ts.def.Values(state))
+	for i, v := range vals {
+		switch v := v.(type) {
+		case error: // JSONValue's marshal failure: fail loudly
+			return nil, fmt.Errorf("loom: %s.%s: %w", ts.def.Name, ts.def.Columns[i].Name, v)
+		case time.Time:
+			vals[i] = v.UTC().Truncate(time.Microsecond)
+		case *time.Time:
+			if v != nil {
+				vals[i] = v.UTC().Truncate(time.Microsecond)
+			}
+		}
+	}
+	return vals, nil
 }
 
 func tableUpsert(def *TableDef) string {

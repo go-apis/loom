@@ -608,6 +608,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A projection's `@table` row on PostgreSQL holds a timestamp truncated to the microsecond, as an
+  aggregate's `@table` row and rows from before the batched fold do. The batch rounded it, so an
+  instant 900 ns past a microsecond was stored one microsecond late. Rows it already wrote keep the
+  rounded time until they are folded again: `Rebuild` the projection to correct them.
 - On SQLite an idempotency key was forgotten at once, so a repeat under it ran again. It is
   now kept for seven days there too.
 - `POST /commands/{Command}` and `POST /batches` hold a command body to the command's

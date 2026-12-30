@@ -269,14 +269,11 @@ func (c *Client) foldTableEventsBatched(ctx context.Context, tx Tx, p *Projectio
 	rowsOut := make([]map[string]any, len(keys))
 	for j, k := range keys {
 		row := map[string]any{"namespace": k.ns, "id": k.id}
-		for ci, v := range table.def.Values(states[k]) {
-			// JSONValue answers a marshal failure as the value itself
-			// (loom.go): bound straight to pgx it fails the write loudly;
-			// marshaled through our own json.Marshal below it would
-			// otherwise silently encode as "{}" instead
-			if verr, ok := v.(error); ok {
-				return firstOf[k], fmt.Errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, verr)
-			}
+		vals, err := table.values(states[k])
+		if err != nil {
+			return firstOf[k], fmt.Errorf("projection %s: entity %s/%s: %w", p.Name, p.Entity, k.id, err)
+		}
+		for ci, v := range vals {
 			row[table.def.Columns[ci].Name] = v
 		}
 		rowsOut[j] = row
