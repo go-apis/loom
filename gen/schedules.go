@@ -42,7 +42,11 @@ func (g *generator) scheduleFile(x scheduled) string {
 	sc := x.sc
 	every, _ := sc.Interval() // Validate has parsed it
 	b.WriteString("func init() {\n\tloomStatic(func(impl Impl, r *loom.Registry) {\n\t\tr.Schedules = append(r.Schedules, &loom.ScheduleDef{\n")
-	fmt.Fprintf(&b, "\t\t\tName: %q,\n\t\t\tEvery: %d, // every %s\n\t\t\tCommand: %q,\n", sc.Name, every, sc.Every, sc.Command)
+	fmt.Fprintf(&b, "\t\t\tName: %q,\n\t\t\tEvery: %d, // every %s\n", sc.Name, every, sc.Every)
+	if at, daily, _ := sc.TimeOfDay(); daily {
+		fmt.Fprintf(&b, "\t\t\tDaily: true,\n\t\t\tAt: %d, // at %s UTC\n", at, sc.At)
+	}
+	fmt.Fprintf(&b, "\t\t\tCommand: %q,\n", sc.Command)
 	if sc.Doc != "" {
 		fmt.Fprintf(&b, "\t\t\tDoc: %q,\n", sc.Doc)
 	}

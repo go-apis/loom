@@ -27,6 +27,9 @@ import (
 // from there. Missed ticks are not made up. So one whose interval is
 // shorter than the runner's poll ticks about as often as the runner polls
 // (drainTimers), not as fast as it can.
+//
+// A schedule that names a time of day (ScheduleDef.Daily) is the other
+// kind: daily.go.
 
 // scheduleKeyPrefix marks a loom_timers row as a schedule's.
 const scheduleKeyPrefix = "loom:schedule:"
@@ -52,6 +55,9 @@ const tickType = "loom:tick"
 // instance keeps in its own memory is not that: every instance must
 // refresh its own, and a plain ticker in the instance is the right tool.
 //
+// TickTime(ctx) is when the call was due. For a call at a set time of day,
+// whenever the service was deployed, use Daily.
+//
 // Call Every before Start. name is the schedule's, unique among the
 // service's schedules and the schema's; it is how the work is told
 // apart in Status and the timer table, so keep it across builds.
@@ -59,17 +65,21 @@ func (c *Client) Every(name string, interval time.Duration, fn func(ctx context.
 	if name == "" || interval <= 0 || fn == nil {
 		return fmt.Errorf("loom: Every wants a name, a positive interval and a function")
 	}
+	return c.addSchedule(&ScheduleDef{Name: name, Every: interval, Run: fn})
+}
+
+func (c *Client) addSchedule(def *ScheduleDef) error {
 	for _, s := range c.allSchedules() {
-		if s.Name == name {
-			return fmt.Errorf("loom: a schedule named %q is already declared", name)
+		if s.Name == def.Name {
+			return fmt.Errorf("loom: a schedule named %q is already declared", def.Name)
 		}
 	}
-	c.every = append(c.every, &ScheduleDef{Name: name, Every: interval, Run: fn})
+	c.every = append(c.every, def)
 	return nil
 }
 
 // allSchedules is the schema's schedules and the functions added with
-// Every.
+// Every and Daily.
 func (c *Client) allSchedules() []*ScheduleDef {
 	return append(append([]*ScheduleDef(nil), c.reg.Schedules...), c.every...)
 }
@@ -88,7 +98,8 @@ func (c *Client) scheduleDef(key string) *ScheduleDef {
 // schedules. A new one gets a row due now: its first tick is the
 // deploy's. One whose command changed gets the new command. One whose
 // interval shrank is pulled in to no later than one interval from now
-// (plus the claim's lease, so a row being fired is left alone). One the
+// (plus the claim's lease, so a row being fired is left alone). A daily
+// one is due at its time of day, not now (ensureDaily). One the
 // schema no longer declares loses its row. Only the newest generation
 // alive does this: an older build's registry is not the schedule.
 func (c *Client) ensureSchedules(ctx context.Context) error {
@@ -109,6 +120,12 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 		}
 		key := scheduleKeyPrefix + s.Name
 		keys = append(keys, key)
+		if s.Daily {
+			if err := c.ensureDaily(ctx, s, key, ns, cmdType, raw, version); err != nil {
+				return err
+			}
+			continue
+		}
 		_, err := c.db.Exec(ctx, `
 			INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at, command_version)
 			VALUES ($1,$2,$3,$4,$5,'{}', now(), $7)
@@ -184,18 +201,13 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 	ctx, end := c.tel.span(ctx, "loom.schedule.tick", attribute.String("loom.schedule", def.Name))
 	var tickErr error
 	defer func() { end(tickErr) }()
-	if def.Run != nil {
-		tickErr = c.runTick(WithMeta(ctx, Metadata{Actor: "schedule:" + def.Name}), def)
-	} else {
-		meta, _ := json.Marshal(Metadata{Actor: "schedule:" + def.Name})
-		tickErr = c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, meta)
+	if def.Daily {
+		var err error
+		tickErr, err = c.fireDaily(ctx, def, d)
+		return err
 	}
-	if tickErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		c.log.ErrorContext(ctx, "scheduled work failed; the next tick tries again",
-			"schedule", def.Name, "command", d.cmdType, "every", def.Every.String(), "error", tickErr)
+	if tickErr = c.tick(ctx, def, d); tickErr != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	// a store's time is in whole microseconds: a shorter interval would
 	// round to none, and the row would never stop being due
@@ -203,10 +215,39 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 	// only if it is still the row the claim leased: ensureSchedules may
 	// have pulled it in meanwhile, and that time stands
 	_, err := c.db.Exec(ctx, `
-		UPDATE loom_timers SET fire_at = now() + make_interval(secs => $4)
+		UPDATE loom_timers SET fire_at = now() + make_interval(secs => $4),
+			claimed_by = NULL, claimed_until = NULL, claimed_due = NULL
 		WHERE service=$1 AND key=$2 AND fire_at=$3`,
 		c.reg.Service, d.key, d.leasedAt, every.Seconds())
 	return err
+}
+
+// tick does a claimed schedule's work, which can ask TickTime when it was
+// due, and logs its failure unless ctx has ended.
+func (c *Client) tick(ctx context.Context, def *ScheduleDef, d dueTimer) (err error) {
+	work := context.WithValue(ctx, tickTimeKey{}, d.dueAt.UTC())
+	if def.Run != nil {
+		err = c.runTick(WithMeta(work, Metadata{Actor: "schedule:" + def.Name}), def)
+	} else {
+		meta, _ := json.Marshal(Metadata{Actor: "schedule:" + def.Name})
+		err = c.fireTimer(work, d.key, d.cmdType, d.cmdVersion, d.cmd, meta)
+	}
+	if err != nil && ctx.Err() == nil {
+		c.log.ErrorContext(ctx, "scheduled work failed; the next tick tries again",
+			"schedule", def.Name, "command", d.cmdType, "every", def.Every.String(), "due", d.dueAt.UTC(), "error", err)
+	}
+	return err
+}
+
+type tickTimeKey struct{}
+
+// TickTime is the time the schedule's tick that ctx belongs to was due,
+// in UTC, however late it runs and however often it is tried. A function
+// given to Every or Daily has it on its context, and so does the handler
+// of a scheduled command. ok is false outside a tick.
+func TickTime(ctx context.Context) (at time.Time, ok bool) {
+	at, ok = ctx.Value(tickTimeKey{}).(time.Time)
+	return at, ok
 }
 
 // runTick calls a schedule's function. A panic in it is the tick's
@@ -223,10 +264,13 @@ func (c *Client) runTick(ctx context.Context, def *ScheduleDef) (err error) {
 // ScheduleStatus is one schedule and when it next fires.
 type ScheduleStatus struct {
 	Name string `json:"name"`
-	// Command is the command dispatched; empty for a function (Every).
+	// Command is the command dispatched; empty for a function (Every, Daily).
 	Command string `json:"command"`
 	// Every is the interval, in seconds.
 	Every float64 `json:"every_seconds"`
+	// DailyAt is the UTC time of day of a daily schedule ("06:30:00");
+	// empty for one that only has an interval.
+	DailyAt string `json:"daily_at,omitempty"`
 	// NextAt is when it is next due; nil for a schedule with no row yet
 	// (no instance of the newest generation has started). A row being
 	// fired shows its claim's lease, a few minutes out, until it lands.
@@ -258,6 +302,9 @@ func (c *Client) schedules(ctx context.Context) ([]ScheduleStatus, error) {
 	}
 	for _, s := range c.allSchedules() {
 		st := ScheduleStatus{Name: s.Name, Command: s.Command, Every: s.Every.Seconds()}
+		if s.Daily {
+			st.DailyAt = time.Time{}.Add(s.At).Format("15:04:05.999999")
+		}
 		if at, ok := next[s.Name]; ok {
 			st.NextAt = &at
 		}

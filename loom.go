@@ -200,13 +200,18 @@ type Rule struct {
 // ScheduleDef mirrors a schema `schedule`: a command the service
 // dispatches every Every, for as long as it runs (schedules.go).
 type ScheduleDef struct {
-	Name    string
-	Every   time.Duration
+	Name  string
+	Every time.Duration
+	// Daily has it due once a day at At past midnight UTC, and Every is a
+	// day (daily.go).
+	Daily   bool
+	At      time.Duration
 	Command string
 	// New builds the command, addressed to the schedule's stream.
 	New func() Command
 	// Run, set in place of Command and New, is a function to call on
-	// the interval: recurring work that is not a command (Client.Every).
+	// the interval: recurring work that is not a command (Client.Every,
+	// Client.Daily).
 	Run func(ctx context.Context) error
 	// Doc — see AggregateDef.Doc.
 	Doc string

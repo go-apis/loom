@@ -599,10 +599,11 @@ type Reactor struct {
 
 // Retry is a process's durable retry policy. Min and MaxBackoff are Go
 // duration strings ("100ms", "5s", "5m").
-// Schedule dispatches a command on a fixed interval, for as long as the
-// service runs:
+// Schedule dispatches a command on a fixed interval, or daily at a UTC
+// time of day, for as long as the service runs:
 //
 //	schedule flowWatch every 5m -> TickFlowWatch @in(platform)
+//	schedule closeDay every 1d at 06:30 -> CloseDay @in(platform)
 //
 // loom owns the clock: the command is not re-armed by anything it
 // causes, so a tick whose reaction fails, or is never deployed, does
@@ -615,7 +616,11 @@ type Schedule struct {
 	// Doc — see Aggregate.Doc.
 	Doc string `yaml:"doc,omitempty" json:"-"`
 	// Every is the interval as written: 30s, 5m, 1h, 1d.
-	Every     string `yaml:"every" json:"every"`
+	Every string `yaml:"every" json:"every"`
+	// At is the UTC time of day as written, 06:30 or 06:30:15, of a
+	// schedule whose Every is a day. Empty has it run on the interval,
+	// from whenever it was deployed.
+	At        string `yaml:"at,omitempty" json:"at,omitempty"`
 	Command   string `yaml:"command" json:"command"`
 	Namespace string `yaml:"namespace" json:"namespace"`
 	ID        string `yaml:"id,omitempty" json:"id,omitempty"`
@@ -634,6 +639,26 @@ func (s *Schedule) Interval() (time.Duration, error) {
 		return 0, fmt.Errorf("schedule %s: every %q is not an interval (30s, 5m, 1h, 1d)", s.Name, s.Every)
 	}
 	return d * unit, nil
+}
+
+// TimeOfDay parses At, as the time past midnight UTC. daily is false when
+// there is none.
+func (s *Schedule) TimeOfDay() (at time.Duration, daily bool, err error) {
+	if s.At == "" {
+		return 0, false, nil
+	}
+	layout := "15:04"
+	if len(s.At) > len(layout) {
+		layout = "15:04:05"
+	}
+	t, err := time.Parse(layout, s.At)
+	if err != nil || len(s.At) != len(layout) {
+		return 0, false, fmt.Errorf("schedule %s: at %q is not a UTC time of day (06:30, 23:59:30)", s.Name, s.At)
+	}
+	if every, err := s.Interval(); err == nil && every != 24*time.Hour {
+		return 0, false, fmt.Errorf("schedule %s: at %s wants every 1d, not every %s", s.Name, s.At, s.Every)
+	}
+	return t.Sub(t.Truncate(24 * time.Hour)), true, nil
 }
 
 // Supervisor is a @loop aggregate's parent: the aggregate that
@@ -1073,6 +1098,9 @@ func (s *Schema) Validate() error {
 		}
 		scheduled[sc.Name] = true
 		if _, err := sc.Interval(); err != nil {
+			fail("%v", err)
+		}
+		if _, _, err := sc.TimeOfDay(); err != nil {
 			fail("%v", err)
 		}
 		if sc.Namespace == "" {

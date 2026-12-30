@@ -809,6 +809,31 @@ it fires once when it can and every interval from there. A schedule the
 newest build no longer declares stops. `Status` lists each with its
 next time.
 
+**At a time of day.** An interval counts from the deploy. To run at a set
+UTC time of day, add `at` (`06:30` or `06:30:15`) to a schedule of `every 1d`:
+
+```
+/// Closes yesterday's books.
+schedule closeDay every 1d at 00:00 -> CloseDay @in(platform)
+```
+
+It is first due at the next such time, not at the deploy. A tick that runs
+late does not move the ones after it, and a day missed while the service was
+down is ticked when it is back, oldest first, one a poll. The command carries
+no payload, so its handler asks the context which tick it is:
+
+```go
+func (h *Books) CloseDay(ctx context.Context, state *loomgen.Books, cmd *loomgen.CloseDay) ([]loom.DomainEvent, error) {
+    due, _ := loom.TickTime(ctx) // 00:00 UTC of the day it was due, however late it is now
+    return []loom.DomainEvent{&loomgen.DayClosed{Day: due.AddDate(0, 0, -1)}}, nil
+}
+```
+
+One instance claims each time due and keeps the claim while the work runs. If
+that instance dies, or loses the store before it could record the end, the
+tick is run again with the same `TickTime`. Work that must not be repeated can
+use that time as its key. `TickTime` is set for interval schedules too.
+
 ### A function on an interval
 
 Recurring work that is not a command — a sweep of an outside system, a
@@ -828,6 +853,16 @@ error or panics; the commands it dispatches with `ctx`, and the log of the
 failure, share its trace. It is for work the service does once, wherever it runs. A cache each instance
 keeps in its own memory is not that: every instance refreshes its own,
 with a ticker of its own.
+
+`Client.Daily` calls a function at a UTC time of day, given as the time past
+midnight, under the same rules as a schedule with `at`:
+
+```go
+err := cli.Daily("ledger", 6*time.Hour+30*time.Minute, func(ctx context.Context) error {
+    due, _ := loom.TickTime(ctx)
+    return exportLedger(ctx, due)
+})
+```
 
 ### Looking again until it is done
 

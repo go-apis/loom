@@ -265,8 +265,10 @@ func (p *parser) directives() (map[string][]string, error) {
 	return out, nil
 }
 
-// schedule parses a command dispatched on an interval:
+// schedule parses a command dispatched on an interval, or daily at a UTC
+// time of day:
 //
+//	schedule closeDay every 1d at 06:30 -> CloseDay @in(platform)
 //	schedule flowWatch every 5m -> TickFlowWatch @in(platform) @id("818f9260-…")
 func (p *parser) schedule() error {
 	at := p.next()
@@ -281,6 +283,10 @@ func (p *parser) schedule() error {
 	if every.kind != tNumber {
 		return p.errf(every, "schedule %s: every wants an interval (30s, 5m, 1h, 1d), got %q", name, every.text)
 	}
+	timeOfDay, err := p.timeOfDay(name)
+	if err != nil {
+		return err
+	}
 	if err := p.expect("->"); err != nil {
 		return err
 	}
@@ -292,7 +298,7 @@ func (p *parser) schedule() error {
 	if err != nil {
 		return err
 	}
-	sc := &schema.Schedule{Name: name, Doc: at.doc, Every: every.text, Command: cmd}
+	sc := &schema.Schedule{Name: name, Doc: at.doc, Every: every.text, At: timeOfDay, Command: cmd}
 	for d, args := range dirs {
 		switch {
 		case d == "in" && len(args) == 1:
@@ -305,6 +311,30 @@ func (p *parser) schedule() error {
 	}
 	p.out.Schedules = append(p.out.Schedules, sc)
 	return nil
+}
+
+// timeOfDay parses a schedule's `at 06:30` or `at 06:30:15`, and answers ""
+// when it has none.
+func (p *parser) timeOfDay(name string) (string, error) {
+	if !p.accept("at") {
+		return "", nil
+	}
+	first := p.peek()
+	var parts []string
+	for {
+		t := p.next()
+		if t.kind != tNumber {
+			return "", p.errf(t, "schedule %s: at wants a UTC time of day (06:30, 23:59:30), got %q", name, t.text)
+		}
+		if parts = append(parts, t.text); !p.accept(":") {
+			break
+		}
+	}
+	at := &schema.Schedule{Name: name, Every: "1d", At: strings.Join(parts, ":")}
+	if _, _, err := at.TimeOfDay(); err != nil {
+		return "", p.errf(first, "%v", err)
+	}
+	return at.At, nil
 }
 
 // setting parses a value a person may change while the service runs:

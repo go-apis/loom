@@ -1023,6 +1023,10 @@ generated switches, folds from generated assignments.
   2026-09-25). A leased row shows on `GET /timers` with its lease expiry
   as `fire_at`. The same claim carries durable reaction retries and
   effect submission lease waits (`loom:retry`, above).
+  A daily schedule's row (`daily.go`) keeps its target in `claimed_due`
+  through a claim, also one taken over from a dead instance, and the
+  claim is renewed while the tick runs. Its next target is counted from
+  that one, so a late tick moves none after it.
 - **Batches** (`loom_batches`/`loom_batch_items`): durable chunked fan-out
   of many commands (CopyFrom insert, SKIP LOCKED chunk claims, stale-claim
   reclaim). Per-item outcomes are recorded (at-least-once per item — use

@@ -17,9 +17,10 @@ here and, where it can, an adopt rule (see the CHANGELOG).
 
 ## Work that recurs
 
-### Schedules and `Client.Every`
+### Schedules, `Client.Every` and `Client.Daily`
 
-**Since** v0.91.0 (`schedule`), v0.95.0 (`Client.Every`) · **adopt rules**
+**Since** v0.91.0 (`schedule`), v0.95.0 (`Client.Every`), unreleased
+(`Client.Daily`, `at`, `loom.TickTime`) · **adopt rules**
 `ticker-goroutine`, `self-rearming-timer`
 
 A command or a function run every so often, on one instance of the
@@ -46,6 +47,12 @@ cli.Every("client-sweep", time.Minute, sweep)
 // or in the schema, when the work is a command
 schedule clientSweep every 1m -> SweepClients @in(platform)
 ```
+
+`schedule closeDay every 1d at 00:00 -> CloseDay @in(platform)` and
+`cli.Daily("ledger", 6*time.Hour, fn)` run at a UTC time of day instead of a
+day after the last tick. `loom.TickTime(ctx)` tells the function or the
+command's handler which time it runs for. They replace a frequent tick that
+looks at the clock to see whether the day has turned.
 
 A cache each instance keeps in its own memory is not this: each instance
 must refresh its own, and its ticker stays.

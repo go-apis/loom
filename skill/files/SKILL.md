@@ -275,7 +275,10 @@ A look, a sweep or a reconcile that runs every so often is declared
 directly with `Client.Every("name", every, fn)` when it is not a
 command. Do not write a command that re-arms itself with `loom.After`:
 its chain ends the first time a tick fails. A schedule ticks whatever
-came of the last one.
+came of the last one. For a set UTC time of day use `every 1d at 06:30`, or
+`Client.Daily("name", 6*time.Hour+30*time.Minute, fn)`. In the handler or the
+function, `loom.TickTime(ctx)` is the time the tick was due: use it, not
+`time.Now()`, to decide which day the work is for.
 
 `go tool loom adopt` finds the hand-written versions of this: a
 goroutine looping on `time.NewTicker` on every instance (rule

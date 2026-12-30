@@ -42,6 +42,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 - `Client.QueryDeadLetters` lists dead letters by a `loom.DeadLetterQuery`: one `Runner`'s or all, those after
   `AfterID`, at most `Limit`. `GET /dead_letters` takes the same as `runner`, `after_id` and `limit`
   ([guide](README.md#effects-calling-the-outside-world)).
+- `schedule name every 1d at 06:30 -> Command` and `Client.Daily(name, at, fn)` run at a UTC time of day. The first
+  tick is at the next such time, a late one does not move the ones after it, and a missed day is ticked when the
+  service is back. One instance claims each and renews its claim while the work runs. `loom.TickTime(ctx)` tells the
+  function, or the command's handler, when its tick was due, for interval schedules too
+  ([guide](README.md#schedules-a-command-on-an-interval)).
 - `Client.Entities` reads the rows of a `@table` aggregate by id in one batch, with no projection, and
   `Client.Entity` and `loom.GetEntity` read one. An id with no row in the namespace is absent from the
   batch, as for an entity ([guide](README.md#execution-semantics-there-are-exactly-three)).

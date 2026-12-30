@@ -264,7 +264,8 @@ func (c *Client) fireDueBatch(ctx context.Context, limit int) ([]dueTimer, error
 // claimDueTimers leases up to limit due timers in one autocommitted
 // statement: SKIP LOCKED keeps concurrent pollers apart for the instant of
 // the claim, and the pushed-out fire_at keeps them apart afterwards, with
-// no lock held.
+// no lock held. A row whose claim ran out is still due when it was before
+// that claim, which claimed_due says.
 func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, error) {
 	if c.pool == nil {
 		return c.claimDueTimersSQLite(ctx, limit)
@@ -272,16 +273,17 @@ func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, err
 	leave, args := c.leaveFlightRetries([]any{c.reg.Service, limit, timerLease.Seconds(), c.loopWorker})
 	rows, err := c.db.Query(ctx, `
 		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3),
-			claimed_by = $4, claimed_until = now() + make_interval(secs => $3), claimed_due = due.fire_at
+			claimed_by = $4, claimed_until = now() + make_interval(secs => $3), claimed_due = due.due_at
 		FROM (
-			SELECT service, key, fire_at FROM loom_timers
+			SELECT service, key, CASE WHEN claimed_until = fire_at THEN coalesce(claimed_due, fire_at) ELSE fire_at END AS due_at
+			FROM loom_timers
 			WHERE service = $1 AND fire_at <= now()`+leave+`
 			ORDER BY fire_at ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		) due
 		WHERE t.service = due.service AND t.key = due.key
-		RETURNING t.key, t.command_type, t.command_version, t.command, t.meta, t.fire_at, due.fire_at`,
+		RETURNING t.key, t.command_type, t.command_version, t.command, t.meta, t.fire_at, due.due_at`,
 		args...)
 	if err != nil {
 		return nil, err
@@ -312,7 +314,7 @@ func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, err
 func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTimer, error) {
 	leave, args := c.leaveFlightRetries([]any{c.reg.Service, limit})
 	rows, err := c.db.Query(ctx, `
-		SELECT service, key, fire_at FROM loom_timers
+		SELECT service, key, fire_at, claimed_until, claimed_due FROM loom_timers
 		WHERE service = $1 AND fire_at <= now()`+leave+`
 		ORDER BY fire_at ASC
 		LIMIT $2`, args...)
@@ -320,15 +322,20 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 		return nil, err
 	}
 	type seen struct {
-		service, key string
-		fireAt       time.Time
+		service, key  string
+		fireAt, dueAt time.Time
 	}
 	var dues []seen
 	for rows.Next() {
 		var s seen
-		if err := rows.Scan(&s.service, &s.key, &s.fireAt); err != nil {
+		var claimedUntil, claimedDue *time.Time
+		if err := rows.Scan(&s.service, &s.key, &s.fireAt, &claimedUntil, &claimedDue); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		s.dueAt = s.fireAt
+		if claimedUntil != nil && claimedDue != nil && claimedUntil.Equal(s.fireAt) {
+			s.dueAt = *claimedDue
 		}
 		dues = append(dues, s)
 	}
@@ -342,9 +349,9 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 	var batch []dueTimer
 	for _, s := range dues {
 		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at = $4, claimed_by = $5, claimed_until = $4, claimed_due = $3
+			UPDATE loom_timers SET fire_at = $4, claimed_by = $5, claimed_until = $4, claimed_due = $6
 			WHERE service = $1 AND key = $2 AND fire_at = $3`,
-			s.service, s.key, s.fireAt, leaseTo, c.loopWorker)
+			s.service, s.key, s.fireAt, leaseTo, c.loopWorker, s.dueAt)
 		if err != nil {
 			return nil, err
 		}
@@ -353,7 +360,7 @@ func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTime
 		}
 		var d dueTimer
 		d.key = s.key
-		d.dueAt = s.fireAt
+		d.dueAt = s.dueAt
 		d.leasedAt = leaseTo
 		if err := c.db.QueryRow(ctx, `
 			SELECT command_type, command_version, command, meta FROM loom_timers

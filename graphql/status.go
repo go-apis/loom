@@ -76,6 +76,7 @@ var (
 			"name":         {Type: gql.NewNonNull(gql.String), Resolve: mapField("name")},
 			"command":      {Type: gql.NewNonNull(gql.String), Resolve: mapField("command")},
 			"everySeconds": {Type: gql.NewNonNull(gql.Float), Resolve: mapField("every_seconds")},
+			"dailyAt":      {Type: gql.String, Resolve: mapField("daily_at"), Description: "The UTC time of day of a daily schedule, such as 06:30:00. Null for one that only has an interval."},
 			"nextAt":       {Type: scalarTime, Resolve: mapField("next_at"), Description: "When it is next due. While a tick is being run this shows a few minutes out."},
 		},
 	})
