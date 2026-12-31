@@ -113,7 +113,7 @@ func queryFromArgs(p gql.ResolveParams, g gate) (loom.Query, error) {
 func rowDocs(rows []loom.Row, orderBy string) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
-		doc, err := jsondoc.Decode(r.Data)
+		doc, err := jsondoc.DecodeExact(r.Data)
 		if err != nil {
 			doc = map[string]any{}
 		}

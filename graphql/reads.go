@@ -476,7 +476,7 @@ func (r *declaredRead) page(p gql.ResolveParams) (any, error) {
 		if c, err := row.Cursor(q.OrderBy); err == nil {
 			cursors[i] = encodeCursor(c)
 		}
-		if docs[i], err = jsondoc.Decode(row.Data); err != nil {
+		if docs[i], err = jsondoc.DecodeExact(row.Data); err != nil {
 			return nil, err
 		}
 		docs[i]["id"], docs[i]["namespace"] = row.ID, row.Namespace

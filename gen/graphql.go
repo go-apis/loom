@@ -23,7 +23,11 @@ func GraphQL(s *schema.Schema) ([]byte, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Generated from the %s service's .loom schema by loom graphql. DO NOT EDIT.\n\n", s.Service)
-	b.WriteString("scalar UUID\nscalar Time\nscalar Map\nscalar Long\n\n\"\"\"a namespace name; list fields also accept * for every namespace (needs all-namespace access)\"\"\"\nscalar Namespace\n\n")
+	b.WriteString("scalar UUID\nscalar Time\nscalar Map\n")
+	if usesPayload(s, (*schema.Payload).IsJSON) {
+		b.WriteString("\"\"\"any JSON value, its numbers kept as they were written\"\"\"\nscalar JSON\n")
+	}
+	b.WriteString("scalar Long\n\n\"\"\"a namespace name; list fields also accept * for every namespace (needs all-namespace access)\"\"\"\nscalar Namespace\n\n")
 
 	b.WriteString(`input FilterInput {
   field: String!
@@ -321,6 +325,9 @@ func gqlCommandInput(b *strings.Builder, c *schema.Command, keyed string, enums 
 	fmt.Fprintf(b, "input %sInput {\n  %s\n  namespace: Namespace!\n", c.Name, identity)
 	if c.Payload != nil {
 		for _, field := range sortedFieldNames(c.Payload) {
+			if c.Payload.Properties[field].Server {
+				continue // the gateway takes it from nobody
+			}
 			fmt.Fprintf(b, "  %s: %s\n", gqlFieldName(field), gqlFieldType(c.Payload.Properties[field], c.Payload, field, "Input", enums))
 		}
 	}
@@ -377,6 +384,9 @@ func gqlTypeCore(p *schema.Payload, refSuffix string, enums map[string]bool) str
 		}
 		return "Map"
 	default:
+		if p.IsJSON() {
+			return "JSON"
+		}
 		return "Map"
 	}
 }
@@ -456,13 +466,28 @@ func usesRoles(s *schema.Schema) bool {
 // usesFiles reports whether any payload has a `file` field or any
 // aggregate/record declares an upload.
 func usesFiles(s *schema.Schema) bool {
+	for _, a := range s.Aggregates {
+		if len(a.Uploads) > 0 {
+			return true
+		}
+	}
+	for _, r := range s.Records {
+		if len(r.Uploads) > 0 {
+			return true
+		}
+	}
+	return usesPayload(s, (*schema.Payload).IsFile)
+}
+
+// usesPayload reports whether any payload of s, at any depth, is one.
+func usesPayload(s *schema.Schema, is func(*schema.Payload) bool) bool {
 	var found bool
 	var walk func(pl *schema.Payload)
 	walk = func(pl *schema.Payload) {
 		if pl == nil || found {
 			return
 		}
-		if pl.IsFile() {
+		if is(pl) {
 			found = true
 			return
 		}
@@ -472,18 +497,12 @@ func usesFiles(s *schema.Schema) bool {
 		}
 	}
 	for _, a := range s.Aggregates {
-		if len(a.Uploads) > 0 {
-			return true
-		}
 		walk(a.State)
 		for _, c := range a.Commands {
 			walk(c.Payload)
 		}
 	}
 	for _, r := range s.Records {
-		if len(r.Uploads) > 0 {
-			return true
-		}
 		walk(r.State)
 		for _, c := range r.Commands {
 			walk(c.Payload)
@@ -497,6 +516,12 @@ func usesFiles(s *schema.Schema) bool {
 	}
 	for _, t := range s.Types {
 		walk(t.Payload)
+	}
+	for _, sr := range s.Series {
+		walk(sr.State)
+	}
+	for _, r := range s.Reads {
+		walk(r.Args)
 	}
 	return found
 }

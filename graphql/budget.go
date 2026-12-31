@@ -462,8 +462,11 @@ func (m *measurer) intValue(v ast.Value) (int64, bool) {
 			case float64:
 				return int64(n), true
 			case json.Number:
-				i, err := n.Int64()
-				return i, err == nil
+				if i, err := n.Int64(); err == nil {
+					return i, true
+				}
+				f, err := n.Float64() // 1000.0 is an Int too
+				return int64(f), err == nil && f < float64(costCap)
 			}
 			return 0, false
 		}

@@ -175,8 +175,8 @@ func (s *Schema) validateReads(fail func(string, ...any)) {
 			switch {
 			case slices.Contains(own, camelName(name)):
 				bad("argument %s is one loom gives it: rename it", name)
-			case f.PII || f.Secret || len(f.Allow) > 0:
-				bad("argument %s takes no @pii, @secret or @allow: it is not stored, and the read's own @allow says who may call", name)
+			case f.PII || f.Secret || f.Server || len(f.Allow) > 0:
+				bad("argument %s takes no @pii, @secret, @server or @allow: it is not stored, and the read's own @allow says who may call", name)
 			case f.IsFile():
 				bad("argument %s cannot be a file: an upload is how one arrives", name)
 			}

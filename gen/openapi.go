@@ -229,6 +229,9 @@ func oaSchema(p *schema.Payload) map[string]any {
 	if p.IsFile() {
 		return ref("FileRef")
 	}
+	if p.IsJSON() {
+		return map[string]any{"description": "any JSON value, its numbers kept as they were written"}
+	}
 	out := map[string]any{}
 	if p.Type != "" {
 		out["type"] = p.Type

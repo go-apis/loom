@@ -10,6 +10,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // Series on the gateway: a {name}s range query, a {name}Buckets
@@ -143,8 +144,10 @@ func timeArg(args map[string]any, name string) (time.Time, error) {
 func seriesDocs(points []loom.SeriesPoint) []map[string]any {
 	out := make([]map[string]any, 0, len(points))
 	for _, pt := range points {
-		doc := map[string]any{}
-		_ = json.Unmarshal(pt.Data, &doc)
+		doc, err := jsondoc.DecodeExact(pt.Data)
+		if err != nil {
+			doc = map[string]any{}
+		}
 		doc["namespace"] = pt.Namespace
 		out = append(out, doc)
 	}

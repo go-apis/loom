@@ -74,7 +74,7 @@
     },
     "builtin": {
       "name": "support.type.primitive.loom",
-      "match": "\\b(string|int|float|bool|uuid|timestamp|bytes|file|any|map)\\b"
+      "match": "\\b(string|int|float|bool|uuid|timestamp|bytes|file|any|map|json)\\b"
     },
     "typeref": {
       "name": "entity.name.type.reference.loom",

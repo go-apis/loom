@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	gql "github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/gqlerrors"
 	"github.com/graphql-go/graphql/language/ast"
 
 	"github.com/go-apis/loom"
@@ -124,7 +125,11 @@ func (h *handler) run(ctx context.Context, query string, variables map[string]an
 			}
 		}
 	}
-	return gql.Do(gql.Params{
+	variables, err := h.variables(query, "", variables)
+	if err != nil {
+		return &gql.Result{Errors: gqlerrors.FormatErrors(err)}, nil
+	}
+	return do(gql.Params{
 		Schema:         h.schema,
 		RequestString:  query,
 		VariableValues: variables,

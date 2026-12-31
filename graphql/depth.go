@@ -2,8 +2,6 @@ package graphql
 
 import (
 	"github.com/graphql-go/graphql/language/ast"
-	"github.com/graphql-go/graphql/language/parser"
-	"github.com/graphql-go/graphql/language/source"
 )
 
 // DefaultMaxDepth bounds query nesting when Config.MaxDepth is zero.
@@ -27,9 +25,7 @@ func queryDepth(query string) int {
 // parseQuery parses a request, or answers nil for the executor to
 // report the syntax error.
 func parseQuery(query string) *ast.Document {
-	doc, err := parser.Parse(parser.ParseParams{
-		Source: source.NewSource(&source.Source{Body: []byte(query)}),
-	})
+	doc, err := parseLiterals(query)
 	if err != nil {
 		return nil
 	}

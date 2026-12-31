@@ -9,6 +9,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // The gateway's read of an operation an aggregate runs from its @loop
@@ -228,6 +229,5 @@ func operationDoc(ctx context.Context, cli *loom.Client, aggregate, ns string, i
 	if err != nil {
 		return nil, err
 	}
-	doc := map[string]any{}
-	return doc, json.Unmarshal(raw, &doc)
+	return jsondoc.DecodeExact(raw)
 }

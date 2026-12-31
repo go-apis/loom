@@ -2,6 +2,8 @@ package gen
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-apis/loom/schema"
@@ -85,41 +87,143 @@ func (g *generator) enumDef(b *strings.Builder, e *schema.Enum) {
 	b.WriteString(":\n\t\treturn true\n\t}\n\treturn false\n}\n\n")
 }
 
-// commandValidate generates Validate() for commands with enum fields:
-// the dispatcher rejects values outside the set before the handler runs.
-// Optional (nullable, non-required) fields may be empty.
+// commandValidate generates Validate() for commands that hold enums, in the
+// types they take too: the dispatcher rejects values outside the set before
+// the handler runs. Optional (nullable, non-required) fields may be empty.
 func (g *generator) commandValidate(b *strings.Builder, c *schema.Command) {
-	if c.Payload == nil {
+	checks := g.enumChecks(c.Payload, "c")
+	if checks == "" {
 		return
 	}
-	required := map[string]bool{}
-	for _, r := range c.Payload.Required {
-		required[r] = true
+	fmt.Fprintf(b, "func (c *%s) Validate() error {\n%s\treturn nil\n}\n\n", c.Name, checks)
+}
+
+// typeCheck generates the function that a command's Validate calls for a
+// named type which holds enums. A type no command takes gets none.
+func (g *generator) typeCheck(b *strings.Builder, t *schema.NamedType) {
+	if !g.checkedTypes()[t.Name] {
+		return
 	}
-	var checks []string
-	for _, field := range sortedKeys(boolKeys(c.Payload.Properties)) {
-		pl := c.Payload.Properties[field]
-		switch {
-		case pl.Ref != "" && g.s.FindEnum(pl.Ref) != nil:
-			cond := fmt.Sprintf("!c.%s.Valid()", exported(field))
-			if !required[field] && !pl.Nullable {
-				cond = fmt.Sprintf("c.%s != \"\" && ", exported(field)) + cond
-			} else if pl.Nullable {
-				cond = fmt.Sprintf("c.%s != nil && !c.%s.Valid()", exported(field), exported(field))
+	fmt.Fprintf(b, "func loomCheck_%s(v %s) error {\n%s\treturn nil\n}\n\n", t.Name, t.Name, g.enumChecks(t.Payload, "v"))
+}
+
+// checkedTypes is the named types that hold an enum, themselves or in a type
+// of theirs, and that a command takes.
+func (g *generator) checkedTypes() map[string]bool {
+	if g.checked != nil {
+		return g.checked
+	}
+	// what each payload names, lists looked into
+	refs := func(pl *schema.Payload) []string {
+		var out []string
+		if pl != nil {
+			for _, f := range pl.Properties {
+				for f.Items != nil {
+					f = f.Items
+				}
+				if f.Ref != "" {
+					out = append(out, f.Ref)
+				}
 			}
-			checks = append(checks, fmt.Sprintf("\tif %s {\n\t\treturn fmt.Errorf(\"%s must be one of the %s values\")\n\t}\n", cond, field, pl.Ref))
-		case pl.Type == "array" && pl.Items != nil && pl.Items.Ref != "" && g.s.FindEnum(pl.Items.Ref) != nil:
-			checks = append(checks, fmt.Sprintf("\tfor _, v := range c.%s {\n\t\tif !v.Valid() {\n\t\t\treturn fmt.Errorf(\"%s must hold %s values\")\n\t\t}\n\t}\n", exported(field), field, pl.Items.Ref))
+		}
+		return out
+	}
+	holds := map[string]bool{}
+	for grew := true; grew; {
+		grew = false
+		for _, t := range g.s.Types {
+			if !holds[t.Name] && slices.ContainsFunc(refs(t.Payload), func(r string) bool { return holds[r] || g.s.FindEnum(r) != nil }) {
+				holds[t.Name], grew = true, true
+			}
 		}
 	}
-	if len(checks) == 0 {
-		return
+	g.checked = map[string]bool{}
+	var take func(pl *schema.Payload)
+	take = func(pl *schema.Payload) {
+		for _, r := range refs(pl) {
+			if holds[r] && !g.checked[r] {
+				g.checked[r] = true
+				take(g.s.FindType(r).Payload)
+			}
+		}
 	}
-	fmt.Fprintf(b, "func (c *%s) Validate() error {\n", c.Name)
-	for _, ch := range checks {
-		b.WriteString(ch)
+	for _, a := range g.s.Aggregates {
+		for _, c := range a.Commands {
+			take(c.Payload)
+		}
 	}
-	b.WriteString("\treturn nil\n}\n\n")
+	for _, r := range g.s.Records {
+		for _, c := range r.Commands {
+			take(c.Payload)
+		}
+	}
+	return g.checked
+}
+
+// enumChecks is the statements that check every enum a payload's struct holds.
+func (g *generator) enumChecks(pl *schema.Payload, recv string) string {
+	if pl == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, field := range sortedKeys(boolKeys(pl.Properties)) {
+		g.enumCheck(&b, pl.Properties[field], slices.Contains(pl.Required, field), recv+"."+exported(field), field, nil)
+	}
+	return b.String()
+}
+
+// enumCheck checks one value. path is where it stands as a format, whose
+// arguments are the indexes of the lists it is in.
+func (g *generator) enumCheck(b *strings.Builder, pl *schema.Payload, required bool, expr, path string, indexes []string) {
+	fail := func(what string, more ...string) string {
+		return "return fmt.Errorf(" + strings.Join(append([]string{strconv.Quote(path + what)}, append(slices.Clone(indexes), more...)...), ", ") + ")"
+	}
+	isEnum := func(pl *schema.Payload) bool { return pl != nil && pl.Ref != "" && g.s.FindEnum(pl.Ref) != nil }
+	switch {
+	case pl == nil:
+	case isEnum(pl):
+		cond := fmt.Sprintf("!%s.Valid()", expr)
+		if pl.Nullable {
+			cond = expr + " != nil && " + cond
+		} else if !required {
+			cond = expr + " != \"\" && " + cond
+		}
+		fmt.Fprintf(b, "\tif %s {\n\t\t%s\n\t}\n", cond, fail(" must be one of the "+pl.Ref+" values"))
+	case pl.Type == "array" && isEnum(pl.Items):
+		cond := "!v.Valid()"
+		if pl.Items.Nullable {
+			cond = "v != nil && " + cond
+		}
+		fmt.Fprintf(b, "\tfor _, v := range %s {\n\t\tif %s {\n\t\t\t%s\n\t\t}\n\t}\n", expr, cond, fail(" must hold "+pl.Items.Ref+" values"))
+	case pl.Type == "array":
+		index := "i"
+		if n := len(indexes); n > 0 {
+			index += strconv.Itoa(n)
+		}
+		var item strings.Builder
+		if g.enumCheck(&item, pl.Items, true, "v", path+"[%d]", append(slices.Clone(indexes), index)); item.Len() > 0 {
+			fmt.Fprintf(b, "\tfor %s, v := range %s {\n%s\t}\n", index, expr, item.String())
+		}
+	case g.checkedTypes()[pl.Ref]:
+		call := fmt.Sprintf("\tif err := loomCheck_%s(%s); err != nil {\n\t\t%s\n\t}\n", pl.Ref, expr, fail(".%w", "err"))
+		if pl.Nullable {
+			call = fmt.Sprintf("\tif %s != nil {\n%s\t}\n", expr, strings.Replace(call, "("+expr+")", "(*"+expr+")", 1))
+		} else if !required {
+			// a struct says it was left out by being empty
+			call = fmt.Sprintf("\tif !reflect.ValueOf(%s).IsZero() {\n%s\t}\n", expr, call)
+			g.reflects = true
+		}
+		b.WriteString(call)
+	}
+}
+
+// withReflect adds the import that an enumCheck written to src needs.
+func (g *generator) withReflect(src string) string {
+	if !g.reflects {
+		return src
+	}
+	g.reflects = false
+	return strings.Replace(src, "\t\"fmt\"\n", "\t\"fmt\"\n\t\"reflect\"\n", 1)
 }
 
 // foldDef generates the state's Fold: per event, assignments for every
@@ -187,7 +291,7 @@ func (g *generator) foldAssign(field string, state, evt *schema.Payload) string 
 
 func (g *generator) goType(pl *schema.Payload) string {
 	t := g.goTypeCore(pl)
-	if pl != nil && pl.Nullable && !strings.HasPrefix(t, "[]") && !strings.HasPrefix(t, "map[") && t != "any" {
+	if pl != nil && pl.Nullable && !strings.HasPrefix(t, "[]") && !strings.HasPrefix(t, "map[") && t != "any" && t != "loom.JSON" {
 		return "*" + t
 	}
 	return t
@@ -226,6 +330,9 @@ func (g *generator) goTypeCore(pl *schema.Payload) string {
 		}
 		return "map[string]any"
 	default:
+		if pl.IsJSON() {
+			return "loom.JSON"
+		}
 		return "any"
 	}
 }

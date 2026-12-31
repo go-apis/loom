@@ -8,6 +8,7 @@ import (
 	gql "github.com/graphql-go/graphql"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // Forking served (Config.Fork): forkStream re-runs an instance from a
@@ -83,8 +84,7 @@ func asDoc(v any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var doc map[string]any
-	return doc, json.Unmarshal(raw, &doc)
+	return jsondoc.DecodeExact(raw)
 }
 
 // forkFields adds forkStream and compareFork over the composed services.

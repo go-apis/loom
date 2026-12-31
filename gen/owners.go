@@ -262,6 +262,9 @@ var (
 		if req := requiredFields(c.Payload); len(req) > 0 {
 			fmt.Fprintf(&b, "\t\t\t\tRequired: %s,\n", stringSlice(req))
 		}
+		if srv := c.Payload.ServerFields(); len(srv) > 0 {
+			fmt.Fprintf(&b, "\t\t\t\tServer: %s,\n", stringSlice(srv))
+		}
 		writeDocs(&b, "\t\t\t\t", "Doc", c.Doc, "FieldDocs", c.Payload)
 		fmt.Fprintf(&b, "\t\t\t\tHandle: func(ctx context.Context, state %s, cmd loom.Command) ([]any, error) {\n", stateType)
 		fmt.Fprintf(&b, "\t\t\t\t\tevts, err := h.%s(ctx, state.(*%s), cmd.(*%s))\n", c.Name, o.name, c.Name)
@@ -269,7 +272,7 @@ var (
 	}
 	b.WriteString("\t\t},\n\t}\n}\n\n")
 	g.ownerRegistration(&b, o)
-	return b.String()
+	return g.withReflect(b.String())
 }
 
 // ownerRegistration renders the owner's binding method on Impl and the

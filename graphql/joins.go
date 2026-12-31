@@ -27,7 +27,7 @@ func declaredJoin(jd *loom.JoinDef, target entityReader) Join {
 			}
 			out := make([]map[string]any, 0, len(rows))
 			for _, r := range rows {
-				doc, err := jsondoc.Decode(r.Data)
+				doc, err := jsondoc.DecodeExact(r.Data)
 				if err != nil {
 					return nil, err
 				}

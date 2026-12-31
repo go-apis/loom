@@ -41,6 +41,7 @@ var (
 	}
 	for _, t := range group.Types {
 		g.structDef(&b, t.Name, t.Payload)
+		g.typeCheck(&b, t)
 	}
 	// an event emitted by one aggregate or record lives in its file; the
 	// rest (emitted by several, by none, or foreign) are here
@@ -58,7 +59,7 @@ var (
 	}
 	g.settingDefs(&b, group.Settings)
 	g.typesStatics(&b, group)
-	return b.String()
+	return g.withReflect(b.String())
 }
 
 // settingDefs renders one output file's settings: a typed reader for

@@ -12,8 +12,10 @@ package graphql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 
 	gql "github.com/graphql-go/graphql"
 
@@ -56,9 +58,18 @@ type Field struct {
 	// payload type) or a scalar — "Map" serves free-form JSON shapes.
 	Returns string
 	List    bool
-	// Args declares the field's arguments: name → type, "!" suffix for
-	// required. Types: String, UUID, Time, Long, Int, Float, Boolean,
-	// Map, Namespace.
+	// Args declares the field's arguments: name → type, as GraphQL writes
+	// one: "String!", "[Priority!]", "[OrderLineInput!]!". It is made of the
+	// scalars String, UUID, Time, Long, Int, Float, Boolean, Map, JSON and
+	// Namespace, the enums of the composed schemas, and their input objects:
+	// a command's ({Command}Input), those of the types commands take
+	// ({Type}Input) and those of Config.Inputs. A value of another type is
+	// refused before Resolve or Subscribe runs.
+	//
+	// Resolve is given an enum as its string, a list as []any and an input
+	// object as a map by the schema's own field names (due_date, not
+	// dueDate), so that json.Marshal of it reads into the generated struct.
+	// A Policy is given the arguments as the caller wrote them.
 	Args map[string]string
 	// ArgDocs describes the arguments, by name.
 	ArgDocs map[string]string
@@ -100,6 +111,14 @@ type Config struct {
 	// Fields adds hand-written root queries, mutations and subscriptions
 	// (see Field).
 	Fields []Field
+	// Mutations says more of a schema's commands than the schema can: the
+	// values the server supplies, the commands that commit with it, what the
+	// caller is answered (see Mutation).
+	Mutations []Mutation
+	// Inputs are values of generated types (or of structs with json tags)
+	// that Fields take as arguments and no command does: each adds the input
+	// object {Type}Input, and those of the types within it.
+	Inputs []any
 	// Policy, when set, replaces the built-in authorization: every
 	// operation resolves to a Decision and this hook answers it (see
 	// auth.go). Delegate to DefaultPolicy for the stock rules.
@@ -172,6 +191,9 @@ func New(cfg Config) (http.Handler, error) {
 		joinFields: map[[2]string]bool{},
 	}
 	b.services, b.final = cfg.Services, cfg.Final
+	if err := b.declareMutations(cfg.Mutations); err != nil {
+		return nil, err
+	}
 	for _, cli := range cfg.Services {
 		for _, jd := range cli.Registry().Joins {
 			b.joinFields[[2]string{jd.OnEntity, jd.Field}] = true
@@ -187,6 +209,17 @@ func New(cfg Config) (http.Handler, error) {
 	for _, cli := range cfg.Services {
 		if err := b.service(cli); err != nil {
 			return nil, err
+		}
+	}
+	for name := range b.mutations {
+		return nil, fmt.Errorf("graphql: Mutations names %s, which is no command of the composed services", name)
+	}
+	for _, in := range cfg.Inputs {
+		if in == nil {
+			return nil, errors.New("graphql: Inputs has a nil: give a value of the type")
+		}
+		if _, _, err := b.inputType(reflect.TypeOf(in)); err != nil {
+			return nil, fmt.Errorf("graphql: Inputs: %T: %w", in, err)
 		}
 	}
 	// schema-declared joins (`join` in the DSL) wire first; explicit

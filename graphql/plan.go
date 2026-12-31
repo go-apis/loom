@@ -98,9 +98,7 @@ func planDoc(p *loom.Plan, consumed func(eventType string) []loom.PlannedReactio
 		if err != nil {
 			return nil, err
 		}
-		data := map[string]any{}
-		_ = json.Unmarshal(raw, &data)
-		return data, nil
+		return jsondoc.DecodeExact(raw)
 	}
 	events := make([]any, len(p.Events))
 	for i, e := range p.Events {
@@ -201,7 +199,7 @@ func (b *builder) runPlanMutation() {
 			// then the planned command's own gate, for THIS caller
 			given := map[string]any{}
 			if raw, err := json.Marshal(cmd); err == nil {
-				given, _ = jsondoc.Decode(raw)
+				given, _ = jsondoc.DecodeExact(raw)
 			}
 			_, target := cmd.CommandTarget()
 			d := Decision{Kind: "mutation", Field: op.field, Namespace: ns, Args: given, Roles: op.gate.roles, Rules: op.gate.rules, Stage: StageRun}

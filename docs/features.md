@@ -592,6 +592,31 @@ lists and subscriptions agree, and lists filter before they page.
 Makes unnecessary: a hand-written list that filters by what the caller may
 see, and an entity per audience to leave out a field.
 
+### Values the server supplies, and typed results
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`@server` keeps a command's field out of every input of the gateway, and
+`Config.Mutations` names a `Prepare` that supplies it, after the caller is
+authorized and outside the transaction. `Prepare` can add commands that
+commit with the caller's. The mutation answers the id, version and state the
+write left, and values that nothing stores, such as a token shown once.
+
+Makes unnecessary: a hand-written mutation around `Dispatch` to add a price
+or the signed-in user, a query after a mutation to read what it wrote, a
+retry loop around two commands, and a stored copy of a one-time value.
+
+### Typed arguments and exact JSON
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+A hand-written `Field` takes lists, enums and input objects as arguments,
+checked before its resolver runs. The schema type `json` keeps every number
+as it was written.
+
+Makes unnecessary: a `Map` argument with its own type checks, JSON passed as
+a `String`, and large numbers quoted so that they survive.
+
 ### Natural keys
 
 **Since** the release after v0.224.0 · **adopt rule** none yet

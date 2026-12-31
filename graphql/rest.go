@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/gateway"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // The gateway over REST. Each request is written as one GraphQL operation
@@ -272,6 +273,7 @@ func (s *rest) request(op *gateway.Operation, r *http.Request) (args map[string]
 func (s *rest) bodyArgs(op *gateway.Operation, body io.Reader) (map[string]any, error) {
 	args := map[string]any{}
 	dec := json.NewDecoder(body)
+	dec.UseNumber()
 	if err := dec.Decode(&args); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("bad request body: %w", err)
 	}
@@ -359,7 +361,7 @@ func (s *rest) argument(arg gateway.Field, values []string) (any, error) {
 		return scalar(arg.Type.Name, values[0])
 	}
 	var v any
-	if err := json.Unmarshal([]byte(values[0]), &v); err != nil {
+	if err := jsondoc.Unmarshal([]byte(values[0]), &v); err != nil {
 		return nil, fmt.Errorf("want %s as JSON: %w", arg.Type.Text, err)
 	}
 	if _, isList := v.([]any); arg.Type.List && !isList {
@@ -380,8 +382,8 @@ func scalar(typ, text string) (v any, err error) {
 		v, err = strconv.ParseFloat(text, 64)
 	case "Boolean":
 		v, err = strconv.ParseBool(text)
-	case "Map":
-		err = json.Unmarshal([]byte(text), &v)
+	case "Map", "JSON":
+		err = jsondoc.Unmarshal([]byte(text), &v)
 	default:
 		return text, nil
 	}

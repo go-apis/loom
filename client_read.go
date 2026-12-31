@@ -20,31 +20,38 @@ func (c *Client) Record(ctx context.Context, record, namespace string, id uuid.U
 
 // record is Record on q: the pool, or a unit of work's transaction.
 func (c *Client) record(ctx context.Context, q querier, record, namespace string, id uuid.UUID) (any, error) {
+	state, _, err := c.recordVersion(ctx, q, record, namespace, id)
+	return state, err
+}
+
+// recordVersion is record with the row's version, 0 if absent.
+func (c *Client) recordVersion(ctx context.Context, q querier, record, namespace string, id uuid.UUID) (any, int, error) {
 	for _, rec := range c.reg.Records {
 		if rec.Name != record {
 			continue
 		}
 		var data []byte
+		var version int
 		err := q.QueryRow(ctx, `
-			SELECT data FROM loom_records
+			SELECT version, data FROM loom_records
 			WHERE service=$1 AND namespace=$2 AND record_type=$3 AND id=$4`,
-			c.reg.Service, namespace, record, id).Scan(&data)
+			c.reg.Service, namespace, record, id).Scan(&version, &data)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
+			return nil, 0, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if data, err = c.decryptFields(ctx, q, namespace, id, data, rec.StatePII); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		state := rec.NewState()
 		if err := json.Unmarshal(data, state); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		return state, nil
+		return state, version, nil
 	}
-	return nil, fmt.Errorf("loom: unknown record %s", record)
+	return nil, 0, fmt.Errorf("loom: unknown record %s", record)
 }
 
 // Load folds and returns an aggregate's current state and version, outside

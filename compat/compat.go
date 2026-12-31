@@ -184,6 +184,13 @@ func compareField(path string, x, y *schema.Payload, emit finding) {
 	if x.Doc != y.Doc {
 		emit(path, Documentation, "doc_changed", "", "")
 	}
+	if x.Server != y.Server {
+		if y.Server {
+			emit(path, Breaking, "server_only", "", "")
+		} else {
+			emit(path, Additive, "client_allowed", "", "")
+		}
+	}
 	if x.Nullable != y.Nullable {
 		if y.Nullable {
 			emit(path, Additive, "nullable_allowed", "", "")

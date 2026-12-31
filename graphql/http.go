@@ -15,6 +15,7 @@ import (
 	"github.com/graphql-go/graphql/gqlerrors"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 type originKey struct{}
@@ -63,7 +64,9 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPost:
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.UseNumber()
+		if err := dec.Decode(&req); err != nil {
 			http.Error(w, `{"errors":[{"message":"bad request body"}]}`, http.StatusBadRequest)
 			return
 		}
@@ -72,7 +75,7 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		req.Query = p.Get("query")
 		req.OperationName = p.Get("operationName")
 		if v := p.Get("variables"); v != "" {
-			_ = json.Unmarshal([]byte(v), &req.Variables)
+			_ = jsondoc.Unmarshal([]byte(v), &req.Variables)
 		}
 		// a browser landing here gets the playground; ?query= still works
 		// for quick curl checks
@@ -104,10 +107,11 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		writeBudgetError(w, e)
 		return
 	}
+	vars, invalid := h.variables(req.Query, req.OperationName, req.Variables)
 	params := gql.Params{
 		Schema:         h.schema,
 		RequestString:  req.Query,
-		VariableValues: req.Variables,
+		VariableValues: vars,
 		OperationName:  req.OperationName,
 		// the browser origin rides the context so upload sessions can be
 		// CORS-bound to it
@@ -122,6 +126,10 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if stream {
+		if invalid != nil { // told before the stream opens
+			writeError(w, http.StatusBadRequest, invalid.Error(), nil)
+			return
+		}
 		// every open stream holds a tenant's subscription slot until it ends
 		release, e := h.openSubscription(r.Context())
 		if e != nil {
@@ -137,7 +145,12 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	// Subscriptions skip it — their context outlives one execution and
 	// a memo would serve stale rows across ticks.
 	params.Context = withLoader(params.Context)
-	result := gql.Do(params)
+	var result *gql.Result
+	if invalid != nil {
+		result = &gql.Result{Errors: gqlerrors.FormatErrors(invalid)}
+	} else {
+		result = do(params)
+	}
 	result.Errors = publicErrors(result.Errors)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)
@@ -182,7 +195,7 @@ func (h *handler) serveSSE(w http.ResponseWriter, r *http.Request, params gql.Pa
 		_ = http.NewResponseController(w).Flush()
 	}
 
-	results := gql.Subscribe(params)
+	results := subscribe(params)
 	defer func() {
 		cancel()
 		// graphql-go v0.8.1 forwards results with an unguarded send. Consume

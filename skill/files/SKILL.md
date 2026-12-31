@@ -226,6 +226,18 @@ one. Put `@key(code)`, or `@key(site, door_number)`, on the record or the
 the id, under the same rules. The key is not made unique, and creating
 something still takes an `aggregateId`.
 
+## A value the caller may not choose is `@server`
+
+Do not write a `Config.Fields` mutation around `Dispatch` to add a price, the
+signed-in user or a second command. Mark the field `@server` and name the
+command in the gateway's `Config.Mutations`: `Prepare` fills it in, outside the
+transaction and after the caller is authorized, `w.Also` adds commands that
+commit with it, and `w.Return` answers a value nothing stores, such as a token
+shown once. The mutation answers `status`, `id`, `version` and `state`, so do
+not query again for what it wrote. `Prepare` runs again on a repeat: make what
+it does outside safe to repeat. For a document whose numbers must come back
+exactly, use the type `json`, not `map`.
+
 ## A read that combines sources is declared with `read`
 
 Do not add a `Config.Fields` resolver or a projection only to answer a view

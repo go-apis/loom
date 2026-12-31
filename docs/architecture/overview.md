@@ -36,6 +36,7 @@ limits separate from normal project loading. For schema branches see
 | Command transaction | [dispatch](../../dispatch.go) | `dispatchOnce` |
 | Policies and commands in one unit | [dispatch](../../dispatch.go) | `runUnit` |
 | Commands in the caller's transaction | [transaction](../../transaction.go) | `Transaction` |
+| Results of a unit's commands | [results](../../dispatch_result.go) | `DispatchResults` |
 | An approval's answer with commands in one unit | [approvals](../../approval.go) | `AnswerApprovalWith` |
 | Batched loads and writes of a unit | [dispatch group](../../dispatch_group.go) | `group` |
 | Setting changes in a unit | [settings](../../settings.go) | `handleSettingCommand` |
@@ -69,6 +70,10 @@ limits separate from normal project loading. For schema branches see
 | Declared reads: the handler's side | [reads](../../read.go) | `RunRead` |
 | Declared reads: generated stubs and types | [read stubs](../../gen/reads.go) | `readFile` |
 | Declared reads at the gateway | [gateway reads](../../graphql/reads.go) | `declaredReads` |
+| Prepared mutations and typed results | [mutations](../../graphql/mutations.go) | `Mutation` |
+| Hand-written fields and their arguments | [roots](../../graphql/roots.go) | `rootField` |
+| Variable checks before a request runs | [variables](../../graphql/variables.go) | `variables` |
+| Literals graphql-go misreads: `null`, a surrogate pair, a long `Int` | [literals](../../graphql/literals.go) | `parseLiterals` |
 | Composed schema as SDL | [SDL](../../graphql/sdl.go) | `SDL` |
 | List cursors | [lists](../../graphql/lists.go) | `pageQuery` |
 | Subscriptions | [subscriptions](../../graphql/subscriptions.go) | `streamed` |

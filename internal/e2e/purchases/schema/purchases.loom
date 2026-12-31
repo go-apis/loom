@@ -1,0 +1,106 @@
+service purchases
+
+// The fixture for typed command inputs and results: nested input, fields the
+// server supplies, and a command that commits with another.
+
+enum Priority { low normal urgent }
+
+enum Handling { standard fragile }
+
+/// How something is to be carried.
+type Care {
+  handling: Handling!
+  /// What to do when it cannot be.
+  fallback: Handling?
+  marks: [Handling]
+}
+
+/// Where a line goes.
+type Destination {
+  street_name: string!
+  /// The ways in, as the driver is told them.
+  door_codes: [string]
+}
+
+type PurchaseLine {
+  sku: string!
+  quantity: int!
+  priority: Priority
+  ship_to: Destination?
+  care: Care?
+}
+
+/// What a purchase is packed in. No command takes one.
+type Crate {
+  crate_size: int!
+  lines: [PurchaseLine]
+}
+
+aggregate Purchase @table @allow(kind: admin) @allow(kind: buyer) {
+  state {
+    title: string
+    priority: Priority
+    lines: [PurchaseLine]
+    attrs: map
+    document: json
+    price_cents: int
+    buyer: string
+    crate: Crate
+    margin: int @allow(kind: admin)
+  }
+
+  /// Buys what the lines list.
+  command PlacePurchase @allow(kind: admin) @allow(kind: buyer) @allow(kind: courier) {
+    title: string!
+    priority: Priority
+    lines: [PurchaseLine]
+    attrs: map
+    document: json
+    packing: Care
+    /// What the price list says, not what the caller does.
+    price_cents: int! @server
+    /// Who is signed in.
+    buyer: string! @server
+  } -> PurchasePlaced
+
+  command RenamePurchase @allow(kind: admin) @allow(kind: buyer) {
+    title: string!
+  } -> PurchaseRenamed
+
+  /// Answers a plan first.
+  command ReassignPurchase @plan @allow(kind: admin) {
+    buyer: string! @server
+  } -> PurchaseReassigned
+
+  event PurchasePlaced {
+    title: string!
+    priority: Priority
+    lines: [PurchaseLine]
+    attrs: map
+    document: json
+    price_cents: int!
+    buyer: string!
+  }
+
+  event PurchaseRenamed { title: string! }
+
+  event PurchaseReassigned { buyer: string! }
+}
+
+record Stock @allow(kind: admin) {
+  state {
+    sku: string
+    on_hand: int
+    ledger: json
+  }
+
+  command SetStock @allow(kind: admin) {
+    sku: string!
+    on_hand: int!
+    ledger: json
+  }
+
+  command ReserveStock @allow(kind: admin) {
+    quantity: int!
+  }
+}

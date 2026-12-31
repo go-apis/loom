@@ -22,13 +22,26 @@ type typeEntry struct {
 }
 
 type builder struct {
-	types   map[string]*typeEntry
-	inputs  map[string]gql.Input
-	enums   map[string]*gql.Enum
-	enumVal map[string][]string // for cross-service collision checks
-	queries gql.Fields
-	muts    gql.Fields
-	subs    gql.Fields
+	types  map[string]*typeEntry
+	inputs map[string]gql.Input
+	// inputConvs is each input object's converter by the input's name, a
+	// command's own input included: what a Field's Args may name.
+	inputConvs map[string]namedInput
+	// mapFields is the fields of each input object that hold a schema `map`,
+	// or a list of them, by the input's name: a Map field that is not here is
+	// an `any`.
+	mapFields map[string][]string
+	// requiredEnums is the fields of each input object that the schema
+	// requires and the served type has nullable (see validInput).
+	requiredEnums map[string][]string
+	// mutations is Config.Mutations by command. A command's is taken out as
+	// its field is built, so what is left names no command.
+	mutations map[string]*Mutation
+	enums     map[string]*gql.Enum
+	enumVal   map[string][]string // for cross-service collision checks
+	queries   gql.Fields
+	muts      gql.Fields
+	subs      gql.Fields
 
 	// typeRequired is each schema type's required field set (snake
 	// case), keyed by type name — the Go type name nestedInput sees.
@@ -207,7 +220,7 @@ func (b *builder) service(cli *loom.Client) error {
 			if err != nil {
 				return fmt.Errorf("%s: %w", def.Name, err)
 			}
-			if err := b.mutation(cli, def.Name, def.New, g, def.Required, aggregateState(cli, agg.Name), def.Plan); err != nil {
+			if err := b.mutation(cli, commandDef{def.Name, def.New, def.Required, def.Server, def.Plan}, g, aggregateState(cli, agg.Name), stateSource{agg.Name, obj, aggGate, from, true}); err != nil {
 				return err
 			}
 		}
@@ -270,7 +283,7 @@ func (b *builder) service(cli *loom.Client) error {
 			if err != nil {
 				return fmt.Errorf("%s: %w", def.Name, err)
 			}
-			if err := b.mutation(cli, def.Name, def.New, g, def.Required, recordState(cli, rec.Name), def.Plan); err != nil {
+			if err := b.mutation(cli, commandDef{def.Name, def.New, def.Required, def.Server, def.Plan}, g, recordState(cli, rec.Name), stateSource{rec.Name, obj, recGate, recFrom, false}); err != nil {
 				return err
 			}
 		}

@@ -1201,11 +1201,12 @@ func (p *parser) entityBlock(ent *schema.Entity) (*schema.Payload, error) {
 			return nil, err
 		}
 		for d := range dirs {
-			if d != "pii" && d != "secret" && d != "allow" {
-				return nil, fmt.Errorf("field %s: unknown directive @%s (fields take @pii, @secret, @allow)", name, d)
+			if d != "pii" && d != "secret" && d != "allow" && d != "server" {
+				return nil, fmt.Errorf("field %s: unknown directive @%s (fields take @pii, @secret, @allow, @server)", name, d)
 			}
 		}
 		ft.Allow = p.allows
+		_, ft.Server = dirs["server"]
 		if _, ok := dirs["pii"]; ok {
 			ft.PII = true
 		}
@@ -1736,11 +1737,12 @@ func (p *parser) fieldBlock() (*schema.Payload, error) {
 			return nil, err
 		}
 		for d := range dirs {
-			if d != "pii" && d != "secret" && d != "allow" {
-				return nil, fmt.Errorf("field %s: unknown directive @%s (fields take @pii, @secret, @allow)", name, d)
+			if d != "pii" && d != "secret" && d != "allow" && d != "server" {
+				return nil, fmt.Errorf("field %s: unknown directive @%s (fields take @pii, @secret, @allow, @server)", name, d)
 			}
 		}
 		ft.Allow = p.allows
+		_, ft.Server = dirs["server"]
 		if _, ok := dirs["pii"]; ok {
 			ft.PII = true
 		}
@@ -1820,6 +1822,8 @@ func fieldTypeNamed(name, format string) *schema.Payload {
 		return &schema.Payload{Type: "object", Format: "file"}
 	case "any":
 		return &schema.Payload{}
+	case "json":
+		return &schema.Payload{Format: "json"}
 	case "map":
 		return &schema.Payload{Type: "object"}
 	default:

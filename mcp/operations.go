@@ -85,6 +85,7 @@ func (s *server) callOwn(ctx context.Context, op *gateway.Operation, raw json.Ra
 	if len(raw) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
+		dec.UseNumber()
 		if err := dec.Decode(&in); err != nil {
 			return refused(fmt.Sprintf("%s takes args, fields and, for a command, key: %v", op.Name, err))
 		}
@@ -185,7 +186,7 @@ func (w *schemaWriter) ref(text string) map[string]any {
 		return map[string]any{"type": "boolean"}
 	case "String", "ID", "UUID", "Time", "Namespace":
 		return map[string]any{"type": "string"}
-	default: // Map, or a hand-written field's own scalar: any JSON
+	default: // Map, JSON, or a hand-written field's own scalar: any JSON
 		return map[string]any{}
 	}
 }

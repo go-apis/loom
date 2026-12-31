@@ -34,7 +34,7 @@ func toDoc(state any, ns string, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc, err := jsondoc.Decode(raw)
+	doc, err := jsondoc.DecodeExact(raw)
 	if err != nil {
 		return nil, err
 	}

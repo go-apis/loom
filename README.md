@@ -149,7 +149,9 @@ An enum is its string value at rest and on the wire; generated code gets
 a named string type with constants (`TinStatusMatched`) and `Valid()`,
 commands with enum fields get a generated `Validate()` the dispatcher
 runs before any handler (a value outside the set never reaches the
-domain), the gateway serves real GraphQL enum types (invalid inputs die
+domain, nor does an empty required one, in the types the command takes
+too: `lines[1].care.handling must be one of the Handling values`), the
+gateway serves real GraphQL enum types (invalid inputs die
 at coercion), the SDL/OpenAPI contracts carry the value sets, and
 `@table` columns stay `text`. Values must be legal GraphQL enum names —
 `1099-NEC` stays a plain string.
@@ -2192,6 +2194,126 @@ carry them.
 Say what a field is for in `Doc`, and what its arguments are in `ArgDocs`
 (by argument name). A `Join` takes a `Doc` too. They are the descriptions
 GraphQL introspection and the OpenAPI document give.
+
+#### Arguments of a hand-written field
+
+`Args` gives each argument a type as GraphQL writes it: a scalar, an enum
+of the composed schemas, an input object, or a list of one.
+
+```go
+Fields: []loomgraphql.Field{{
+    On: "Query", Name: "quote", Returns: "Map",
+    Args: map[string]string{
+        "namespace": "Namespace!",
+        "lines":     "[OrderLineInput!]!",
+        "priority":  "Priority",
+    },
+    Resolve: func(ctx context.Context, args map[string]any) (any, error) {
+        var lines []ordersgen.OrderLine
+        raw, _ := json.Marshal(args["lines"])
+        if err := json.Unmarshal(raw, &lines); err != nil {
+            return nil, err
+        }
+        return quoteFor(ctx, lines), nil
+    },
+}},
+```
+
+The input objects are those of the commands (`{Command}Input`) and of the
+types commands take (`{Type}Input`). For another type, give a value of it in
+`Config.Inputs: []any{ordersgen.Crate{}}`. `Resolve` is given an enum as its
+string, a list as `[]any`, and an input object as a map by the schema's own
+names (`due_date`), which is why the JSON above reads into the generated
+struct. A value of another type is refused before `Resolve` runs, whether it
+is written in the query or given as a variable: a list is not a `String`.
+So is an input object without an enum that its schema type requires, though
+the served schema has every enum field nullable.
+
+`Map` is a JSON object, whose numbers are Go's: one past the range of a
+`float64` is refused. `JSON` is any JSON value with its numbers as they were
+written, as `json.Number`. In a schema they are `map` and `json`: use `json`
+for a document that must come back digit for digit, such as one with ids or
+amounts longer than a `float64` holds. The limit is what PostgreSQL's `jsonb`
+stores, 131,072 digits before the point and 16,383 after it, and a longer
+number is refused with the request. An MCP tool returns any of them, but the
+MCP SDK refuses a call whose arguments have a number of 1.8e308 or more.
+
+`null` can be written in a query as it can be given in a variable. Within a
+`Map` or a `JSON` value it is a null like any other. As a whole argument, or a
+field of an input object, it is the same as leaving that out.
+
+### What the server supplies, and a typed result
+
+Some of a command's values are not the caller's to choose: a price, who is
+signed in, a token's hash. Mark them `@server`:
+
+```
+command PlaceOrder @allow(kind: buyer) {
+  lines: [OrderLine]
+  price_cents: int! @server
+  buyer: string! @server
+  claim_hash: string! @server
+} -> OrderPlaced
+```
+
+No input of the gateway has such a field, over GraphQL, REST or MCP, and a
+request that gives one is refused. The deployment supplies them:
+
+```go
+Mutations: []loomgraphql.Mutation{{
+    Command: "PlaceOrder",
+    Returns: map[string]string{"claimToken": "String"},
+    Prepare: func(ctx context.Context, w *loomgraphql.Write) error {
+        cmd := w.Command.(*ordersgen.PlaceOrder)
+        caller, _ := loomgraphql.AccessFrom(ctx)
+        price, err := prices.Of(ctx, cmd.Lines) // may call out: no transaction is open
+        if err != nil {
+            return err
+        }
+        token := newToken()
+        cmd.PriceCents, cmd.Buyer, cmd.ClaimHash = price, caller.Actor, hash(token)
+        w.Also(&ordersgen.ReserveStock{AggregateID: stockID, Namespace: cmd.Namespace, Quantity: 1})
+        w.Return("claimToken", token)
+        return nil
+    },
+}},
+```
+
+`Prepare` runs after the caller is authorized, once for each request, and
+before any transaction. An error from it refuses the request, and nothing is
+written. It may not change what the command addresses, because the caller was
+authorized for that. `graphql.New` fails if nothing supplies a required
+`@server` field.
+
+The caller's command and those of `Also` commit together or not at all. When
+any of them meets a conflict, all the handlers run again on fresh state, with
+the values `Prepare` gave the first time. The commands of `Also` are the
+server's own, so no `@role` or `@allow` is asked about them.
+
+The mutation then answers a type of its own in place of `DispatchResult`:
+
+```graphql
+mutation { placeOrder(input: {…}) { status id version claimToken state { priceCents } } }
+```
+
+- **`status`** is `ok`, `unchanged` when the handlers found nothing to do, or
+  `duplicate` for a repeat under an idempotency key. The last two answer the
+  order as it is. `Prepare` runs for a repeat too. It may set
+  `w.IdempotencyKey`, so that a create repeated without a key runs once.
+- **`state`** is a read, and answers to the type's own rules. A caller who may
+  run the command and not read the order gets `null` there, with an error coded
+  `FIELD_HIDDEN` beside it. The write stands.
+- **What `Returns` names** is told once, by the write itself. It is in no
+  event, state or idempotency record, so a repeat answers `null`.
+
+A `@plan` command takes a `Prepare` for its `@server` fields, and answers its
+plan as before: no `Also`, no `Returns`. The result types are composed at the
+deployment, so the emitted SDL artifact does not have them; `graphql.SDL`
+does. In process, `cli.DispatchResults(ctx, cmds...)` answers the same
+version and state for each command.
+
+`@server` is a rule of the gateway. The service's private HTTP API and
+in-process `Dispatch` are trusted, and take every field.
 
 ### Addressing by a natural key
 

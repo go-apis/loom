@@ -320,7 +320,7 @@ func (w *openAPIWriter) queryParam(arg gateway.Field) map[string]any {
 	}
 	schema := w.ref(arg.Type.Text, false)
 	switch {
-	case w.kindOf(arg) == "INPUT_OBJECT", arg.Type.Name == scalarMap.Name() && !arg.Type.List:
+	case w.kindOf(arg) == "INPUT_OBJECT", (arg.Type.Name == scalarMap.Name() || arg.Type.Name == scalarJSON.Name()) && !arg.Type.List:
 		out["content"] = jsonContent(schema)
 	case arg.Type.List:
 		out["schema"], out["style"], out["explode"] = schema, "form", true
@@ -424,7 +424,7 @@ func (w *openAPIWriter) ref(text string, answered bool) map[string]any {
 	case "String", "ID", "Namespace":
 		return typed("string", null, nil)
 	}
-	return map[string]any{} // Map: any JSON
+	return map[string]any{} // Map and JSON: any JSON
 }
 
 func typed(typ string, null bool, more map[string]any) map[string]any {

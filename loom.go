@@ -449,6 +449,11 @@ type ResourceDef struct {
 	StopTimeout  time.Duration
 }
 
+// JSON is a schema's `json` field: any JSON value as it was written, so its
+// numbers keep every digit. Nil is null. Decode it with a json.Decoder that
+// uses UseNumber to read those numbers whole.
+type JSON = json.RawMessage
+
 type CommandDef struct {
 	Name  string
 	New   func() Command
@@ -473,6 +478,11 @@ type CommandDef struct {
 	// emitted SDL. Go value-ness can't say it: optional strings and
 	// required strings are both plain `string`.
 	Required []string
+	// Server names the payload fields (@server, snake case) that no client
+	// supplies: the gateway leaves them out of the command's input. The
+	// deployment fills them in (graphql.Mutation.Prepare); a caller of
+	// Dispatch or of the service's own HTTP API is trusted to.
+	Server []string
 	// Doc and FieldDocs (payload fields) — see AggregateDef.Doc.
 	Doc       string
 	FieldDocs map[string]string
@@ -528,6 +538,8 @@ type RecordCommandDef struct {
 	Plan bool
 	// Required — see CommandDef.Required.
 	Required []string
+	// Server — see CommandDef.Server.
+	Server []string
 	// Doc and FieldDocs — see CommandDef.Doc.
 	Doc       string
 	FieldDocs map[string]string

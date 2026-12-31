@@ -379,7 +379,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	if err != nil {
 		return nil, err
 	}
+	left := outcomesOf(ctx, tx)
 	if len(events) == 0 {
+		left.left(agg.Name, namespace, id, state, version, false)
 		return nil, nil
 	}
 	version = events[len(events)-1].Version
@@ -418,6 +420,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 			return nil, err
 		}
 	}
+	left.left(agg.Name, namespace, id, state, version, true)
 	return events, nil
 }
 
@@ -514,9 +517,22 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
 	}
+	left := outcomesOf(ctx, tx)
+	before, err := left.recordBefore(state)
+	if err != nil {
+		return nil, err
+	}
 	events, err := c.runRecord(ctx, rec, def, cmd, meta, state, version)
 	if err != nil {
 		return nil, err
+	}
+	out, err := json.Marshal(state)
+	if err != nil {
+		return nil, err
+	}
+	if left.untouched(existed, events, before, out) {
+		left.left(rec.Name, namespace, id, state, version, false)
+		return nil, nil
 	}
 	v := version + len(events)
 	if len(events) > 0 {
@@ -527,10 +543,6 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 		v = version + 1 // state-only write still advances the row version
 	}
 
-	out, err := json.Marshal(state)
-	if err != nil {
-		return nil, err
-	}
 	if out, err = c.encryptFields(ctx, tx, namespace, id, out, rec.StatePII); err != nil {
 		return nil, err
 	}
@@ -552,6 +564,7 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 	if err != nil {
 		return nil, err
 	}
+	left.left(rec.Name, namespace, id, state, v, true)
 	return events, nil
 }
 

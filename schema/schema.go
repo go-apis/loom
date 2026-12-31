@@ -813,6 +813,11 @@ type Payload struct {
 	// hidden can be told before it asks. Whose record it is stays a rule on
 	// the record.
 	Allow []*Rule `yaml:"allow,omitempty" json:"allow,omitempty"`
+	// Server (@server on a command's field) marks a value the server
+	// supplies and no client may: the gateway leaves the field out of the
+	// command's input, and refuses a request that gives it. The gateway's
+	// deployment fills it in (graphql.Mutation.Prepare).
+	Server bool `yaml:"server,omitempty" json:"server,omitempty"`
 	// Doc is the `///` doc comment written directly above a field —
 	// see Aggregate.Doc.
 	Doc string `yaml:"doc,omitempty" json:"-"`
@@ -822,6 +827,27 @@ type Payload struct {
 // (loom.FileRef on the wire).
 func (pl *Payload) IsFile() bool {
 	return pl != nil && pl.Type == "object" && pl.Format == "file"
+}
+
+// IsJSON reports whether the payload is the builtin `json` type: any JSON
+// value, kept as it was written (loom.JSON).
+func (pl *Payload) IsJSON() bool {
+	return pl != nil && pl.Type == "" && pl.Ref == "" && pl.Format == "json"
+}
+
+// ServerFields lists a payload's @server field names, sorted.
+func (pl *Payload) ServerFields() []string {
+	if pl == nil {
+		return nil
+	}
+	var out []string
+	for name, f := range pl.Properties {
+		if f.Server {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // FileField returns the name of a command payload's single required
@@ -1137,7 +1163,10 @@ func (s *Schema) Validate() error {
 				_, inState := state.Properties[f]
 				inPayload := false
 				if payload != nil {
-					_, inPayload = payload.Properties[f]
+					var pf *Payload
+					if pf, inPayload = payload.Properties[f]; inPayload && pf.Server {
+						fail("%s %s: @allow names field %s, which is @server: it has no value yet when the rule is asked", kind, name, f)
+					}
 				}
 				if !inState && !inPayload {
 					fail("%s %s: @allow names field %s, which is neither in its state nor in its payload", kind, name, f)
@@ -1172,6 +1201,21 @@ func (s *Schema) Validate() error {
 			}
 		}
 	}
+	// @server says who fills in a command's field, so it stands on a field
+	// of the command itself: a value inside another is the caller's whole
+	var checkServer func(kind, name string, pl *Payload, command bool)
+	checkServer = func(kind, name string, pl *Payload, command bool) {
+		if pl == nil {
+			return
+		}
+		for field, f := range pl.Properties {
+			if f.Server && !command {
+				fail("%s %s: field %s takes @server, which says that no client may supply a command's own field — it does nothing here", kind, name, field)
+			}
+			checkServer(kind, name+"."+field, f, false)
+		}
+		checkServer(kind, name, pl.Items, false)
+	}
 	if slices.ContainsFunc(s.Aggregates, func(a *Aggregate) bool { return len(a.Resources) > 0 }) {
 		if err := CheckResourceService(s.Service); err != nil {
 			fail("%v", err)
@@ -1185,24 +1229,34 @@ func (s *Schema) Validate() error {
 			fail("aggregate %s: %v", a.Name, err)
 		}
 		checkFieldAllow("aggregate", a.Name, a.State, true)
+		checkServer("aggregate", a.Name, a.State, false)
 		for _, c := range a.Commands {
 			checkFieldAllow("command", c.Name, c.Payload, false)
+			checkServer("command", c.Name, c.Payload, true)
 		}
 	}
 	for _, r := range s.Records {
 		checkFieldAllow("record", r.Name, r.State, true)
+		checkServer("record", r.Name, r.State, false)
 		for _, c := range r.Commands {
 			checkFieldAllow("command", c.Name, c.Payload, false)
+			checkServer("command", c.Name, c.Payload, true)
 		}
 	}
 	for _, e := range s.Entities {
 		checkFieldAllow("entity", e.Name, e.State, true)
+		checkServer("entity", e.Name, e.State, false)
 	}
 	for _, e := range s.Events {
 		checkFieldAllow("event", e.Name, e.Payload, false)
+		checkServer("event", e.Name, e.Payload, false)
 	}
 	for _, t := range s.Types {
 		checkFieldAllow("type", t.Name, t.Payload, false)
+		checkServer("type", t.Name, t.Payload, false)
+	}
+	for _, sr := range s.Series {
+		checkServer("series", sr.Name, sr.State, false)
 	}
 	checkReadRoles := func(kind, name string, roles []string) {
 		seen := map[string]bool{}

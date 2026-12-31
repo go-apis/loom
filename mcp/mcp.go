@@ -37,6 +37,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/go-apis/loom/internal/gateway"
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // Config mounts the tools over one gateway.
@@ -167,6 +168,17 @@ type callIn struct {
 	Fields []string       `json:"fields,omitempty" jsonschema:"which fields of the result to return, dotted for nested ones (lines.sku); omit for every plain field"`
 }
 
+// exact reads the arguments again as they were sent: the SDK decodes a
+// tool's input with every number a float64, which rounds a large one.
+func (in *callIn) exact(req *sdk.CallToolRequest) {
+	var sent struct {
+		Args map[string]any `json:"args"`
+	}
+	if err := jsondoc.Unmarshal(req.Params.Arguments, &sent); err == nil {
+		in.Args = sent.Args
+	}
+}
+
 func (s *server) serverFor(ctx context.Context) *sdk.Server {
 	// tools, and nothing else: they never change while the server
 	// runs, so there is no list change to listen for, and no log is
@@ -192,21 +204,24 @@ func (s *server) serverFor(ctx context.Context) *sdk.Server {
 		Name:        "dispatch",
 		Description: "Run a command: an operation that changes something. Refused when the caller may not run it, exactly as the API refuses it. Some commands do not run at once: they answer a plan of what they would do, with an id. Show the plan, then run it with the runPlan command (args: namespace, id).",
 		Annotations: &sdk.ToolAnnotations{DestructiveHint: &yes, OpenWorldHint: &no},
-	}, func(_ context.Context, _ *sdk.CallToolRequest, in dispatchIn) (*sdk.CallToolResult, any, error) {
+	}, func(_ context.Context, req *sdk.CallToolRequest, in dispatchIn) (*sdk.CallToolResult, any, error) {
+		in.exact(req)
 		return s.dispatch(ctx, in), nil, nil
 	})
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "get",
 		Description: "Run a read that answers one record.",
 		Annotations: readOnly,
-	}, func(_ context.Context, _ *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
+	}, func(_ context.Context, req *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
+		in.exact(req)
 		return s.call(ctx, in, gateway.KindRead, false), nil, nil
 	})
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "list",
 		Description: "Run a read that answers a list of records.",
 		Annotations: readOnly,
-	}, func(_ context.Context, _ *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
+	}, func(_ context.Context, req *sdk.CallToolRequest, in callIn) (*sdk.CallToolResult, any, error) {
+		in.exact(req)
 		return s.call(ctx, in, gateway.KindRead, true), nil, nil
 	})
 	s.addOwn(ctx, srv)

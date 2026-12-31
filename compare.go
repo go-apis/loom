@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/jsondoc"
 )
 
 // Comparing a fork with its source is the eval half of forking: a
@@ -175,8 +177,8 @@ func (c *Client) stepsAfter(ctx context.Context, aggType, namespace string, id u
 		if err != nil {
 			return nil, err
 		}
-		var doc map[string]any
-		if err := json.Unmarshal(data, &doc); err != nil {
+		doc, err := jsondoc.DecodeExact(data)
+		if err != nil {
 			return nil, err
 		}
 		for _, f := range ignore {

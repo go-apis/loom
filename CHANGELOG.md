@@ -20,6 +20,24 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `Config.Mutations` completes a command's generated mutation. `Mutation.Prepare` runs once a request, after the
+  caller is authorized and outside any transaction: it fills in the values the server supplies, and `Write.Also`
+  adds commands that commit with the caller's or not at all. A conflict in any of them runs all the handlers again.
+  The mutation answers a `{Command}Result`: `status` (`ok`, `unchanged` or `duplicate`), `id`, `version`, `state`
+  under the type's own read rules, and what `Mutation.Returns` names, which `Write.Return` tells the caller and
+  nothing stores ([guide](README.md#what-the-server-supplies-and-a-typed-result)).
+- `@server` on a command's field: no GraphQL, REST or MCP input has it, and a request that gives it is refused.
+  Each service of a gateway that serves a command with a required one needs a `Prepare` for it, or
+  `graphql.New` fails. `loom compat` reports a field that becomes `@server` as breaking.
+- `Client.DispatchResults` is `Dispatch` that answers what each command left its aggregate or record as, read in
+  the transaction that wrote it: id, version, state, and whether anything changed.
+- A hand-written `Field` takes lists, enums and input objects, nested ones too, as arguments (`"[Priority!]"`,
+  `"[OrderLineInput!]!"`). `Config.Inputs` adds the input objects of types no command takes
+  ([guide](README.md#arguments-of-a-hand-written-field)).
+- The schema type `json` (Go `loom.JSON`, GraphQL `JSON`) holds any JSON value as it was written: a whole number of
+  any length and a decimal of any precision come back digit for digit, from the log, a state and every transport.
+  Only a number longer than PostgreSQL's `jsonb` stores is refused, before anything runs. The MCP SDK takes none
+  past the range of a `float64` in a call's arguments.
 - `loomtest.OpenStepper` runs a service's processes and timers when the test polls them (`PollProcesses`, `PollTimers`),
   by a clock that the test moves (`Advance`), on a real PostgreSQL or SQLite store. Retries, checkpoints, the effect
   journal and `loom.After` are the real ones. `Reopen` stands for a restart. `Close` cancels a poll under way and
@@ -588,6 +606,21 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- The gateway refuses a variable of another type than its declaration, as it does a literal: a list or a number
+  for a `String`, `1.9` for an `Int`, text for a `Boolean`, a number for a `UUID` or `Time`. Such a value was turned
+  into text or cut short, and dispatched. The refusal comes before any resolver runs.
+- A `Map` written in the query is now the plain value that the same `Map` in a variable is, not a syntax tree. Its
+  whole numbers above 2^53 reach the resolver whole, as `int64`. A `Field` argument of type `Map` must be an object,
+  and so must a `map` field of an input object it takes.
+- `null` can be written in a query. It was a syntax error, though the same value in a variable was not. In a `Map` or
+  `JSON` value it is a null; for an argument or an input field it is the same as leaving that out.
+- A character escaped as a surrogate pair in a query's string is that character, not two broken ones.
+- An enum that a type requires (`handling: Handling!`) can no longer be left out or null when the type is inside a
+  command or a `Field`'s argument. The served schema has it nullable, and it reached the handler or `Resolve` empty.
+  The gateway now refuses it, before `Prepare` too, and a generated `Validate()` checks the enums of the types a
+  command takes, for a dispatch in the service's own process: run `loom generate`. A process or policy that
+  dispatches such a value is refused from then on.
+- An `Int` written in the query must fit 32 bits, as one in a variable must. A larger one reached the resolver.
 - The operation picks the gateway's transport, not the `Accept` header. A
   query that accepts `text/event-stream` beside JSON is answered as JSON. A
   query whose `Accept` leaves out `application/json`, and a subscription whose

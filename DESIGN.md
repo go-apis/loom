@@ -49,9 +49,9 @@ indexCol    := IDENT "desc"? ("nulls" ("first" | "last"))?
 series      := "series" IDENT "@time" "(" IDENT ")" "@dim" "(" identList ")"
                ("@key" "(" identList ")")? fields
 fields      := "{" field* "}"
-field       := IDENT ":" ftype "!"? "@pii"?
+field       := IDENT ":" ftype "!"? ("@pii" | "@secret" | "@allow(...)" | "@server")*   // @server: a command's own field
 ftype       := builtin ("(" IDENT ")")? | IDENT | "[" ftype "]"     ("?" = nullable)
-builtin     := string int float bool uuid timestamp bytes any map file
+builtin     := string int float bool uuid timestamp bytes any map json file
 directives  := "@snapshot(N)" | "@publish" | "@v(N)" | "@alias(A, B)"
              | "@retired"
              | "@from(head|origin)"      // process start position
@@ -1375,11 +1375,30 @@ opens answering `input_required`, and a loop instance's work as a task
 (`io.modelcontextprotocol/tasks`) — both need the dispatch to wait on a
 look that runs after the command commits.
 
+A generated mutation is the caller's half of a write; `Config.Mutations`
+holds the server's. `Prepare` runs outside the transaction, so that it can
+call out without holding the log lock, and once a request, so that a conflict
+does not call out again. `@server` is in the schema and not in the Go
+config because it changes the served input, which `loom compat` and the
+OpenAPI document have to know. The answer's state is read in the unit that
+wrote it (`DispatchResults`), and is gated as a read: a right to run a command
+is not a right to see what it wrote. A value of `Write.Return` is kept beside
+the command and never in it, so there is no place it could be stored.
+
+GraphQL variables are checked before graphql-go coerces them
+(`graphql/variables.go`), because it reads its own scalars loosely.
+Its parser has no `null`, so a query with one is parsed with a placeholder
+name of the same length there, and the null put back in the tree
+(`graphql/literals.go`), found by its place. Every reader of a query goes through that parse, the
+depth and cost limits included.
+
 Input nullability follows the schema, not Go: a GraphQL input field is
 NonNull exactly when the schema marks it required, at a command's top
 level (`CommandDef.Required`) and inside a nested type
 (`Registry.Types`) alike, so the served schema matches the emitted SDL;
-enums stay nullable
+enums stay nullable, and a required one left out is refused when the
+operation runs, by the gateway before a resolver or `Prepare`
+(`builder.validInput`) and by the command's generated `Validate()`
 ([ADR 0004](docs/adr/0004-nested-input-nullability-follows-the-schema.md)).
 
 ## Uploads: large files without bytes in the domain

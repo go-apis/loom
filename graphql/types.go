@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ var (
 	timeType    = reflect.TypeOf(time.Time{})
 	cmdBaseType = reflect.TypeOf(loom.CommandBase{})
 	fileRefType = reflect.TypeOf(loom.FileRef{})
+	jsonType    = reflect.TypeOf(loom.JSON{})
 )
 
 type fieldInfo struct {
@@ -182,6 +184,8 @@ func (b *builder) outputType(t reflect.Type) (gql.Output, error) {
 		return scalarTime, nil
 	case t == fileRefType:
 		return b.fileRefObject()
+	case t == jsonType:
+		return scalarJSON, nil
 	}
 	switch t.Kind() {
 	case reflect.String:
@@ -305,6 +309,7 @@ func (b *builder) fileRefInput() (gql.Input, converter, error) {
 		"size":        {Type: gql.NewNonNull(scalarLong)},
 	}})
 	b.inputs["FileRefInput"] = input
+	b.named("FileRefInput", input, conv)
 	return input, conv, nil
 }
 
@@ -315,7 +320,48 @@ func (b *builder) fileRefInput() (gql.Input, converter, error) {
 // inputs but never into Map-scalar values, whose keys belong to the user.
 type converter func(any) any
 
-func (b *builder) commandInput(name string, cmd loom.Command, required []string, g gate) (gql.Input, converter, error) {
+// namedInput is an input object and its converter.
+type namedInput struct {
+	input gql.Input
+	conv  converter
+}
+
+// named keeps an input object for the Fields whose Args name it.
+func (b *builder) named(name string, input gql.Input, conv converter) {
+	if b.inputConvs == nil {
+		b.inputConvs = map[string]namedInput{}
+	}
+	b.inputConvs[name] = namedInput{input, conv}
+}
+
+// requiresEnum notes that an input object needs an enum its type has nullable.
+func (b *builder) requiresEnum(input, field string) {
+	if b.requiredEnums == nil {
+		b.requiredEnums = map[string][]string{}
+	}
+	if !slices.Contains(b.requiredEnums[input], field) {
+		b.requiredEnums[input] = append(b.requiredEnums[input], field)
+	}
+}
+
+// holdsMaps notes which fields of an input object are a schema `map`.
+func (b *builder) holdsMaps(input string, fields []fieldInfo) {
+	for _, f := range fields {
+		t := f.t
+		for t.Kind() == reflect.Slice || t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		if t.Kind() != reflect.Map {
+			continue
+		}
+		if b.mapFields == nil {
+			b.mapFields = map[string][]string{}
+		}
+		b.mapFields[input] = append(b.mapFields[input], f.camel)
+	}
+}
+
+func (b *builder) commandInput(name string, cmd loom.Command, required []string, g gate, server ...string) (gql.Input, converter, error) {
 	fields, err := structFields(reflect.TypeOf(cmd))
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", name, err)
@@ -337,6 +383,9 @@ func (b *builder) commandInput(name string, cmd loom.Command, required []string,
 		cfg["key"] = &gql.InputObjectFieldConfig{Type: g.key.input, Description: "The key of a " + g.typ + " there is, in place of its id. Given both, they must name the same one."}
 	}
 	for _, f := range fields {
+		if slices.Contains(server, f.snake) {
+			continue // no client supplies it: giving it is an unknown field
+		}
 		if g.key != nil && f.camel == "key" {
 			return nil, nil, fmt.Errorf("%s.key: %s declares @key, and its commands take the natural key under that name", name, g.typ)
 		}
@@ -346,17 +395,22 @@ func (b *builder) commandInput(name string, cmd loom.Command, required []string,
 		}
 		// NonNull follows the SCHEMA's required list, matching the
 		// emitted SDL — Go value-ness can't tell optional from required.
-		// Enum fields stay nullable either way: their zero value means
-		// "unset", and the generated Validate() rejects an empty
-		// required enum at dispatch.
+		// Enum fields stay nullable either way (ADR 0004): their zero
+		// value means "unset". validInput refuses a required one left
+		// unset, and so does the generated Validate() at dispatch.
 		if _, isEnum := in.(*gql.Enum); requiredSet[f.snake] && !isEnum {
 			in = gql.NewNonNull(in)
+		} else if requiredSet[f.snake] && !f.nullable {
+			b.requiresEnum(name+"Input", f.camel)
 		}
 		cfg[f.camel] = &gql.InputObjectFieldConfig{Type: in, Description: b.docs[name+"."+f.snake]}
 		convs[f.camel] = fieldConv{snake: f.snake, conv: conv}
 	}
 	input := gql.NewInputObject(gql.InputObjectConfig{Name: name + "Input", Fields: cfg, Description: b.docs[name]})
-	return input, structConv(convs), nil
+	conv := structConv(convs)
+	b.named(name+"Input", input, conv)
+	b.holdsMaps(name+"Input", fields)
+	return input, conv, nil
 }
 
 type fieldConv struct {
@@ -406,6 +460,8 @@ func (b *builder) inputType(t reflect.Type) (gql.Input, converter, error) {
 		return scalarTime, identity, nil
 	case t == fileRefType:
 		return b.fileRefInput()
+	case t == jsonType:
+		return scalarJSON, identity, nil
 	}
 	switch t.Kind() {
 	case reflect.String:
@@ -466,11 +522,14 @@ func (b *builder) nestedInput(t reflect.Type) (gql.Input, converter, error) {
 		if fromSchema {
 			// NonNull follows the SCHEMA's required list, matching the
 			// emitted SDL — Go value-ness can't tell `[T]?` from `[T]`.
-			// Enum fields stay nullable either way: their zero value
-			// means "unset", and the generated Validate() rejects an
-			// empty required enum at dispatch.
+			// Enum fields stay nullable either way (ADR 0004): their
+			// zero value means "unset". validInput refuses a required
+			// one left unset, and so does the generated Validate() of a
+			// command at dispatch.
 			if _, isEnum := in.(*gql.Enum); required[f.snake] && !isEnum {
 				in = gql.NewNonNull(in)
+			} else if required[f.snake] && !f.nullable {
+				b.requiresEnum(name, f.camel)
 			}
 		} else if !f.nullable {
 			in = gql.NewNonNull(in)
@@ -483,5 +542,7 @@ func (b *builder) nestedInput(t reflect.Type) (gql.Input, converter, error) {
 	}
 	input := gql.NewInputObject(gql.InputObjectConfig{Name: name, Fields: cfg, Description: b.docs[t.Name()]})
 	b.inputs[name] = input
+	b.named(name, input, structConv(convs))
+	b.holdsMaps(name, fields)
 	return input, structConv(convs), nil
 }

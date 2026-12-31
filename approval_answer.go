@@ -162,7 +162,7 @@ func (def *CommandDef) grants(r ApprovalRecord, state AggregateState, answer App
 		if err != nil {
 			return err
 		}
-		if target, err = jsondoc.Decode(raw); err != nil {
+		if target, err = jsondoc.DecodeExact(raw); err != nil {
 			return err
 		}
 		target["namespace"], target["id"] = r.Namespace, r.ID.String()
