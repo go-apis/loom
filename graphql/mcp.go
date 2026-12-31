@@ -43,10 +43,10 @@ type MCPOptions struct {
 	// the well-known path of Resource's origin — behind a proxy that
 	// gives the service only the paths under a prefix:
 	// https://api.example.com/platform/.well-known/oauth-protected-resource/mcp.
-	// A 401 names it, and the gateway answers the document at its path. A
-	// proxy that takes the prefix off must leave a path under
-	// /.well-known/oauth-protected-resource. It needs Resource, which
-	// cannot be told from the request there, and an issuer.
+	// A 401 of MCP or GraphQL names it, and the gateway answers the
+	// document at its path. A proxy that takes the prefix off must leave a
+	// path under /.well-known/oauth-protected-resource. It needs Resource,
+	// which cannot be told from the request there, and an issuer.
 	MetadataURL string
 	// Operations are commands and reads that get a tool of their own,
 	// beside the generic five: "placeOrder". Such a tool takes the
@@ -74,15 +74,15 @@ type agents struct {
 }
 
 func (h *handler) mountMCP(cfg Config) error {
+	for _, issuer := range append([]string{cfg.Issuer}, cfg.Issuers...) {
+		if issuer != "" && !slices.Contains(h.issuers, issuer) {
+			h.issuers = append(h.issuers, issuer)
+		}
+	}
 	if cfg.MCP.Off {
 		return nil
 	}
-	a := &agents{opts: cfg.MCP}
-	for _, issuer := range append([]string{cfg.Issuer}, cfg.Issuers...) {
-		if issuer != "" && !slices.Contains(a.issuers, issuer) {
-			a.issuers = append(a.issuers, issuer)
-		}
-	}
+	a := &agents{opts: cfg.MCP, issuers: h.issuers}
 	if cfg.MCP.MetadataURL != "" {
 		if err := a.placeMetadata(); err != nil {
 			return err
@@ -174,12 +174,33 @@ func (a *agents) signIn(r *http.Request, path string) mcp.SignIn {
 // refuse answers an MCP request the gateway's Auth refused: 401, and
 // with an issuer, a challenge naming the sign-in document.
 func (a *agents) refuse(w http.ResponseWriter, r *http.Request) {
-	challenge := "Bearer"
+	w.Header().Set("WWW-Authenticate", a.challenge(r, r.URL.Path))
+	http.Error(w, `{"error":"unauthenticated"}`, http.StatusUnauthorized)
+}
+
+// challenge is the WWW-Authenticate of a 401 to r, for the MCP endpoint
+// at path.
+func (a *agents) challenge(r *http.Request, path string) string {
 	if len(a.issuers) > 0 {
-		if c, err := a.signIn(r, r.URL.Path).Challenge(); err == nil {
-			challenge = c
+		if c, err := a.signIn(r, path).Challenge(); err == nil {
+			return c
 		}
 	}
+	return "Bearer"
+}
+
+// challenge puts on a GraphQL 401 the challenge the MCP endpoint beside r's
+// path answers with: /mcp for /graphql, /platform/mcp for
+// /platform/graphql. Without an issuer there is none, as Auth may not read
+// a bearer at all; with MCP off there is no sign-in document to name.
+func (h *handler) challenge(w http.ResponseWriter, r *http.Request) {
+	if len(h.issuers) == 0 {
+		return
+	}
+	challenge := "Bearer"
+	if h.agents != nil {
+		prefix := r.URL.Path[:strings.LastIndex(r.URL.Path, "/")+1]
+		challenge = h.agents.challenge(r, strings.TrimSuffix(prefix, "/")+MCPPath)
+	}
 	w.Header().Set("WWW-Authenticate", challenge)
-	http.Error(w, `{"error":"unauthenticated"}`, http.StatusUnauthorized)
 }

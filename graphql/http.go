@@ -47,6 +47,8 @@ type handler struct {
 	// agents is the MCP server and its sign-in document (mcp.go); nil
 	// when the service opted out
 	agents *agents
+	// issuers are Config.Issuer and Config.Issuers, each once
+	issuers []string
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -92,11 +94,13 @@ func (h *handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	// resolve access before anything executes (the static playground page
 	// above is exempt — its queries land back here and are enforced); a
 	// context Access set by the deployment's own middleware wins
-	r, err := h.Authenticate(r)
+	authed, err := h.Authenticate(r)
 	if err != nil {
+		h.challenge(w, r)
 		writeError(w, http.StatusUnauthorized, "unauthenticated", errorExtensions(err))
 		return
 	}
+	r = authed
 	if h.policy != nil {
 		r = r.WithContext(withPolicy(r.Context(), h.policy))
 	}

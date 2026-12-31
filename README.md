@@ -2666,6 +2666,13 @@ path. It needs `Resource`. A proxy that takes the prefix off must leave a
 path under `/.well-known/oauth-protected-resource`. With `mcp.Mount`, the
 same address is `SignIn.DocumentURL`.
 
+With an issuer, a GraphQL request that `Auth` refuses is answered 401 with the
+same `WWW-Authenticate` challenge, so its `resource_metadata` names the same
+sign-in document. Without `Resource`, that is the document of the `/mcp` beside
+the GraphQL path: `/platform/mcp` for `/platform/graphql`. The gateway must be
+mounted where it receives the document's path too. With `MCPOptions.Off` there
+is no document, and the challenge is a plain `Bearer`.
+
 `Operations` (also on `mcp.Config`) gives each command or read it names a
 tool of that name, beside the five. Its input is `args`, typed by the
 schema, with `fields` and, for a command, `key`. It runs as `dispatch`,

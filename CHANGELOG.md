@@ -20,6 +20,9 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- With `Config.Issuer` or `Config.Issuers`, a GraphQL request refused with a 401 carries the `WWW-Authenticate`
+  challenge the gateway's MCP endpoint answers with: its `resource_metadata` names the same sign-in document
+  ([guide](README.md#agents-the-gateway-over-mcp)).
 - An `upload` takes `max_bytes: N` and `media_types: ["application/pdf", ...]`. Loom checks the stored object's size and
   the type its first bytes show before it dispatches `on uploaded`. A file outside the limits is deleted and answered
   with `loom.ErrUploadRejected`, whatever `size` and `content_type` the client gave

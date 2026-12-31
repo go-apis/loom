@@ -694,7 +694,8 @@ operation under the same Auth, roles and `@allow` rules.
 `MCPOptions.Off` opts out. Behind a proxy on the same machine,
 `MCPOptions.TrustedHosts` lists the public hosts it may pass on.
 `MCPOptions.MetadataURL` publishes the document at another address, as
-under a path prefix. `MCPOptions.Operations` gives the operations it names
+under a path prefix. With an issuer, a GraphQL 401 names the same document
+in its `WWW-Authenticate` challenge as an MCP one. `MCPOptions.Operations` gives the operations it names
 a typed tool each, beside the generic five. A refused tool call carries
 the error's GraphQL `extensions` as structured content.
 

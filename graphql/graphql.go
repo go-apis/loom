@@ -161,9 +161,10 @@ type Config struct {
 	// all enforced before resolvers run (see budget.go).
 	Limits Limits
 	// Issuer is the authorization server whose tokens Auth accepts:
-	// https://auth.example.com. With it, the gateway's MCP server tells
-	// a client with no usable token where to sign in (RFC 9728
-	// protected-resource metadata at /.well-known/oauth-protected-resource).
+	// https://auth.example.com. With it, a 401 of the gateway's MCP
+	// server or of GraphQL tells a client with no usable token where to
+	// sign in (RFC 9728 protected-resource metadata at
+	// /.well-known/oauth-protected-resource).
 	// It only points: Auth still reads the bearer and decides who it is.
 	Issuer string
 	// Issuers are the authorization servers, when Auth accepts the tokens
