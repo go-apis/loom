@@ -689,6 +689,12 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A GraphQL `Long` is read the same from a literal as from a variable: `900.0` and `"900"` written in the query are
+  taken too. It no longer goes by a `float64`: `-9223372036854776000`, which is out of range, was taken as the lowest
+  `Long`, and `1152921504606847000.0` as another number. The error that refuses an `Int` or a `Long` with a fraction
+  or out of range names the argument for a variable, a variable's default and an `Int` literal past 32 bits too, with
+  the field of an input object: `Variable "$n" got invalid value 900.5 for argument "input.amount"`
+  ([guide](README.md#the-gateway)).
 - A nil list in a nested stored value no longer nulls the object around it.
   In GraphQL results a required list is `[]`, also inside another list, and an
   optional one (`[T]?` or `[T]`) is null and served nullable, as `loom graphql`

@@ -127,6 +127,17 @@ func Float(n json.Number) (float64, bool) {
 	return f, digits == same && exp == sameExp
 }
 
+// Int is the int64 that n is, however it is written: false for a fraction, and
+// for a number out of range. It never goes by a float64, which would round.
+func Int(n json.Number) (int64, bool) {
+	digits, exp, ok := decimal(n.String())
+	if !ok || exp < 0 || exp > 18 { // an int64 has 19 digits
+		return 0, false
+	}
+	i, err := strconv.ParseInt(digits+strings.Repeat("0", exp), 10, 64)
+	return i, err == nil
+}
+
 // Digits is how many digits n has before its point and after it once its
 // exponent is written out. False is an exponent no int holds.
 func Digits(n json.Number) (whole, fraction, exp int, ok bool) {

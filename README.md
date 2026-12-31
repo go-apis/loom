@@ -1875,7 +1875,12 @@ resumable watches also pass through via `loomgraphql.Streams`. Together
 with `Files`, the gateway is the whole public surface: keep the
 services' own HTTP handlers on the private network. Schema `int` fields
 are served as the 64-bit `Long` scalar — GraphQL `Int` is 32-bit and
-cent totals are not.
+cent totals are not. An `Int` or a `Long` with a fraction, or out of its
+range, is refused before any resolver runs, whether it is written in the
+query or sent as a variable, and the error names the argument. A `Map` or
+`JSON` argument is the same Go value either way: a `map[string]any` for an
+object, with its lists and nested objects converted too. A literal of either
+takes no variable inside it: send the whole value as the variable.
 
 Because it's the public surface, the gateway carries the authorization
 model. Authentication stays yours — parse a JWT, API key, or session in

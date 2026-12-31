@@ -1418,7 +1418,8 @@ is not a right to see what it wrote. A value of `Write.Return` is kept beside
 the command and never in it, so there is no place it could be stored.
 
 GraphQL variables are checked before graphql-go coerces them
-(`graphql/variables.go`), because it reads its own scalars loosely.
+(`graphql/variables.go`), because it reads its own scalars loosely. What is
+refused names the argument the variable is for, as it does for a literal.
 Its parser has no `null`, so a query with one is parsed with a placeholder
 name of the same length there, and the null put back in the tree
 (`graphql/literals.go`), found by its place. Every reader of a query goes through that parse, the

@@ -192,7 +192,35 @@ func validLiterals(schema *gql.Schema, doc *ast.Document, err error) []gqlerrors
 	// graphql-go has no word for a null item either, but executes one
 	long, restore := dropNulls(schema, doc)
 	defer restore()
-	return append(gql.ValidateDocument(schema, doc, nil).Errors, gqlerrors.FormatErrors(long...)...)
+	errs := gql.ValidateDocument(schema, doc, nil).Errors
+	nameDefaults(doc, errs)
+	return append(errs, gqlerrors.FormatErrors(long...)...)
+}
+
+// nameDefaults adds to each error about a variable's default what it leaves
+// out: the argument the variable is for.
+func nameDefaults(doc *ast.Document, errs []gqlerrors.FormattedError) {
+	if len(errs) == 0 {
+		return
+	}
+	places := map[ast.Node]string{}
+	for _, op := range operations(doc, "") {
+		used := usedFor(doc, op)
+		for _, def := range op.VariableDefinitions {
+			if def.DefaultValue != nil {
+				places[def.DefaultValue] = used[def.Variable.Name.Value]
+			}
+		}
+	}
+	for i := range errs {
+		raised, ok := errs[i].OriginalError().(*gqlerrors.Error)
+		if !ok || len(raised.Nodes) != 1 {
+			continue
+		}
+		if place := places[raised.Nodes[0]]; place != "" {
+			errs[i].Message += "\nThe variable is" + place + "."
+		}
+	}
 }
 
 // dropNulls takes the nulls out of doc that stand for something nullable, and
@@ -207,21 +235,37 @@ func dropNulls(schema *gql.Schema, doc *ast.Document) (long []error, restore fun
 	}
 	dropped := map[ast.Node]bool{}
 	var drop, undo []func()
+	var op *ast.OperationDefinition
+	var used map[string]string // of op, once it is asked for
+	// what the value being visited is for: an argument, or else a variable
+	argument, variable := "", ""
+	place := func() string {
+		if variable == "" {
+			return fmt.Sprintf(" for argument %q", argument)
+		}
+		if used == nil {
+			used = usedFor(doc, op)
+		}
+		return fmt.Sprintf(" for variable \"$%s\"%s", variable, used[variable])
+	}
 	args := func(of *[]*ast.Argument) {
 		drop = append(drop, func() { *of = without(*of, func(a *ast.Argument) bool { return dropped[a] }) })
 	}
 	visitor.Visit(doc, visitor.VisitWithTypeInfo(info, &visitor.VisitorOptions{Enter: func(p visitor.VisitFuncParams) (string, any) {
 		switch node := p.Node.(type) {
+		case *ast.OperationDefinition:
+			op, used = node, nil
 		case *ast.Field:
 			args(&node.Arguments)
 		case *ast.Directive:
 			args(&node.Arguments)
 		case *ast.Argument:
+			argument, variable = node.Name.Value, ""
 			dropped[node] = isNull(node.Value) && nullable()
 		case *ast.IntValue:
 			if gql.GetNamed(info.InputType()) == gql.Named(gql.Int) {
 				if _, err := strconv.ParseInt(node.Value, 10, 32); err != nil {
-					long = append(long, gqlerrors.NewError(fmt.Sprintf("Expected type %q, found %s, which is past its 32 bits.", "Int", node.Value),
+					long = append(long, gqlerrors.NewError(fmt.Sprintf("Expected type %q%s, found %s, which is past its 32 bits.", "Int", place(), node.Value),
 						[]ast.Node{node}, "", nil, []int{}, nil))
 				}
 			}
@@ -232,6 +276,7 @@ func dropNulls(schema *gql.Schema, doc *ast.Document) (long []error, restore fun
 		case *ast.ObjectField:
 			dropped[node] = isNull(node.Value) && nullable()
 		case *ast.VariableDefinition:
+			variable = node.Variable.Name.Value
 			if isNull(node.DefaultValue) && nullable() {
 				drop = append(drop, func() { node.DefaultValue = nil })
 			}

@@ -223,11 +223,8 @@ func coerceLong(v any) any {
 			return int64(n)
 		}
 	case json.Number:
-		if i, err := n.Int64(); err == nil {
+		if i, ok := jsondoc.Int(n); ok { // 1e3 and 5.0 too
 			return i
-		}
-		if f, ok := jsondoc.Float(n); ok { // 1e3, or 5.0
-			return coerceLong(f)
 		}
 	case string:
 		if i, err := strconv.ParseInt(n, 10, 64); err == nil {
@@ -264,10 +261,8 @@ var (
 		Serialize:  func(v any) any { return v },
 		ParseValue: coerceLong,
 		ParseLiteral: func(valueAST ast.Value) any {
-			if iv, ok := valueAST.(*ast.IntValue); ok {
-				if n, err := strconv.ParseInt(iv.Value, 10, 64); err == nil {
-					return n
-				}
+			if v, ok := jsonLiteral(valueAST); ok {
+				return coerceLong(v)
 			}
 			return nil
 		},
