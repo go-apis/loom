@@ -19,6 +19,8 @@ err = f.Read(ctx, func(step loom.FollowStep) error {
 
 The first `Read` gives the whole list as it was when `Follow` answered. Each later one gives what was committed since. Call it again when `Client.Watch` wakes.
 
+A reader that keeps something beside each row that the journal does not have, as the gateway does with joined fields, calls `f.Again()` before `Read`. That `Read` then begins with the whole list, as the last one left it, and goes on with what was committed since.
+
 A predicate given to `Follow` after the query is tested for every row, and `RowChange.Matches` has the answers. The gateway uses it for fields that a rule shows on some rows only.
 
 ## What one change is

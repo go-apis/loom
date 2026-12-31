@@ -20,6 +20,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- A subscription that selects a field of a joined record sends the row again when that field alone changes, with its new
+  value: `{x}Changed`, `{x}sChanged`, `{x}sPaged` and `{x}sDelta`, for declared and hand-written joins. Such a
+  subscription resolves its joins at every look, and so at least every two seconds
+  ([guide](README.md#the-gateway)). `Follower.Again` reads a followed list whole once more.
 - `{x}sDelta(namespace, where, limit)`, beside every `{x}sChanged`, sends the list once and then only what changed:
   each added, changed or removed row, once, as `{ changes { change namespace id row } more }`. Commits to one row that
   follow each other quickly are each sent, and so are commits to related rows that let a row in or out.

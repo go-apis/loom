@@ -675,7 +675,9 @@ follows a list past its `limit`, page by page to the end, and sends each page
 again when a row in it changes, enters or leaves. `{x}sDelta` sends the list
 once, then only the rows added, changed or removed, every commit to a row,
 or to a related row that a rule depends on, once
-([following](notes/following.md)). `{x}sAdded` on a
+([following](notes/following.md)). In all of these a selected field of a
+joined record counts as part of the row: a change to it alone sends the row
+again, with the new value. `{x}sAdded` on a
 `@table` aggregate delivers each row once, in pages, and resumes from a
 row's `cursor`. `Config.Final` says when what a subscription follows is
 finished: the last page is delivered, then `complete`. `Access.ExpiresAt`

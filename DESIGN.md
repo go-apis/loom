@@ -1293,6 +1293,14 @@ that looks the same to the caller. It reads by `updated_at` and offers no
 `order`: a read of several pages in any other order can miss a row that
 moves, and would report it removed and then added.
 
+What a join returns is not in the row it hangs off, and a hand-written join
+can read anything, so there is no journal to follow for it. A subscription
+that selects a joined field resolves it at every look, compares what is
+selected of it together with the row, and answers with the very values it
+compared. A second read for the payload could show a value that the next look
+takes for already sent. `{x}sDelta` then also goes through its list again at
+each look; commits to the rows themselves still come one by one.
+
 A feed is `{x}sAdded`, for `@table` aggregates: each row once, resumable.
 Its cursor is the log position of the aggregate's first event, not a value
 of the row. Positions commit in order, so nothing can appear behind a

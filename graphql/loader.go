@@ -29,8 +29,9 @@ type entityReader interface {
 // call. Cyclic declared joins and lists sharing a foreign key also hit
 // the memo instead of re-reading.
 //
-// It lives exactly one gql.Do call — never in a subscription context,
-// where a memo would serve stale rows across ticks. Errors are not
+// It lives exactly one gql.Do call, or one look of a subscription at its
+// joins (joinPlan.read) — never in a subscription's own context, where a memo
+// would serve stale rows across ticks. Errors are not
 // memoized, so a transient failure on one field doesn't poison a later
 // retry.
 type loader struct {

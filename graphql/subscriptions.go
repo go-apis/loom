@@ -173,6 +173,8 @@ func payloadSource(p gql.ResolveParams) (any, error) {
 // the refusal a get would then have.
 // Asked for by its key, it is the thing that had the key when the stream
 // began that is followed.
+// A joined field that is selected is part of the doc: it is resolved on every
+// read, and a change to it alone is one to send (joined.go).
 // version names an aggregate's version field: an event that moves only the
 // version is a change to a caller that selected it, and to no other.
 func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version string, from rowReader) *gql.Field {
@@ -190,7 +192,7 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 			}
 			asksVersion := version != "" && slices.Contains(selectedFields(p), version)
 			ctx := p.Context
-			ruled := g.rowFields(ctx, listFields(p))
+			ruled, joins := g.rowFields(ctx, listFields(p)), b.joins(p, obj)
 			load := func() (map[string]any, error) {
 				state, err := from.read(ctx, ns, id)
 				if err != nil {
@@ -227,7 +229,11 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 					if !asksVersion {
 						delete(doc, versionKey)
 					}
-					if err := ruled.mark(ctx, []map[string]any{doc}); err != nil {
+					docs := []map[string]any{doc}
+					if err := ruled.mark(ctx, docs); err != nil {
+						return false, err
+					}
+					if err := joins.read(ctx, docs); err != nil {
 						return false, err
 					}
 					return done, send(doc)
@@ -243,6 +249,7 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 // entering and leaving the filter just work. Sized for UI tables, not
 // unbounded feeds — use where/limit, or {x}sAdded. A list longer than its
 // limit is followed whole by {x}sPaged, and by its changes alone by {x}sDelta.
+// The joined fields selected are read again with it.
 func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query func(ctx context.Context, q loom.Query) ([]loom.Row, error), narrow func([]string) []string) *gql.Field {
 	return &gql.Field{
 		Type:    gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
@@ -254,7 +261,7 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 				return nil, err
 			}
 			ctx, asked := p.Context, listFields(p)
-			ruled := g.rowFields(ctx, asked)
+			ruled, joins := g.rowFields(ctx, asked), b.joins(p, obj)
 			q.Fields = ruled.fetch(withOrderField(narrow(asked), q.OrderBy))
 			return streamed(ctx, func(emit func(any) error) error {
 				send := changes(emit)
@@ -269,6 +276,9 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 					}
 					docs := rowDocs(rows, q.OrderBy)
 					if err := ruled.mark(ctx, docs); err != nil {
+						return false, err
+					}
+					if err := joins.read(ctx, docs); err != nil {
 						return false, err
 					}
 					return done, send(docs)
@@ -336,7 +346,7 @@ func (b *builder) listPaged(cli *loom.Client, name string, obj *gql.Object, g ga
 			}
 			q.Limit = min(q.Limit, loom.MaxPage)
 			ctx, asked := p.Context, listFields(list)
-			ruled := g.rowFields(ctx, asked)
+			ruled, joins := g.rowFields(ctx, asked), b.joins(list, obj)
 			q.Fields = ruled.fetch(withOrderField(narrow(asked), q.OrderBy))
 			return streamed(ctx, func(emit func(any) error) error {
 				var sent [][sha256.Size]byte // by page
@@ -371,6 +381,9 @@ func (b *builder) listPaged(cli *loom.Client, name string, obj *gql.Object, g ga
 						}
 						docs := rowDocs(rows, q.OrderBy)
 						if err := ruled.mark(ctx, docs); err != nil {
+							return false, err
+						}
+						if err := joins.read(ctx, docs); err != nil {
 							return false, err
 						}
 						if err := send(n, map[string]any{"page": n + 1, "rows": docs, "more": len(next) > 0}); err != nil {
@@ -444,6 +457,9 @@ func (b *builder) addDelta(cli *loom.Client, name string, obj *gql.Object, g gat
 // list: it is then read whole, as that commit left it, holding a page of it, a
 // payload and a digest of each row sent. The order is the commits': there is
 // no `order` to ask for.
+// A joined field has no such journal, as a hand-written join can read
+// anything. With one selected, each look first goes through the list again, as
+// the last look left it, for the rows whose joined fields read differently now.
 func (b *builder) listDelta(cli *loom.Client, name string, obj *gql.Object, g gate, narrow func([]string) []string) *gql.Field {
 	args := listArgs()
 	delete(args, "after")
@@ -468,7 +484,7 @@ func (b *builder) listDelta(cli *loom.Client, name string, obj *gql.Object, g ga
 			}
 			limit = min(limit, loom.MaxPage)
 			ctx, asked := p.Context, listFields(list)
-			ruled := g.rowFields(ctx, asked)
+			ruled, joins := g.rowFields(ctx, asked), b.joins(list, obj)
 			fields := narrow(asked)
 			if fields != nil && len(fields) == 0 {
 				fields = []string{"id"} // nothing of the state, where none is all of it
@@ -534,13 +550,13 @@ func (b *builder) listDelta(cli *loom.Client, name string, obj *gql.Object, g ga
 						delete(sent, k)
 						return add("REMOVED", k, nil)
 					}
+					if joins != nil {
+						rows.Again()
+					}
 					err = rows.Read(ctx, func(step loom.FollowStep) error {
+						var docs []map[string]any // of the changes with a row
 						for _, c := range step.Changes {
-							k := key{c.Namespace, c.ID}
 							if c.Row == nil {
-								if err := gone(k); err != nil {
-									return err
-								}
 								continue
 							}
 							doc := rowDocs([]loom.Row{*c.Row}, "updated_at")[0]
@@ -551,6 +567,21 @@ func (b *builder) listDelta(cli *loom.Client, name string, obj *gql.Object, g ga
 								}
 								ruled.shown(doc, marks)
 							}
+							docs = append(docs, doc)
+						}
+						if err := joins.read(ctx, docs); err != nil {
+							return err
+						}
+						for _, c := range step.Changes {
+							k := key{c.Namespace, c.ID}
+							if c.Row == nil {
+								if err := gone(k); err != nil {
+									return err
+								}
+								continue
+							}
+							doc := docs[0]
+							docs = docs[1:]
 							if step.List {
 								listed[k] = true
 							}
@@ -623,6 +654,7 @@ func seenDigest(doc map[string]any, unseen []string) ([sha256.Size]byte, error) 
 // once, a page at a time, in the order the aggregates were created. A row's
 // cursor is its place in the log (loom.Client.QueryAdded), so a stream
 // opened again with the last one received goes on where that one stopped.
+// A joined field is resolved when its row is sent, and does not repeat it.
 func (b *builder) listAdded(cli *loom.Client, name string, obj *gql.Object, g gate, narrow func([]string) []string) *gql.Field {
 	args := listArgs()
 	delete(args, "order")

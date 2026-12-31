@@ -259,6 +259,15 @@ func (f *Follower) Read(ctx context.Context, each func(FollowStep) error) error 
 	}
 }
 
+// Again has the next Read begin with the whole list, as the last one left it,
+// before what was committed since. It is for a reader that keeps something
+// beside each row that the journal does not have.
+func (f *Follower) Again() {
+	if !f.walk {
+		f.walk, f.after = true, nil
+	}
+}
+
 // next is one snapshot. It takes the commits up to it when none are left, and
 // reads one step.
 func (f *Follower) next(ctx context.Context) (step FollowStep, err error) {

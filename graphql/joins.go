@@ -42,7 +42,7 @@ func declaredJoin(jd *loom.JoinDef, target entityReader) Join {
 		j.Resolve = func(ctx context.Context, src map[string]any) (any, error) {
 			ns, val := fmt.Sprint(src["namespace"]), fmt.Sprint(src["id"])
 			l := loaderFrom(ctx)
-			if l == nil { // subscriptions: always a fresh direct read
+			if l == nil { // a subscription's payload: always a fresh direct read
 				return docs(target.QueryEntities(ctx, entity, listQuery(ns, via, val)))
 			}
 			// enqueue now, read later, as for single joins: a page of
@@ -65,7 +65,7 @@ func declaredJoin(jd *loom.JoinDef, target entityReader) Join {
 			return toDoc(state, ns, id.String())
 		}
 		l := loaderFrom(ctx)
-		if l == nil { // subscriptions: always a fresh direct read
+		if l == nil { // a subscription's payload: always a fresh direct read
 			return doc(target.Entity(ctx, entity, ns, id))
 		}
 		// enqueue now, read later: graphql-go forces thunks only after
@@ -101,6 +101,11 @@ func (b *builder) join(j Join) error {
 			src, _ := p.Source.(map[string]any)
 			if src == nil {
 				return nil, nil
+			}
+			if kept, ok := src[joinedKey].(*joinedFields); ok {
+				if got, ok := kept.values[j.Field]; ok {
+					return got.v, got.err
+				}
 			}
 			return resolve(p.Context, src)
 		},

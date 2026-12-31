@@ -1775,8 +1775,8 @@ negative disables) rejects over-deep requests before execution. Within
 one execution a per-request loader memoizes join lookups, so a cyclic
 traversal or a list sharing one foreign key reads each row once —
 `Client.Entities` (the batched `Entity`) is there when a hot path wants
-one round-trip for many rows. Subscriptions skip the memo: their
-context outlives a single execution.
+one round-trip for many rows. A subscription resolves its joins afresh
+at every look, with a memo for that look alone.
 
 Subscriptions are served on the same endpoint over SSE (GET with
 `?query=&variables=` works with the browser's native EventSource), and
@@ -1831,6 +1831,20 @@ asking for another `charset` leaves them out. A subscription selects one root fi
   `limit` rows until the last. The filter
   is tested once, when a row is reached: a row that comes to match later is
   not delivered, and a later update to a row does not repeat it.
+  A joined field is read when its row is sent, and a later change to it does
+  not repeat the row either.
+- A joined field that is selected counts as part of the row in `{x}Changed`,
+  `{x}sChanged`, `{x}sPaged` and `{x}sDelta`: when it alone changes, the row is
+  sent again with its new value. It makes no difference how deep the join is,
+  or whether it is declared or one of `Config.Joins`. A change to a field of
+  the joined record that is not selected sends nothing for the join. The joins
+  are resolved again at each look, after every commit of the services the
+  subscription watches and at least every two seconds, so a change made
+  elsewhere, or read by a hand-written join, arrives within about that time.
+  Values that a joined record had only between two looks are not sent, and with a joined
+  field `{x}sDelta` reads its whole list at each look. A hand-written join that
+  answers differently each time, as with the current time, sends the row each
+  time.
 - `{x}OperationChanged(namespace, id, operationId)`, with
   `Config.Operations`, follows an operation run by a `@loop` aggregate:
   `null` before it starts, `complete` once it has joined. `{x}Operation` is
