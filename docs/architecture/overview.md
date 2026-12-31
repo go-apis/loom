@@ -22,6 +22,7 @@ the symbol alongside its path when moving code.
 | Refusal of an attempt whose delivery was moved or settled | [fence](../../workflow_attempt.go) | `fence` |
 | Which attempts at a delivery are under way | [attempts](../../workflow_attempt.go) | `renew` |
 | Who may delete a delivery's row | [drop](../../workflow_attempt.go) | `dropDelivery` |
+| What a statement reads of a stored letter, whatever its shape | [letters](../../stored_json.go) | `letterKey` |
 | What says that a delivery is settled, until its event is passed | [settle](../../workflow_attempt.go) | `closeDelivery` |
 | Deliveries under way when a leader takes the lease | [resume](../../workflow_delivery.go) | `resumeDeliveries` |
 | Dead letter of a delivery that no reaction fits | [hold](../../workflow_delivery.go) | `holdDelivery` |
@@ -97,11 +98,13 @@ projection that can lag the log.
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
-| Capture and load an instance | [fixture](../../instance_fixture.go) | `CaptureFixture` |
+| Capture and load an instance (a trial, see `docs/notes/instance-replay.md`) | [fixture](../../instance_fixture.go) | `CaptureFixture` |
 | Refuse live calls in a replay | [isolation](../../replay_isolation.go) | `isolatedConfig` |
 | Replay work in a fixed order | [replay](../../replay_run.go) | `replayRun` |
 | Compare the records of replays | [record](../../internal/replay/replay.go) | `Record` |
 | Dismiss a dead letter | [dismissal](../../dismiss.go) | `DismissDeadLetter` |
+| Ask an error of the service for the record of a failure | [service errors](../../service_error.go) | `asked` |
+| What code of the service panicked with | [panics](../../internal/panics/text.go) | `Text` |
 | Redrive a dead letter, and its claim | [dead letters](../../runner_deadletter.go) | `RedriveDeadLetter` |
 | Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |
 | Stalled projection delay | [delays](../../internal/retry/backoff.go) | `StallBackoff` |
@@ -275,7 +278,7 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
 ## Validation
 
 `internal/architecture` checks the runtime dependency tree for the active
-Go build configuration, excluding test imports. The retry, telemetry and
+Go build configuration, excluding test imports. The retry, telemetry, panics and
 storage dialect packages use only the standard library. Keep source rows in
 this map in the three-column format above, with one relative Go file link
 and a declaration name. Tests check local links and parse the named files.

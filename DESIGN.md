@@ -368,7 +368,9 @@ generated switches, folds from generated assignments.
   generated hash of the state's fields, and with the version that was written
   for. Both reads load it only if the shape is this build's and that version is
   the row's, which an older build's upsert breaks. Any other snapshot, and one
-  from before shapes, is ignored until the next due write replaces it
+  from before shapes, is ignored until the next due write replaces it. If a
+  sealed value of the stream or its key does not open, one from before shapes is loaded
+  after all, as v0.223.0 does, and no snapshot is saved from that state
   ([docs/notes/snapshot-shape.md](docs/notes/snapshot-shape.md)). Where
   generated code has no `StateShape`, the Go type of the state is hashed by
   reflection. A changed fold with the same fields is not detected.
@@ -834,7 +836,8 @@ generated switches, folds from generated assignments.
   failure parks the event to `loom_dead_letters` in park's shape
   (actual immediate and durable attempts, runner `process:<name>`) and
   deletes the row in the same transaction. Keying by (process, event) makes it converge: arming
-  inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
+  inserts `ON CONFLICT DO NOTHING` (if an ordinary timer has that key by `WithKey`, it
+  stays and the event parks), and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
   like timers, not only the process leader — the lease is the election. **Visible while it waits**: between the immediate attempts

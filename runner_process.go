@@ -123,7 +123,7 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				}
 				// same as the projection: decode this process's own types
 				// only, and into a copy of the shared event
-				decoded, err := c.decodeEvent(evt)
+				decoded, err := c.decodeEvent(ctx, evt)
 				if err != nil {
 					return err
 				}
@@ -181,7 +181,11 @@ func (c *Client) processStep(p *ReactorDef, local []string, pos *runnerPos) func
 				}
 				at, a, err := c.beginDelivery(ctx, p, d, evt.Type, begins, d.notPassed)
 				if err == nil && at == nil {
-					return c.holdDeliveryNow(ctx, d, a.version, c.undecodedEnvelope(ctx, evt), 0)
+					raw, err := c.undecodedEnvelope(ctx, evt)
+					if err != nil {
+						return err
+					}
+					return c.holdDeliveryNow(ctx, d, a.version, raw, 0)
 				}
 				if err == nil {
 					// If it was tried, a dead letter may be left of that, also
@@ -272,13 +276,14 @@ func (c *Client) reactWithRetry(ctx context.Context, p *ReactorDef, evt *Event, 
 		if err == nil {
 			err = c.react(ctx, p, evt)
 		}
-		if _, pending := submissionRetryAt(err); pending && !IsPersistent(err) {
+		said := asked(err)
+		if _, pending := submissionRetryAt(said); pending && !IsPersistent(said) {
 			return attempt, err
 		}
 		// These responses have already determined the next useful action.
 		var lookup *effectLookupUncertain
-		_, classified := workflowRetryAt(err)
-		if classified || err == nil || attempt+1 == limit || IsNotYet(err) || IsPersistent(err) || errors.As(err, &lookup) || c.refusedCall(err) || errors.Is(err, ErrDeliveryLost) || errors.Is(err, errProcessGone) {
+		_, classified := workflowRetryAt(said)
+		if classified || err == nil || attempt+1 == limit || IsNotYet(said) || IsPersistent(said) || errors.As(said, &lookup) || c.refusedCall(said) || errors.Is(said, ErrDeliveryLost) || errors.Is(said, errProcessGone) {
 			return attempt + 1, err
 		}
 		if err := c.pauseRetry(ctx, attempt); err != nil {
@@ -330,8 +335,10 @@ func (c *Client) react(ctx context.Context, p *ReactorDef, evt *Event) error {
 		return errProcessGone
 	}
 	cmds, err := p.React(ctx, evt)
-	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil && es.refused != nil {
-		return es.refused // a replay goes no further than the call it refused
+	if es, _ := ctx.Value(effectScopeKey{}).(*effectScope); es != nil {
+		if refused := es.refusal(); refused != nil {
+			return refused // a replay goes no further than the call it refused
+		}
 	}
 	if err != nil {
 		return err
@@ -392,6 +399,11 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		}
 		d := delivery{process: p.Name, service: env.Service, seq: env.GlobalSeq, itself: env.Service == c.reg.Service}
 		var stored foreignDelivery
+		if !current && p.Version == 0 && c.deliveries.mayBeForeign(p.Name) == 0 {
+			return nil // as openForeign would find: most events on the bus end here
+		}
+		bare := bareEvent(env)
+		d.event, d.unsure = eventID(bare)
 		if !current {
 			// without versions that is no statement, unless the process has such a delivery open
 			if stored, err = c.openForeign(ctx, p, d); err != nil || !stored.done && stored.version == 0 && !stored.traced {
@@ -409,11 +421,17 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 		// attempt can settle the delivery meanwhile. One that never could be decoded is handled
 		// once its dead letter is dismissed, and must not park again, so that counts only after.
 		// Where the row was asked for above, beginDelivery asks again if the process has versions.
-		evt, undecodable := c.eventFromEnvelope(env)
+		evt, undecodable := c.eventFromEnvelope(ctx, env)
 		if current || p.Version == 0 {
 			if stored, err = c.foreignDelivery(ctx, p, d); err != nil {
 				return err
 			}
+		}
+		// v0.223.0 parks one that it cannot decode without a look at the receipts and the retries. So the number alone does not do: another
+		// event can have that. One that no version of the process reacts to is none of its own, whatever has the number.
+		parks := undecodable != nil && (current || contains(foreign, env.Type) && (stored.version != 0 || stored.traced))
+		if parks {
+			stored.done = stored.own
 		}
 		if stored.done {
 			c.tel.count(ctx, c.tel.dedupHits, 1, attribute.String("loom.process", p.Name))
@@ -422,7 +440,7 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			}
 			return nil
 		}
-		if stored.armed {
+		if stored.armed != nil && !parks && (!current || c.leavesToRetry(p, stored.armed, bare)) {
 			return nil // a durable retry owns it, and marks it processed
 		}
 
@@ -448,7 +466,11 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 			// published events have no @pii fields to seal
 			held := bareEvent(env)
 			held.Data = env.Data
-			return c.holdDeliveryNow(ctx, d, a.version, c.sealedEnvelope(ctx, c.db, held), 0)
+			raw, err := c.sealedEnvelope(ctx, c.db, held)
+			if err != nil {
+				return err
+			}
+			return c.holdDeliveryNow(ctx, d, a.version, raw, 0)
 		}
 		if undecodable != nil {
 			c.log.ErrorContext(ctx, "undecodable foreign event", "process", p.Name, "type", env.Type, "error", undecodable)
@@ -472,8 +494,8 @@ func (c *Client) subscribeForeignWhenReady(ctx context.Context, p *ReactorDef, f
 	})
 }
 
-func (c *Client) eventFromEnvelope(env *Envelope) (*Event, error) {
-	payload, err := c.decode(env.Type, env.SchemaVersion, env.Data)
+func (c *Client) eventFromEnvelope(ctx context.Context, env *Envelope) (*Event, error) {
+	payload, err := c.decode(ctx, env.Type, env.SchemaVersion, env.Data)
 	if err != nil {
 		return nil, err
 	}
@@ -498,6 +520,9 @@ func bareEvent(env *Envelope) *Event {
 	}
 	if id, err := uuid.Parse(env.AggregateID); err == nil {
 		evt.AggregateID = id
+	}
+	if _, unsure := eventID(evt); unsure {
+		evt.is = envelopeID(env)
 	}
 	return evt
 }

@@ -36,7 +36,7 @@ import (
 // timerSQL is what a statement asks of a row's command and meta. namespace and target are the instance that the command goes to, or
 // whose event a durable retry reacts to. process and eventOf are of a retry.
 //
-// SQLite stores a command as a text and parses it when it is asked, and nothing asked before v0.224.0. It gives up at 1,000 levels, where Go
+// SQLite stores a command as a text and parses it when it is asked, and nothing asked before v0.225.0. It gives up at 1,000 levels, where Go
 // reads 10,000. An index on what fails could not be made, and no such row be written. So it asks first whether it can read the text. If it cannot, target
 // is empty, as it is if the command names none: the row's instance is not known (Client.widen). A number that stands for a name is
 // one to SQLite, and never equal to the text that was read of it, so it is made a text.
@@ -550,7 +550,7 @@ func (c *Client) ofLane(lane string, bind func(any) string, over []timerRow) (ti
 // firstOf is the condition, on a row with the key $2 that is due at $3, that nothing of
 // its lane goes before it: no row that is claimed, and none that is due before it.
 // isMarked is what was read of the row (timerRow.marked). Those that are passed over do not count, for as long as
-// they are locked.
+// they are locked. It asks for the lock that the claim takes: a weaker one may be had where the claim gets none.
 func (c *Client) firstOf(lane timersOfLane, isMarked bool) string {
 	if lane.first == nil {
 		return `true`
@@ -565,7 +565,7 @@ func (c *Client) firstOf(lane timersOfLane, isMarked bool) string {
 	// EXISTS would drop the order.
 	first := is + ` AND (` + lane.first(waits, `(`+goes+`) AND key <> $2`) + ` LIMIT 1) IS NULL`
 	if lane.over != "" {
-		first += ` AND (SELECT key FROM loom_timers WHERE service = $1 AND ` + lane.over + ` AND (` + goes + `) AND key <> $2 LIMIT 1 FOR SHARE SKIP LOCKED) IS NULL`
+		first += ` AND (SELECT key FROM loom_timers WHERE service = $1 AND ` + lane.over + ` AND (` + goes + `) AND key <> $2 LIMIT 1 FOR UPDATE SKIP LOCKED) IS NULL`
 	}
 	return first
 }
@@ -613,7 +613,7 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, 
 			before = withPGBefore(ctx, `WITH fired AS (`+timerDelete+` RETURNING 1) SELECT pg_advisory_xact_lock(hashtextextended($5, 0)) FROM (SELECT count(*) FROM fired) f`,
 				c.reg.Service, fired.key, fired.leasedAt, fired.cmd, c.laneLock(row))
 		case lane.first != nil:
-			before = withPGBefore(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, c.laneLock(row))
+			before = c.inLaneLock(ctx, row)
 		}
 		is += ` AND ` + c.firstOf(lane, row.marked)
 		err = c.db.QueryRow(before, `
@@ -634,10 +634,15 @@ func (c *Client) claimTimer(ctx context.Context, row timerRow, hold *timerHold, 
 }
 
 // laneLock names the lock that a claim on PostgreSQL waits for before it looks at the lane, and holds
-// until it has committed. It would not see what another instance is claiming there. SQLite
+// until it has committed. It would not see what another instance is claiming there. A look for locked rows takes it too (lockedTimers). SQLite
 // has one writer. An aggregate may have a name that PostgreSQL does not take as a text, so the lane is quoted.
 func (c *Client) laneLock(row timerRow) string {
 	return "loom:timers:" + c.reg.Service + ":" + strconv.QuoteToASCII(row.lane)
+}
+
+// inLaneLock has the next QueryRow wait for that lock first.
+func (c *Client) inLaneLock(ctx context.Context, row timerRow) context.Context {
+	return withPGBefore(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, c.laneLock(row))
 }
 
 // timerBefore is the row of the lane that goes next, or that fires, as it is now that

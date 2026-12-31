@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/panics"
 )
 
 // A schedule is a command the service dispatches every so often for as
@@ -42,6 +44,10 @@ const tickType = "loom:tick"
 // schedule's command it is called again at the next interval whatever
 // came of the last call: an error is logged, and the next call is the
 // retry.
+//
+// If fn opens a transaction, it must not wait in it for something that another
+// timer or a process has to do first, also with one timer at a time: the store
+// cannot see such a wait, and it can last for ever (At). Commit first, then wait.
 //
 // It is for work the service does once, wherever it runs. A cache each
 // instance keeps in its own memory is not that: every instance must
@@ -216,7 +222,7 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 func (c *Client) runTick(ctx context.Context, def *ScheduleDef) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic: %v", r)
+			err = fmt.Errorf("panic: %s", panics.Text(r))
 		}
 	}()
 	if err := ctx.Err(); err != nil { // it may have ended since the timer was claimed

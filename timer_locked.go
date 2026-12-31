@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"time"
@@ -45,7 +46,9 @@ func (c *Client) lostTimer(ctx context.Context, row timerRow, fired *timerFired)
 // lockedTimers answers the first due row of a lane that can be locked, and those before it, which cannot: one more than are counted at
 // most. It answers neither if a row of the lane is claimed, or if it could not look.
 //
-// It locks the free row for as long as the statement takes.
+// It asks for the lock that the claim takes, FOR UPDATE: a row that somebody holds FOR SHARE is not free for that. So it has the free row locked for as
+// long as the statement takes. A claim or another look that skipped it meanwhile would take it for one that somebody holds. So looks and claims
+// of a lane take turns (laneLock).
 func (c *Client) lockedTimers(ctx context.Context, row timerRow) (locked []timerRow, free *timerRow) {
 	var args []any
 	bind := func(arg any) string {
@@ -65,12 +68,19 @@ func (c *Client) lockedTimers(ctx context.Context, row timerRow) (locked []timer
 		return part(lane.marked) + ` UNION ALL ` + part(lane.waits)
 	}
 	none := ` AND (SELECT key FROM loom_timers WHERE service = $1 AND ` + lane.marked + ` AND ` + c.timerMarked() + ` AND fire_at > now() LIMIT 1) IS NULL`
-	rows, err := c.timerRows(ctx, `key = (SELECT key FROM (`+due(``, ` LIMIT 1 FOR SHARE SKIP LOCKED`)+`) free ORDER BY `+inOrder+` LIMIT 1)`+none, args...)
-	if err != nil {
-		return nil, nil
-	}
+	var first string
+	err = c.db.QueryRow(c.inLaneLock(ctx, row), `SELECT key FROM (`+due(``, ` LIMIT 1 FOR UPDATE SKIP LOCKED`)+`) free WHERE true`+none+` ORDER BY `+inOrder+` LIMIT 1`,
+		append([]any{c.reg.Service}, args...)...).Scan(&first)
 	where := ``
-	if len(rows) > 0 {
+	switch {
+	case errors.Is(err, ErrNoRows): // all are locked, or one is claimed
+	case err != nil:
+		return nil, nil
+	default:
+		rows, err := c.timerRows(ctx, `key = $2 AND fire_at <= now()`, first)
+		if err != nil || len(rows) == 0 || rows[0].lane != row.lane {
+			return nil, nil // it has changed since
+		}
 		free = &rows[0]
 		key := bind(free.key)
 		where = ` AND key <> ` + key + ` AND (` + c.timerMarked() + ` OR (` + inOrder + `) < (` + c.timerOrder(bind(free.at), key) + `))`

@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -52,7 +53,7 @@ func loggedEvents(t *testing.T, c *Client, n int, aggregate uuid.UUID) (all []*E
 		t.Fatalf("%d events, %v", len(raw), err)
 	}
 	for _, evt := range raw {
-		if evt, err = c.decodeEvent(evt); err != nil {
+		if evt, err = c.decodeEvent(t.Context(), evt); err != nil {
 			t.Fatal(err)
 		}
 		all = append(all, evt)
@@ -236,8 +237,15 @@ func TestDismissDeadLetter(t *testing.T) {
 			// A durable retry that could not be fired has no process as its runner.
 			evt := retryEvent(9, "ns", aggregate)
 			evt.Service = "billing"
-			raw := c.sealedEnvelope(t.Context(), c.db, evt)
-			if err := c.parkRetryRaw(t.Context(), dueTimer{key: retryKey("gone", evt)}, raw, "retry for unknown process gone"); err != nil {
+			raw, err := c.sealedEnvelope(t.Context(), c.db, evt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := json.Marshal(retryRecord{Process: "gone", Event: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.parkRetryRaw(t.Context(), dueTimer{key: retryKey("gone", evt), cmd: record}, raw, "retry for unknown process gone"); err != nil {
 				t.Fatal(err)
 			}
 			for runner, envelope := range map[string]string{

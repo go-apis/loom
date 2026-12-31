@@ -128,8 +128,13 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	if c.pool == nil && c.keys != nil {
 		// The time of the batch tells whether its commands are older than a key
 		// (pii_replaced.go), and they can be what the key was made for. On PostgreSQL
-		// both have the time of the transaction. On SQLite each has its own.
-		if _, err := tx.Exec(ctx, `UPDATE loom_batches SET created_at=now() WHERE service=$1 AND id=$2`, c.reg.Service, id); err != nil {
+		// both have the time of the transaction. On SQLite each has its own, and so has
+		// each now() of a statement.
+		sealed, err := sqliteNow(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE loom_batches SET created_at=$3, updated_at=$3 WHERE service=$1 AND id=$2`, c.reg.Service, id, sealed); err != nil {
 			return err
 		}
 	}
@@ -319,15 +324,19 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 		var dispatchErr error
 		for range keyAttempts { // more than one only if the stream is shredded meanwhile
 			ctx, _ := c.trackKeys(ctx)
-			raw, err := c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID))
-			var cmd Command
-			if err == nil {
-				cmd, err = c.decodeStoredCommand(it.cmdType, it.version, raw)
-			}
-			if err == nil {
-				err = c.Dispatch(ctx, cmd)
-			}
-			dispatchErr = c.hideCommand(it.cmdType, raw, err)
+			var raw []byte
+			err := func() (err error) {
+				defer c.caught(ctx, "the command of a batch", &err)
+				if raw, err = c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID)); err != nil {
+					return err
+				}
+				cmd, err := c.decodeStoredCommand(it.cmdType, it.version, raw)
+				if err != nil {
+					return err
+				}
+				return c.Dispatch(ctx, cmd)
+			}()
+			dispatchErr = asked(c.hideCommand(it.cmdType, raw, err))
 			if !errors.Is(dispatchErr, errKeyReplaced) {
 				break
 			}

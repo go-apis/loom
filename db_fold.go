@@ -22,7 +22,8 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 // that shape was written for this version: an older build's upsert replaces
 // state and version and leaves the shape of the snapshot before it. Any other
 // one is as good as none, and the next due write replaces it. So is one with
-// no shape, from before there was one: nothing says what its state lacks.
+// no shape, from before there was one: nothing says what its state lacks. It is
+// read only for a stream that cannot be folded from its events (foldState).
 const streamSnapshotSQL = `
 	SELECT version, state FROM loom_snapshots
 	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
@@ -39,17 +40,58 @@ const snapshotTailSQL = `
 	  AND version > COALESCE((SELECT version FROM snap), 0)
 	ORDER BY is_snapshot DESC, version ASC`
 
+// oldSnapshotTailSQL has the snapshot that a build from before the shape wrote,
+// and the events after it. It has no row if there is none. It is one statement on
+// both stores and for whoever loads: between two, the stream could be deleted and
+// made again. SQLite takes the type of a column from the first SELECT. See foldState.
+const oldSnapshotTailSQL = `
+	WITH snap AS (
+		SELECT version, state FROM loom_snapshots
+		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+		  AND COALESCE(shape_version, 0) <> version)
+	SELECT false AS is_snapshot, global_seq, version, type, schema_version, at, ` + eventPayloadSQL + ` FROM loom_events
+	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+	  AND version > (SELECT version FROM snap)
+	UNION ALL
+	SELECT true, 0, version, '', 0, now(), state, NULL FROM snap
+	ORDER BY is_snapshot DESC, version ASC`
+
 // foldState folds with one key from the snapshot to the last event: what an
 // erased key opens is not mixed with what the next one does.
+//
+// If a value does not open, and it is not certain that it was erased, or the key
+// cannot be unwrapped, a snapshot that v0.223.0 wrote after it still counts:
+// v0.223.0 loads the stream from it, and needs no key if nothing in it is sealed.
+// If that load fails, the error is the one that v0.223.0 answers, and the KeyWrapper
+// is not asked again for the key that it has just refused.
+// Nothing says what such a state lacks, so nobody may keep it as one that was
+// folded from the events: source.old says so.
+//
+// Whether it is such a failure foldStateOnce says itself, in source.shut. The error
+// of the load is not asked: it can be the service's, and answer only once.
 func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (state AggregateState, version int, err error) {
+	if source == nil {
+		source = &foldSource{protected: true} // so that no event is looked up for it
+	}
 	err = c.withOneKey(ctx, func(ctx context.Context) (err error) {
-		state, version, err = c.foldStateOnce(ctx, q, agg, namespace, id, source)
+		source.old, source.shut = false, nil
+		state, version, err = c.foldStateOnce(ctx, q, agg, namespace, id, source, false)
+		_, unopened := source.shut.(*unopenedError)
+		unwrap, refused := source.shut.(*unwrapError)
+		if agg.SnapshotEvery > 0 && (unopened || refused) {
+			if s, v, failed := c.foldStateOnce(context.WithValue(ctx, keyRefused{}, unwrap), q, agg, namespace, id, source, true); failed != errNoOldSnapshot {
+				state, version, err, source.old = s, v, failed, failed == nil
+			}
+		}
 		return err
 	})
 	return state, version, err
 }
 
-func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (AggregateState, int, error) {
+// errNoOldSnapshot is that a stream has no snapshot of v0.223.0 to load.
+var errNoOldSnapshot = errors.New("loom: no old snapshot")
+
+func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource, old bool) (AggregateState, int, error) {
 	state := agg.NewState()
 	version := 0
 
@@ -57,6 +99,7 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 	var snapVersion int
 	restore := func(snap []byte) error {
 		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII, c.snapshotSealed(agg.Name, namespace, id, snapVersion))
+		source.shut = err
 		if err == nil {
 			err = json.Unmarshal(data, state)
 		}
@@ -66,7 +109,7 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 		return nil
 	}
 
-	combined := agg.SnapshotEvery > 0 && nativePGTx(q) != nil
+	combined := agg.SnapshotEvery > 0 && (old || nativePGTx(q) != nil)
 	if agg.SnapshotEvery > 0 && !combined {
 		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id, snapshotShape(agg, state)).Scan(&snapVersion, &snap)
 		switch {
@@ -89,7 +132,9 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 	if slices.ContainsFunc(c.reg.Events, func(e *EventDef) bool { return len(e.PII) > 0 }) {
 		at = "at, "
 	}
-	if combined {
+	if old {
+		rows, err = q.Query(ctx, oldSnapshotTailSQL, c.reg.Service, namespace, agg.Name, id)
+	} else if combined {
 		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id, snapshotShape(agg, state))
 	} else {
 		rows, err = q.Query(ctx, `
@@ -136,11 +181,10 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 			hasSnapshot, snapVersion, snap = true, e.v, e.data
 			continue
 		}
-		if source != nil {
-			source.last = e.seq
-			if def := c.reg.eventDef(e.typ); def == nil || len(def.PII) != 0 {
-				source.protected = true
-			}
+		source.last = e.seq
+		if !source.protected {
+			def := c.reg.eventDef(e.typ)
+			source.protected = def == nil || len(def.PII) != 0
 		}
 		if e.data == nil {
 			archives = append(archives, archive{index: len(evts), seq: e.seq, packed: packed})
@@ -154,6 +198,9 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 	// key. Drain and close the result before either, including on a pool
 	// limited to one connection.
 	rows.Close()
+	if old && !hasSnapshot {
+		return nil, 0, errNoOldSnapshot
+	}
 	if hasSnapshot {
 		if err := restore(snap); err != nil {
 			return nil, 0, err
@@ -174,9 +221,10 @@ func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef
 	for _, e := range evts {
 		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data, sealedWhen{seq: e.seq, at: e.at})
 		if err != nil {
+			source.shut = err
 			return nil, 0, err
 		}
-		payload, err := c.decode(e.typ, e.sv, data)
+		payload, err := c.decode(ctx, e.typ, e.sv, data)
 		if err != nil {
 			return nil, 0, err
 		}

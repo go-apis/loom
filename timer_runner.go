@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -284,13 +285,19 @@ func (r *timerRunner) fireOn(ctx context.Context, fired *timerFired, d dueTimer)
 			}
 			return
 		}
-		claimed, ok, err := c.claimTimer(recording(ctx), *next, nil, &d)
+		var claimed dueTimer
+		var ok bool
+		superseded := !c.newest() // since the answer was given: the next one is the newer build's
+		if !superseded {
+			claimed, ok, err = c.claimTimer(recording(ctx), *next, nil, &d)
+		}
 		before := fired.row
 		fired.row = *next
-		if err != nil {
+		if err != nil || superseded {
 			// d has fired, so it is given back only if it cannot be removed either.
-			if c.deleteClaimed(recording(ctx), c.db, d) != nil {
+			if gone := c.deleteClaimed(recording(ctx), c.db, d); gone != nil {
 				c.releaseTimer(d)
+				err = errors.Join(err, gone)
 			}
 			fired.lost, fired.err = true, err
 			if before.lane == next.lane {
@@ -303,19 +310,23 @@ func (r *timerRunner) fireOn(ctx context.Context, fired *timerFired, d dueTimer)
 			c.lostTimer(ctx, *next, fired)
 			return
 		}
-		d = claimed
+		if d = claimed; !c.newest() { // the claim may have waited for whoever had the row that fired
+			fired.lost = true
+			c.releaseTimer(d)
+			return
+		}
 	}
 }
 
 // handOver answers a fire whose command has run. It goes on with the next row of
 // its lane if that is the only one that could start in its place. With one slot it goes on with whichever lane has
 // its turn: nobody else could start a row behind the fired one before that is deleted. If the
-// schedules wait for a slot it does not go on.
+// schedules wait for a slot, or a newer build has come up since the fire asked, it does not go on.
 func (r *timerRunner) handOver(f timerFired) *timerRow {
 	b := r.backlogOf(f.row.lane) // there is one, on PostgreSQL
 	r.relane()
 	i := b.first()
-	if r.stopped || r.unwritten || i >= 0 && r.limit > 1 {
+	if r.stopped || r.unwritten || !r.c.newest() || i >= 0 && r.limit > 1 {
 		return nil
 	}
 	if i < 0 {
@@ -365,11 +376,12 @@ func (r *timerRunner) finished(f timerFired) {
 // generations); leases make concurrent runners safe.
 func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration, limit int) {
 	c.goClocked(ctx, "timers", func(ctx context.Context) {
-		c.clock.Idle(ctx)
+		goesOn := c.clock.Waits(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.beatReady():
+			goesOn()
 		}
 		t := c.clock.NewTicker(ctx, poll)
 		defer t.Stop()

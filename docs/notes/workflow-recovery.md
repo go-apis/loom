@@ -1053,7 +1053,9 @@ version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item
   Without a generation on PostgreSQL it looks when it starts, and once a minute only if it declares a
   version. The failure count, retry time or park from before the hold are as they were.
 - **A rollback to `v0.223.0` or older releases nothing**, also for a loop without a version that the newer
-  build no longer had: that release sees a parked instance. Call `Client.EndWait` for each one there.
+  build no longer had: that release sees a parked instance. Once the
+  last instance of the service's newer build has stopped, find those of the service and call `Client.EndWait` for each one there
+  ([the query](../../CHANGELOG.md#if-you-go-back-to-v02230)).
 - `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
   instance held, and its parent is told once that it is parked.
 - Events, messages, answers of people and agents, and finishes of operation children are
@@ -1249,7 +1251,7 @@ SELECT aggregate_type, namespace, aggregate_id, operation_id, policy_revision
 FROM loom_operation_runs WHERE service='workflow' AND NOT joined AND policy_revision IS NOT NULL;
 ```
 
-When it lists none, and nobody migrates any more, remove the floor. The next migration writes it again:
+When it lists none, and nobody migrates any more, remove the floor of that service. The next migration writes it again:
 
 ```sql
 DELETE FROM loom_event_floors
@@ -1265,11 +1267,14 @@ retry, a crash, a dead letter and a redrive go on with the reaction of that vers
 so with the names of its effects. A build that has no such reaction runs no other: the
 delivery becomes a **dead letter** of its process, with the class `dependency`, the code
 `no_workflow_handler` and the owner `operators`. This is so too if the build no longer
-subscribes to the event, or no longer has the process. And it is so for an event of the service's own log that
-the build now has as another service's: there the failure says to redrive the letter, which that build can do.
+subscribes to the event, or no longer has the process. (If it has no such process, and neither a row, an effect nor the letter itself says at which version the delivery began, as without `@v`, nothing is held: a redrive answers
+`dead letter belongs to unknown process ...`, and the letter [keeps its turns](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) on the redrive ladder.) And it is so for an event of the service's own log that
+the build now has as another service's, if a new leader or a fork comes to it: there the failure says to redrive the letter, which that build can do. A retry
+that still waits for such an event is not held, and runs the reaction ([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 
 - **To resolve it, deploy a build that carries the version, then redrive the letter.** Nothing
-  redrives it by itself, and the redrive ladder leaves it alone. On a build without the version a
+  redrives it by itself, and the redrive ladder leaves it alone, also if it had turns left there before a redrive put it on hold. (An instance of `v0.223.0` that still runs beside this release knows no hold, and can redrive a letter whose turn it read before. Finish the deploy first.) Another letter of the same
+  delivery keeps its own turns until a redrive puts that one on hold too. On a build without the version a
   redrive is refused with the same failure. If the build has the version, and only the subscription is gone, the
   failure says so: deploy a build that subscribes again, or go on with one of the next two. This also goes for a process without `@v`.
 - **Or redrive it as another version** that reacts to the event: `Client.RedriveDeadLetterAs`, or
@@ -1279,11 +1284,17 @@ the build now has as another service's: there the failure says to redrive the le
   `ResolveEffect` first. **An effect that is done under a name that the new version does not use is
   not known to it either**: the record lists all of them (`Before.Effects`), so look before you do it.
   If the reaction then fails, the letter stays and the delivery is at the new version.
-- **Or dismiss it.** Then no later build runs it, also if its process was gone and had not passed the event yet.
+- **Or dismiss it.** Then no later build runs it, also if its process was gone and had not passed the event yet. Another letter or a retry of an event
+  from the bus still runs if it, or the letter that you dismiss, says no time or no aggregate ID, as a letter of `v0.223.0` can: dismiss or cancel each of them.
+  If a dismissed letter of `v0.223.0` says no time or no aggregate ID, or is of a retry that could not be read, the event also runs if the bus brings it again.
+  The letter of a retry that could not be read ends no delivery at all: an attempt that is running goes on, and the answer names no effect in doubt.
 - An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
 - A delivery can finish while it has a dead letter, since a bus may deliver an event again. A redrive
   of that letter runs nothing and removes it, and redriving it as another version is refused. The same holds for one
   that a redrive or a retry finished before the process had passed the event: no later step or leader runs it again.
+  **For an event from the bus there are two exceptions, in which a redrive of the letter runs the reaction once more**, as in `v0.223.0`: the letter says no time or no
+  aggregate ID, as one of `v0.223.0` can and one of a publisher that is no Loom, or no receipt says that it is of this event, as none of `v0.223.0` does. So does a redrive of a letter
+  whose event has gone from the service's own log since, as with `DeleteStream`. If you know that the event was handled, dismiss the letter instead ([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 - **Another attempt may be under way when you move or redrive a delivery**: from the log, the bus, a retry or
   another letter. **If it has made a call or a dispatch, the move is refused until it has ended**: wait for it. If its process
   has died, that counts for a minute after the last that it did, or until you resolve its only call with the call's result. For a minute after a process without

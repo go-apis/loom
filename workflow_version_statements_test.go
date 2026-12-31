@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -120,7 +121,7 @@ var undeclaredStatements = map[string]map[string]int{
 // retry (lookLogged), and the claim of an effect (attempt.fence). They ask whether another
 // attempt has the delivery, and write nothing there.
 var undeclaredReads = map[string][]string{"reaction with an effect": {
-	`SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$4), ` +
+	`SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1 AND key=$4 AND ` + isRetry + `), ` +
 		`(SELECT version FROM loom_delivery_versions WHERE service=$1 AND process=$2 AND event_key=$3), ` +
 		`coalesce((SELECT global_seq FROM loom_checkpoints WHERE service=$1 AND runner=$5), 0), ` +
 		`coalesce((SELECT failing_seq FROM loom_checkpoints WHERE service=$1 AND runner=$5), 0)`,
@@ -312,6 +313,44 @@ func TestDeliveryStatements(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+}
+
+// TestDeliveryStatementsOfAnEventThatCannotBeDecoded: its receipt is found in the statement that each event from the bus sends, and so is
+// that a receipt with its number is of another one. Then it is parked as if there were none.
+func TestDeliveryStatementsOfAnEventThatCannotBeDecoded(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, plain e2e.ResourceStore) {
+		store := newDeliveryStore(t, plain)
+		for _, version := range []int{0, 1} {
+			t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
+				r := store.rig(t)
+				r.deploy(r.process(r.reaction(version, "Billed", "Voided")))
+				brings := func(seq int64) []string {
+					t.Helper()
+					counted := &countedStorage{Storage: r.db}
+					whole := r.through(counted)
+					err := r.bus.handler(t.Context(), &Envelope{Service: "billing", Namespace: "ns", AggregateType: "Bill", AggregateID: uuid.NewSHA1(uuid.NameSpaceOID, []byte{byte(seq)}).String(),
+						Version: 1, GlobalSeq: seq, Type: "Billed", SchemaVersion: 1, At: "2026-12-01T10:00:00Z", Data: json.RawMessage(`"no object"`)})
+					r.through(whole)
+					r.ok(err)
+					return counted.take()
+				}
+				brings(1) // the first one of a client asks more
+				none := brings(2)
+				r.ok(r.deliver(3, "Voided"))
+				if other := brings(3); len(other) != len(none) {
+					t.Errorf("%d statements beside the receipt of another event, and %d without one:\n  %s", len(other), len(none), strings.Join(other, "\n  "))
+				}
+				letters := r.letters(3)
+				r.dismisses(r.Client, letters[slices.IndexFunc(letters, func(l DeadLetter) bool {
+					return strings.Contains(string(l.Envelope), `"global_seq":2`) || strings.Contains(string(l.Envelope), `"global_seq": 2`)
+				})].ID)
+				if own := brings(2); len(own) != 1 {
+					t.Errorf("%d statements where it has a receipt, want 1:\n  %s", len(own), strings.Join(own, "\n  "))
+				}
+				r.letters(2)
+			})
 		}
 	})
 }

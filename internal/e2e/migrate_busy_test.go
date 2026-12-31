@@ -19,16 +19,22 @@ import (
 	ordersgen "github.com/go-apis/loom/internal/e2e/orders/loomgen"
 )
 
-// needPG fails a test that has no PostgreSQL server: SQLite has no deadlock
-// to show, and a skip would pass for a test that ran.
+// needPG is for a test that shows nothing without PostgreSQL: SQLite has no
+// deadlock and no election. A server that LOOM_TEST_PG names must be there, or
+// the test fails: a skip would pass for a test that ran. Without LOOM_TEST_PG
+// the test skips if no server answers at the default address, as testDB does.
 func needPG(t *testing.T, ctx context.Context) {
 	t.Helper()
 	dsn := os.Getenv("LOOM_TEST_PG")
-	if dsn == "" {
-		t.Fatal("this test needs a PostgreSQL server at LOOM_TEST_PG")
+	named := dsn != ""
+	if !named {
+		dsn = "postgres://postgres:mysecret@localhost:5432/postgres"
 	}
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
+		if !named {
+			t.Skipf("no postgres available: %v", err)
+		}
 		t.Fatalf("no PostgreSQL server at LOOM_TEST_PG: %v", err)
 	}
 	_ = conn.Close(ctx)

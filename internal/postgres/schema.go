@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS loom_dedup (
 	at        timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (service, process, event_key)
 );
+-- event says which event with that number the receipt is of (letterEvent.id). NULL is from an
+-- older Loom, or of a letter that does not say it
+ALTER TABLE loom_dedup ADD COLUMN IF NOT EXISTS event text;
+-- dismissed: a dismissal left it, and nothing with that number was settled
+ALTER TABLE loom_dedup ADD COLUMN IF NOT EXISTS dismissed boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS loom_records (
 	service     text NOT NULL,

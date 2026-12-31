@@ -108,7 +108,7 @@ for the row marked *:
   stops there after one.
 - 60 timers and 12 polls read about 15,500 rows of 10,000 due to one instance on PostgreSQL, and 45,000 of
   40,000: each due row once, and as much again for either
-  (`TestTimerPollsReadNoBacklogAgain`).
+  (`TestTimerPollsReadNoBacklogAgain`, which has had pages of 50 instead of 500 since 2026-12-30, and a tenth of the timers: as many pages, in a sixth of the time).
 
 Measured on 2026-12-27 on the same machine, both stores side by side. The test server runs with `fsync` off. For
 v0.223.0 the test files were copied into its tree, as above.
@@ -191,7 +191,10 @@ counts as two connections too, since it can hold two. Counted as one, two timers
 Since 2026-12-30 one timer fires at a time for every client that does not set `TimerConcurrency`, as in v0.223.0. The statement that removes the one that has fired also claims the
 next, of whichever instance has its turn. Before that such a pool was about 20% slower than v0.223.0, which claimed 50 at once.
 
-**With a `MaxConns` of 20, one timer at a time is about 6 percent slower than v0.223.0 without processes, and 7 percent beside 8 of them.** 2,500 timers were due to
+**A service on PostgreSQL with nothing set fires timers about 6 to 7 percent slower than v0.223.0, 0.03 to 0.05 ms for each, and about 9 percent slower on a pool of 4
+beside 8 processes.** The reason is that the order is checked: each claim makes sure that nothing of the same instance goes before the row. On the pool of 4 that is only a part of it (below).
+
+The 6 percent are without processes and the 7 beside 8 of them, with a `MaxConns` of 20. 2,500 timers were due to
 as many instances, each run on a database of its own, and the builds took turns in 10 pairs, each first in half of them. Median (lowest to highest):
 
 | `MaxConns` | Processes | v0.223.0, timers/s | Now, timers/s | Now, against v0.223.0 in the same pair |
@@ -199,8 +202,7 @@ as many instances, each run on a database of its own, and the builds took turns 
 | 20 | none | 1,621 (1,581 to 1,662) | 1,534 (1,513 to 1,561) | 0.94 (0.93 to 0.97) |
 | 20 | 8 | 1,376 (1,347 to 1,411) | 1,280 (1,243 to 1,316) | 0.93 (0.90 to 0.96) |
 
-The runs of one build vary by 1 to 2 percent (standard deviation), and the ranges of the two builds do not meet. That is about 0.03 and 0.05 ms for each timer. Every service on PostgreSQL that
-leaves the setting alone has this. The share is smaller if a timer does more than these, which only write one event. Measured on 2026-12-30 with the server on the same machine as above, `fsync` off. `BenchmarkOneTimer` is this workload. For both builds it was one file that needs none
+The runs of one build vary by 1 to 2 percent (standard deviation), and the ranges of the two builds do not meet. The share is smaller if a timer does more than these, which only write one event. Measured on 2026-12-30 with the server on the same machine as above, `fsync` off. `BenchmarkOneTimer` is this workload. For both builds it was one file that needs none
 of the other tests, as v0.223.0 lacks most of what they use:
 
 ```sh
@@ -251,3 +253,24 @@ functions that each keep a transaction open on the pool and then call `Dispatch`
 | 4 | 2 | 10 | lowered to 3 by `Start`, with a warning |
 | 4 | 2 | 11 | all finish, and the lease and the listener have their connections |
 | 3 | 0 | 3 | without the one more: each waits for the others until its own deadline |
+
+## The look for locked rows asks for the claim's lock
+
+Since 2026-12-30 the look for locked rows asks for `FOR UPDATE`, as the claim does, and takes turns with the claims of its lane. It is
+sent only after a claim was lost. `BenchmarkTimers` against the commit before (`2880ca3`): median timers/s (lowest to highest) of 10 rounds in which the
+builds took turns, on a machine with other work:
+
+| Store | Each timer waits | Processes | Before | After | After against before |
+| --- | --- | --- | --- | --- | --- |
+| PostgreSQL | 0 | none | 2,426 (492 to 3,215) | 2,529 (2,156 to 3,297) | 104% |
+| PostgreSQL | 5 ms | none | 592 (358 to 606) | 590 (511 to 606) | 100% |
+| PostgreSQL | 0 | 8 | 997 (438 to 1,314) | 995 (540 to 1,311) | 100% |
+| PostgreSQL | 5 ms | 8 | 140 (130 to 150) | 146 (135 to 150) | 104% |
+| SQLite | 0 | none | 2,092 (1,052 to 2,715) | 2,103 (1,168 to 2,753) | 101% |
+| SQLite | 5 ms | none | 160 (121 to 164) | 157 (131 to 165) | 98% |
+
+The differences are far smaller than the spread, so none is shown.
+
+```sh
+go test -run '^$' -bench '^BenchmarkTimers$' -benchtime 3x .
+```

@@ -85,6 +85,32 @@ var registerSQLiteFuncs = sync.OnceFunc(func() {
 	}); err != nil {
 		panic("loom: register sqlite loom_lower(): " + err.Error())
 	}
+	// SQLite cannot parse each text that is stored: see Client.member.
+	if err := modernsqlite.RegisterDeterministicScalarFunction("loom_member", 2, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		name, _ := args[1].(string)
+		switch stored := args[0].(type) {
+		case string:
+			return storedMember([]byte(stored), name), nil
+		case []byte:
+			return storedMember(stored, name), nil
+		}
+		return nil, nil
+	}); err != nil {
+		panic("loom: register sqlite loom_member(): " + err.Error())
+	}
+	for name, reads := range map[string]func([]byte) any{"loom_letter_key": storedLetterKey, "loom_retry_named": storedRetryNamed} {
+		if err := modernsqlite.RegisterDeterministicScalarFunction(name, 1, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			switch stored := args[0].(type) {
+			case string:
+				return reads([]byte(stored)), nil
+			case []byte:
+				return reads(stored), nil
+			}
+			return nil, nil
+		}); err != nil {
+			panic("loom: register sqlite " + name + "(): " + err.Error())
+		}
+	}
 	now := func(*modernsqlite.FunctionContext, []driver.Value) (driver.Value, error) {
 		return time.Now().UnixMicro(), nil
 	}

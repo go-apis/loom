@@ -617,7 +617,7 @@ func (b *snapshotBackfill) fold(ctx context.Context, a *AggregateDef, s *Snapsho
 				return f, "", &snapshotFailure{reason: SnapshotIncomplete, version: f.version + 1}
 			}
 			at = Event{Version: e.Version, Type: e.Type}
-			decoded, err := b.reader.decodeEvent(e)
+			decoded, err := b.reader.decodeEvent(ctx, e)
 			if err != nil {
 				return f, "", &snapshotFailure{reason: SnapshotUndecodable, version: at.Version, typ: at.Type}
 			}

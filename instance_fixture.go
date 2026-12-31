@@ -18,6 +18,11 @@ import (
 	"github.com/google/uuid"
 )
 
+// All of this is a trial and may change: capturing an instance, loading it, and
+// replaying it. What does not hold yet is listed at LoadFixture and in
+// docs/notes/instance-replay.md. Use a fixture for debugging, in a store of its
+// own, never in one that holds real data.
+//
 // A fixture is what the store holds of one instance, as a value that can be
 // written to a file and loaded into an empty store of either kind. It is the
 // input of a replay (loomtest.OpenReplay): a build is run on what a real run
@@ -32,10 +37,11 @@ import (
 // endpoint and no command.
 
 // InstanceFixtureFormat is the format CaptureFixture writes, and the only one
-// that LoadFixture reads.
+// that LoadFixture reads. It is part of a trial and may change.
 const InstanceFixtureFormat = 1
 
-// CaptureOptions names what CaptureFixture captures.
+// CaptureOptions names what CaptureFixture captures. It is part of a trial and
+// may change.
 type CaptureOptions struct {
 	Aggregate string
 	Namespace string
@@ -43,6 +49,8 @@ type CaptureOptions struct {
 	// Also names further instances to capture beside this one. The instances
 	// it supervises are captured without being named, and theirs in turn, but
 	// only while their loops run: Loom does not know of one that has ended.
+	// Instances that share a data key, such as a stream and its fork, do not load
+	// together yet (LoadFixture).
 	Also []ChildRef
 	// At is the time of the capture, which a replay starts from. Zero is the
 	// store's time now. Set it to when the store was last in use to capture
@@ -50,7 +58,8 @@ type CaptureOptions struct {
 	At time.Time
 }
 
-// InstanceFixture is one instance captured. It may contain customer data:
+// InstanceFixture is one instance captured. It is part of a trial and may change,
+// its file format too. It may contain customer data:
 // treat a file of it as you would a copy of the store. Its JSON encoding is
 // its file format.
 type InstanceFixture struct {
@@ -159,7 +168,10 @@ func fixtureTableOrder(table string) (order string, ok bool) {
 	return "", false
 }
 
-// CaptureFixture reads everything the store holds of an instance of an
+// CaptureFixture is a trial and may change (what does not hold yet is at
+// LoadFixture). Use what it answers for debugging, in a store of its own.
+//
+// It reads everything the store holds of an instance of an
 // aggregate, and of those it supervises, in one transaction that writes
 // nothing. FixtureOmissions lists what it leaves out. The result can hold
 // customer data: capture an instance only when you need it, and keep the
@@ -407,24 +419,7 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 		return err
 	}
 	if err := r.addIf(ctx, "loom_timers", func(row FixtureRow) bool {
-		var version int
-		_ = json.Unmarshal(row["command_version"], &version) // an older store may lack it
-		name := fixtureText(row["command_type"])
-		if namespace, id, ok := r.c.storedTarget(name, version, []byte(fixtureText(row["command"]))); ok {
-			return r.has(r.target(name), namespace, id.String())
-		}
-		// as timerSQL
-		var stored struct {
-			Namespace *string `json:"namespace"`
-			ID        string  `json:"aggregate_id"`
-		}
-		if fixtureJSON(row["command"], &stored) != nil {
-			return false
-		}
-		if stored.Namespace == nil {
-			stored.Namespace = ptr(fixtureText(row["namespace"]))
-		}
-		return r.has(r.target(name), *stored.Namespace, stored.ID)
+		return r.goesTo(row, fixtureText(row["namespace"]))
 	}, `service=$1 AND `+r.c.isAsked(names, bind), args...); err != nil {
 		return err
 	}
@@ -457,8 +452,7 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 	}
 	batches := map[string]bool{}
 	if err := r.addIf(ctx, "loom_batch_items", func(row FixtureRow) bool {
-		var stored CommandBase
-		if fixtureJSON(row["command"], &stored) != nil || !r.has(r.target(fixtureText(row["command_type"])), stored.Namespace, stored.AggregateID.String()) {
+		if !r.goesTo(row, "") {
 			return false
 		}
 		batches[fixtureText(row["batch_id"])] = true
@@ -467,6 +461,32 @@ func (r *fixtureCapture) commands(ctx context.Context) error {
 		return err
 	}
 	return r.addIf(ctx, "loom_batches", func(row FixtureRow) bool { return batches[fixtureText(row["id"])] }, `service=$1`, service)
+}
+
+// goesTo says whether the command that a row stores is for a captured instance.
+func (r *fixtureCapture) goesTo(row FixtureRow, namespace string) bool {
+	var version int
+	_ = json.Unmarshal(row["command_version"], &version) // an older store may lack it
+	return r.commandGoesTo(fixtureText(row["command_type"]), version, []byte(fixtureText(row["command"])), namespace)
+}
+
+// commandGoesTo asks a stored command itself, as whoever dispatches it does. If this build
+// cannot read it, its JSON has to say it, as in timerSQL: namespace is for one that names none.
+func (r *fixtureCapture) commandGoesTo(name string, version int, command []byte, namespace string) bool {
+	if namespace, id, ok := r.c.storedTarget(name, version, command); ok {
+		return r.has(r.target(name), namespace, id.String())
+	}
+	var stored struct {
+		Namespace *string `json:"namespace"`
+		ID        string  `json:"aggregate_id"`
+	}
+	if json.Unmarshal(command, &stored) != nil {
+		return false
+	}
+	if stored.Namespace == nil {
+		stored.Namespace = &namespace
+	}
+	return r.has(r.target(name), *stored.Namespace, stored.ID)
 }
 
 // target names the aggregate that a stored command is for, if it is one.
@@ -482,17 +502,18 @@ func (r *fixtureCapture) target(command string) string {
 func (r *fixtureCapture) letters(ctx context.Context) error {
 	ours := func(row FixtureRow) bool {
 		var parked struct {
-			Aggregate   string      `json:"aggregate_type"`
-			Namespace   string      `json:"namespace"`
-			ID          string      `json:"aggregate_id"`
-			CommandType string      `json:"command_type"`
-			Command     CommandBase `json:"command"`
+			Aggregate   string          `json:"aggregate_type"`
+			Namespace   string          `json:"namespace"`
+			ID          string          `json:"aggregate_id"`
+			CommandType string          `json:"command_type"`
+			Version     int             `json:"command_version"` // absent (parked before it was kept): 1
+			Command     json.RawMessage `json:"command"`
 		}
 		if fixtureJSON(row["envelope"], &parked) != nil {
 			return false
 		}
 		if parked.CommandType != "" {
-			return r.has(r.target(parked.CommandType), parked.Command.Namespace, parked.Command.AggregateID.String())
+			return r.commandGoesTo(parked.CommandType, parked.Version, parked.Command, "")
 		}
 		return r.has(parked.Aggregate, parked.Namespace, parked.ID)
 	}
@@ -690,7 +711,20 @@ func fixtureJSON(raw json.RawMessage, into any) error {
 	return json.Unmarshal([]byte(fixtureText(raw)), into)
 }
 
-// LoadFixture writes a fixture's rows into this client's store, exactly as
+// LoadFixture is a trial and may change. Use it for debugging, in a store of its
+// own, never in one that holds real data. These do not hold yet
+// (docs/notes/instance-replay.md says what you see and what to do instead):
+//
+//   - If the newest events of the store were deleted after a process had passed
+//     them, that process passes over new events in silence.
+//   - Instances that share a data key do not load together: a stream and its fork,
+//     two forks of one, or two with the same ID in one namespace.
+//   - A new dead letter can get the ID of a dismissed one, and then cannot be
+//     dismissed.
+//   - On PostgreSQL, an erased field can fail to open if v0.223.0 or older gave the
+//     stream a new key less than 5 seconds after the event.
+//
+// It writes a fixture's rows into this client's store, exactly as
 // they were captured: events keep their global_seq and times theirs. The
 // store must be migrated and empty, and the client not started, so call it
 // between Migrate and Start. Do not load a fixture into a store that a service

@@ -43,7 +43,11 @@ func (c *Client) appendEvents(ctx context.Context, tx Tx, evts []*Event) error {
 			return fmt.Errorf("marshal %s: %w", e.Type, err)
 		}
 		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
-			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, def.PII); err != nil {
+			fields := def.PII
+			if copied, ok := e.Data.(json.RawMessage); ok { // by a fork, as the log has it
+				fields = unsealed(copied, fields)
+			}
+			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, fields); err != nil {
 				return err
 			}
 		}

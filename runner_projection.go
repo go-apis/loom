@@ -100,7 +100,7 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 			// start clean and commit only the events before the failure
 			tx.Rollback(ctx)
 			pos.forget()
-			if errors.Is(err, errKeyReplaced) {
+			if err == errKeyReplaced {
 				// not the event's fault: read it again with the key there is
 				c.clearKeyCache()
 				c.fan.flush()
@@ -312,14 +312,14 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		return 0, err
 	}
 
-	evts, err := c.readLog(ctx, tx, failingSeq-1, 1)
+	evts, err := c.readLogFor(ctx, tx, failingSeq-1, 1)
 	if err != nil {
 		return 0, err
 	}
 	if len(evts) == 0 || evts[0].GlobalSeq != failingSeq {
 		return 0, fmt.Errorf("loom: %s stalled at seq %d, which is not in the log", runner, failingSeq)
 	}
-	evt, err := c.decodeEvent(evts[0])
+	evt, err := c.decodeEvent(ctx, evts[0])
 	if err != nil { // undecodable is one way to stall: park the raw payload
 		raw := *evts[0]
 		raw.Data = json.RawMessage(raw.raw)

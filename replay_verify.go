@@ -255,7 +255,7 @@ func (c *Client) replayOrigin(ctx context.Context, q querier, a *AggregateDef, a
 			if version != e.Version {
 				return docs, ReplayIncomplete
 			}
-			e, err = c.decodeEvent(e)
+			e, err = c.decodeEvent(ctx, e)
 			if err != nil || state.Fold(e.Type, e.Data) != nil {
 				return docs, ReplayUnavailable
 			}

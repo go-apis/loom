@@ -206,7 +206,7 @@ func TestAnUndecodableEventKeepsItsEnvelope(t *testing.T) {
 				r.letters(0)
 				redrove := took
 				took = nil
-				want, err := r.eventFromEnvelope(&env)
+				want, err := r.eventFromEnvelope(t.Context(), &env)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -489,5 +489,72 @@ func TestAPanicOfLoomsOwnInATimer(t *testing.T) {
 			}
 			r.ran("Billed@0")
 		})
+	})
+}
+
+// TestTheLastReleaseReadsALetterWithoutData parks events that cannot be decoded and of which the letter has no data, and then
+// reads each letter as v0.223.0 does, whose watchdog may take it after a rollback. An upcast that looks at the first byte gets the null that
+// v0.223.0 writes itself, and answers an error. Without it the upcast panics, and takes the process with it each time. This
+// release still knows that there is no data.
+func TestTheLastReleaseReadsALetterWithoutData(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for what, is := range map[string]struct {
+			data    string
+			refused string // the redrive of this release
+			onlyPG  bool   // SQLite holds the data
+		}{
+			"broken JSON":           {data: `{`, refused: "could not hold its data"},
+			"no data":               {refused: "the event has no data"},
+			"data with a zero byte": {data: `{"n":"\u0000"}`, refused: "could not hold its data", onlyPG: true},
+		} {
+			t.Run(what, func(t *testing.T) {
+				t.Parallel()
+				r := newDeliveryRig(t, store)
+				r.ladder = []time.Duration{time.Minute}
+				r.deploy(r.process(r.reaction(0, "Billed")))
+				def := r.reg.eventDef("Billed")
+				upcast := func(data []byte) ([]byte, error) {
+					if data[0] != '{' || is.onlyPG {
+						return nil, errors.New("an object was expected")
+					}
+					return data, nil
+				}
+				def.SchemaVersion, def.Upcasts = 2, map[int]UpcastFunc{1: upcast}
+				if err := r.bus.handler(t.Context(), &Envelope{Service: "billing", Namespace: "ns", AggregateID: uuid.NewString(), GlobalSeq: 7, Type: "Billed", SchemaVersion: 1,
+					Data: json.RawMessage(is.data)}); err != nil {
+					t.Fatal(err)
+				}
+				letter := r.letters(1)[0]
+				if n := countResource(t, r.Client, `SELECT count(*) FROM loom_dead_letters WHERE redrive_at IS NOT NULL`); n != 1 {
+					t.Fatal("the ladder does not take the letter")
+				}
+
+				// openEnvelope and decode of v0.223.0, for an event without @pii fields
+				var parked struct {
+					Event
+					Data json.RawMessage `json:"data"`
+				}
+				if err := json.Unmarshal(letter.Envelope, &parked); err != nil {
+					t.Fatal(err)
+				}
+				if parked.Type != "Billed" || parked.Service != "billing" || parked.GlobalSeq != 7 || parked.SchemaVersion != 1 {
+					t.Errorf("v0.223.0 reads %+v", parked.Event)
+				}
+				if !is.onlyPG || store.Postgres() {
+					if string(parked.Data) != "null" {
+						t.Fatalf("v0.223.0 reads the data %q in %s", parked.Data, letter.Envelope)
+					}
+				}
+				if _, err := upcast(parked.Data); err == nil {
+					t.Error("v0.223.0 upcasts it")
+				}
+
+				if err := r.RedriveDeadLetter(t.Context(), letter.ID); err == nil || (!is.onlyPG || store.Postgres()) && !strings.Contains(err.Error(), is.refused) {
+					t.Errorf("the redrive answers %v", err)
+				}
+				r.ran()
+				r.letters(1)
+			})
+		}
 	})
 }

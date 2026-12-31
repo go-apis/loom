@@ -193,7 +193,7 @@ func closeEvent(t *testing.T, c *Client) *Event {
 	if err != nil || len(evts) != 1 {
 		t.Fatalf("%d events: %v", len(evts), err)
 	}
-	evt, err := c.decodeEvent(evts[0])
+	evt, err := c.decodeEvent(t.Context(), evts[0])
 	if err != nil {
 		t.Fatal(err)
 	}

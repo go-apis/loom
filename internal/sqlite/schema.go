@@ -686,6 +686,12 @@ const LoopContentionColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN handoff_co
 const DeadLetterFailureColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN workflow_failure text;`
 const DeadLetterClaimColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redrive_claim text;`
 const DeadLetterRedrivingColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redriving_until timestamp;`
+
+// DedupEventColumnDDL is for which event with that number the receipt is of. NULL is from an older Loom, which does not say.
+const DedupEventColumnDDL = `ALTER TABLE loom_dedup ADD COLUMN event text;`
+
+// DedupDismissedColumnDDL marks the receipt that a dismissal left.
+const DedupDismissedColumnDDL = `ALTER TABLE loom_dedup ADD COLUMN dismissed boolean NOT NULL DEFAULT false;`
 const DeadLetterRetryKeyColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN retry_key text;`
 const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_attempts integer NOT NULL DEFAULT 0;`
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`

@@ -325,9 +325,10 @@ func TestADismissedDeliveryNeverRuns(t *testing.T) {
 				r := a.deliveryRig
 				p := answering(r.process(r.reaction(version, "Billed")))
 				r.deployBoth(p)
-				comes := func() {
+				bill := uuid.NewString()
+				comes := func() { // the same event each time
 					t.Helper()
-					r.ok(r.bus.handler(ctx, &Envelope{Service: "billing", Namespace: "ns", AggregateType: "Bill", AggregateID: uuid.NewString(),
+					r.ok(r.bus.handler(ctx, &Envelope{Service: "billing", Namespace: "ns", AggregateType: "Bill", AggregateID: bill,
 						Version: 1, GlobalSeq: 7, Type: "Billed", SchemaVersion: 1, At: "2026-12-29T10:00:00+24:00", Data: json.RawMessage(`{}`)}))
 				}
 				run := fmt.Sprintf("Billed@%d", version)

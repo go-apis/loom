@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/google/uuid"
 )
 
@@ -163,8 +164,8 @@ func (c *Client) MigrateWorkflow(ctx context.Context, ref ChildRef, req Workflow
 
 // refuseWorkflow makes a record that of a refusal for cause, and writes it.
 func (c *Client) refuseWorkflow(ctx context.Context, r *WorkflowRecord, cause error, write bool) error {
-	r.Outcome, r.Error = workflowRefused, storableText(cause.Error())
-	err := fmt.Errorf("%w: %w", ErrWorkflowMigrationRefused, cause)
+	r.Outcome, r.Error = workflowRefused, keptText(cause)
+	err := errorf("%w: %w", ErrWorkflowMigrationRefused, cause)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if r.At.IsZero() {
@@ -320,9 +321,10 @@ func (m *workflowMigration) ask(ctx context.Context, migrate LookFunc) (said *lo
 	cmds, err = func() (cmds []Command, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("the migration panicked: %v", r)
+				text := panics.Text(r)
+				err = fmt.Errorf("the migration panicked: %s", text)
 				c.log.ErrorContext(ctx, "workflow migration panicked", "aggregate", in.aggregate, "namespace", in.namespace, "id", in.id,
-					"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+					"panic", text, "stack", string(debug.Stack()))
 			}
 		}()
 		return migrate(context.WithValue(WithLooking(withReader(ctx, c), told), lookSaidKey{}, said))

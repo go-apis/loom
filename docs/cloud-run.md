@@ -114,14 +114,17 @@ Each started client reserves:
 
 So a client keeps up to three connections for as long as it runs or leads.
 
+**Do not wait, inside an open transaction, for something that a timer or a process has to do first.** This holds for a handler, a
+reaction, a `Client.Every` function and any other code, and for every setting, also for one timer at a time. The store cannot see such
+a wait, and it can last for ever. `v0.223.0` got through some that this release does not, so look for such code before you upgrade.
+Commit first, then wait ([two examples, and what to do](#waits-inside-a-transaction)).
+
 **One timer fires at a time**, for every client, on every pool and on both stores, as in `v0.223.0`, unless
 `Config.TimerConcurrency` is set above 1. Timers are commands that are due, schedules, `Client.Every` functions
 and `@retry` reactions together. A slow one delays all the rest, and `Start` logs a line that says so and how to change it.
 
 **Side by side is what a service asks for by setting `TimerConcurrency`, and it takes something on with it**: functions and
-reactions that run at once must guard what they share, and must not wait in a transaction for something that another timer or a
-process has to do first. The store cannot see such a wait, and no number of connections ends it. An example is a function that
-waits in its transaction until `Client.RunnersBehind` has nothing left, while what is behind waits for a row of that transaction.
+reactions that run at once must guard what they share, and more of them can meet in a [wait inside a transaction](#waits-inside-a-transaction).
 
 Timers and process steps can keep more connections, and need a second one meanwhile. A command's
 handler runs in its transaction, and may read through the client (`Client.Load`, where
@@ -147,7 +150,7 @@ This is what each client needs. The last two columns count only if `TimerConcurr
 | The client | Kept | Least that `Start` accepts | No [limit](#limits-of-a-small-pool) from | Room for 2 timers from | Room for 8 timers from |
 | --- | --- | --- | --- | --- | --- |
 | has no local process, hook or resource runner | 1 | 3 | 3 | 6 | 18 |
-| has hooks, and no local process | 2 | 4 | 4 | 7 | 19 |
+| has hooks (`RedriveLadder`, `OnDeadLetter`, `OnRunnerLag`, `OnEffectInDoubt`), and no local process | 2 | 4 | 4 | 7 | 19 |
 | has one local process | 2 | 4 | 5 | 9 | 21 |
 | has two local processes | 2 | 4 | 6 | 11 | 23 |
 | has three local processes | 2 | 4 | 7 | 13 | 25 |
@@ -156,15 +159,48 @@ This is what each client needs. The last two columns count only if `TimerConcurr
 
 With many processes a lower `StepConcurrency` leaves room for two timers on a smaller pool: with 2 from 11 on.
 
-A client that can also take the lease for held resources keeps one more, and `Start` accepts 5 at least.
+A client without a local process or hook counts as one with hooks if an earlier build left an unfinished delivery of one of the service's own events, as when the process was
+taken out of the build: it then takes the process lease to see to it. `Start` looks for that in the store, so the least can be 4 on one start and 3 on another.
+
+A client that can also take the lease for held resources keeps one more, so the least that `Start` accepts is one higher.
+
+**To set a size without counting: 5 is always enough for `Start`, or 5 + `StepConcurrency` if that is set.** That is three kept connections, one for a timer, and one to work with
+or for a reaction, and one for each further reaction.
 
 A `TimerConcurrency` that does not fit is lowered to what does, and never takes a place from the processes: a reaction may wait for a timer that waits for
 another reaction. `Start` then logs one warning with the number that was asked for, the one that fires, and the `MaxConns` that has room
 (`enough_for_asked`). With `MaxConns: 8`, `TimerConcurrency: 2` and eight processes, four processes react and one timer fires at a time, and 23 would do for two.
 
-`Start` refuses a pool that is below the least in the table, or too small for a `StepConcurrency` above 1, and names the smallest one that
-works. For the second that is kept + process steps + 1 for the timer + 1, as each counts as one connection beside a single timer. These are the least at which nothing hangs,
+`Start` refuses a pool that is below the least in the table, or too small for a `StepConcurrency` above 1 in a client with two or more processes, and names the smallest one that
+works. With one process it is the least in the table, whatever `StepConcurrency` says. With two or more it is kept + process steps + 1 for the timer + 1, as each counts as one connection beside a single timer. These are the least at which nothing hangs,
 not recommended sizes.
+
+### Waits inside a transaction
+
+A transaction that is open holds something: the rows that it has changed, and a connection. If its code waits for a timer or a process
+that needs one of these first, neither goes on. PostgreSQL ends a deadlock only between transactions that wait for each other's locks. This
+one waits in its own code, so nothing ends it. A larger pool or a higher `TimerConcurrency` does not rule it out.
+
+Two examples on PostgreSQL, with one timer at a time:
+
+- **Another timer cancels the same timer.** A transaction cancels timer A, which is due, and so holds its row. Then it waits until timer B has fired, a
+  later one of the same instance. B waits for A for 30 seconds, to keep the order of the instance. Meanwhile timer C of another instance, due after B, starts, and
+  its command cancels A too. It waits for the row and has the only slot, so B never fires.
+- **More than 500 cancelled timers.** A transaction cancels more than 500 due timers of one instance, and waits for a later one of that instance. Loom counts
+  the 30 seconds for 500 such rows at most, so the later one waits for the end of the transaction, which never comes.
+
+**`v0.223.0` got through both.** It kept no order for an instance, so it passed over the locked rows and fired the later timer at once. Other such waits last for ever there
+too, such as a function that waits in its transaction until `Client.RunnersBehind` has nothing left, while what is behind waits for a row of that
+transaction. On SQLite, which has one writer, nothing else can write until the transaction ends, in either release.
+
+**Before you upgrade, look for code that waits between the begin and the commit of a transaction**: a poll, a sleep, a channel, or `Client.RunnersBehind`. A command's
+handler and a policy always run in one. The commands of one `Dispatch` share one, and so do those that a reaction returns, so none of them may wait for what an earlier
+one holds up.
+
+**What to do in place of it: commit first, then wait.**
+
+- End the transaction that cancels, arms or writes. Wait after that, with a deadline.
+- Or do not wait: have the timer's command, or the process, record an event, and do the rest in a reaction to it.
 
 ### Limits of a small pool
 

@@ -585,3 +585,145 @@ func TestSchedulesAreWrittenWhileTimersAreAlwaysDue(t *testing.T) {
 		}
 	})
 }
+
+// handOver is a fire whose command, a, has run, and that asks for the next timer.
+type handOver struct {
+	r timersByHand
+	c *Client
+	f timerFired
+}
+
+// answer is what the runner says to that. The fire has yet to be told.
+func (h handOver) answer() *timerRow {
+	answer := make(chan *timerRow, 1)
+	h.r.finished(timerFired{row: h.f.row, next: answer})
+	return <-answer
+}
+
+// countedHandOvers counts the statements that claim the next timer.
+type countedHandOvers struct {
+	Storage
+	n atomic.Int64
+}
+
+func (s *countedHandOvers) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	if handsOver(ctx) {
+		s.n.Add(1)
+	}
+	return s.Storage.QueryRow(ctx, sql, args...)
+}
+
+// A fire that asks for the next timer runs on the newest build. If that is no longer so when the answer is given, when it is taken
+// or once the next one is claimed, the next one is the newer build's: it is due in the store, unclaimed, and not forgotten here,
+// should that build go again.
+func TestASupersededRunnerTakesNoOtherTimer(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // it hands nothing over
+		}
+		for when, supersede := range map[string]func(*testing.T, handOver){
+			"before the answer": func(t *testing.T, h handOver) {
+				h.c.superseded.Store(true)
+				next := h.answer()
+				h.f.next <- next
+				if next != nil {
+					t.Fatalf("a superseded runner handed over %q", next.key)
+				}
+			},
+			"after the answer": func(t *testing.T, h handOver) {
+				next := h.answer()
+				h.c.superseded.Store(true)
+				h.f.next <- next
+				if next == nil || next.key != "b" {
+					t.Fatalf("handed over %+v, want b", next)
+				}
+			},
+			"while the claim waits": func(t *testing.T, h handOver) {
+				tx, err := h.c.db.Begin(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(context.Background())
+				if _, err := tx.Exec(t.Context(), `SELECT 1 FROM loom_timers WHERE key = 'a' FOR UPDATE`); err != nil {
+					t.Fatal(err)
+				}
+				h.r.finished(h.f)
+				eventually(t, "the claim to wait for the timer that fired", func() bool { return locksWaited(t, h.c) > 0 })
+				h.c.superseded.Store(true)
+			},
+		} {
+			for _, sameLane := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, of the same instance %t", when, sameLane), func(t *testing.T) {
+					c := openCloseTest(t, timerConfig(store.Another(t)))
+					claims := &countedHandOvers{Storage: c.db}
+					c.db = claims
+					var mu sync.Mutex
+					var ran []string
+					record := func(name string) error {
+						mu.Lock()
+						defer mu.Unlock()
+						ran = append(ran, name)
+						return nil
+					}
+					want := func(names ...string) {
+						t.Helper()
+						mu.Lock()
+						defer mu.Unlock()
+						if !slices.Equal(ran, names) {
+							t.Fatalf("ran %q, want %q", ran, names)
+						}
+					}
+					first, second := timerNoteTo(t, record), timerNoteTo(t, record)
+					if sameLane {
+						second = first
+					}
+					due := nowUTC().Add(-time.Hour).Truncate(time.Microsecond)
+					timerSchedule(t, c, first("a"), due, "a")
+					timerSchedule(t, c, second("b"), due.Add(time.Second), "b")
+					r := timersOf(t, c, 1)
+					took := func() timerFired {
+						t.Helper()
+						select {
+						case f := <-r.done:
+							return f
+						case <-time.After(30 * time.Second):
+							t.Fatal("the fire says nothing")
+							return timerFired{}
+						}
+					}
+					r.step()
+					f := took()
+					if f.next == nil || f.row.key != "a" {
+						t.Fatalf("%+v does not ask for the next timer", f)
+					}
+					supersede(t, handOver{r: r, c: c, f: f})
+					f = took()
+					if f.err != nil || f.next != nil {
+						t.Fatalf("the fire goes on, or failed: %+v", f)
+					}
+					r.finished(f)
+					want("a")
+					if n := claims.n.Load(); (n == 0) == (when == "while the claim waits") {
+						t.Fatalf("%d claims of the next timer", n)
+					}
+					r.fires()
+					if n := countResource(t, c, `SELECT count(*) FROM loom_timers`); n != 1 || !r.dueAt("b").Equal(due.Add(time.Second)) {
+						t.Fatalf("%d timers are left, and b is due at %s", n, r.dueAt("b"))
+					}
+					c.superseded.Store(false)
+					r.untilIdle()
+					want("a", "b")
+				})
+			}
+		}
+	})
+}
+
+// locksWaited is how many statements in the client's database wait for a lock.
+func locksWaited(t *testing.T, c *Client) (n int) {
+	t.Helper()
+	if err := c.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

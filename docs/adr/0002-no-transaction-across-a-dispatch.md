@@ -77,8 +77,9 @@ together.
 
 A panic is a failure too, in a handler, in a reaction, or in what decodes a command or an event. (Changed 2026-12-29: up to v0.223.0
 it ended the process, and the next one came to the same row and the same panic.) A command is parked with it, a schedule or a
-`Client.Every` function has its next tick, and a reaction that panics has used one attempt of its `@retry`. The log has the stack. This holds for the work of
-timers. A reaction whose last attempt panicked is parked, and `Config.RedriveLadder` leaves it to an operator: in a redrive nothing catches the panic. A panic in the first attempts at a reaction, or in a projection, still ends the process.
+`Client.Every` function has its next tick, and a reaction that panics has used one attempt of its `@retry`. The log has the stack, and in a service
+with `@pii` fields only the log has the text of the panic. This holds for the work of
+timers and for the commands of a batch, where it is a failed item. A reaction whose last attempt panicked is parked, and `Config.RedriveLadder` leaves it to an operator: in a redrive nothing catches the panic. A panic in the first attempts at a reaction, or in a projection, still ends the process.
 
 We chose the lease over the goal statement's `DELETE … RETURNING` claim,
 which would delete the rows and commit before firing. With that claim, a
@@ -164,13 +165,16 @@ index `loom_timers_lane` answers this with one short look, however many rows are
 Known limits of when a timer fires, and of the order. v0.223.0 has each of them too, or keeps no such order at all
 ([what it does](../measurements/release-candidate/results/timer-limits-v0.223.0.txt)):
 
-- On PostgreSQL a due row that another transaction holds locked, such as one that arms or cancels the same key and does not
+- On PostgreSQL a due row that another transaction holds locked, with any row lock (also `FOR SHARE` or `FOR KEY SHARE`), such as one that arms or cancels the same key and does not
   end, cannot fire until that transaction ends. Later commands to the same instance wait for it for 30 seconds, to keep the order, counted from when the runner
   first found the row locked. At the next poll after that it passes over that row, logs one warning with its key, and fires what is behind it. So a transaction that itself waits for one of
   those, such as one that cancels a due timer and whose next command waits until a later one has fired, goes on after that time. If the lock ends
   first, the order is kept. If it ends later without a commit, the row that was passed over fires after those behind it. v0.223.0 passes over such a row at once, and fires those behind it.
   The runner keeps the count in memory. It ends when the row is found unlocked, claimed, gone or armed anew, and another client, or this one after a restart, counts from the start.
   It counts 500 locked rows at most. What is behind one that it does not count waits until the lock ends (`timer_locked.go`).
+- So a transaction whose own code waits for something that a timer or a process has to do first can still wait for ever, with every setting: if it cancels more
+  than 500 due timers of one instance and waits for a later one, or if another timer cancels the same timer meanwhile, which then waits for the row in the only slot.
+  v0.223.0 got through both. Code must commit first and then wait ([what to do](../cloud-run.md#waits-inside-a-transaction)).
 - A row that is claimed is not passed over, since its command may be under way. If a transaction cancels that timer, or arms it again, and does not end, the
   client that fired it cannot delete the row, and that fire keeps its slot until the transaction ends. With one timer at a time nothing else fires in that client
   meanwhile, as in v0.223.0. Other clients fire later commands to the same instance once the lease of 5 minutes and then the 30 seconds are over. In v0.223.0 they do not wait.
@@ -322,6 +326,14 @@ leased `fire_at` and `command`:
   backoff).
 - On the `max`-th failure, or a row that cannot be fired at all: park the
   event and delete the row.
+
+A row is a retry by its `command_type`, never by its key alone: `WithKey` can give an ordinary timer the key
+of a retry, `loom:retry:process:<name>/<service>:<global_seq>`. Such a timer settles no delivery. If a retry then
+has to be armed under that key, the timer stays and the event is parked, as a dead letter that names the timer's command and the key. The same goes for a key that a retry has whose record is not of this event and process, as that of another event with the same source and number.
+v0.223.0 armed nothing there and passed the event, and a process with `@retry` or effects did not even react to it.
+
+Known limit: a command that is armed with the key of a retry that waits already replaces it, as any timer replaces the one
+that had its key, and `CancelTimer` with that key cancels it. The reaction does not run again then. v0.223.0 does the same.
 
 ### Audit of the other runners
 

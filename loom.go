@@ -111,6 +111,8 @@ type Event struct {
 	key *dataKey
 	// unkept is what a dead letter of the event cannot hold, and why (parkUndecoded).
 	unkept string
+	// is says which event it is (eventID), if its members do not (envelopeID), or not once a dead letter has left some out.
+	is string
 }
 
 // ConflictError is returned when an append loses an optimistic-concurrency
@@ -306,7 +308,7 @@ type TableIndex struct {
 func JSONValue(v any) any {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("loom: JSONValue: %w", err)
+		return errorf("loom: JSONValue: %w", err)
 	}
 	return json.RawMessage(raw)
 }

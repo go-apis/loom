@@ -2,6 +2,7 @@ package loom
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -133,6 +134,159 @@ func TestALockedTimerHoldsUpTheNextForSoLong(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+// Whatever lock on its row stops the claim of a timer, that timer is passed over after 30 seconds: also one that others may share.
+func TestASharedLockIsPassedLikeAnyOther(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // it has one writer, and no locked rows
+		}
+		for _, lock := range []string{"FOR KEY SHARE", "FOR SHARE", "FOR NO KEY UPDATE", "FOR UPDATE"} {
+			t.Run(lock, func(t *testing.T) {
+				r := newLockedRig(t, store.Another(t), 1, false)
+				tx := r.holds(`SELECT 1 FROM loom_timers WHERE key = 'a' ` + lock)
+				r.polls()
+				r.passes(2)
+				r.log.want(t)
+				r.warned()
+				r.passes(1)
+				r.log.want(t, "b", "c", "d")
+				r.warned("a")
+				r.passes(2)
+				if err := tx.Rollback(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				r.passes(1)
+				r.log.want(t, "b", "c", "d", "a")
+			})
+		}
+	})
+}
+
+// heldLook keeps the transaction of a look for locked rows open until it may go on.
+type heldLook struct {
+	Storage
+	looked, goesOn chan struct{}
+}
+
+type heldRow func(dest ...any) error
+
+func (r heldRow) Scan(dest ...any) error { return r(dest...) }
+
+func (s *heldLook) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	if strings.Contains(sql, "UPDATE loom_timers") || !strings.Contains(sql, "SKIP LOCKED") {
+		return s.Storage.QueryRow(ctx, sql, args...)
+	}
+	return heldRow(func(dest ...any) error {
+		defer close(s.looked)
+		tx, err := s.Storage.Begin(context.Background())
+		if err != nil {
+			return err
+		}
+		if before, ok := ctx.Value(pgBeforeKey{}).(pgBefore); ok {
+			if _, err := tx.Exec(context.Background(), before.sql, before.args...); err != nil {
+				return errors.Join(err, tx.Rollback(context.Background()))
+			}
+		}
+		err = tx.QueryRow(context.Background(), sql, args...).Scan(dest...)
+		go func() {
+			<-s.goesOn
+			_ = tx.Commit(context.Background())
+		}()
+		return err
+	})
+}
+
+// A look locks the row that it finds free, for a moment. Another runner that comes to the lane just then waits for that, and does not
+// take the row for one that somebody holds: it has its turn in the same poll.
+func TestTwoRunnersThatLookAtOnceLoseNoTurn(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // it has one writer, and no locked rows
+		}
+		t.Run("a look and a claim", func(t *testing.T) {
+			own := store.Another(t)
+			r := newLockedRig(t, own, 1, false)
+			other := openTimerTest(t, timerConfig(own), r.clock)
+			rows, err := other.timerRows(t.Context(), `key = 'a'`)
+			if err != nil || len(rows) != 1 {
+				t.Fatal(rows, err)
+			}
+			look := &heldLook{Storage: other.db, looked: make(chan struct{}), goesOn: make(chan struct{})}
+			other.db = look
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if locked, free := other.lockedTimers(context.Background(), rows[0]); len(locked) != 0 || free == nil || free.key != "a" {
+					t.Errorf("the look found %v locked and %v free", locked, free)
+				}
+			}()
+			select {
+			case <-look.looked:
+			case <-time.After(30 * time.Second):
+				t.Fatal("nothing has looked")
+			}
+			polled := make(chan struct{})
+			ended := make(chan struct{})
+			go func() { // the look ends once the claim waits for it, or did not
+				defer close(ended)
+				defer close(look.goesOn)
+				tick := time.NewTicker(time.Millisecond)
+				defer tick.Stop()
+				for {
+					var waits int
+					err := r.c.pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`).Scan(&waits)
+					if err != nil || waits > 0 {
+						return
+					}
+					select {
+					case <-polled:
+						return
+					case <-tick.C:
+					}
+				}
+			}()
+			r.polls()
+			close(polled)
+			<-ended
+			<-done
+			r.log.want(t, "a", "b", "c", "d")
+		})
+		t.Run("two looks at a locked row", func(t *testing.T) {
+			own := store.Another(t)
+			r := newLockedRig(t, own, 1, false)
+			second := timersOf(t, openTimerTest(t, timerConfig(own), r.clock), 1)
+			poll := func() {
+				t.Helper()
+				r.step()
+				second.step()
+				for len(r.firing)+len(second.firing) > 0 {
+					for _, by := range []timersByHand{r.timersByHand, second} {
+						if len(by.firing) > 0 {
+							by.ends()
+						}
+					}
+				}
+			}
+			tx := r.holds(`SELECT 1 FROM loom_timers WHERE key = 'a' FOR SHARE`)
+			poll()
+			for range 2 {
+				timerAdvance(t, r.clock, lockedPoll)
+				poll()
+			}
+			r.log.want(t)
+			timerAdvance(t, r.clock, lockedPoll)
+			poll()
+			r.log.want(t, "b", "c", "d")
+			if err := tx.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			timerAdvance(t, r.clock, lockedPoll)
+			poll()
+			r.log.want(t, "b", "c", "d", "a")
+		})
 	})
 }
 
@@ -386,6 +540,11 @@ func (s *askedStorage) Query(ctx context.Context, sql string, args ...any) (Rows
 	return s.Storage.Query(ctx, sql, args...)
 }
 
+func (s *askedStorage) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+	s.asked = append(s.asked, rowRecorder{sql: sql, args: args})
+	return s.Storage.QueryRow(ctx, sql, args...)
+}
+
 // Only a lane with a locked row has more to ask, and that reads the lane alone too, however many timers are due.
 func TestAClaimPastALockedTimerReadsItsLaneAlone(t *testing.T) {
 	const timers = 5000
@@ -409,19 +568,23 @@ func TestAClaimPastALockedTimerReadsItsLaneAlone(t *testing.T) {
 			rows[1].over = rows[:1]
 			_, _, _ = c.claimTimer(t.Context(), rows[1], nil, nil)
 			c.db = rec.Storage
-			if strings.Contains(usual, "FOR SHARE") || !strings.Contains(rec.sql, "FOR SHARE") {
+			if locks := func(sql string) int { return strings.Count(sql, "FOR UPDATE SKIP LOCKED") }; locks(usual) != 1 || locks(rec.sql) != 2 {
 				t.Errorf("the usual claim is\n%s\nand past a locked row it is\n%s", usual, rec.sql)
 			}
 			asks := &askedStorage{Storage: c.db}
 			c.db = asks
 			locked, free := c.lockedTimers(t.Context(), rows[0])
 			c.db = asks.Storage
-			if len(locked) != 0 || free == nil || free.key != "n1" || len(asks.asked) != 2 {
+			if len(locked) != 0 || free == nil || free.key != "n1" || len(asks.asked) != 3 {
 				t.Fatal(locked, free, len(asks.asked))
 			}
-			for _, q := range append(asks.asked, *rec) {
+			for i, q := range append(asks.asked, *rec) {
+				index := "loom_timers_lane"
+				if i == 1 { // the free row, which is read by its key
+					index = "loom_timers_pkey"
+				}
 				plan := explainLines(t, c.db, 0, `EXPLAIN `+q.sql, q.args...)
-				if others.MatchString(plan) || !strings.Contains(plan, "loom_timers_lane") {
+				if others.MatchString(plan) || !strings.Contains(plan, index) {
 					t.Errorf("%d instances: the plan is\n%s", instances, plan)
 				}
 			}

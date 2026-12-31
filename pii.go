@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -214,7 +215,7 @@ func (c *Client) currentDEK(ctx context.Context, q querier, namespace string, id
 		if _, err := rand.Read(fresh); err != nil {
 			return nil, err
 		}
-		w, err := c.keys.Wrap(ctx, fresh)
+		w, err := shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Wrap(ctx, fresh) })
 		if err != nil {
 			return nil, err
 		}
@@ -240,8 +241,12 @@ func (c *Client) currentDEK(ctx context.Context, q querier, namespace string, id
 		return nil, err
 	}
 
-	if key.dek, err = c.keys.Unwrap(ctx, wrapped); err != nil {
-		return nil, fmt.Errorf("loom: unwrap data key for %s/%s: %w", namespace, id, err)
+	if refused, _ := ctx.Value(keyRefused{}).(*unwrapError); refused != nil {
+		return nil, refused
+	}
+	key.dek, err = shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Unwrap(ctx, wrapped) })
+	if err != nil {
+		return nil, &unwrapError{wrapf("loom: unwrap data key for %s/%s: %w", namespace, id, err)}
 	}
 	if uncommitted {
 		return key, nil
@@ -310,7 +315,8 @@ func (c *Client) keyHome(ctx context.Context, q querier, namespace string, id uu
 }
 
 // encryptFields seals the named top-level fields of a JSON document under
-// the stream's data key. Already-sealed and null fields pass through.
+// the stream's data key, but for null. What looks sealed is sealed too: it is a value of the service that begins like that. Who has a document
+// with fields that Loom has sealed names the others (unsealed). A field that fields has twice is sealed once.
 //
 // Sealing a field may mint or unwrap the stream's key (dek), a KeyWrapper
 // call that can reach a KMS over the network. Callers that also hold a
@@ -329,7 +335,6 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 		return nil, err
 	}
 	var key *dataKey
-	touched := false
 	redacted := rebuildRedacted(ctx, namespace, id)
 	if redacted {
 		// The rebuild found the stream without a key, and must not make one.
@@ -339,14 +344,16 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 			return nil, err
 		}
 	}
-	for _, f := range fields {
+	for i, f := range fields {
+		if slices.Contains(fields[:i], f) {
+			continue
+		}
 		raw, ok := doc[f]
 		if redacted && key == nil {
 			delete(doc, f)
-			touched = true
 			continue
 		}
-		if !ok || string(raw) == "null" || isSealed(raw) {
+		if !ok || string(raw) == "null" {
 			continue
 		}
 		if key == nil {
@@ -362,11 +369,8 @@ func (c *Client) encryptFields(ctx context.Context, q querier, namespace string,
 		if doc[f], err = key.sealField(raw); err != nil {
 			return nil, err
 		}
-		touched = true
 	}
-	if !touched {
-		return data, nil
-	}
+	// Never data as it came: it can have a field twice, and only the last one is in doc.
 	return json.Marshal(doc)
 }
 
@@ -408,9 +412,27 @@ func (c *Client) decryptFields(ctx context.Context, q querier, namespace string,
 	return json.Marshal(opened)
 }
 
+// sealStored is a document from the store as a dead letter has it: with those of fields sealed that are not yet.
+func (c *Client) sealStored(ctx context.Context, q querier, namespace string, id uuid.UUID, raw json.RawMessage, fields []string) (json.RawMessage, error) {
+	var doc map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &doc)
+	plain := slices.DeleteFunc(unsealed(raw, fields), func(name string) bool { return len(doc[name]) == 0 || string(doc[name]) == "null" })
+	if len(plain) == 0 {
+		return raw, nil
+	}
+	return c.encryptFields(ctx, q, namespace, id, raw, plain)
+}
+
 func isSealed(raw json.RawMessage) bool {
 	var s string
 	return json.Unmarshal(raw, &s) == nil && strings.HasPrefix(s, piiPrefix)
+}
+
+// unsealed are those of fields that data, a document from the store, does not have sealed.
+func unsealed(data []byte, fields []string) []string {
+	var doc map[string]json.RawMessage
+	_ = json.Unmarshal(data, &doc)
+	return slices.DeleteFunc(slices.Clone(fields), func(name string) bool { return isSealed(doc[name]) })
 }
 
 // decryptEventData opens an event payload's @pii fields before decoding.

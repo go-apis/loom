@@ -18,25 +18,26 @@ var (
 
 // These are the column forms in the shared DDL and generated storage declarations.
 var columnPattern = regexp.MustCompile(`^("[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*)\s+((?i:uuid text|jsonb text|double precision|bigint|int|integer|smallint|text|uuid|timestamptz|timestamp|boolean|jsonb|bytea|blob))( NOT NULL)?( GENERATED ALWAYS AS IDENTITY)?( PRIMARY KEY)?( AUTOINCREMENT)?( REFERENCES loom_events\(global_seq\) ON DELETE CASCADE)?(?: DEFAULT (now\(\)|\(now\(\)\)|'[^']*'|[0-9]+|false))?$`)
-var indexKeysPattern = regexp.MustCompile(`^\((?:"?[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)(?:,\s*"?[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)*\)$`)
+var indexKeysPattern = regexp.MustCompile(`^\((?:(?:#|"?)[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)(?:,\s*(?:#|"?)[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)*\)$`)
 
 // resourceDueKey is when an attempt is due.
 const resourceDueKey = "(coalesce(retry_at, opened_at))"
 
 // indexExpressions are the keys of Loom's own indexes that are no columns, each with the
 // name that stands for it here, as indexKeysPattern knows names alone, and as
-// PostgreSQL writes it. Those without that are in an index on SQLite only.
+// PostgreSQL writes it. Those without that are in an index on SQLite only. No column can have
+// a name with a #, or an index of a service's own on such a column would be taken for one of these.
 var indexExpressions = []struct{ key, name, live string }{
-	{resourceDueKey, "due_expression", "COALESCE(retry_at, opened_at)"},
-	{"(" + timerHash + ")", "hash_expression", "hashtextextended(((((service || ' '::text) || " +
+	{resourceDueKey, "#due_expression", "COALESCE(retry_at, opened_at)"},
+	{"(" + timerHash + ")", "#hash_expression", "hashtextextended(((((service || ' '::text) || " +
 		"COALESCE((command ->> 'aggregate_id'::text), ((command -> 'event'::text) ->> 'aggregate_id'::text), ''::text)) || ' '::text) || " +
 		"COALESCE((command ->> 'namespace'::text), ((command -> 'event'::text) ->> 'namespace'::text), namespace)), (0)::bigint)"},
-	{"(" + timerKeyStart + ")", "key_start", "left(key, 100)"},
-	{"(" + timerKeyHash + ")", "key_hash", "hashtextextended(key, (0)::bigint)"},
-	{"(" + sqliteTarget + ")", "target_expression", ""},
-	{"(" + sqliteNamespace + ")", "namespace_expression", ""},
-	{"(" + sqliteClaimText + ")", "sqlite_claim_expression", ""},
-	{"(" + timerClaimText + ")", "claim_expression", "COALESCE((meta ->> 'claimed_until'::text), 'waits'::text)"},
+	{"(" + timerKeyStart + ")", "#key_start", "left(key, 100)"},
+	{"(" + timerKeyHash + ")", "#key_hash", "hashtextextended(key, (0)::bigint)"},
+	{"(" + sqliteTarget + ")", "#target_expression", ""},
+	{"(" + sqliteNamespace + ")", "#namespace_expression", ""},
+	{"(" + sqliteClaimText + ")", "#sqlite_claim_expression", ""},
+	{"(" + timerClaimText + ")", "#claim_expression", "COALESCE((meta ->> 'claimed_until'::text), 'waits'::text)"},
 }
 
 func nameIndexExpressions(keys string) string {

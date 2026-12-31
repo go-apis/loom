@@ -1641,10 +1641,13 @@ func TestOnlyOneAttemptOfADeliveryActs(t *testing.T) {
 			r.say = persistent
 			r.ok(r.deliver(7, "Billed"))
 			r.say = nil
-			a := &attempt{delivery: delivery{process: "notify", service: "billing", seq: 7}, c: r.Client, version: 1}
+			parked := r.letters(1)[0]
+			d, err := r.openLetterDelivery(ctx, r.db, parked.Runner, "", parked.Envelope)
+			r.ok(err)
+			a := &attempt{delivery: *d, c: r.Client, version: 1}
 			evt := bareEvent(&Envelope{Service: "billing", Type: "Billed", GlobalSeq: 7})
 			r.ok(r.react(withAttempt(ctx, a), r.reg.Processes[0].reactionAt(1), evt))
-			_, err := r.RedriveDeadLetterAs(ctx, r.letters(1)[0].ID, WorkflowRedrive{To: 2, Reason: "1 is broken"})
+			_, err = r.RedriveDeadLetterAs(ctx, r.letters(1)[0].ID, WorkflowRedrive{To: 2, Reason: "1 is broken"})
 			if !errors.Is(err, ErrWorkflowMigrationRefused) || !strings.Contains(err.Error(), "settled") {
 				t.Fatalf("moved: %v", err)
 			}
@@ -1665,9 +1668,9 @@ func TestOnlyOneAttemptOfADeliveryActs(t *testing.T) {
 				r := store.rig(t)
 				r.deploy(r.process(r.reaction(0, "Billed")))
 				var lost error
-				r.say = func(ctx context.Context, _ int, _ *Event) error {
+				r.say = func(ctx context.Context, _ int, evt *Event) error {
 					other := r.another(r.process(r.reaction(1, "Billed")))
-					_, a, err := other.beginDelivery(ctx, other.reg.Processes[0], delivery{process: "notify", service: "billing", seq: 7}, "Billed", 1, nil)
+					_, a, err := other.beginDelivery(ctx, other.reg.Processes[0], other.eventDelivery("process:notify", evt), "Billed", 1, nil)
 					r.ok(err)
 					tx, err := other.db.Begin(ctx)
 					r.ok(err)
@@ -2880,18 +2883,39 @@ func rowsHaveOneOwner(t *testing.T, store deliveryStore) {
 		}
 	})
 
-	t.Run("a receipt comes as the bus begins", func(t *testing.T) {
-		t.Parallel()
-		r := store.rig(t)
-		r.deploy(r.process(r.reaction(1, "Billed")))
-		whole := r.through(&beforeSQL{Storage: r.db, match: func(sql string) bool { return strings.Contains(sql, "INSERT INTO loom_delivery_versions") }, run: func() {
-			r.exec(`INSERT INTO loom_dedup (service, process, event_key) VALUES ($1,'notify','billing:7')`)
-		}})
-		r.ok(r.deliver(7, "Billed"))
-		r.through(whole)
-		r.ran()
-		r.kept(0)
-	})
+	// It comes after the bus has looked for one. v0.223.0 does not look again: one that does not say of which event it is ends nothing.
+	for _, names := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a receipt comes as the bus begins, and names the event %v", names), func(t *testing.T) {
+			t.Parallel()
+			r := store.rig(t)
+			r.deploy(r.process(r.reaction(1, "Billed")))
+			own := delivery{process: "notify", service: "billing", seq: 7}
+			if names {
+				r.say = persistent
+				r.ok(r.deliver(7, "Billed"))
+				r.runs, r.say = nil, nil
+				d, err := r.openLetterDelivery(ctx, r.db, "process:notify", "", r.letters(1)[0].Envelope)
+				r.ok(err)
+				own = *d
+				r.exec(`DELETE FROM loom_dead_letters WHERE service=$1`)
+				r.exec(`DELETE FROM loom_delivery_versions WHERE service=$1`)
+			}
+			whole := r.through(&beforeSQL{Storage: r.db, match: func(sql string) bool { return strings.Contains(sql, "INSERT INTO loom_delivery_versions") }, run: func() {
+				_, err := writeReceipt(ctx, r.db, own, "true", "shop", "notify", "billing:7")
+				r.ok(err)
+			}})
+			r.ok(r.deliver(7, "Billed"))
+			r.through(whole)
+			if names {
+				r.ran()
+			} else {
+				r.ran("Billed@1")
+				r.ok(r.deliver(7, "Billed"))
+				r.ran()
+			}
+			r.kept(0)
+		})
+	}
 }
 
 // TestDeliveryAttemptsHaveOneOwner is the same for the records of
@@ -3191,7 +3215,8 @@ func attemptsHaveOneOwner(t *testing.T, store deliveryStore) {
 		}
 	}
 
-	// A build without versions, as v0.223.0, writes the receipt alone. Nobody leads this service.
+	// A build without versions writes the receipt alone. That of v0.223.0 does not say of which event it is, and ends
+	// nothing (TestAReceiptThatNamesNoEventEndsNoAttempt). Nobody leads this service.
 	for _, how := range []string{"once", "commands", "nothing", "a crash"} {
 		t.Run("a receipt comes while the bus is at a version, "+how, func(t *testing.T) {
 			t.Parallel()
@@ -3201,8 +3226,8 @@ func attemptsHaveOneOwner(t *testing.T, store deliveryStore) {
 				p = answering(p)
 			}
 			r.deploy(p)
-			r.say = func(ctx context.Context, version int, _ *Event) error {
-				if err := r.markProcessed(ctx, "notify", "billing:7"); err != nil {
+			r.say = func(ctx context.Context, version int, evt *Event) error {
+				if _, err := writeReceipt(ctx, r.db, r.eventDelivery("process:notify", evt), "true", "shop", "notify", "billing:7"); err != nil {
 					return err
 				}
 				switch how {

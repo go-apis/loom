@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +18,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/panics"
 )
 
 // What operators see of the reactions that wait in loom_timers (retry.go).
@@ -118,7 +122,11 @@ func (c *Client) Retries(ctx context.Context, f RetryFilter) (RetryPage, error) 
 		record, mark, holder = `CASE WHEN json_valid(command) THEN json_remove(command, '$.event.data') ELSE command END`, `fire_at`, `COALESCE(`+timerSQLite.by+`, '')`
 		sealed = `CASE WHEN json_valid(command) THEN ` + sealed + ` ELSE CAST(command AS TEXT) LIKE '%"` + piiPrefix + `%' END`
 	}
-	asks := c.timerSQL()
+	asks := *c.timerSQL()
+	if c.pool == nil { // which gives up at 1,000 levels: so Go reads what the filter asks for, as it reads the page
+		event := c.member(`command`, `event`)
+		asks.process, asks.eventOf, asks.target = c.member(`command`, `process`), c.member(event, `aggregate_type`), c.member(event, `aggregate_id`)
+	}
 	args := []any{c.reg.Service, retryTimerType, f.After}
 	where := ""
 	match := func(expr, value string) {
@@ -197,13 +205,11 @@ func (c *Client) Retries(ctx context.Context, f RetryFilter) (RetryPage, error) 
 // waitingRetry reads a retry record without its event's payload. sealed says
 // that the payload has @pii fields.
 func (c *Client) waitingRetry(raw []byte, sealed bool) Retry {
-	var rec retryRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	rec, evt, err := decodeRetry(raw)
+	if err != nil && rec.Event == nil {
 		// fireRetry will park it, and say why
 		return Retry{Reason: "unreadable retry record"}
-	}
-	var evt Event
-	_ = json.Unmarshal(rec.Event, &evt) // likewise
+	} // likewise if only the event cannot be read
 	r := Retry{
 		Process: rec.Process, Event: evt.Type, Service: evt.Service, Position: evt.GlobalSeq,
 		Aggregate: evt.AggregateType, ID: evt.AggregateID,
@@ -226,7 +232,7 @@ func (c *Client) waitingRetry(raw []byte, sealed bool) Retry {
 		r.Reason = strings.TrimPrefix(r.Reason, notYet)
 	}
 	if rec.NotYet == nil {
-		// An event is stored unsealed if its key could not be had, so that nothing is sealed says nothing.
+		// v0.223.0 stores an event unsealed if its key could not be had, so that nothing is sealed says nothing.
 		if def := c.reg.eventDef(evt.Type); sealed || def == nil || len(def.PII) > 0 {
 			r.Reason = "withheld until the next attempt: an older release recorded it, and the event can have @pii fields"
 		}
@@ -244,6 +250,7 @@ func (c *Client) waitingRetry(raw []byte, sealed bool) Retry {
 const (
 	protectedValue = "[protected]"
 	withheldError  = "withheld: the @pii fields could not be read to keep them out of it"
+	panickedError  = "withheld: the error panicked when it was asked what it is"
 )
 
 // hiddenError is an error of work on @pii values, with what replaces those that it recognises in its text. It says
@@ -263,18 +270,35 @@ type hiddenError struct {
 
 func (e *hiddenError) Unwrap() error { return e.error }
 
-func keptText(err error) string { return hiddenIn(err, err.Error()) }
+// LogValue has the log get the error itself.
+func (e *hiddenError) LogValue() slog.Value { return slog.AnyValue(e.error) }
 
+// bare is err as the service gave it, for a caller.
+func bare(err error) error {
+	if hidden, ok := err.(*hiddenError); ok {
+		return bare(hidden.error)
+	}
+	return err
+}
+
+func keptText(err error) string {
+	err = asked(err)
+	return hiddenIn(err, err.Error())
+}
+
+// hiddenIn is text, of an err that is asked already, as Loom stores it. PostgreSQL takes no zero byte and no invalid UTF-8.
 func hiddenIn(err error, text string) string {
+	text = undecodedIn(err, text)
 	var hidden *hiddenError
 	if errors.As(err, &hidden) {
-		return hidden.hide(text)
+		text = hidden.hide(text)
 	}
-	return text
+	return storableText(text)
 }
 
 // keptFailure is reactionWorkflowFailure as Loom stores it.
 func keptFailure(err error) *WorkflowFailure {
+	err = asked(err)
 	failure := reactionWorkflowFailure(err)
 	if failure == nil {
 		return nil
@@ -380,12 +404,17 @@ func (c *Client) loggedValues(ctx context.Context, q querier, seq int64, eventTy
 		return nil, nil, false, err
 	}
 	var shape reflect.Type
+	var unknown error
 	if def := c.reg.eventDef(eventType); def != nil {
-		fields, shape = def.PII, payloadType(def)
+		fields = def.PII
+		shape, unknown = payloadType(def)
 	}
 	fields = withSealed(fields, raw)
+	if unknown != nil {
+		return nil, fields, true, nil
+	}
 	known, err = c.openValues(ctx, q, namespace, id, raw, fields, shape, sealedWhen{seq: seq, at: at})
-	if unopened := (*unopenedError)(nil); errors.As(err, &unopened) {
+	if unopened := (*unopenedError)(nil); errors.As(asked(err), &unopened) {
 		known, err = nil, nil // too close to tell, or damaged: it cannot be read either way
 	}
 	return known, fields, true, err
@@ -408,6 +437,8 @@ func withSealed(fields []string, raw []byte) []string {
 //
 // The work has the event's Data in its hands, and can have changed it before it failed. So the values are those of the payload as
 // it was read too, and of what that decodes to, which upcasts may have changed.
+//
+// If the service's code panics here, the text is withheld: the failure is still to be recorded.
 func (c *Client) hideEvent(evt *Event, err error) error {
 	def := c.reg.eventDef(evt.Type)
 	if err == nil || def == nil || len(def.PII) == 0 {
@@ -416,21 +447,33 @@ func (c *Client) hideEvent(evt *Event, err error) error {
 	docs := [][]byte{evt.raw}
 	given := []any{evt.Data}
 	if len(evt.raw) > 0 {
-		if data, failed := c.decode(evt.Type, evt.SchemaVersion, evt.raw); failed == nil {
-			given = append(given, data)
+		data, panicked := guarded(func() (any, error) {
+			data, _, _ := c.unwrapped(evt.Type, evt.SchemaVersion, evt.raw)
+			return data, nil // nil if it cannot be decoded: then there are no other values
+		})
+		if panicked != nil {
+			docs = append(docs, unreadableDoc)
 		}
+		given = append(given, data)
 	}
 	for _, data := range given {
 		if data == nil {
 			continue
 		}
-		raw, failed := json.Marshal(data)
+		raw, failed := encoded(data)
 		if failed != nil {
-			raw = []byte("?")
+			raw = unreadableDoc
 		}
 		docs = append(docs, raw)
+		if writesItself(reflect.TypeOf(data)) {
+			docs = append(docs, heldValues(data, def.PII))
+		}
 	}
-	return hideFields(err, def.PII, payloadType(def), docs...)
+	shape, unknown := payloadType(def)
+	if unknown != nil {
+		docs = append(docs, unreadableDoc)
+	}
+	return hideFields(err, def.PII, shape, docs...)
 }
 
 // hideCommand is err, of work on a stored command, with the command's @pii values hidden. raw is
@@ -440,8 +483,62 @@ func (c *Client) hideCommand(cmdType string, raw []byte, err error) error {
 	if err == nil || len(fields) == 0 {
 		return err
 	}
-	return hideFields(err, fields, c.commandType(cmdType), raw)
+	shape, unknown := c.commandType(cmdType)
+	if unknown != nil {
+		raw = unreadableDoc
+	}
+	docs := [][]byte{raw}
+	if len(raw) > 0 && writesItself(shape) {
+		held, failed := guarded(func() ([]byte, error) {
+			cmd, err := c.decodeCommand(cmdType, raw)
+			return heldValues(cmd, fields), err
+		})
+		if failed != nil {
+			held = unreadableDoc
+		}
+		docs = append(docs, held)
+	}
+	return hideFields(err, fields, shape, docs...)
 }
+
+// writesItself is whether a type has an encoder of its own. That can write the value of a @pii field under another name, or beside it.
+func writesItself(t reflect.Type) bool {
+	encoder := reflect.TypeFor[json.Marshaler]()
+	return t != nil && (t.Implements(encoder) || reflect.PointerTo(t).Implements(encoder))
+}
+
+// heldValues is a document of what the fields of a struct hold, for a type whose encoder can write them under other names (writesItself).
+func heldValues(data any, fields []string) []byte {
+	doc := map[string]json.RawMessage{}
+	v := reflect.ValueOf(data)
+	for v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	for _, f := range reflect.VisibleFields(v.Type()) {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if !f.IsExported() || !slices.Contains(fields, name) {
+			continue
+		}
+		held, err := v.FieldByIndexErr(f.Index)
+		if err != nil {
+			continue // in a struct that is not there
+		}
+		if doc[name], err = encoded(held.Interface()); err != nil {
+			return unreadableDoc
+		}
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return unreadableDoc
+	}
+	return raw
+}
+
+// unreadableDoc has hideFields withhold the whole text.
+var unreadableDoc = []byte("?")
 
 // hideFields hides the values that fields have in docs, some of which may be empty.
 func hideFields(err error, fields []string, shape reflect.Type, docs ...[]byte) error {
@@ -464,18 +561,54 @@ func hideFields(err error, fields []string, shape reflect.Type, docs ...[]byte) 
 	}}
 }
 
-func payloadType(def *EventDef) reflect.Type {
+// payloadType is the type of an event's data, nil if nothing declares it. If the service's code panics it is an error.
+func payloadType(def *EventDef) (reflect.Type, error) {
 	if def == nil || def.New == nil {
-		return nil
+		return nil, nil
 	}
-	return reflect.TypeOf(def.New())
+	return guarded(func() (reflect.Type, error) { return reflect.TypeOf(def.New()), nil })
 }
 
-func (c *Client) commandType(name string) reflect.Type {
-	if cmd, err := c.decodeCommand(name, []byte("{}")); err == nil {
-		return reflect.TypeOf(cmd)
+// commandType is payloadType of a command. It decodes nothing: the service's decoder may refuse what no command is.
+func (c *Client) commandType(name string) (reflect.Type, error) {
+	empty := c.newCommand(name)
+	if empty == nil {
+		return nil, nil
 	}
-	return nil
+	return guarded(func() (reflect.Type, error) { return reflect.TypeOf(empty()), nil })
+}
+
+// guarded runs code of the service where nothing else would catch its panic, which is an error then (errPanicked). It says the type
+// of what that held, and not its text, which can quote a value.
+func guarded[T any](run func() (T, error)) (out T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: a %T", errPanicked, r)
+		}
+	}()
+	return run()
+}
+
+// errShielded is that code of the service panicked in shielded.
+var errShielded = errors.New("panicked")
+
+// shielded calls what a service gave Loom to reach another system: its KeyWrapper or its ArchiveStore. Work of every kind needs them, also a
+// dismissal and the record of a failure, and a block is read in a goroutine that has no caller. If one panics it has failed, like one that answers an
+// error, and may do better at the next try: so it is not errPanicked, after which nothing is redriven by itself. The error has the
+// type of what the panic held, and the log the text.
+func shielded[T any](ctx context.Context, log *slog.Logger, what string, call func() (T, error)) (out T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s %w: a %T, which the log has", what, errShielded, r)
+			log.ErrorContext(ctx, what+" panicked", "panic", panics.Text(r), "stack", string(debug.Stack()))
+		}
+	}()
+	return call()
+}
+
+// encoded is v as JSON.
+func encoded(v any) ([]byte, error) {
+	return guarded(func() ([]byte, error) { return json.Marshal(v) })
 }
 
 // protectText replaces the values that fields have in doc wherever text has

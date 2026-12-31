@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/google/uuid"
 )
 
@@ -652,12 +653,13 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 	lctx := turn.Context(withReader(work, c))
 	var atomicAfter *lookedAs
 	var sent []string // the commands the look answered with, by type
-	lookErr := func() (err error) {
+	lookErr := asked(func() (err error) {
 		// a look that panics has failed; it does not take the process
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("loom: look at %s %s panicked: %v", l.aggregate, l.id, r)
-				c.log.ErrorContext(ctx, "look panicked", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+				text := panics.Text(r)
+				err = fmt.Errorf("loom: look at %s %s panicked: %s", l.aggregate, l.id, text)
+				c.log.ErrorContext(ctx, "look panicked", "aggregate", l.aggregate, "namespace", l.namespace, "id", l.id, "panic", text, "stack", string(debug.Stack()))
 			}
 		}()
 		if err := work.Err(); err != nil {
@@ -730,7 +732,7 @@ func (c *Client) runLook(ctx context.Context, l dueLook, start, entered time.Tim
 			}, cmds...)
 		}
 		return err
-	}()
+	}())
 	// a look that failed started and ended nothing: what it said is
 	// dropped with it, and the waits it was told had expired are told
 	// again

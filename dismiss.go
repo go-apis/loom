@@ -2,17 +2,24 @@ package loom
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
+	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/panics"
 )
 
 // A dismissed dead letter is one that an operator decided nobody will redrive.
@@ -49,14 +56,16 @@ var (
 // The letter is as it was, but for the values of @pii fields: they are sealed
 // in the envelope, so that Shred still makes them unreadable, and those that Loom
 // recognises in the error are replaced there. The error can still hold one in a form that
-// it does not look for. If they could no longer be read the error is withheld.
+// it does not look for. If they could no longer be read the error is withheld. So it is if code of the service
+// panicked while Loom read the letter, and then a value that rested unsealed is left out.
 type DismissedDeadLetter struct {
 	DeadLetter
 	DismissedBy string    `json:"dismissed_by"`
 	DismissedAt time.Time `json:"dismissed_at"`
 	Reason      string    `json:"reason"`
 	// Handled says that the delivery came from another service, and was marked
-	// as handled: if the bus delivers it again, the process does not run.
+	// as handled: if the bus delivers it again, the process does not run. It does if the
+	// letter is one of v0.223.0 that does not say all of its event, or of a retry that could not be read (DismissDeadLetter).
 	Handled bool `json:"handled"`
 }
 
@@ -95,54 +104,114 @@ type delivery struct {
 	// so it has no row: loom_delivery_versions has one name for both. Its receipt, which the
 	// log does not ask for, says that it is over, as in v0.223.0.
 	itself bool
+	// event is which event it is, for one from the bus: see receivedSQL. Empty if that is not known.
+	event string
+	// parked is for the event of a dead letter or a retry: see receivedSQL.
+	parked bool
+	// unsure: another event can have the same delivery.event, since this one does not say all that tells them apart
+	unsure bool
 }
 
 // foreign says whether the bus brought the event of a delivery, and not the service's log.
 func (c *Client) foreign(d delivery) bool { return d.itself || d.service != c.reg.Service }
 
-// letterDelivery finds which delivery a letter parked; nil for a timer's
-// command, a projection's event, and what an older release parked as "retry"
-// without its key. It does not know delivery.itself: see openLetterDelivery.
-func (c *Client) letterDelivery(runner, retryKey string, envelope []byte) *delivery {
-	var evt struct {
-		Service   *string `json:"service"` // empty if the publisher named none: a delivery all the same
-		GlobalSeq int64   `json:"global_seq"`
-		Version   int     `json:"delivery_version"`
+// retryDelivery is the delivery that the key of a retry names, or nil. v0.223.0 takes a timer for a retry by its command type, whatever its
+// key is. So only a key as Loom writes it names one. In a statement Client.retryNamed says the same.
+func retryDelivery(key string) *delivery {
+	process, service, seq, _ := parseEffectScope(strings.TrimPrefix(key, retryTimerType+":"))
+	if d := (delivery{process: process, service: service, seq: seq}); key == retryTimerType+":"+d.scope() {
+		return &d
 	}
-	unreadable := json.Unmarshal(envelope, &evt)
-	if runner == "retry" {
-		if process, service, seq, ok := parseEffectScope(strings.TrimPrefix(retryKey, retryTimerType+":")); ok {
-			return &delivery{process: process, service: service, seq: seq}
-		}
+	return nil
+}
+
+// storedRetryDelivery is retryDelivery for a timer whose record is known too: the key names a delivery only if the retry can be decoded as it is when it
+// fires (decodeRetry), so no member comes twice, and it says the process, the service and the number of the key. The one other shape that Loom has written is
+// that of v0.223.0 for an event that is no JSON: its type and nothing else. Any other record names none, whatever keeps it from saying the same, and what is
+// done with its letter or its timer then ends no delivery.
+func storedRetryDelivery(key string, record []byte) *delivery {
+	d := retryDelivery(key)
+	rec, _, err := decodeRetry(record)
+	if d == nil || err != nil {
 		return nil
+	}
+	var says struct { // nil is what is not there, or null
+		Process *string `json:"process"`
+		Event   struct {
+			Service   *string `json:"service"`
+			GlobalSeq *int64  `json:"global_seq"`
+		} `json:"event"`
+	}
+	if json.Unmarshal(record, &says) != nil || says.Process == nil || *says.Process != d.process {
+		return nil
+	}
+	if names, _ := memberNames(rec.Event); len(names) == 1 && storedMember(rec.Event, "type") != nil { // as v0.223.0 writes it, letter for letter
+		return d
+	}
+	if service, seq := says.Event.Service, says.Event.GlobalSeq; service == nil || *service != d.service || seq == nil || *seq != d.seq {
+		return nil
+	}
+	return d
+}
+
+// letterDelivery finds which delivery a letter parked, and is the one place that says so. In a statement letterKey and letterRetryKey
+// say the same. It is nil for a timer's
+// command, a projection's event, and an event that an older release parked as "retry",
+// without the key. It does not know delivery.itself: see openLetterDelivery.
+func (c *Client) letterDelivery(runner, retryKey string, envelope []byte) *delivery {
+	if runner == "retry" {
+		return retryDelivery(retryKey)
 	}
 	process, ok := strings.CutPrefix(runner, "process:")
 	if !ok {
 		return nil
 	}
-	if unreadable != nil || evt.Service == nil {
+	key, _ := storedLetterKey(envelope).(string)
+	version, _ := storedMember(envelope, "delivery_version").(string)
+	process, replay := strings.CutSuffix(process, " (replay)")
+	d := &delivery{process: process, replay: replay, parkedAt: versionSaidIn(version)}
+	if key == "" || d.readKey(key) != nil {
 		return nil
 	}
-	process, replay := strings.CutSuffix(process, " (replay)")
-	return &delivery{process: process, service: *evt.Service, seq: evt.GlobalSeq, replay: replay, parkedAt: evt.Version}
+	return d
 }
 
-// openLetterDelivery is letterDelivery for a letter or a retry that is acted on.
+// openLetterDelivery is letterDelivery for a letter or a retry that is acted on. It is nil too if its event cannot be
+// decoded as a redrive does it, since a letter without a type counts as that of the log's event (askLog).
 func (c *Client) openLetterDelivery(ctx context.Context, q querier, runner, retryKey string, envelope []byte) (*delivery, error) {
 	d := c.letterDelivery(runner, retryKey, envelope)
 	if d == nil || d.replay {
 		return d, nil
 	}
-	var evt letterEvent
-	_ = json.Unmarshal(envelope, &evt) // a retry that could not be read may name nothing
-	return d, c.askLog(ctx, q, d, evt)
+	evt, err := decodeHead(envelope)
+	if err != nil {
+		return nil, nil
+	}
+	return d, c.askLog(ctx, q, d, evt.letter())
+}
+
+// eventMembers are all members of an envelope that say which event it has, besides its service and number, which the event shares with
+// the one that it is compared with. What else an envelope has (TestEveryMemberTellsTwoEventsApart) can differ between two envelopes of one event, or says nothing of which it is.
+type eventMembers struct {
+	Type          string `json:"type"`
+	Namespace     string `json:"namespace"`
+	AggregateType string `json:"aggregate_type"`
+	AggregateID   string `json:"aggregate_id"`
+	Version       int    `json:"version"`
+	At            string `json:"at"`
 }
 
 // letterEvent is what tells the event of a letter from another one with the same number.
 type letterEvent struct {
-	Type        string `json:"type"`
-	AggregateID string `json:"aggregate_id"`
-	At          string `json:"at"`
+	eventMembers
+	Unkept string
+	Is     string // the id of the event as it came, if the members do not say it (envelopeID, sealedEnvelope)
+}
+
+// whole says whether the members are all that they were as the event came. If not, what is left of them can be all that another event says.
+func (e letterEvent) whole() bool {
+	id, _ := letterEvent{eventMembers: e.eventMembers}.id()
+	return e.Is == "" || e.Is == id
 }
 
 // askLog sets delivery.itself of a letter or a retry whose envelope names this service. Whether the
@@ -150,13 +219,15 @@ type letterEvent struct {
 // since another build may declare it otherwise. If the event with that number is not the letter's, or
 // there is none, the bus brought it. A letter that names no type cannot be compared, and has the number alone.
 func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterEvent) error {
-	if d.service != c.reg.Service {
+	d.event, d.unsure = evt.id()
+	if d.parked = true; d.service != c.reg.Service {
 		return nil
 	}
-	var typ string
+	var logged eventMembers
 	var id uuid.UUID
 	var at time.Time
-	err := q.QueryRow(ctx, `SELECT type, aggregate_id, at FROM loom_events WHERE service=$1 AND global_seq=$2`, c.reg.Service, d.seq).Scan(&typ, &id, &at)
+	err := q.QueryRow(ctx, `SELECT type, namespace, aggregate_type, aggregate_id, version, at FROM loom_events WHERE service=$1 AND global_seq=$2`, c.reg.Service, d.seq).
+		Scan(&logged.Type, &logged.Namespace, &logged.AggregateType, &id, &logged.Version, &at)
 	if errors.Is(err, ErrNoRows) {
 		d.itself = true
 		return nil
@@ -164,11 +235,59 @@ func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterE
 	if err != nil {
 		return err
 	}
-	said, unreadable := time.Parse(time.RFC3339Nano, evt.At)
-	same := evt.Type == typ && strings.EqualFold(evt.AggregateID, id.String()) &&
-		unreadable == nil && said.Truncate(time.Microsecond).Equal(at.Truncate(time.Microsecond))
-	d.itself = evt.Type != "" && !same
+	logged.AggregateID, logged.At = id.String(), at.Format(time.RFC3339Nano)
+	d.itself = evt.Type != "" && !(evt.whole() && evt.is(logged, time.Microsecond))
 	return nil
+}
+
+// is says whether two events with the same service and number are one. Their times are compared to the unit: two envelopes of
+// an event from the bus say the same nanosecond, and the log keeps microseconds.
+func (m eventMembers) is(o eventMembers, unit time.Duration) bool { return m.to(unit) == o.to(unit) }
+
+// to is how the members are compared: each event has one form, with its time to the unit. An ID of zeros is none, and so is a time that cannot be
+// read, or the year 1: a letter has that if its event's time could not be written as JSON (sealedEnvelope).
+func (m eventMembers) to(unit time.Duration) eventMembers {
+	if m.AggregateID = strings.ToLower(m.AggregateID); m.AggregateID == uuid.Nil.String() {
+		m.AggregateID = ""
+	}
+	if at, err := time.Parse(time.RFC3339Nano, m.At); err != nil || at.IsZero() {
+		m.At = ""
+	} else {
+		m.At = at.UTC().Truncate(unit).Format(time.RFC3339Nano)
+	}
+	return m
+}
+
+// id is what a receipt says of the event: its members. If it has no type, aggregate ID or time, as one that v0.223.0 could not decode or one of a publisher that
+// leaves them out, then the others do not tell it from another one for certain, and it is unsure. Its envelope can (envelopeID), and a letter or a retry of this release has that id.
+func (e letterEvent) id() (id string, unsure bool) {
+	m := e.to(time.Nanosecond) // it is only asked for an event from the bus
+	unsure = m.Type == "" || m.AggregateID == "" || m.At == ""
+	if e.Is != "" || unsure {
+		return e.Is, unsure
+	}
+	return hashOf(m), false
+}
+
+func eventID(evt *Event) (id string, unsure bool) {
+	return parkedEvent{Event: *evt, Is: evt.is}.letter().id()
+}
+
+// letter is what the envelope says of which event it has.
+func (e parkedEvent) letter() letterEvent {
+	return letterEvent{eventMembers: eventMembers{Type: e.Type, Namespace: e.Namespace, AggregateType: e.AggregateType, AggregateID: e.AggregateID.String(),
+		Version: e.Version, At: e.At.Format(time.RFC3339Nano)}, Unkept: e.Unkept, Is: e.Is}
+}
+
+// envelopeID is the id of an event from the bus whose envelope has no aggregate ID or no time that an Event can hold. It says all that the envelope does, as it came, but for the trace.
+func envelopeID(env *Envelope) string {
+	return hashOf(env.Type, env.Namespace, env.AggregateType, env.AggregateID, env.Version, env.At, env.SchemaVersion, env.Meta, []byte(env.Data))
+}
+
+func hashOf(said ...any) string {
+	raw, _ := json.Marshal(said) // which are texts and numbers
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
 }
 
 // DismissDeadLetter takes a dead letter that nobody will redrive off the list
@@ -181,10 +300,14 @@ func (c *Client) askLog(ctx context.Context, q querier, d *delivery, evt letterE
 // the first record, unchanged.
 //
 // A delivery from another service is marked as handled, so that a redelivery
-// does not run it. One of the service's own that its process has not passed yet
+// does not run it, but not if the letter is one of v0.223.0 that says no time or no aggregate ID, or one of
+// a retry that could not be read: then the bus's next delivery of the event runs, as in v0.223.0 (ADR 0022, known limits). A letter of this release knows such an event by its
+// whole envelope, so it is passed by if the bus brings the same envelope. If it cannot be decoded, it can be parked again. One of the service's own that its process has not passed yet
 // is marked until it has, so that no later build runs it either. Nothing starts the
-// reaction again. An attempt that is running already gets ErrDeliveryLost from its
-// next call or dispatch. An effect in doubt is not settled: the answer names it. Like
+// reaction again, but for another letter or a retry of an event from the bus if that, or
+// this letter, says no time or no aggregate ID, as a letter of v0.223.0 can (ADR 0022, known limits). An attempt that is running already gets ErrDeliveryLost from its
+// next call or dispatch, but not one from the bus if the letter is such a one. An effect in doubt is not settled: the answer names it,
+// but not if the letter is of a retry that could not be read, which ends no delivery. Like
 // RedriveDeadLetter it is for operators and authorizes nobody. The reason is
 // kept as it is given, so name nobody in it.
 func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string) (*Dismissal, error) {
@@ -210,7 +333,7 @@ func (c *Client) DismissDeadLetter(ctx context.Context, id int64, reason string)
 		if err == nil {
 			// Before the transaction, since it may ask a KMS for the key.
 			if kept, err = c.protectLetter(ctx, letter.DeadLetter, c.letterSealed(id, letter.Envelope)); err != nil {
-				return nil, fmt.Errorf("loom: dead letter %d is not dismissed, since its @pii fields cannot be protected: %w", id, err)
+				return nil, errorf("loom: dead letter %d is not dismissed, since its @pii fields cannot be protected: %w", id, err)
 			}
 		}
 		out, again, err := c.dismiss(ctx, id, letter.DeadLetter, kept, actor, reason)
@@ -230,9 +353,9 @@ func (c *Client) letter(ctx context.Context, q querier, id int64, lock string) (
 	var failure []byte
 	err = q.QueryRow(ctx, `
 		SELECT id, runner, envelope, error, attempts, redrives, parked_at, workflow_failure,
-		       COALESCE(retry_key, ''), COALESCE(redriving_until > now(), false)
+		       COALESCE(`+c.letterRetryKey()+`, ''), COALESCE(redriving_until > now(), false)
 		FROM loom_dead_letters WHERE service=$1 AND id=$2 `+lock, c.reg.Service, id).
-		Scan(&l.ID, &l.Runner, &l.Envelope, &l.Error, &l.Attempts, &l.Redrives, &l.ParkedAt, &failure, &l.retryKey, &redriving)
+		Scan(&l.ID, &l.Runner, stored(&l.Envelope), &l.Error, &l.Attempts, &l.Redrives, &l.ParkedAt, &failure, &l.retryKey, &redriving)
 	if err == nil && len(failure) > 0 {
 		err = json.Unmarshal(failure, &l.Failure)
 	}
@@ -301,7 +424,10 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 	}
 	out.DismissedDeadLetter = rows[0].DismissedDeadLetter
 	if out.AlreadyDismissed {
-		from := c.letterDelivery(out.Runner, rows[0].retryKey, out.Envelope)
+		from, err := c.openLetterDelivery(ctx, tx, out.Runner, rows[0].retryKey, out.Envelope)
+		if err != nil {
+			return nil, false, err
+		}
 		if out.EffectsInDoubt, err = c.effectsInDoubt(ctx, tx, from); err != nil {
 			return nil, false, err
 		}
@@ -361,7 +487,11 @@ func (c *Client) whyNoLetter(ctx context.Context, id int64) error {
 // after a Shred: every value of a @pii field is sealed in the envelope, and
 // its texts go through storedTexts, which replaces what it recognises. The fields are the ones this build declares and those
 // that are sealed already, here or in the log. sealed is when those of the envelope were.
-func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedWhen) (DeadLetter, error) {
+//
+// To read it runs code of the service. Whatever panics there, the letter is kept all the same: its texts are withheld, and values that rest
+// unsealed are left out. An error is answered.
+func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedWhen) (kept DeadLetter, err error) {
+	given := d
 	var top map[string]json.RawMessage
 	var head struct {
 		Type        string    `json:"type"`
@@ -383,24 +513,45 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		return d, nil // no event and no command
 	}
 	body := "data"
-	var fields []string
+	var declared, fields []string // by this build, and with those that are sealed already
 	var shape reflect.Type
 	var known []*knownValues
-	readable := true
+	var unknown error               // the shape
+	readable, unread := true, false // unread: which fields the log has sealed is not known
+	defer func() {
+		r := recover()
+		if r == nil && !errors.Is(asked(err), errShielded) { // which has caught it where it was
+			return
+		}
+		if r != nil {
+			c.log.ErrorContext(ctx, "reading a dead letter panicked", "id", given.ID, "panic", panics.Text(r), "stack", string(debug.Stack()))
+		}
+		kept = given
+		kept.Error, kept.Failure = storedTexts(given.Error, given.Failure, false)
+		kept.Envelope, err = withoutValues(given.Envelope, body, fields, unread)
+	}()
 	if d.Runner == "timer" {
-		body, fields, shape = "command", c.reg.piiForCommand(head.CommandType), c.commandType(head.CommandType)
+		body, declared = "command", c.reg.piiForCommand(head.CommandType)
+		fields = declared
+		shape, unknown = c.commandType(head.CommandType)
 		_ = json.Unmarshal(top[body], &head) // the target is in the command
 	} else {
 		if def := c.reg.eventDef(head.Type); def != nil {
-			fields, shape = def.PII, payloadType(def)
+			declared, fields = def.PII, def.PII
+			shape, unknown = payloadType(def)
 		}
 		if head.Service == c.reg.Service && head.GlobalSeq > 0 {
-			logged, declared, found, err := c.loggedValues(ctx, c.db, head.GlobalSeq, head.Type, head.AggregateID)
+			unread = true
+			logged, all, found, err := c.loggedValues(ctx, c.db, head.GlobalSeq, head.Type, head.AggregateID)
+			if found {
+				fields = all
+			}
+			unread = err != nil && !found
 			switch {
 			case err != nil:
 				return d, err
 			case found:
-				fields, readable, known = declared, logged != nil, append(known, logged)
+				readable, known = logged != nil, append(known, logged)
 			}
 		}
 	}
@@ -419,7 +570,12 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		plain = plain || ok && !isSealed(raw) && string(raw) != "null"
 	}
 	letter, err := c.openValues(ctx, c.db, head.Namespace, head.AggregateID, top[body], fields, shape, sealed)
-	if unopened := (*unopenedError)(nil); errors.As(err, &unopened) && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil {
+	unopened := (*unopenedError)(nil)
+	switch shut := errors.As(asked(err), &unopened); {
+	case shut && !slices.Contains(declared, unopened.field):
+		// It can be a text of the service that begins like a sealed one. It stays as it is, and what else it says is not known.
+		letter, err = nil, nil
+	case shut && (d.Runner == "timer" || d.Runner == "retry") && top["sealed_at"] == nil:
 		// An older release parked it, without saying since when the command had
 		// rested. If the stream's key was replaced this takes nothing from it:
 		// the record keeps the ciphertext.
@@ -434,7 +590,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	if err != nil {
 		return d, err
 	}
-	d.Error, d.Failure = storedTexts(d.Error, d.Failure, readable && letter != nil, append(known, letter)...)
+	d.Error, d.Failure = storedTexts(d.Error, d.Failure, readable && unknown == nil && letter != nil, append(known, letter)...)
 	if !plain {
 		return d, nil
 	}
@@ -466,13 +622,34 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 		top[body], err = json.Marshal(doc)
 	} else {
 		// With that key, also if it is shredded by now: then nothing opens it.
-		top[body], err = key.sealFields(top[body], fields)
+		top[body], err = key.sealFields(top[body], unsealed(top[body], fields))
 	}
 	if err != nil {
 		return d, err
 	}
 	d.Envelope, err = json.Marshal(top)
 	return d, err
+}
+
+// withoutValues is an envelope without the fields of its body that rest unsealed, or without any that does if all is set.
+func withoutValues(envelope []byte, body string, fields []string, all bool) ([]byte, error) {
+	var top, doc map[string]json.RawMessage
+	if err := json.Unmarshal(envelope, &top); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(top[body], &doc)
+	was := len(doc)
+	maps.DeleteFunc(doc, func(name string, raw json.RawMessage) bool {
+		return !isSealed(raw) && string(raw) != "null" && (all || slices.Contains(fields, name))
+	})
+	if len(doc) == was {
+		return envelope, nil
+	}
+	var err error
+	if top[body], err = json.Marshal(doc); err != nil {
+		return nil, err
+	}
+	return json.Marshal(top)
 }
 
 // DismissedFilter pages DismissedDeadLetters.
@@ -534,7 +711,7 @@ func (c *Client) dismissedRows(ctx context.Context, q querier, where string, arg
 	}
 	return collectRows(rows, func(r ScanRow) (d dismissedRow, err error) {
 		var failure []byte
-		err = r.Scan(&d.seq, &d.ID, &d.Runner, &d.Envelope, &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure,
+		err = r.Scan(&d.seq, &d.ID, &d.Runner, stored(&d.Envelope), &d.Error, &d.Attempts, &d.Redrives, &d.ParkedAt, &failure,
 			&d.retryKey, &d.Handled, &d.DismissedBy, &d.Reason, &d.DismissedAt)
 		if err == nil && len(failure) > 0 {
 			err = json.Unmarshal(failure, &d.Failure)

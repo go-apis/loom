@@ -2,7 +2,6 @@ package loom
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -54,11 +53,11 @@ type WorkflowRedrive struct {
 // It waits for the dispatches of reactions that are open in the store, at most
 // Config.LogLockWait, and is refused if they take longer. Those that begin meanwhile wait for it.
 func (c *Client) RedriveDeadLetterAs(ctx context.Context, id int64, req WorkflowRedrive) (record WorkflowRecord, err error) {
-	err = c.redriveLetter(ctx, id, func(ctx context.Context, claim redriveClaim, runner string, raw []byte) (err error) {
+	err = c.redriveLetter(ctx, id, nil, func(ctx context.Context, claim redriveClaim, runner string, raw []byte) (err error) {
 		record, err = c.moveDelivery(ctx, claim, runner, raw, req)
 		return err
 	})
-	return record, err
+	return record, bare(err)
 }
 
 // moveDelivery changes the version of the delivery of a letter that the caller
@@ -99,10 +98,8 @@ func (c *Client) moveDelivery(ctx context.Context, claim redriveClaim, runner st
 
 func (c *Client) moveDeliveryTo(ctx context.Context, claim redriveClaim, d delivery, state deliveryState, raw []byte, r *WorkflowRecord) error {
 	p := c.process(d.process)
-	var evt struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &evt); err != nil {
+	evt, err := decodeEnvelope(raw)
+	if err != nil {
 		return err
 	}
 	settled := errors.New("another attempt has settled the delivery, or it was dismissed: nothing is left to run at another version")

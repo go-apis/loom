@@ -79,12 +79,14 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	stored := keyUseOf(ctx) != nil // the commands were opened, by a caller who can do it again
 	for attempt, replaced := 0, 0; attempt <= c.retries; attempt++ {
 		err = c.dispatchOnce(ctx, cmds, prepare, settle)
-		if replaced++; errors.Is(err, errKeyReplaced) && !stored && replaced < keyAttempts {
+		// dispatchOnce answers this one as it is. An error of the service is not asked what it is: it can answer the caller only once.
+		if replaced++; err == errKeyReplaced && !stored && replaced < keyAttempts {
 			attempt--
 			continue
 		}
+		said := asked(err)
 		var stuck *LogLockError
-		if errors.As(err, &stuck) {
+		if errors.As(said, &stuck) {
 			// the unit's transaction is rolled back and its connection
 			// returned: name the holder now, loudly
 			stuck.Holder = c.logLockHolder()
@@ -94,7 +96,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 			return err
 		}
 		var conflict *ConflictError
-		if !errors.As(err, &conflict) {
+		if !errors.As(said, &conflict) {
 			return err
 		}
 		c.tel.count(ctx, c.tel.conflicts, 1)
@@ -308,7 +310,8 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, fmt.Errorf("loom: command %s has no namespace", cmdName)
 	}
 
-	state, version, err := c.loadState(ctx, tx, agg, namespace, id)
+	source := foldSource{protected: true} // so that no event is looked up for it
+	state, version, err := c.foldState(ctx, tx, agg, namespace, id, &source)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +366,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	// held (see appendEvents, sealSnapshot).
 	needSnapshot := false
 	var sealedSnapshot []byte
-	if agg.SnapshotEvery > 0 {
+	if agg.SnapshotEvery > 0 && !source.old {
 		first := events[0].Version - 1
 		if version/agg.SnapshotEvery > first/agg.SnapshotEvery {
 			needSnapshot = true

@@ -360,12 +360,15 @@ writes it for a new service ([ADR 0007](docs/adr/0007-loom-writes-its-agent-skil
 
 Name a process or policy for what it does — `shipOnPayment`,
 `productManifests` — not for the aggregate it serves. If a reactor does
-export to a name that is taken — by an aggregate, a record, another
-reactor or a field of `Impl` (`Look`, `Upcasts`) — the method that
+export to a name that is taken — by an aggregate, a record, a
+projection beside a process, or a field of `Impl` (`Look`, `Upcasts`) — the method that
 binds it takes its kind (`FleetStallProcess`, `…Policy`,
 `…Projection`) so the package compiles; its runner keeps the declared
 name
 ([ADR 0006](docs/adr/0006-a-reactor-named-after-an-aggregate.md)).
+`loom generate` refuses two processes or policies, or two `@fold` projections, whose names are too
+alike (`shipOrder` and `ship_order`): once one of them is removed, its code
+could run as the other ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).
 
 The check of the schema does not prove that Go accepts every name and type in it.
 Two processes of one name, or a type that holds itself, pass the check, and `go build`
@@ -718,13 +721,19 @@ A runner fires due timers; a firing that keeps failing, or panics, parks to dead
 letters. Three-year W-8 expiries and 200ms test timers use the same
 mechanism.
 
+**Do not wait, inside an open transaction, for something that a timer or a process has to do first.** This holds for a handler, a
+reaction and any other code, and for every setting, also for one timer at a time. The store cannot see such a wait, and it can last
+for ever. Two examples: the transaction holds the row of a timer that another timer cancels too, and that one then takes the only
+slot; or it cancels more than 500 earlier timers of one instance and waits for a later one. `v0.223.0` got through both, so
+look for such code before you upgrade. Commit first, then wait
+([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)).
+
 **One client fires one timer at a time**: due commands, schedules, `Client.Every` functions and `@retry` reactions
 together, on every pool and on both stores, unless `Config.TimerConcurrency` is set. So a slow one delays all the
 rest, and one that hangs holds them up: give every outside call a deadline. The reactions of processes run beside it.
 
 Set `TimerConcurrency` above 1 to fire that many side by side. One that hangs then takes one of those and delays none of the
-others, until as many hang as there are. Functions and reactions that run at once must guard what they share, and must not wait
-in a transaction for something that another timer or a process has to do first: the store cannot see such a wait. On PostgreSQL
+others, until as many hang as there are. Functions and reactions that run at once must guard what they share. On PostgreSQL
 a pool that has no room for that many fires fewer, and `Start` warns
 ([the rule](docs/cloud-run.md#postgres-connections)).
 What waits for a free slot is not claimed, so it spends none of its 5-minute
@@ -871,16 +880,17 @@ Loom replaces the values of the event's `@pii` fields that it recognises in a te
 stores the text. It looks for the usual forms. A search cannot recognise every form, so a text can still hold a
 value, also after a `Shred`, as every text in `v0.223.0` can. Say what the reaction waits for, and name nobody.
 This is about texts only: the reason of a retry, the error of a dead letter, of a failed batch item and of a halted projection,
-and the texts of a `WorkflowFailure`. What is stored as data is not affected: the `@pii` fields of the event are
-sealed, and `Shred` makes them unreadable. The list never holds the event's payload.
+and the texts of the `WorkflowFailure` of a reaction, but [not of a look](docs/notes/shredded-streams.md#what-a-shred-does-not-reach). What is stored as data is not affected: the `@pii` fields of the event are
+sealed, and `Shred` makes them unreadable, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach).
+The list never holds the event's payload.
 
 [The forms that Loom looks for](docs/notes/shredded-streams.md#which-forms-loom-looks-for), also in a list and as the key of a map, are:
 as the event's JSON has it, as `fmt` prints the Go value by default (a `[]byte` as text too), and each of these as it is
 within the quotes of `%q` or of `json.Marshal`, in upper or lower case as `strings.ToUpper` and `ToLower` make it. One of fewer than four characters is looked for only as a word of its own. If
 one of the values is a boolean, the words `true` and `false` are both looked for. A reason that `v0.223.0`
 stored is withheld until the next attempt, unless this build knows the event to have no `@pii` fields. Loom
-does not look for any other form that your code makes, nor for a value that comes from elsewhere,
-and it leaves what is not `@pii` as it is. The log, traces and the error that a call returns are not filtered
+does not look for any other form that your code makes, nor for a value that comes from elsewhere.
+The log, traces and the error that a call returns are not filtered
 ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
 
 Whoever reaches `/dead_letters` reaches `/retries`: Loom authorizes neither, so
@@ -913,7 +923,12 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   all the same, it cannot make a call or a dispatch, settle the delivery or change the
   letter once that was dismissed or is another redrive's, and it answers an error.
 - **Nothing starts the reaction again**: not the process, whichever instance leads, not
-  a retry that waits, not another letter of the delivery, and not the bus.
+  a retry that waits, not another letter of the delivery, and not the bus. The exception
+  is an event from the bus with a letter or a retry that says no time or no aggregate ID, as
+  letters of `v0.223.0` can, also of an event that a Loom published, and those of a
+  publisher that is no Loom. Such a one still runs, and dismissing it ends no other: dismiss or cancel each of them.
+  If a dismissed letter of `v0.223.0` says no time or no aggregate ID, the bus also starts the reaction if it brings the event again
+  ([why](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
 - **A reaction that is running already is not stopped, and cannot finish the delivery.**
   The bus may have brought an event twice, and one of the two parked it. From then on
   each `loom.Once`, `loom.OnceReconciled` and `Dispatch` of the other gets
@@ -925,15 +940,18 @@ other, Loom authorizes neither, and the GraphQL gateway serves neither.
   An unknown ID, or one that was redriven with success, is `ErrNoDeadLetter` (404),
   and redriving a dismissed letter is `ErrDeadLetterDismissed` (409).
 - **A delivery from another service is marked as handled**, so the process does not
-  run if the bus delivers it again. `Handled` says so. It is false for an event of
+  run if the bus delivers it again. `Handled` says so. Another event that has its number still runs, if nothing with the number was handled.
+  The exception is a letter of `v0.223.0` that says no time or no aggregate ID, or a letter of a retry that could not be read: the event
+  runs if the bus delivers it again, since nothing tells it from another one. The letter of such a retry ends no delivery at all. One that cannot be decoded can get
+  a dead letter again ([when](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#where-a-delivery-from-the-bus-ends)). `Handled` is false for an event of
   the service's own. Its process is past that already, or passes it by: if it was held
   because the process is gone, a later build that has the process does not run it.
 - **An effect in doubt stays in doubt.** The answer names it in `EffectsInDoubt`,
   with a `Note`. Settle it with `ResolveEffect`, as before.
 - **The records are kept until `Reset` empties the store.** They do not expire, and
   neither archiving nor `DeleteStreams` removes them.
-- `Shred` makes the `@pii` data of dismissed letters unreadable, as of every other
-  copy: the record keeps those fields sealed. It cannot reach a text. The values that Loom recognises are replaced in the error that the
+- `Shred` makes the sealed `@pii` data of dismissed letters unreadable, as of every other
+  sealed copy: the record keeps those fields sealed, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach). It cannot reach a text. The values that Loom recognises are replaced in the error that the
   record keeps, [as in the reason of a retry](#seeing-why-a-reaction-waits) and with
   the same limits, so the error can still hold one. The same goes for the `Class`, `Code`, `Owner` and `Remedy` of its failure. If they can no longer be read, as after a `Shred`, or the event never could be,
   all of these texts are withheld, but for a class that is one of Loom's. If a `Shred` comes while the letter is being dismissed, the same
@@ -1175,7 +1193,7 @@ A snapshot (`@snapshot(100)`) is loaded only if it was saved with the state's
 present fields and types. After you add, remove, rename or retype a state field,
 or put `@pii` on it, each stream folds from its events again, so the new field is
 filled from its whole history, until its next due snapshot. Snapshots saved by
-v0.223.0 or earlier are not loaded either.
+v0.223.0 or earlier are not loaded either, but for [one case](docs/notes/snapshot-shape.md#snapshots-from-before-this-change).
 
 **A fold that changes while the fields stay the same is not detected**, such as a
 corrected upcast. The [guide](docs/notes/snapshot-shape.md) says which
@@ -1233,9 +1251,10 @@ cli, _ := loom.New(loom.Config{DB: db, Registry: reg, Keys: keys})
 `@pii` fields are sealed with a per-stream data key everywhere they rest —
 log, snapshots, read models, records, dead letters — and open on folds and
 typed reads. `cli.Shred(ctx, ns, id)` (or `POST /shred`) deletes the key:
-every copy of that stream's PII is permanently unreadable, reads and
+what was sealed with it is permanently unreadable, reads and
 rebuilds continue with the fields redacted to zero values. That's erasure
-for an append-only store. The stream can go on: new `@pii` data gets a new
+for an append-only store, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach):
+a copy that was never sealed can still be read. The stream can go on: new `@pii` data gets a new
 key and opens, and the older data stays erased
 ([shredded streams](docs/notes/shredded-streams.md)). That is so for data, which is sealed. In
 a text, such as a reason or an error, Loom replaces the values that it recognises, and one that it does not
@@ -1662,6 +1681,23 @@ when the test ends, with no server to reach or database to drop.
 cli, _ := loom.New(loom.Config{SQLitePath: loomtest.SQLitePath(t), Registry: NewRegistry()})
 _ = cli.Migrate(ctx)
 ```
+
+## Testing: replay a captured instance (a trial)
+
+**This is a trial. It may change, and it does not do everything yet.** `Client.CaptureFixture` takes one workflow instance out of a
+store, and `loomtest.OpenReplay` runs a build on it with no live call that goes through Loom. Use it for debugging, in a store
+of its own, never in one that holds real data. A fixture can hold customer data.
+
+What does not hold yet:
+
+- After the newest events of the store were deleted, a process can pass over new events in silence.
+- Instances that share a data key, such as a stream and its fork, do not load together.
+- A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+- On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+- The release of a resource that never started can stay undone, and then its replacement does not start.
+- Items of a batch can stay pending if the store fails twice in a row.
+
+The [guide](docs/notes/instance-replay.md#what-does-not-hold-yet) says for each what you see and what to do instead.
 
 ## Testing: the access contract
 
@@ -2190,8 +2226,10 @@ verified: 1204 events of orders (namespace acme), ending at 88213, exported 2026
 fails on an event that was changed, dropped, added or moved, naming the
 first one that does not check, and on a file cut short or signed by
 another key. `Signer` is an interface: a product signs with the key its
-identity service issued it. Events are exported as stored, so a `@pii`
-field leaves sealed.
+identity service issued it. Events are exported as stored: a `@pii`
+field that is sealed in the log leaves sealed, and one that
+[rests there in plain text](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)
+leaves in plain text.
 
 ## Settings
 
@@ -2404,6 +2442,10 @@ The dead letter of an event that cannot be decoded has all that its envelope sai
 is not kept, as in `v0.223.0`: the redrive starts a trace of its own, or is part of that of the request that asks for it, and does not join that of the event's sender. What else the letter
 cannot hold is named in its field `unkept`, and **a redrive of it is refused with that reason**: an `AggregateID` that is no UUID, an `At` that is no
 time, data that is not JSON, or on PostgreSQL a text with a zero byte (`\u0000`). Send such an event again with a number of its own, and dismiss the letter.
+`unkept` names what is missing, the Go type of the data and PostgreSQL's error code, and never the text of an error, which can quote a value.
+
+A letter without data has `data: null` and `no_data: true`. This release goes by the second. After a rollback `v0.223.0` knows only the first, and reads
+an empty event, or gives an upcast the `null`, as with the letters that it writes itself.
 
 **Projections need more of an event than processes do**, and their inbox parks nothing. A known limit, as in `v0.223.0`:
 

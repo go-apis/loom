@@ -65,17 +65,17 @@ The rule covered an aggregate or a record that holds the name, and nothing
 else that can. `Impl` has the field `Look` when the schema has a `@loop`, and
 `Upcasts` and `CommandUpcasts` when it has upcasts, and Go allows no method
 beside a field of the same name. Two reactors can export to one name
-(`policy x` and `process x`), and the name with its kind can be taken as well
-(`process look` and `process lookProcess` beside a `@loop`).
+(`process x` and `projection x`), and the name with its kind can be taken as well
+(`process look` and `aggregate LookProcess` beside a `@loop`).
 
 - One function (`names`, gen/names.go) chooses the name of each binding method
   with all others in view. The kind is appended when a field, an owner or a
   reactor declared before it holds the name, and then a number if that is taken
   too: `LookProcess2`. An owner with the name of a field gets its kind likewise
   (`UpcastsAggregate`).
-- The interface takes the new name only if a reactor before it has that very one:
-  a policy and a process both make `<Name>Reactions`, a projection makes
-  `<Name>Folds`.
+- The interface keeps the declared name: a policy and a process make
+  `<Name>Reactions`, a projection makes `<Name>Folds`. Two that would make the
+  same one are [refused](#pairs-that-are-refused).
 - The stub's type takes the new name only if its package has the old one. With
   `layout: folders` each kind is a package, so `processes.Item` and
   `projections.Item` stay. In the flat layout all stubs are one package. There it
@@ -90,6 +90,30 @@ beside a field of the same name. Two reactors can export to one name
   its type.
 - The runner keeps the declared name. A schema that compiled before keeps every
   name.
+
+### Pairs that are refused
+
+`loom generate` never deletes the code of a declaration that is removed from the schema. If another
+declaration then takes the name that the removed one had, that code is bound to it. It
+compiles if both react to the same events, and the wrong business action runs, with no error. So
+`loom generate` refuses two reactors of which one would take a name of the other
+once that is gone:
+
+- two processes, two policies, or a process and a policy with one exported name: `shipOrder` and
+  `ship_order`, or `policy x` and `process x`. Likewise two `@fold` projections;
+- two of which one has the name that the other gets with its kind: `process lookProcess` beside
+  `process look` and a `@loop`, `process itemProcess` beside `process item` and `aggregate Item`;
+- in the flat layout, a process and a policy of one name beside a record or an aggregate without
+  commands that has the name too: `policy bare`, `process bare` and `record Bare`. One type implements the
+  record and the policy there, and the process would take it over.
+
+A process and a policy of one name are fine beside an aggregate with commands or a field of `Impl` of that name
+(`policy item` and `process item` beside `aggregate Item`): each has a name of its own, which stays when the other goes.
+
+The error names both. Rename one. `v0.223.0` generated two methods or two interfaces of one name for each of these, in every
+layout, so no service that compiled has such a pair. A projection's folds have another form than
+reactions, so `process x` and `projection x` are not mistaken for each other. Nor are names
+that differ in case only, as `shipOrder` and `shiporder`: they are two names in Go too.
 
 ### Names and types that Go refuses
 
