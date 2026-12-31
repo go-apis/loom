@@ -1,6 +1,6 @@
 ---
 name: loom
-description: Working in a service built on go-apis/loom — editing `.loom` schema files (aggregates, records, events, commands, policies, processes, projections, entities, effects, timers), the generated `loomgen` package, the handler and reaction stubs, `loom.Once` effects, upcasts, or running `loom generate`. Use before changing a schema, adding an aggregate or process, regenerating, or writing a reaction that calls the outside world.
+description: Working in a service built on go-apis/loom — editing `.loom` schema files (aggregates, records, ledgers, events, commands, policies, processes, projections, entities, effects, timers), the generated `loomgen` package, the handler and reaction stubs, `loom.Once` effects, upcasts, or running `loom generate`. Use before changing a schema, adding an aggregate or process, regenerating, or writing a reaction that calls the outside world.
 metadata:
   loom-version: "{{LOOM_VERSION}}"
   written-by: "loom skill"
@@ -320,6 +320,113 @@ return nil, loom.Hold(ctx, loomgen.LeaseResourcePod, podman.Spec{Template: "job"
 Limits, driver guarantees and the runbook are in the
 [held resources guide](https://github.com/go-apis/loom/blob/main/docs/notes/held-resources.md).
 
+## Money, credits and stock are a ledger
+
+What has a balance is declared, not kept as a number in a `record` or an
+aggregate. A `ledger` has accounts, and transfers that move an amount
+from one to another:
+
+```
+ledger Payouts {
+  unit currency { scale: 2 }   // each transfer says its unit (USD); `unit credit` is one fixed unit
+
+  account org(id: uuid)        // one for each id
+  account payee(id: uuid) { min: 0 }
+  account fees                 // one in each namespace
+
+  transfer Pay { from org, to payee  timeout: 7d  fields { payment_id: uuid! } }
+  transfer Fee { from org, to fees  instant }
+
+  total earnings on payee by year("America/New_York") { pending Pay }  // what came in, by calendar year
+}
+```
+
+`loom generate` writes `loomgen/payouts_ledger_gen.go`: a type for each
+account, a command for each transfer (`Post<Transfer>`), and
+`SettlePayouts`, `FailPayouts` and `ReturnPayouts` for the later steps.
+There is no handler to write. A policy returns the command:
+
+```go
+return loom.Issue(&loomgen.PostPay{
+	Namespace: evt.Namespace, TransferID: evt.AggregateID,
+	Org: loomgen.PayoutsOrg(data.Org), Payee: loomgen.PayoutsPayee(data.Payee),
+	Amount: data.Amount, Unit: "USD", PaymentID: evt.AggregateID,
+})
+```
+
+- Run `Migrate` before the first transfer, and after each change of a
+  `min`: a transfer obeys the minimum that the store keeps.
+- The same `TransferID` again does nothing. With other content it is a
+  `*loom.TransferMismatchError`. Do not catch it and take a new id: that
+  pays twice.
+- `*loom.InsufficientError` says that the account has less than was
+  asked. From a policy it also takes back the event that was answered.
+- Transfers that belong together go in one `Dispatch`: all or none.
+- `SettlePayouts` and `FailPayouts` end a pending transfer.
+  `ReturnPayouts` gives back a settled or instant one, all or a part: give
+  each return a `ReturnID` that a repeat has too. The same step again does
+  nothing. Any other order is a `*loom.TransferStateError`.
+- Give the date of the bank as `At`, also a late one. Never leave a step
+  out because an account would go below its `min`: no step is refused for
+  that, and `Client.OverdrawnAccounts` lists such accounts.
+- Read an account with `Client.Balance`, `Client.BalanceAt` (at a date) and
+  `Client.Statement` (its steps, by page). In a handler or a policy use
+  `loom.Balance(ctx, namespace, loomgen.PayoutsOrg(id), "USD")` and
+  `loom.Transfer(ctx, "Payouts", namespace, id)`: they read in the
+  transaction that is under way. Do not guard a limit with them: another
+  transfer may come between. Declare a `min`.
+- A `timeout` fails a transfer that is still pending that long after it was
+  recorded, with the reason `loom.ReasonTimedOut`. Do not write a timer for it. Never
+  declare one where a bank may still pay. Without it a transfer waits
+  for ever: list those with `Client.PendingTransfers(ctx, olderThan, after, limit)`, and
+  alarm on the gauge `loom.ledger.pending`.
+- To pay again, post a new transfer with `Replaces`, once the old one
+  failed or came back in full. While that new one is pending or settled, a
+  second one for the same transfer is a `*loom.TransferReplacedError`. Do
+  not post it without `Replaces` instead: that pays twice.
+- Amounts are whole numbers of the smallest part: 1250 at scale 2 is
+  12.50. Never pass a float.
+- `TransferID` names the transfer. Take an id that a repeat has too.
+- Processes, policies and projections subscribe to its events
+  `PayoutsPending`, `PayoutsSettled`, `PayoutsFailed` and
+  `PayoutsReturned`. No aggregate or record emits them. An instant
+  transfer has `PayoutsSettled` alone.
+- `fields` hold ids, never names: `@pii` and `@secret` are refused, as the
+  steps are permanent. A field is a `uuid`, `string`, `int`, `bool`,
+  `timestamp` or a declared enum, or a list of one. `any`, `map`, `file`,
+  `bytes`, `float`, objects and types are refused: keep such data in an
+  aggregate or a record, and put its id in the field.
+- A field that was not set is null in the events, and so is a `0`, `false`
+  or empty text in a field without `?`. Check for nil, or declare `int?`.
+- What an account got in a year, such as for a tax form, is a `total`. Do not add it
+  up in a projection. `pending` or `settled` says which step counts. Read it with
+  `Client.Total`, `Client.Totals` (a year, by page) or `loom.Total` in a handler.
+  Keep `Client.Head` when a form is filed: `RecordedBy` gives the total of then, and
+  `Client.TotalChanges` what has changed it since.
+- A `total` never changes its account, step, zone or transfers: add another
+  one. If transfers are posted already, run `Migrate` and then `loom ledger rebuild`.
+  Until that is done, reading it is a `*loom.TotalNotFilledError`.
+- REST, GraphQL and MCP serve a ledger already: write no resolver or handler for a balance. Say who
+  may read an account with `@role(finance)` or `@allow(id: caller.payee)` after its name. Without either, whoever has
+  the namespace may.
+- A command of a ledger is closed to callers from outside. Open it only to those who should move money: `transfer Pay
+  @role(clerk) { … }`, `settle @role(clerk)`, `fail @role(…)`, `return @role(…)`.
+- Outside, an amount is a string of digits, `"1250"`, in both directions. Never turn it into a JavaScript number: use
+  `BigInt`. A refusal has a code, such as `INSUFFICIENT`: decide on that, and not on the text.
+- Never write to a `loom_ledger_*` table. `loom ledger verify`, or `Client.VerifyLedgers` in
+  a nightly `Client.Every`, proves them against the log, and fails if anything differs. `loom ledger rebuild` repairs them, and is an
+  operator's decision. Until then a transfer out of such an account may be a `*loom.AccountHeldError` (`ACCOUNT_HELD`): try it again later.
+  If one step in the log is not as Loom wrote it, a rebuild writes nothing in that ledger until the log is restored.
+- Run `Migrate` before a build that adds or changes a transfer or its `fields` posts: it keeps how each was declared, and verify judges the steps by that. The values of its enums are kept with it.
+- A service that keeps a balance already gets the ledger beside it: a policy and an import post each event through one function, with a `TransferID` from the
+  event and its date as `At`. Declare the `min` last, once every balance agrees ([guide](https://github.com/go-apis/loom/blob/main/docs/notes/ledgers.md)).
+- Do not fail a pending transfer because it is old, and do not correct an overdrawn account by hand: post what has happened.
+- Do not change a ledger's unit or scale: the old numbers would mean
+  other amounts. Declare another ledger.
+
+`go tool loom adopt` finds the hand-written version: a `record` or an
+aggregate with a balance in its state (rule `hand-kept-balance`).
+
 ## Waiting for something is NotYet
 
 A reaction that has nothing to do yet returns `loom.NotYet("what it is
@@ -358,6 +465,12 @@ loomtest.Aggregate(t, reg, "Invoice").
 
 `ThenNothing` asserts a converging no-op, `ThenError` a guard. Effects,
 projections, timers and batches are end-to-end territory.
+
+`loomtest.Ledgers(t, reg)` holds the ledgers in memory: `Given`, `When`,
+`Then` and `ThenError` post and step transfers, and `Balance`,
+`Statement`, `Total` and `Transfer` read them. Set it as
+`loomtest.Reader.Ledgers` for a handler that calls `loom.Balance`. It
+runs no policies.
 
 - **A test that shells out to `go mod tidy` must not set `GOPROXY=off`.**
   `tidy` reads the `go.mod` of every version in the module graph, not

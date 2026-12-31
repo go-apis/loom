@@ -1031,10 +1031,10 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				s.fresh().tell(id, "c")
 				// Parked after the new key, with a ciphertext of before it.
 				d := timerRow("k")
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, cause))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, cause, nil))
 				s.ok(s.parkRetryRaw(ctx, dueTimer{key: "gone", storedAt: armed}, sealedEvent, cause.Error()))
 				// As v0.223.0 parks them, which does not say how old they are.
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, time.Time{}, cause))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, time.Time{}, cause, nil))
 				s.ok(s.parkRetryRaw(ctx, dueTimer{key: "gone"}, sealedEvent, cause.Error()))
 
 				letters := openLetters(t, s.Client)
@@ -1072,7 +1072,7 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				pagingExec(t, s.db, `UPDATE loom_dead_letters SET envelope=$1, parked_at=$2 WHERE id=(SELECT max(id) FROM loom_dead_letters)`, sealedEvent, armed.Add(-time.Second))
 				s.ok(s.RedriveDeadLetter(ctx, letters[1]))
 				s.fresh().loads("default", id, "c", 3)
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, cause))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, cause, nil))
 				// but not of one whose age is not known
 				if err := s.RedriveDeadLetter(ctx, letters[3]); err == nil || !strings.Contains(err.Error(), "message authentication failed") {
 					t.Errorf("redriven: %v", err)
@@ -1099,7 +1099,7 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 				cmd.Tin = "987-65-4321"
 				s.ok(s.Schedule(ctx, WithKey(After(cmd, time.Hour), "k")))
 				d = timerRow("k")
-				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, errors.New("bad "+cmd.Tin)))
+				s.ok(s.parkTimer(ctx, s.db, d.key, d.cmdType, 1, d.cmd, d.storedAt, errors.New("bad "+cmd.Tin), nil))
 				letter := openLetters(t, s.Client)[0]
 				repair := s.damage("loom_dead_letters", "envelope", "id=$1", letter)
 				before = s.everything()
@@ -1119,7 +1119,7 @@ func TestShreddedLetterCanBeDismissed(t *testing.T) {
 		junk := piiPrefix + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 40))
 		raw, err := json.Marshal(tinCmd{CommandBase{AggregateID: id, Namespace: "default"}, junk, ""})
 		s.ok(err)
-		s.ok(s.parkTimer(ctx, s.db, "k", "Tell", 1, raw, time.Time{}, cause))
+		s.ok(s.parkTimer(ctx, s.db, "k", "Tell", 1, raw, time.Time{}, cause, nil))
 		if _, err := s.DismissDeadLetter(ctx, openLetters(t, s.Client)[0], "x"); err == nil {
 			t.Error("dismissed a damaged letter of a stream that was never shredded")
 		}

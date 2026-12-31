@@ -96,13 +96,13 @@ func TestArchitectureMap(t *testing.T) {
 	}
 }
 
-// The held resources guide and its driver READMEs send operators to files and
+// The guides to held resources and ledgers, the feature list and the driver READMEs send readers to files and
 // sections. Check that each link's file and heading exist.
 func TestHeldResourceLinks(t *testing.T) {
 	heading := regexp.MustCompile("(?m)^#+ (.+)$")
 	dropped := regexp.MustCompile(`[^a-z0-9 _-]`)
 	link := regexp.MustCompile(`\]\(([^)\s]+)\)`)
-	for _, doc := range []string{"docs/notes/held-resources.md", "providers/proc/README.md", "providers/podman/README.md"} {
+	for _, doc := range []string{"docs/notes/held-resources.md", "docs/notes/ledgers.md", "docs/features.md", "providers/proc/README.md", "providers/podman/README.md"} {
 		path := filepath.Join("../..", doc)
 		content, err := os.ReadFile(path)
 		if err != nil {

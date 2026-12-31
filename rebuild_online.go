@@ -115,6 +115,9 @@ func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *Reb
 		}
 	}
 	if def == nil {
+		if err := c.reg.notForLedgers("rebuild", projection, rebuildsItself); err != nil {
+			return err
+		}
 		return fmt.Errorf("loom: unknown projection %s", projection)
 	}
 	var o RebuildOnlineOptions
@@ -126,6 +129,9 @@ func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *Reb
 	}
 	if o.MaxRestarts <= 0 {
 		o.MaxRestarts = 3
+	}
+	if err := c.looksAgain(ctx, c.db); err != nil {
+		return err
 	}
 	if err := c.cleanStaleRebuilds(ctx, def); err != nil {
 		return err

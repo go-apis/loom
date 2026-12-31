@@ -67,22 +67,174 @@ concerns all of them says so.
 7. **Start the new build.** On PostgreSQL it can run beside `v0.223.0`, with a higher generation if you use them. Dismiss no dead letter of the
    service until its last `v0.223.0` has stopped.
 
+### Before you use a ledger
+
+Nothing here concerns a service that declares none, but for its rights in a database that it shares with one that does (step 3): from `v0.225.1` it has nothing to migrate and sends
+no more statements, except [in a few cases](#what-a-service-without-a-ledger-pays). From `v0.225.1` (from `v0.223.0`, first
+do all [above](#before-you-upgrade)), in this order:
+
+1. **Build with this release and run `loom generate`**, without a ledger yet, and give the build a [`Config.Release`](docs/adr/0013-an-event-type-has-a-release-floor.md) if it has none.
+   Deploy it. Go back to this build only until the first transfer is posted.
+2. **Declare the ledger, run `loom generate`, and give the build a higher `Config.Release`.** Let nothing post yet, no policy, process or timer either, or follow step 4 closely.
+   Bring no other new event type and no first `@v` with it: each of these can keep you from going back to the build of step 1 by itself.
+   Think about the unit, the scale and the rule of each total now ([why](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)). The first transfer of a ledger fixes its unit and its scale. Until then `Migrate` of a build that declares others changes them,
+   if its `Config.Release` is not lower than that of the build that wrote them. The rule of a total is fixed earlier, as soon as `Migrate` has written it (step 3): for another rule declare a total with another name.
+3. **Run `Migrate` of that build**, or `loom migrate apply --confirm` of your deployment command, and then `verify`. It adds seven tables, and three more with a total, builds no index on a table that is
+   there, and may run beside `v0.225.1`. If the role that serves is not the one that migrates, give it its rights (PostgreSQL; the last line only with a total):
+
+   ```sql
+   GRANT SELECT, INSERT, UPDATE, DELETE ON loom_ledgers, loom_ledger_accounts, loom_ledger_transfers, loom_ledger_entries,
+     loom_ledger_balances, loom_ledger_pending, loom_ledger_batch_refusals TO serving_role;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON loom_ledger_total_rules, loom_ledger_total_steps, loom_ledger_totals TO serving_role;
+   ```
+
+   **If other services on this release use the same PostgreSQL database with roles of their own, let those roles read three of the tables**, directly after this `Migrate`. Without that their `/stats` and `DeleteStream`, and behind
+   `graphql.Protect` also lists such as `/events`, fail with `permission denied`, since they look there whether they have a ledger:
+
+   ```sql
+   GRANT SELECT ON loom_ledgers, loom_ledger_accounts, loom_ledger_pending TO other_role;
+   ```
+4. **Replace every instance before the first transfer is posted, or put into a timer, a plan or a batch.** A `v0.225.1` that already runs goes on, whatever is posted. It
+   does not know the commands of the ledger: a timer or an item of a batch that it takes fails there. The dead letter of such a timer can be redriven in the new build.
+5. **Open the ledger to those who should have it.** Its commands and accounts are closed to callers from outside until the schema says `@role` or `@allow`. Behind `graphql.Protect` the lists that go by no
+   account, such as `/events` and `/dead_letters`, are then only for a caller who may read every account.
+
+Until the first transfer is posted, the ledger does not keep you from going back to `v0.225.1` or to the build of step 1: their `Migrate` and `Start` work on this store. First cancel what you have put into timers for the ledger, as they
+do not know its commands. After it, go back only to a build that has the ledger.
+
+#### Which build starts after the first transfer
+
+- **Each build that posts to a ledger states a `Config.Release`**, a later one a higher number.
+- **If every build has a number:** For a ledger, `Start` refuses every build with a lower number than the build that posted to that ledger first, whichever of its four events that was.
+  A later build that takes the first settlement, failure or return does not raise that number. For every other event type, `Start` refuses every build with a lower number than the build that wrote that type first.
+  Of all these numbers of the service the highest counts.
+- **If a build without a number has ever posted, `Start` gives no such guarantee, in either direction.** So state a number before the first transfer, and run `Migrate` before each deployment, or `loom migrate apply --confirm` of your
+  deployment command. Both refuse a build that does not declare every event type in the log: do not deploy that one. `Client.Migrate` returns an error that names the missing types. The command prints only
+  `migrate: application migration failed; inspect again before retrying`, for this as for other failures, and names none.
+
+[ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule) has how the number of a ledger is found.
+
+To move balances that you keep today, follow the [guide](docs/notes/ledgers.md#move-a-balance-that-you-keep-today).
+
+### What a service without a ledger pays
+
+It sends the statements of `v0.225.1` and no more, also for the first request that a process gets, and if another service has a ledger in the same store. The exceptions are an `HTTPHandler` behind `graphql.Protect`,
+a `Reset`, and the [first use of an event type](#the-first-use-of-an-event-type). What it answers is the same too, but for [what looks like a ledger's](#what-this-build-does-not-declare-and-looks-like-a-ledgers).
+
+Behind `graphql.Protect` a request may have to know who may read. Another build may add a ledger to the service at any moment, as in a rollout. Without a look into the store, this one would then show its amounts to a caller who may not read them. So these ask in one statement whether the service has a ledger. It is
+the same number for each request, the first of a process too, and whether another service of the store has a ledger or not. Only a resolve on SQLite may differ, at the [moment in which the store gets its first ledger](#a-resolve-on-sqlite-while-the-store-gets-its-first-ledger):
+
+| A request behind `graphql.Protect` | Statements more | Why |
+|---|---|---|
+| A read that goes by no account: `/events`, `/stats`, `/dead_letters`, `/timers`, `/batches` and the like | 1 | It asks after it has read, and before it answers. What was known before may be out of date, and would show a ledger that has come since |
+| A stream of these | 1, when it begins | The same. After that it asks only when a step of a ledger comes, or [what looks like one](#what-this-build-does-not-declare-and-looks-like-a-ledgers) |
+| A write that goes by no account: a redrive, a dismissal, `/batches`, `/shred`, `/reset` and the like | 2 | It asks before it begins, or a caller could dismiss what is a ledger's. It asks again before it commits, since a ledger may have come meanwhile ([below](#a-write-that-is-refused-has-done-nothing)) |
+| `/effects/resolve`, if it settles the effect | 1 | It asks before it begins. The second time is a part of the statement that settles the effect. If it settles none, it is 2, and 3 with the 409 [below](#a-resolve-on-sqlite-while-the-store-gets-its-first-ledger) |
+
+Each number in this section counts `BEGIN`, `COMMIT` and `ROLLBACK` too, those for `Reset` as well. In such a service no request has a transaction that it did not have in `v0.225.1`, but for a `Reset` that is made again (below).
+
+`/stats` is a read like the others: 1 more behind `Protect`, and without it the 4 statements of `v0.225.1`.
+
+`/ledgers/balances`, `/ledgers/pending` and `/ledgers/overdrawn` are new. They ask that once before they answer 404, behind `Protect` and without it. No other route asks.
+
+`Reset` empties the whole store, as before, and so the ledger of another service too. In such a store it asks once which tables have rows, and empties only those, which is less than one statement for each table: 24 for 47 on PostgreSQL in our test, and
+16 for 44 on SQLite. It is more than before in these cases:
+
+- **More than about 30 of Loom's tables have rows** (SQLite: about 35).
+- **Others write to the store meanwhile (PostgreSQL).** `Reset` needs a moment in which nobody does, so that no transfer is left without its balances. An attempt that waits longer than about 300 ms for one lets go of its locks and is made again
+  ([for how long](#how-long-a-reset-waits-on-postgresql)). Each such attempt sends 8 or 9 statements, and one for each projection of the service. So from about three of them on, about a second, it can be more than before, however few tables have rows. In our test it was 92 with
+  the log lock held for 3 seconds, and about 360 when it gave up after 15.
+- **Another service migrates the first ledger of the store, or a first yearly total, while `Reset` runs (PostgreSQL).** `Migrate` makes one table after the other. If one came since `Reset` looked which there are, `Reset` sees that before it commits, lets go of everything and is made again, with the statements of both attempts. So no balance is left without its transfer. `Reset` beside a `Migrate` that was stopped between two tables works as in any store with a ledger.
+
+#### A resolve on SQLite while the store gets its first ledger
+
+This is a known limit, also for a service without a ledger. All of this has to come together:
+
+- The store is SQLite, and `/effects/resolve` is called behind `graphql.Protect`.
+- No service has a ledger in the store yet. Then `Migrate` of any service makes the tables of the first one, after the request has asked whether there is a ledger and before its next statement, which settles the effect.
+- The effect could be settled: it is in doubt, and its submission lease, if it had one, has ended. One whose lease still runs is refused with the end of the lease, and one that is not in doubt with its status, as in `v0.225.1`.
+
+**What happens:** the request gets 409 with `nothing was done: an account or a namespace of a ledger was added meanwhile. Ask again`, although the ledger may be that of another service. `v0.225.1` would have settled the effect. The request sends 4 statements, where `v0.225.1` sent 1.
+
+**Nothing was done:** the effect is in doubt as before, and with `redrive` no letter was redriven.
+
+**What puts it right:** send the same request again. If the ledger is another service's, it works then. If it is one of this service, the caller now has to be one who may read it, as for the other writes of this kind.
+
+The reason is that SQLite refuses a statement that names a table which is not there. So the one that settles the effect can only see that there are tables of a ledger now, and not whose. It happens at most in that one moment of a store, as the tables stay. On PostgreSQL the statement sees whose ledger it is, and settles the effect.
+
+#### What this build does not declare and looks like a ledger's
+
+This is a known limit, also for a service without a ledger. While a new version is rolled out, or after a rollback, the store has steps and commands of a ledger that the running build does not declare. It tells them by their fields, so it takes these two for a ledger's as well:
+
+- **An event of this service whose aggregate type the build does not declare**, as after an aggregate or a record was taken out of the schema, and that has all of the fields `transfer`, `from`, `to`, `amount` and `counts_from`.
+- **A stored command whose name the build does not declare**, in a dead letter or a failed item of a batch, that has `namespace` and `transfer_id`, and no `aggregate_id` of another stream.
+
+**What a caller sees:** in what `HTTPHandler` answers, numbers in the fields `amount`, `returned` and `left` are text, `"5"` and not `5`. That is so in `/events`, `/events/stream`, the lists of dead letters and the failures of a batch, with `graphql.Protect` and without it.
+Behind `Protect`, `/events/stream` also sends one statement more for the first such event of each aggregate type and namespace between the same `from` and `to`. What is stored does not change, and `Client.QueryLog` and the other calls in Go answer it as it is.
+
+**What puts it right:** declare the aggregate, the record or the command again. Or have the reader take a number and text.
+
+An event of another service is never taken for a step, whatever fields it has. It is answered as in `v0.225.1`, and no stream asks for it. Only a dead letter whose event names no service, as a publisher that is no Loom may send it, counts as one of this service.
+
+#### The first use of an event type
+
+A client asks the store for the [release floor](docs/adr/0013-an-event-type-has-a-release-floor.md) of an event type when it first appends it. In two cases a call sends more for that than with `v0.225.1`:
+
+- **A plan before the first dispatch.** A plan no longer asks for the floor, so the first dispatch after it does: for a type whose floor is there already, a new client's plan and dispatch send 5 and 5 statements in our test, where they sent 7 and 3.
+- **A dispatch that is refused, or does not commit, before the first event of the type is in the log.** Each later dispatch that appends the type sends one statement for its floor until one has committed, while `v0.225.1` stopped asking after a dispatch
+  that appended the type twice, and then [never wrote the floor](#fixed).
+
+### A write that is refused has done nothing
+
+This is about `HTTPHandler` behind `graphql.Protect`, and the writes that go by no account. A 403 means that nothing was done, also if another build adds a ledger, or an account to one, while the request runs. The second look is in the
+transaction of the write, as the last thing before it commits (`Reset`: before it empties a store that has a ledger, when nobody else can write any more). `/effects/resolve` has only one statement, which looks and writes at once; in a service with a ledger it has a transaction now, behind `Protect`. A ledger that comes later has nothing in what was written.
+
+A caller who may read the new account too gets 409 with `nothing was done: an account or a namespace of a ledger was added meanwhile. Ask again`. In a service with a ledger that happens also if the first transfer of a new namespace is posted in between.
+On SQLite `/effects/resolve` can get this 409 also in a service without a ledger, because another service makes the first ledger of the store at that moment. Nothing was done then either, and the same request works when it is sent again
+([when it happens](#a-resolve-on-sqlite-while-the-store-gets-its-first-ledger)).
+
+These have several transactions, or change what is not in the store. They look once more before their first change, and not again. So a 403 or a 409 means the same there. If a ledger or an account comes after that look, the caller is not told: the write goes
+on to its end, and they get its usual answer, which has no amount of a ledger.
+
+| Write | When it looks for the second time |
+|---|---|
+| `/dead_letters/{id}/redrive` | When it has claimed the letter, before the command or the reaction runs. A refusal gives the claim back |
+| `/effects/resolve` with `redrive` | When it settles the effect. The letter that it then redrives is of the same delivery |
+| `/shred` with `Config.Blobs` | Before it deletes the files, which do not come back. A transfer has no files and no key |
+| `/streams/delete` | Before it commits the first stream that it deletes, also if there are several, or `rebuild`. The steps of a transfer are never deleted, whoever asks |
+| `/projections/{name}/rebuild?online=true` | Before it builds. It reads the log and changes only the projection's rows |
+| `/processes/{name}/replay` | Before the first reaction. In a service with a ledger, a process that reads its steps then reacts also to those that are posted while the replay runs, on a new account too |
+| `/retention/archive` | Before the first batch. The steps of a ledger are not archived |
+
+### How long a `Reset` waits on PostgreSQL
+
+**There is no limit for the whole call.** If you need one, give its context a deadline: that ends each of these waits, and nothing is changed.
+
+1. **First it waits, without a limit, as in `v0.225.1`**: for the running steps of the service's projections, and for whoever writes to `loom_entities`.
+2. **Then, in a store with a ledger, also that of another service, it tries to find a moment without writers.** If none comes for about `Config.LogLockWait` (15 seconds if you do not set it), it gives up with `loom.ErrResetBusy` and has changed nothing.
+   Stop what writes to the store, in every service that shares it, and reset again. This is new, also for a service without a ledger. `Config.LogLockWait` limits only this part. The time is counted from the start of the call, so after a long first wait there may be one attempt only, and each further attempt begins with the first
+   wait again.
+3. **A projection's table that you named yourself, without `loom_` in front, is emptied after that**, again as in `v0.225.1`: `Reset` waits without a limit for whoever has written to its rows.
+
+In a store without a ledger there is no second part, and `Reset` waits for the writers of each table without a limit, as before.
+
 ### If you go back to `v0.223.0`
 
 In this order, for the service that goes back: here `orders`, so put its name into each query. Other services on the database can stay on the new release. The store is kept.
 
 1. **While the new build still runs**, [move back each operation](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation) of the service that you moved with `Client.MigrateOperation`,
    and remove its floor `operation policy migrations` as described there.
-2. **Before you stop anything, look if the old build can start.** This lists every type of event that the service has stored, with
-   [the oldest release that may start](docs/adr/0013-an-event-type-has-a-release-floor.md) on it:
+2. **Before you stop anything, look if the old build can start.** This lists the types of event that the service has stored, with
+   [the number that `Start` compares](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule):
 
    ```sql
    SELECT event_type, release FROM loom_event_floors WHERE service = 'orders' ORDER BY release DESC;
    ```
 
-   - The old build does not declare one of them: do not go back to it.
-   - It declares them all, but one has a higher release than the old build states (`Config.Release` or `LOOM_RELEASE`): its `Start` would refuse. Give
-     each such type the release of the old build, here 41. A build that states none is not refused.
+   - There is a row `workflow versions (@v)`: it is no event, and `v0.223.0` would run the work of every version with its one handler. Leave that row as it is, and [do not go back past the build that first declared a version](docs/notes/workflow-versions.md#the-first-version-of-a-service).
+   - The old build does not declare one of the others: do not go back to it.
+   - It declares all of these, but one has a higher release than the old build states (`Config.Release` or `LOOM_RELEASE`): its `Start` would refuse. Give
+     each such event type the release of the old build, here 41, by its name, and change no other row. If the old build states none, there is nothing to change.
 
      ```sql
      UPDATE loom_event_floors SET release = 41 WHERE service = 'orders' AND event_type = 'OrderPlaced';
@@ -217,6 +369,11 @@ In this order, for the service that goes back: here `orders`, so put its name in
 
 ### Fixed
 
+- **A dispatch that is rolled back no longer costs an event type its release floor.** If one dispatch appended a new
+  event type twice and then failed, or was only planned, the client took the floor as recorded and never wrote it, so
+  an older build could start on events that it does not know. This was so since `v0.101.0`. A client now remembers a floor
+  that it wrote once that transaction has committed, and one that another wrote as soon as it meets it. A plan writes none
+  ([ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md)).
 - A plan notes every outside call that a reaction makes side by side, as with `loom.Once` in goroutines. Before, it could miss some of
   them, and the race detector reported it.
 - **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
@@ -325,6 +482,8 @@ In this order, for the service that goes back: here `orders`, so put its name in
   a `process registry` or an aggregate and a reactor whose names differ only in case, wrote one file over the other, and
   the generated Go did not compile. The second one now has a file of its own, as `shiporder_2.go`. No other file
   changes its name.
+- **A null in a list of an enum, `[Method?]`, no longer panics** in the generated `Validate` of a command. It is no value to check.
+  Run `loom generate` again if a command has such a list; no other generated code changes.
 - **A known limit**, as in `v0.223.0`: the check of the schema does not prove that Go accepts every name and type in it.
   Two processes of one name, or a type that holds itself, pass the check, and `go build` refuses the generated Go. A
   declaration whose name starts with an underscore can be missing from a service that builds
@@ -334,6 +493,81 @@ In this order, for the service that goes back: here `orders`, so put its name in
 
 ### Added
 
+- **`ledger` in the schema** ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)), for money, credits or
+  stock: a unit, accounts, and transfers that move an amount from one account to another. `loom generate`
+  writes `<ledger>_ledger_gen.go` with a type for each account, a command for each transfer, the commands
+  to settle, fail and return one, and four events that processes, policies and projections can
+  subscribe to. `loom graph`, `loom compat`, `loom check` and the agent skill know ledgers, and `loom adopt` finds a
+  balance kept by hand (`hand-kept-balance`). The `fields` of a transfer hold ids, text, whole numbers, booleans, dates, enums and lists of
+  these; anything else is refused with its file and line. A schema without a ledger generates the same files as before.
+- **Transfers of a ledger are posted**, on PostgreSQL and SQLite. The event, an entry for each of the two accounts and both
+  balances are written in one transaction, together with what else the dispatch or the policy does. The same `TransferID` again does
+  nothing, and with other content it is a `*loom.TransferMismatchError`. A transfer that would take an account below its
+  `min` is a `*loom.InsufficientError`, and one that would take a balance past half of 64 bits, or all that moved through an
+  account past 64 bits, a `*loom.LedgerRangeError`. `DeleteStream` refuses the id of a transfer with `loom.ErrTransferStays`, which the API
+  answers with 409. **Run `Migrate` first**: it adds seven tables for a service that declares a ledger, and
+  writes each ledger's unit, scale and minimums, which every build then obeys. Once a transfer is posted, `Migrate` and `Start`
+  refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare.
+- **A transfer settles, fails and comes back** with `Settle<Ledger>`, `Fail<Ledger>` and `Return<Ledger>`. Each step is an event, two
+  entries and both balances in one transaction. A step that the transfer cannot take from where it is, and a return of more than is left, is a
+  `*loom.TransferStateError`. The same step again does nothing, also after later steps, and one that was reported in another way is a
+  `*loom.TransferMismatchError`, which now says the `Step` and the `ReturnID`. No minimum refuses a step: `Client.OverdrawnAccounts` lists the accounts that have less
+  than theirs. `At` may lie before the step that came earlier. The event keeps it, and `counts_from` says from when it counts.
+  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full. A transfer has one live replacement: while that one is pending, or has settled and not come back in full,
+  a second one is a `*loom.TransferReplacedError` (`TRANSFER_REPLACED` outside, status 409).
+- **A transfer does not wait unseen.** One with a `timeout` that is still pending fails with the reason `timed_out` (`loom.ReasonTimedOut`), once, that long after Loom
+  recorded it, whatever its `At` says. A settle that comes first wins. The timeout is a timer that is stored with the transfer, so it outlives a restart. Without a `timeout` a
+  transfer waits for ever: `Client.PendingTransfers` lists those older than a given age, page by page, and the gauge `loom.ledger.pending` counts them by ledger and
+  transfer.
+- **Timers with commands of one transfer keep their due order**, its timeout among them, also with `Config.TimerConcurrency` above 1 and across instances: a settle fires after the post that is due
+  earlier. The [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md) of that order for the commands of an aggregate hold here too. Those of different transfers do not wait for each other, nor do those of two ledgers. A timer stores a command that you schedule for a transfer with an `aggregate_id` beside its `transfer_id`, with the same value, and so does its dead letter. The timeout, which only Loom makes, has the id of its transfer as `aggregate_id` alone.
+- **A command that a ledger refuses in a timer becomes a dead letter with the code of the refusal** (`DeadLetter.Failure.Code`, such as `INSUFFICIENT`), and the ladder redrives it like any other. If a command with `@pii` fields led to
+  the refusal, by a policy that posts, their values are replaced by `[protected]` in its text and in `BatchFailure.Details` too.
+- **Balances and statements of a ledger are read** with `Client.Balance`, `Client.BalanceAt` and `Client.Statement`. `BalanceAt` counts the steps that
+  count from a date or before, as far as they are known now, or with `RecordedBy` as they were known at a position in the log. A statement has the steps of an account in the
+  order in which they were recorded, page by page, each with its dates. A handler or a policy reads a balance and a transfer with `loom.Balance` and
+  `loom.Transfer` in the transaction that is under way, and `Client.Transfer` does it from outside. A fake `StateReader` needs the methods of the new
+  `loom.LedgerReader` only if the handler under test reads a ledger.
+- **A ledger keeps yearly totals**: `total earnings on payee by year("America/New_York") { pending Pay }` says what came into each account in a
+  calendar year of that zone. Each step changes them in its own transaction, by adding in the database. What fails or comes back is taken off in the year in which the
+  transfer was counted. Read them with `Client.Total`, `Client.Totals` (one year page by page, also from a smallest net or for a list of accounts) and
+  `loom.Total` in a handler or a policy. `RecordedBy` gives a total as it was known at a position in the log, and `Client.TotalChanges` the steps that changed a year since. A new transfer
+  that would take what a year counts past 64 bits is a `*loom.LedgerRangeError` with the `Total`. **Run `Migrate` first**: it adds three tables
+  for a service that declares a total, and every build then keeps the total, also one whose schema does not declare it. Until it has made all three,
+  `loom ledger verify` and `loom ledger rebuild` of a ledger that is in use may end with an error that names the missing table: run them again after `Migrate`. Transfers are posted meanwhile. The rule of a total never changes: `Migrate` and
+  `Start` refuse a build that declares another one under the same name. Loom carries the time zones itself, so each process gives the same year. They add about 0.4 MB to a binary.
+- **`loom ledger rebuild`**, and `Client.RebuildLedgers`, fill a total that was declared after transfers were posted. Until then, reading it is a
+  `*loom.TotalNotFilledError`. It takes one account at a time while transfers go on, and goes on where it was when it is stopped and run again.
+- **`loom ledger verify` proves the balances**, as does `Client.VerifyLedgers`: it compares the log, each entry, each balance and each yearly total in one snapshot, and checks that the balances of each unit add
+  up to zero and that no transfer has two live replacements. It only reads, beside a busy service too, keeps one page in memory however many units an account has, prints each difference and ends with an error (`loom.ErrLedgerDiffers`) if there is any, also if an entry is wrong and the balance is right.
+- **`loom ledger rebuild` repairs what differs**: entries, the list of what is pending, balances and yearly totals, from the log and while transfers go on. It runs only on request. It first holds each account that differs: until the
+  balance of one with a `min` is right, a new transfer out of it is a `*loom.AccountHeldError` (`ACCOUNT_HELD` outside, status 409). Stopped at any moment, it leaves them held, and the next run goes on. Entries whose step is gone
+  from the log stay, and their accounts stay held, unless you say `--drop-lost`, which takes only those of a transfer of which the log has no event at all. A step in the log is sound only if it is what Loom itself would have written, and agrees with the other steps of its transfer. If one step of a ledger is not, or is missing, nothing is written in that ledger and no account of it is let go until the log is restored, also with `--drop-lost`.
+  `Migrate` keeps each form in which a transfer was ever declared, with the values of its enums (`loom_ledger_transfers`), so the command line judges a step as the service does. Run it before a build that changes a transfer posts.
+  Neither command goes by `loom_ledgers.totals`: both look at the rules and totals that are there, report a flag that is wrong, and a rebuild sets it right.
+  It also finds and repairs values that SQLite keeps and Loom never writes, such as an id in capitals. A run that ends while another one still holds accounts ends with an error.
+- **REST, GraphQL and MCP serve the ledgers**: balance, statement, yearly total and transfer. `@role` and `@allow` on an account say who may read it, and a
+  transfer is shown to who may read both of its accounts. A caller who may not read an account gets the same answer whatever it has, also in an error, and also if they may read the other account of the transfer.
+  Behind `graphql.Protect`, the service's own `HTTPHandler` obeys the same rules, and gives what goes by no account, such as `/events`, only to a caller who may read
+  all of them, in every namespace, and no role is enough while the store has an account that the build does not declare, also if it declares no ledger. A custom surface gets all of this from `Client.LedgerGateway`.
+- **The commands of a ledger are closed to callers from outside unless the schema opens them** with `@role` or `@allow` on the transfer, or with `settle @role(…)`,
+  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `TRANSFER_REPLACED`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`, `ACCOUNT_HELD`,
+  `TRANSFER_NOT_FOUND` or `TRANSFER_REFUSED`, also in the failures of a batch (`BatchFailure.Code`) and in the answer to `POST /batches`. Amounts and balances are strings of digits on every surface, and an amount that is sent as a number is refused.
+- **`loomtest.Ledgers` holds ledgers in memory**: it posts and steps transfers, and reads balances, statements, totals and transfers with no database, by the rules and with the errors of the
+  runtime. `loomtest.Reader` has a field `Ledgers` for handlers that read one.
+- **The rest of Loom knows ledgers.** `Reset` of a PostgreSQL store with a ledger needs a moment in which nobody writes, so that no transfer is left without its balances, and may give up
+  ([how long it waits](#how-long-a-reset-waits-on-postgresql)). Archiving, restoring, forking, capturing, snapshots, history and a projection rebuild refuse the name of a ledger plainly. A replay of an
+  instance runs in a store with a ledger that was only migrated.
+- **You can go back from a ledger until the first transfer, and after it to a build that has the ledger, if [its number](#which-build-starts-after-the-first-transfer) is not too low.** `v0.223.0` and `v0.225.1` work beside the migration, and again after a rollback, until the first transfer is posted.
+  See to it that [no other build is deployed after that](#which-build-starts-after-the-first-transfer).
+  What a ledger costs next to an aggregate that keeps a balance, and
+  how its laws were tested, is in the [measurements](docs/measurements/ledger.md).
+- **A [guide to ledgers](docs/notes/ledgers.md)** says when to use a ledger, a record or an aggregate, how to bring in balances that a service keeps today, with their dates, what to do with an overdrawn account or a
+  transfer that waits, and what a ledger does not do. Its examples run on both stores: billing, whose payments wait, settle and come back and which keeps no `LedgerEntry` record any more, a credits service that moves to a ledger, and
+  payouts through providers.
+- **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
+  `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through
+  what every account has. Each line has the `scale` that the store keeps, so the amounts of a ledger that the build does not declare are shown right too.
 - **A service can open data keys with more than one master key**, to move from one to another while it runs. `loom.MultiKeys(primary, older...)`
   wraps with the primary and opens with each in order, whatever kind they are, and `gkms.NewMulti` does it for names of Cloud KMS
   keys. A refusal goes on to the next one. A failure that passes, such as an outage or a quota, is returned as it is, with the new `loom.ErrKeysUnavailable`,

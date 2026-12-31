@@ -108,7 +108,7 @@ func timerKey(cmd Command, explicit string) string {
 }
 
 func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, meta Metadata) error {
-	data, err := json.Marshal(sc.Command)
+	data, err := c.reg.timerJSON(sc.Command)
 	if err != nil {
 		return err
 	}
@@ -251,13 +251,14 @@ func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) err
 	if fireErr == nil {
 		return c.deleteClaimed(ctx, c.db, d) // one statement, so no transaction around it
 	}
+	failure := refusedLetter(ctx, fireErr)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
-	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
+	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr, failure); err != nil {
 		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {
@@ -390,8 +391,8 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 }
 
 // parkTimer keeps the command of a timer as it was stored, with its @pii fields sealed, also if it is from before they were @pii. It is
-// an error if there is no key for that now: the timer stays, and is due again.
-func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, cmdVersion int, cmdRaw []byte, storedAt time.Time, cause error) error {
+// an error if there is no key for that now: the timer stays, and is due again. failure is what refusedLetter says of the cause.
+func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, cmdVersion int, cmdRaw []byte, storedAt time.Time, cause error, failure *WorkflowFailure) error {
 	command := json.RawMessage(cmdRaw)
 	if !json.Valid(cmdRaw) {
 		command, _ = json.Marshal(string(cmdRaw))
@@ -409,7 +410,11 @@ func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, c
 	envelope, _ := json.Marshal(doc)
 	envelope = markSealed(envelope, sealedWhen{at: storedAt})
 	cause = asked(cause)
-	_, err := c.writeLetter(ctx, q, nil, newLetter{runner: "timer", envelope: envelope, text: keptText(cause), attempts: processRetries, redriveAt: c.firstRedrive("timer", cause)})
+	failureData, err := workflowFailureJSON(failure)
+	if err != nil {
+		return err
+	}
+	_, err = c.writeLetter(ctx, q, nil, newLetter{runner: "timer", envelope: envelope, text: keptText(cause), attempts: processRetries, redriveAt: c.firstRedrive("timer", cause), failure: failureData})
 	return err
 }
 
@@ -417,6 +422,9 @@ func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
 	if empty := c.newCommand(cmdType); empty != nil {
 		cmd := empty()
 		return cmd, json.Unmarshal(raw, cmd)
+	}
+	if cmd := c.reg.newLedgerCommand(cmdType); cmd != nil {
+		return cmd, readLedgerCommand(raw, cmd)
 	}
 	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
 }

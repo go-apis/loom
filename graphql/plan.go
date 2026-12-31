@@ -29,7 +29,7 @@ var (
 			"command":   {Type: gql.NewNonNull(gql.String)},
 			"data":      {Type: scalarMap},
 			"namespace": {Type: gql.NewNonNull(scalarNamespace)},
-			"targetId":  {Type: gql.NewNonNull(scalarUUID), Description: "What the command addresses."},
+			"targetId":  {Type: gql.NewNonNull(scalarUUID), Description: "What the command addresses. All zeros for a transfer of a ledger that the caller may not read."},
 			"how":       {Type: gql.NewNonNull(gql.String), Description: "What becomes of it: run (handled at once; its events are in the plan), timer (held until `at`), cancel_timer (the pending timer for it is dropped) or batch (queued to run later). A plan follows only run."},
 			"at":        {Type: scalarTime, Description: "When a timer would fire."},
 		},
@@ -57,7 +57,7 @@ var (
 			"type":        {Type: gql.NewNonNull(gql.String)},
 			"data":        {Type: scalarMap},
 			"aggregate":   {Type: gql.NewNonNull(gql.String), Description: "The aggregate or record the event would be written to."},
-			"aggregateId": {Type: gql.NewNonNull(scalarUUID)},
+			"aggregateId": {Type: gql.NewNonNull(scalarUUID), Description: "All zeros for a transfer of a ledger that the caller may not read."},
 			"command":     {Type: gql.NewNonNull(gql.String), Description: "The command whose handler would emit it."},
 			"cause":       {Type: gql.String, Description: "The reaction that would dispatch that command — \"policy postLedger\", \"process coolAnvil\". Null for the planned command itself."},
 			"published":   {Type: gql.NewNonNull(gql.Boolean), Description: "Whether it goes to the bus, where services outside this gateway may react to it."},
@@ -93,6 +93,12 @@ type plannedOp struct {
 // consume the event off the bus.
 func planDoc(p *loom.Plan, consumed func(eventType string) []loom.PlannedReaction) (map[string]any, error) {
 	object := func(v any) (map[string]any, error) {
+		if data, ok := v.(map[string]any); ok {
+			return data, nil // of a ledger: its digits would not survive a float
+		}
+		if v == nil {
+			return nil, nil // not for this caller
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, err

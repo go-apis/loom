@@ -45,34 +45,15 @@ func addResourceConstants(genDir string, files map[string]string, owners []owner
 		if filepath.Dir(path) != genDir || filepath.Ext(path) != ".go" {
 			continue
 		}
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, files[path], parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
 		var conflict error
-		check := func(id *ast.Ident) {
+		err := eachGeneratedName(path, files[path], func(id *ast.Ident) {
 			if source, ok := names[id.Name]; ok && conflict == nil {
 				conflict = fmt.Errorf("%s conflicts with a declaration in %s at generated Go identifier %s", source, filepath.Base(path), id.Name)
 			}
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch d := n.(type) {
-			case *ast.File, *ast.GenDecl:
-				return true
-			case *ast.FuncDecl:
-				if d.Recv == nil {
-					check(d.Name)
-				}
-			case *ast.TypeSpec:
-				check(d.Name)
-			case *ast.ValueSpec:
-				for _, id := range d.Names {
-					check(id)
-				}
-			}
-			return false
 		})
+		if err != nil {
+			return err
+		}
 		if conflict != nil {
 			return conflict
 		}
@@ -80,5 +61,32 @@ func addResourceConstants(genDir string, files map[string]string, owners []owner
 	for path, block := range blocks {
 		files[path] += "\n" + block
 	}
+	return nil
+}
+
+// eachGeneratedName calls each for every package-level name that a generated file
+// declares, methods aside.
+func eachGeneratedName(path, src string, each func(*ast.Ident)) error {
+	f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+	if err != nil {
+		return err
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch d := n.(type) {
+		case *ast.File, *ast.GenDecl:
+			return true
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				each(d.Name)
+			}
+		case *ast.TypeSpec:
+			each(d.Name)
+		case *ast.ValueSpec:
+			for _, id := range d.Names {
+				each(id)
+			}
+		}
+		return false
+	})
 	return nil
 }

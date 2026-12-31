@@ -210,6 +210,9 @@ type SeriesRetractResult {
 			fmt.Sprintf("  retract%ss(namespace: Namespace!, rows: [%sInput!]!): SeriesRetractResult!", sr.Name, sr.Name))
 	}
 
+	ledgerQueries, ledgerMutations := gqlLedgers(&b, s, enums)
+	queries, mutations = append(queries, ledgerQueries...), append(mutations, ledgerMutations...)
+
 	if usesPlans(s) {
 		b.WriteString(`"""one command a reaction decided to dispatch when the plan ran it"""
 type PlannedDispatch {
@@ -383,6 +386,18 @@ func usesPlans(s *schema.Schema) bool {
 
 // usesRoles reports whether any command or read model declares @role.
 func usesRoles(s *schema.Schema) bool {
+	for _, l := range s.Ledgers {
+		for _, a := range l.Accounts {
+			if len(a.ReadRoles) > 0 {
+				return true
+			}
+		}
+		for _, c := range l.OpenCommands() {
+			if len(c.Roles) > 0 {
+				return true
+			}
+		}
+	}
 	for _, e := range s.Entities {
 		if len(e.ReadRoles) > 0 {
 			return true

@@ -66,7 +66,7 @@ func (b *builder) mutation(cli *loom.Client, name string, newCmd func() loom.Com
 				if err != nil {
 					return nil, err
 				}
-				return planDoc(held, b.consumedBy(cli))
+				return planDoc(cli.LedgerGateway().OutsidePlan(p.Context, held), b.consumedBy(cli))
 			}
 			ctx, replayed := keyed(p.Context)
 			if err := cli.Dispatch(ctx, cmd); err != nil {

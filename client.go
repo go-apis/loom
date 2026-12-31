@@ -450,6 +450,9 @@ type Client struct {
 	resourcesLeft          atomic.Pointer[heldByDriver] // what the store held at Start
 	startResourcesLate     atomic.Pointer[func()]
 	resourceTables         atomic.Bool            // the store was seen to have the resource tables
+	ledgerFound            atomic.Bool            // a build that declares no ledger has seen one in the store
+	ledgerAccounts         atomic.Bool            // it has seen loom_ledger_accounts there, on SQLite (ledgerLook)
+	ledgerTables           atomic.Bool            // it has seen the tables there, of whichever service (knowsLedgerTables)
 	resourcesBarred        bool                   // it runs without the lock its local driver needs (resource_late.go)
 	resourceSwept          atomic.Pointer[string] // outcome of this client's last sweep, over its terms as leader
 	resourceNudge          chan struct{}          // there may be due work: wake the resource runner
@@ -670,6 +673,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	c.registerGauges()
 	c.registerResourceGauge()
+	c.registerLedgerGauge()
 	if cfg.ArchiveStore != nil {
 		c.archiveCache.init(cfg.ArchiveCacheBytes, cfg.ArchiveCacheTTL)
 	}

@@ -908,7 +908,7 @@ func TestNothingRestsUnsealedForWantOfAKey(t *testing.T) {
 				return s.parkRetryRaw(ctx, dueTimer{key: "gone", storedAt: nowUTC()}, raw, "refused")
 			},
 			"a command from before its field was @pii": func() error {
-				return s.parkTimer(ctx, s.db, "k", "Tell", 1, unsealed, nowUTC(), errors.New("refused"))
+				return s.parkTimer(ctx, s.db, "k", "Tell", 1, unsealed, nowUTC(), errors.New("refused"), nil)
 			},
 		} {
 			timers := s.count(`SELECT count(*) FROM loom_timers`)

@@ -89,33 +89,43 @@ func (g *generator) enumDef(b *strings.Builder, e *schema.Enum) {
 // the dispatcher rejects values outside the set before the handler runs.
 // Optional (nullable, non-required) fields may be empty.
 func (g *generator) commandValidate(b *strings.Builder, c *schema.Command) {
-	if c.Payload == nil {
+	g.validateDef(b, c.Name, c.Payload, exported)
+}
+
+// validateDef is commandValidate for a type, its payload and how its fields are
+// called in Go.
+func (g *generator) validateDef(b *strings.Builder, name string, payload *schema.Payload, goName func(string) string) {
+	if payload == nil {
 		return
 	}
 	required := map[string]bool{}
-	for _, r := range c.Payload.Required {
+	for _, r := range payload.Required {
 		required[r] = true
 	}
 	var checks []string
-	for _, field := range sortedKeys(boolKeys(c.Payload.Properties)) {
-		pl := c.Payload.Properties[field]
+	for _, field := range sortedKeys(boolKeys(payload.Properties)) {
+		pl := payload.Properties[field]
 		switch {
 		case pl.Ref != "" && g.s.FindEnum(pl.Ref) != nil:
-			cond := fmt.Sprintf("!c.%s.Valid()", exported(field))
+			cond := fmt.Sprintf("!c.%s.Valid()", goName(field))
 			if !required[field] && !pl.Nullable {
-				cond = fmt.Sprintf("c.%s != \"\" && ", exported(field)) + cond
+				cond = fmt.Sprintf("c.%s != \"\" && ", goName(field)) + cond
 			} else if pl.Nullable {
-				cond = fmt.Sprintf("c.%s != nil && !c.%s.Valid()", exported(field), exported(field))
+				cond = fmt.Sprintf("c.%s != nil && !c.%s.Valid()", goName(field), goName(field))
 			}
 			checks = append(checks, fmt.Sprintf("\tif %s {\n\t\treturn fmt.Errorf(\"%s must be one of the %s values\")\n\t}\n", cond, field, pl.Ref))
 		case pl.Type == "array" && pl.Items != nil && pl.Items.Ref != "" && g.s.FindEnum(pl.Items.Ref) != nil:
-			checks = append(checks, fmt.Sprintf("\tfor _, v := range c.%s {\n\t\tif !v.Valid() {\n\t\t\treturn fmt.Errorf(\"%s must hold %s values\")\n\t\t}\n\t}\n", exported(field), field, pl.Items.Ref))
+			cond := "!v.Valid()"
+			if pl.Items.Nullable {
+				cond = "v != nil && " + cond
+			}
+			checks = append(checks, fmt.Sprintf("\tfor _, v := range c.%s {\n\t\tif %s {\n\t\t\treturn fmt.Errorf(\"%s must hold %s values\")\n\t\t}\n\t}\n", goName(field), cond, field, pl.Items.Ref))
 		}
 	}
 	if len(checks) == 0 {
 		return
 	}
-	fmt.Fprintf(b, "func (c *%s) Validate() error {\n", c.Name)
+	fmt.Fprintf(b, "func (c *%s) Validate() error {\n", name)
 	for _, ch := range checks {
 		b.WriteString(ch)
 	}

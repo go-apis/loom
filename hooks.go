@@ -171,7 +171,7 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 		return 0, nil
 	}
 	rows, err := c.db.Query(ctx, `
-		SELECT id, redrives, redrive_at FROM loom_dead_letters
+		SELECT id, runner, redrives, redrive_at FROM loom_dead_letters
 		WHERE service=$1 AND redrive_at <= now()
 			AND (redriving_until IS NULL OR redriving_until <= now()) -- or those that another redrive has could fill the page
 		ORDER BY redrive_at, id LIMIT 50`, c.reg.Service)
@@ -180,12 +180,13 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 	}
 	type due struct {
 		id       int64
+		runner   string
 		redrives int
 		at       time.Time
 	}
 	letters, err := collectRows(rows, func(r ScanRow) (due, error) {
 		var d due
-		return d, r.Scan(&d.id, &d.redrives, &d.at)
+		return d, r.Scan(&d.id, &d.runner, &d.redrives, &d.at)
 	})
 	if err != nil {
 		return 0, err
@@ -228,7 +229,11 @@ func (c *Client) stepLadder(ctx context.Context) (stepped int, err error) {
 			}
 			c.log.WarnContext(ctx, "dead letter redrive failed", "id", d.id, "redrives", redrives, "error", cause)
 		}
-		failure, err := workflowFailureJSON(keptFailure(cause))
+		said := keptFailure(cause)
+		if said == nil && d.runner == "timer" {
+			said = refusedLetter(ctx, cause)
+		}
+		failure, err := workflowFailureJSON(said)
 		if err != nil {
 			return stepped, err
 		}

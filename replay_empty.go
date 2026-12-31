@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,9 +22,10 @@ import (
 // mistake be a live one, so its rows are looked for first, by reads alone: an
 // older store keeps the schema that its service runs on.
 
-// migrateRows is the table that Migrate itself writes rows to in a store that
-// holds nothing (installEntityReuse). Rows of any other table are data.
-const migrateRows = "loom_entity_revisions"
+// migrateRows are the tables that Migrate itself writes rows to in a store that
+// holds nothing (installEntityReuse, and what a ledger is declared as). Rows of
+// any other table are data.
+var migrateRows = append([]string{"loom_entity_revisions"}, ledgerDeclarations...)
 
 // refuseUsedStore fails if the store that cfg names has a row in any table of
 // Loom, of whichever service. It writes and creates nothing there. A store
@@ -52,7 +54,7 @@ func refuseUsedStore(ctx context.Context, cfg Config) error {
 func usedPostgresTable(ctx context.Context, pool *pgxpool.Pool) (string, error) {
 	rows, err := pool.Query(ctx, `SELECT n.nspname::text, c.relname::text
 		FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname LIKE 'loom\_%' AND c.relname <> $1
+		WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname LIKE 'loom\_%' AND c.relname::text <> ALL($1)
 		  AND pg_catalog.pg_table_is_visible(c.oid)
 		ORDER BY c.relname`, migrateRows)
 	if err != nil {
@@ -141,7 +143,7 @@ func usedSQLiteTable(ctx context.Context, file, params string) (_ string, err er
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	db.SetMaxOpenConns(1)
-	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'loom\_%' ESCAPE '\' AND name <> ? ORDER BY name`, migrateRows)
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'loom\_%' ESCAPE '\' ORDER BY name`)
 	if err != nil {
 		return "", err
 	}
@@ -152,7 +154,9 @@ func usedSQLiteTable(ctx context.Context, file, params string) (_ string, err er
 		if err := rows.Scan(&name); err != nil {
 			return "", err
 		}
-		tables = append(tables, name)
+		if !slices.Contains(migrateRows, name) {
+			tables = append(tables, name)
+		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return "", err

@@ -227,6 +227,9 @@ func (c *Client) Rebuild(ctx context.Context, projection string) error {
 		}
 	}
 	if def == nil {
+		if err := c.reg.notForLedgers("rebuild", projection, rebuildsItself); err != nil {
+			return err
+		}
 		return fmt.Errorf("loom: unknown projection %s", projection)
 	}
 	tx, err := c.db.Begin(ctx)
@@ -245,6 +248,9 @@ func (c *Client) Rebuild(ctx context.Context, projection string) error {
 		return err
 	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, "projection:"+projection, 0); err != nil {
+		return err
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -334,6 +340,9 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		return 0, err
 	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, runner, failingSeq); err != nil {
+		return 0, err
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {

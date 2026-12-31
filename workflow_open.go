@@ -324,10 +324,10 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 		}
 		open.Commands = append(open.Commands, slices.DeleteFunc(found, func(o OpenItem) bool { return o.Name == "" })...)
 	}
-	// Another aggregate may have an instance of the same ID.
+	// Another aggregate may have an instance of the same ID, and a ledger a transfer.
 	open.Commands = slices.DeleteFunc(open.Commands, func(o OpenItem) bool {
 		agg, _ := c.reg.aggregateForCommand(o.Name)
-		return agg != nil && agg.Name != in.aggregate
+		return agg != nil && agg.Name != in.aggregate || agg == nil && c.reg.ledgerForCommand(o.Name) != nil
 	})
 
 	managed := map[string]bool{LoopParkedWait: true}

@@ -73,6 +73,20 @@ by the old one, and flags removal of names that existing callers may use.
 | Make a field optional, allow null, publish or reactivate an event | Additive |
 | Edit a retained SDL doc comment on a compared declaration or field | Documentation |
 
+A ledger's commands and events are compared like any others. Of the ledger itself:
+
+| Change | Rule | Classification |
+| --- | --- | --- |
+| Change the unit or the scale: amounts would mean something else | `unit_changed`, `scale_changed` | Breaking |
+| Remove an account, or give it an id or take it away | `account_removed`, `account_id_changed` | Breaking |
+| Change the accounts of a transfer | `transfer_accounts_changed` | Breaking |
+| Add or raise a minimum | `minimum_raised` | Breaking |
+| Lower or remove a minimum | `minimum_lowered` | Additive |
+| Add an account | `account_added` | Additive |
+| Remove a yearly total | `total_removed` | Breaking |
+| Change the account, step, zone or transfers of a total: `Migrate` and `Start` refuse it. Declare another total | `total_changed` | Breaking |
+| Add a total. If transfers are posted already, it cannot be read until `loom ledger rebuild` has filled it | `total_added` | Additive |
+
 A `@loop` aggregate or a process with `@v` on either side is also compared version
 by version ([ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
 One that declares no version is at version 1, and is not reported while neither

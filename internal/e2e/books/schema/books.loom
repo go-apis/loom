@@ -1,0 +1,51 @@
+service books
+
+aggregate Payment {
+  state {
+    org: uuid
+    payee: uuid
+    amount: int
+    paid: bool
+  }
+
+  command Approve {
+    org: uuid!
+    payee: uuid!
+    amount: int!
+  } -> PaymentApproved
+
+  command MarkPaid -> PaymentPaid
+
+  event PaymentApproved {
+    org: uuid!
+    payee: uuid!
+    amount: int!
+  }
+
+  event PaymentPaid {
+    paid: bool!
+  }
+}
+
+entity Movement {
+  transfer: string
+  amount: int
+  unit: string
+  payment_id: uuid
+}
+
+/// Each payment that is approved is posted in the same transaction.
+policy payApproved {
+  on PaymentApproved -> PostPay
+}
+
+/// A settled transfer is an event like any other.
+process closePayment {
+  on PayoutsSettled -> MarkPaid
+}
+
+projection movements -> Movement {
+  on PayoutsPending
+  on PayoutsSettled
+  on PayoutsReturned
+}

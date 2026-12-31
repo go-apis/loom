@@ -21,8 +21,9 @@ import (
 // notifier merges those in the background, so how many it sends is chance.
 type countedStorage struct {
 	Storage
-	mu   sync.Mutex
-	sqls []string
+	bounds bool // count the BEGIN, COMMIT and ROLLBACK of each transaction too
+	mu     sync.Mutex
+	sqls   []string
 }
 
 func (s *countedStorage) sent(sql string) {
@@ -32,6 +33,12 @@ func (s *countedStorage) sent(sql string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sqls = append(s.sqls, strings.Join(strings.Fields(sql), " "))
+}
+
+func (s *countedStorage) bound(sql string) {
+	if s.bounds {
+		s.sent(sql)
+	}
 }
 
 func (s *countedStorage) take() []string {
@@ -58,6 +65,7 @@ func (s *countedStorage) Exec(ctx context.Context, sql string, args ...any) (Com
 }
 
 func (s *countedStorage) Begin(ctx context.Context) (Tx, error) {
+	s.bound("BEGIN")
 	tx, err := s.Storage.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -67,7 +75,22 @@ func (s *countedStorage) Begin(ctx context.Context) (Tx, error) {
 
 type countedTx struct {
 	Tx
-	s *countedStorage
+	s    *countedStorage
+	over bool
+}
+
+func (tx *countedTx) Commit(ctx context.Context) error {
+	tx.over = true
+	tx.s.bound("COMMIT")
+	return tx.Tx.Commit(ctx)
+}
+
+func (tx *countedTx) Rollback(ctx context.Context) error {
+	if !tx.over { // the one that is deferred after a commit sends nothing
+		tx.over = true
+		tx.s.bound("ROLLBACK")
+	}
+	return tx.Tx.Rollback(ctx)
 }
 
 func (tx *countedTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
@@ -91,6 +114,7 @@ func (tx *countedTx) CopyFrom(ctx context.Context, table pgx.Identifier, columns
 }
 
 func (tx *countedTx) Begin(ctx context.Context) (Tx, error) {
+	tx.s.bound("SAVEPOINT")
 	inner, err := tx.Tx.Begin(ctx)
 	if err != nil {
 		return nil, err

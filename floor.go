@@ -48,7 +48,8 @@ type EventFloor struct {
 	EventType string `json:"event_type"`
 	// Release is the first writer's Config.Release. Zero is a type first
 	// written by a build that stated none, or before floors were kept:
-	// it holds no build back.
+	// it holds no build back. For an event of a ledger it is the first
+	// release that wrote any event of that ledger.
 	Release int64     `json:"release"`
 	At      time.Time `json:"at"`
 }
@@ -99,6 +100,8 @@ type floors struct {
 	kept int
 	// seen is the event types whose floor is known to be committed
 	seen map[string]bool
+	// forgets counts the times that seen was emptied (Reset)
+	forgets int
 }
 
 // floorsKept reports whether the store has the floors table, looking
@@ -122,15 +125,66 @@ func (c *Client) floorsKept(ctx context.Context, q querier) (bool, error) {
 	return there, nil
 }
 
+// floorUse is the event types whose floor one transaction has asked for. It
+// asks once for each, so a row that its insert meets is another's, and is
+// committed: PostgreSQL waits for a transaction that has written the same row
+// and is still open, and SQLite has one writer. That floor is known at once,
+// whatever becomes of this transaction. One that it wrote itself is known only
+// once it has committed.
+type floorUse struct {
+	types []string
+	// forgets is floors.forgets when the transaction began
+	forgets int
+}
+
+type floorUseKey struct{}
+
+// trackFloors begins the unit of work of one transaction: call it before the
+// transaction begins, and floorsCommitted once it has committed.
+func (c *Client) trackFloors(ctx context.Context) (context.Context, *floorUse) {
+	c.floors.mu.Lock()
+	use := &floorUse{forgets: c.floors.forgets}
+	c.floors.mu.Unlock()
+	return context.WithValue(ctx, floorUseKey{}, use), use
+}
+
+// floorsCommitted remembers the floors that a committed transaction asked for,
+// unless a Reset may have deleted them since.
+func (c *Client) floorsCommitted(use *floorUse) { c.floorsKnown(use, use.types...) }
+
+func (c *Client) floorsKnown(use *floorUse, types ...string) {
+	if len(types) == 0 {
+		return
+	}
+	c.floors.mu.Lock()
+	defer c.floors.mu.Unlock()
+	if use.forgets != c.floors.forgets {
+		return
+	}
+	for _, typ := range types {
+		c.floors.sawLocked(typ)
+	}
+}
+
 // recordFloors writes the floor of each event type in evts that has
 // none, on the transaction appending them: the floor commits with the
 // type's first event or not at all. The first write wins, so a later
-// release appending the same type changes nothing.
+// release appending the same type changes nothing. A transaction asks once
+// for each type (trackFloors): it rolls back no append but with all of itself.
+// A plan's is never committed, so it writes no floor.
 func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
+	if Planning(ctx) {
+		return nil
+	}
+	use, _ := ctx.Value(floorUseKey{}).(*floorUse)
+	tracked := use != nil
+	if !tracked {
+		use = new(floorUse) // nobody says when it commits, or what it asked for before: nothing is remembered
+	}
 	var fresh []string
 	c.floors.mu.Lock()
 	for _, e := range evts {
-		if !c.floors.seen[e.Type] && !contains(fresh, e.Type) {
+		if !c.floors.seen[e.Type] && !contains(use.types, e.Type) && !contains(fresh, e.Type) {
 			fresh = append(fresh, e.Type)
 		}
 	}
@@ -143,22 +197,49 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		return err
 	}
 	for _, typ := range fresh {
-		tag, err := tx.Exec(ctx, `
+		var tag CommandTag
+		if l := c.reg.ledgerOfEvent(typ); l != nil {
+			tag, err = c.recordLedgerFloor(ctx, tx, l, typ)
+		} else {
+			tag, err = tx.Exec(ctx, `
 			INSERT INTO loom_event_floors (service, event_type, release)
 			VALUES ($1,$2,$3)
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, typ, c.release)
+				c.reg.Service, typ, c.release)
+		}
 		if err != nil {
 			return err
 		}
-		// no row written: one is committed already, and this client need
-		// not ask again. A row written here is not committed yet — the
-		// unit may still roll back — so the next append asks once more.
-		if tag.RowsAffected() == 0 {
-			c.floors.saw(typ)
+		use.types = append(use.types, typ)
+		if tracked && tag.RowsAffected() == 0 {
+			c.floorsKnown(use, typ)
 		}
 	}
 	return nil
+}
+
+// ledgerOfEvent is the ledger that has the event, nil for any other event.
+func (r *Registry) ledgerOfEvent(typ string) *LedgerDef {
+	for _, l := range r.Ledgers {
+		if typ == l.Pending || typ == l.Settle.Event || typ == l.Fail.Event || typ == l.Return.Event {
+			return l
+		}
+	}
+	return nil
+}
+
+// recordLedgerFloor is recordFloors for an event of a ledger. A build has all four events of a ledger or none, so the
+// release that wrote the first of them knows the others too. If a later one takes the first return, it is that
+// earlier release that the return needs, and a rollback to it is not refused. A release of zero says nothing of who knows them, so
+// it is passed over: after a first transfer by a build without a number, the first step of a kind by one with a number has that one's (ADR 0013).
+func (c *Client) recordLedgerFloor(ctx context.Context, tx Tx, l *LedgerDef, typ string) (CommandTag, error) {
+	return tx.Exec(ctx, `
+		INSERT INTO loom_event_floors (service, event_type, release)
+		SELECT $1, $2, COALESCE((SELECT MIN(release) FROM loom_event_floors
+			WHERE service=$1 AND event_type IN ($4,$5,$6,$7) AND release>0 AND release<$3), $3)
+		WHERE true
+		ON CONFLICT DO NOTHING`,
+		c.reg.Service, typ, c.release, l.Pending, l.Settle.Event, l.Fail.Event, l.Return.Event)
 }
 
 // keepVersionFloor writes the floor of workflow versions, if this build
@@ -220,6 +301,10 @@ func (c *Client) keepPolicyFloor(ctx context.Context, tx Tx) error {
 func (f *floors) saw(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sawLocked(name)
+}
+
+func (f *floors) sawLocked(name string) {
 	if f.seen == nil {
 		f.seen = map[string]bool{}
 	}

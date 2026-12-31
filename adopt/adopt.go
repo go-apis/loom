@@ -62,6 +62,13 @@ var Rules = []Rule{
 		Since:   "v0.110.0",
 		Advice:  "a loop looks at how the instance stands and keeps its wait itself, so no list of events arms and cancels it, and no sweep rescues a lost timer",
 	},
+	{
+		ID:      "hand-kept-balance",
+		Pattern: "a `record` or an aggregate with a balance in its state",
+		Feature: "a `ledger` in the schema",
+		Since:   "unreleased",
+		Advice:  "a ledger moves an amount between two accounts in one transaction, counts a transfer once however often it is asked for, and keeps failures and returns as steps; a number in a state has none of these",
+	},
 }
 
 // Finding is one place a rule matched.
@@ -327,14 +334,7 @@ func scanSchema(path, rel string) ([]Finding, error) {
 		if m == nil {
 			continue
 		}
-		depth, end := 0, i
-		for j := i; j < len(lines); j++ {
-			depth += strings.Count(lines[j], "{") - strings.Count(lines[j], "}")
-			if depth <= 0 {
-				end = j
-				break
-			}
-		}
+		end := blockEnd(lines, i)
 		ons := 0
 		for _, b := range lines[i : end+1] {
 			if strings.HasPrefix(strings.TrimSpace(b), "on ") {
@@ -343,7 +343,20 @@ func scanSchema(path, rel string) ([]Finding, error) {
 		}
 		out = append(out, finding("timer-policy", rel, i+1, i+1, end-i+1, fmt.Sprintf("policy %s arms or cancels its timer on %d event(s)", m[1], ons)))
 	}
-	return out, nil
+	return append(out, balances(lines, rel)...), nil
+}
+
+// blockEnd is the line with the closing brace of the block that opens on the
+// line start.
+func blockEnd(lines []string, start int) int {
+	depth := 0
+	for j := start; j < len(lines); j++ {
+		depth += strings.Count(lines[j], "{") - strings.Count(lines[j], "}")
+		if depth <= 0 {
+			return j
+		}
+	}
+	return start
 }
 
 // Report writes findings for a reader: each finding, then each rule's

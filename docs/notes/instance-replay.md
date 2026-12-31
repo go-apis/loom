@@ -112,6 +112,7 @@ kind of store, but for [what does not hold yet](#what-does-not-hold-yet). `loom.
 | `loom_resource_audit` entries that name no instance | who bound and trusted the installation |
 | `loom_entities` | projections fold them again |
 | `loom_records` | not part of a workflow instance |
+| `loom_ledgers`, `loom_ledger_accounts`, `loom_ledger_transfers`, `loom_ledger_entries`, `loom_ledger_balances`, `loom_ledger_pending`, `loom_ledger_batch_refusals`, `loom_ledger_total_rules`, `loom_ledger_total_steps`, `loom_ledger_totals` | not part of a workflow instance |
 | `loom_dedup`, `loom_dedup_blocks` | receipts of other services' events |
 | `loom_idempotency` | callers' keys, linked to no instance |
 | `loom_event_floors`, `loom_instances`, `loom_timer_files` | facts of the store and its processes |
@@ -133,7 +134,8 @@ Use an empty store made for it. `loomtest.ReplayFixture` does all four steps.
 
 **A store that is in use is refused before anything in it changes.** If `cfg` still names a live store,
 `OpenReplay` fails when it finds a row in any `loom_` table, of any service. It has only read by then: no table,
-column, index, row or SQLite side file is added. A store that was migrated and has no rows works. On
+column, index, row or SQLite side file is added. A store that was migrated and has no rows works,
+and what `Migrate` itself writes, such as what a ledger declares, does not count. On
 PostgreSQL, the tables of every schema on the connection's search path count. To replay in a schema beside a live
 one, name only that schema in the search path. A SQLite store that a crash left with a rollback journal cannot be
 read without a change, and is refused as well. `Client.LoadFixture` has no such check: it needs a store

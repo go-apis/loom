@@ -84,8 +84,12 @@ func runCheck(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s: ok — service %s: %d aggregates, %d events, %d policies, %d processes, %d projections\n",
-			path, s.Service, len(s.Aggregates), len(s.Events), len(s.Policies), len(s.Processes), len(s.Projections))
+		ledgers := ""
+		if n := len(s.Ledgers); n > 0 {
+			ledgers = fmt.Sprintf(", %d ledgers", n)
+		}
+		fmt.Printf("%s: ok — service %s: %d aggregates, %d events, %d policies, %d processes, %d projections%s\n",
+			path, s.Service, len(s.Aggregates), len(s.Events), len(s.Policies), len(s.Processes), len(s.Projections), ledgers)
 	}
 	return nil
 }

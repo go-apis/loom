@@ -196,17 +196,17 @@ func (t *commandTap) note(cmd Command, meta Metadata) {
 	if t == nil {
 		return
 	}
-	notes, _ := describeCommand(cmd, t.i.now(), meta.CausationID, t.c.fireAt) // the record shows the error as the data
+	notes, _ := t.c.reg.describeCommand(cmd, t.i.now(), meta.CausationID, t.c.fireAt) // the record shows the error as the data
 	t.notes = append(t.notes, notes...)
 }
 
 // describeCommand is the comparable form of a command, or of each command of a
-// batch. fireAt says when a timer fires. A command that cannot be encoded is an
+// batch, with the data that Loom would store of it. fireAt says when a timer fires. A command that cannot be encoded is an
 // error, and has it as its data.
-func describeCommand(cmd Command, now time.Time, cause string, fireAt func(*scheduledCommand) time.Time) (notes []replay.Command, failed error) {
+func (r *Registry) describeCommand(cmd Command, now time.Time, cause string, fireAt func(*scheduledCommand) time.Time) (notes []replay.Command, failed error) {
 	note := func(cmd Command, how, key string, at *time.Time) {
 		ns, id := cmd.CommandTarget()
-		data, err := json.Marshal(cmd)
+		data, err := r.storedJSON(cmd)
 		if err != nil {
 			failed = errors.Join(failed, err)
 			data, _ = json.Marshal(asked(err).Error())

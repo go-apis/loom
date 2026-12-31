@@ -206,13 +206,14 @@ type timerOwner struct{ kind, name string }
 const (
 	ownerAggregate = "aggregate"
 	ownerRecord    = "record"
+	ownerLedger    = "ledger"  // whose commands go to a transfer, its timeout too
 	ownerUnknown   = "unknown" // a command that this build does not know, which is its own owner
 )
 
 // retryOwner has all durable retries.
 var retryOwner = timerOwner{kind: "retry"}
 
-// commandOwner is the aggregate or the record that a command is for. One
+// commandOwner is the aggregate, the record or the ledger that a command is for. One
 // that this build does not know is taken for its own.
 func (c *Client) commandOwner(cmdType string) timerOwner {
 	if agg, _ := c.reg.aggregateForCommand(cmdType); agg != nil {
@@ -220,6 +221,9 @@ func (c *Client) commandOwner(cmdType string) timerOwner {
 	}
 	if rec, _ := c.reg.recordForCommand(cmdType); rec != nil {
 		return timerOwner{ownerRecord, rec.Name}
+	}
+	if l := c.reg.ledgerForCommand(cmdType); l != nil {
+		return timerOwner{ownerLedger, l.Name}
 	}
 	return timerOwner{ownerUnknown, cmdType}
 }
@@ -250,6 +254,15 @@ func (c *Client) ownedCommands(owner timerOwner) (names []string, defs []*Comman
 				add(&CommandDef{Name: def.Name, New: def.New})
 			}
 		}
+		for _, l := range c.reg.Ledgers {
+			for _, t := range l.Transfers {
+				add(&CommandDef{Name: t.Command, New: t.New})
+			}
+			for _, step := range []LedgerStepDef{l.Settle, l.Fail, l.Return} {
+				add(&CommandDef{Name: step.Command, New: step.New})
+			}
+			add(&CommandDef{Name: timeoutCommand(l.Name), New: func() Command { return &transferTimeout{Ledger: l.Name} }})
+		}
 	})
 	defs = c.owned[owner]
 	for _, def := range defs {
@@ -262,12 +275,13 @@ func (c *Client) ownedCommands(owner timerOwner) (names []string, defs []*Comman
 // where one of them goes. Only CommandTarget says that. A command that has it from the
 // CommandBase it embeds stores what it answers. One that was written by hand may look elsewhere, or
 // not always there. Then the row's namespace may be that of an earlier command, and its instance is not known.
+// A ledger's is stored with its target (timerJSON), whatever its type is.
 func (c *Client) wideLane(owner timerOwner) bool {
 	if wide, ok := c.wideLanes.Load(owner); ok {
 		return wide.(bool)
 	}
 	_, defs := c.ownedCommands(owner)
-	wide := slices.ContainsFunc(defs, func(def *CommandDef) bool { return !targetInJSON(def.New) })
+	wide := owner.kind != ownerLedger && slices.ContainsFunc(defs, func(def *CommandDef) bool { return !targetInJSON(def.New) })
 	if known, ok := c.wideLanes.LoadOrStore(owner, wide); ok {
 		return known.(bool)
 	}
@@ -390,7 +404,7 @@ func baseTarget(t reflect.Type) bool {
 
 // askedCommands are the commands that have to be asked where they go (storedTarget): all whose JSON
 // may not say it (targetInJSON), or of which one is stored that does not (spelledCommands). The store is asked for those once, by
-// whichever needs it first, and again when the timer runner starts.
+// whichever needs it first, and again when the timer runner starts. A ledger's says it (timerJSON).
 func (c *Client) askedCommands(ctx context.Context, q querier) ([]string, error) {
 	spelled := c.spelled.Load()
 	if spelled == nil {

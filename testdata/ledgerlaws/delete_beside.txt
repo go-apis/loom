@@ -1,0 +1,7 @@
+# Law 11. To delete a stream, a service without a ledger sent two statements more once another service of the same PostgreSQL had one: the lock of
+# the log, and what its ledgers are.
+2031-05-01T08:00:00Z c0 post eu Cash t1 Give maker1 hand1 5 "USD"
+2031-05-01T08:00:01Z c0 plain add 1 5
+2031-05-01T08:00:02Z c0 plain preview 1 0
+2031-05-01T08:00:03Z c0 plain delete 1 0
+2031-05-01T08:00:04Z c0 plain read 1 0

@@ -185,6 +185,7 @@ func New(cfg Config) (http.Handler, error) {
 			return nil, err
 		}
 	}
+	b.ledgerErrors()
 	schemaCfg := gql.SchemaConfig{
 		Query: gql.NewObject(gql.ObjectConfig{Name: "Query", Fields: b.queries}),
 	}

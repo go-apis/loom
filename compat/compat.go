@@ -118,6 +118,9 @@ func compareDeclaration(x, y declaration, emit finding) {
 			emit("", Additive, "event_reactivated", "", "")
 		}
 	}
+	if x.ledger != nil && y.ledger != nil {
+		compareLedger(x.ledger, y.ledger, emit)
+	}
 	diffSet(x.values, y.values, "enum_value", emit)
 	diffSet(x.emits, y.emits, "emission", emit)
 	// A missing payload block and an empty block declare the same fields.

@@ -88,7 +88,7 @@ func TestCloseWaitsForARedrive(t *testing.T) {
 				if test.timer {
 					raw, err := json.Marshal(noteLease())
 					if err == nil {
-						err = c.parkTimer(t.Context(), c.db, "tick", "NoteLease", 1, raw, time.Now(), errors.New("down"))
+						err = c.parkTimer(t.Context(), c.db, "tick", "NoteLease", 1, raw, time.Now(), errors.New("down"), nil)
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -347,6 +347,10 @@ var closeWrites = func() map[string]func(context.Context, *Client) error {
 			_, err := c.BackfillSnapshots(ctx, SnapshotBackfillOptions{Apply: true})
 			return err
 		},
+		"RebuildLedgers": func(ctx context.Context, c *Client) error {
+			_, err := c.RebuildLedgers(ctx, LedgerRebuildOptions{})
+			return err
+		},
 		"EnableProjectionPaging": func(ctx context.Context, c *Client) error { return c.EnableProjectionPaging(ctx, "notes", "ns") },
 		"ArchiveEvents":          func(ctx context.Context, c *Client) error { _, err := c.ArchiveEvents(ctx, "Lease"); return err },
 		"OffloadArchives":        func(ctx context.Context, c *Client) error { _, err := c.OffloadArchives(ctx, "Lease"); return err },
@@ -372,22 +376,22 @@ var closeWrites = func() map[string]func(context.Context, *Client) error {
 // closeOther has the exported methods of Client that are not in closeWrites.
 // Whoever adds a method says here that it writes nothing, or adds it there.
 var closeOther = strings.Fields(`
-	Agent Approval Approvals ArchiveCacheStats AwaitProjection BatchFailures CacheStats CaptureFixture
+	AccountBalances Agent Approval Approvals ArchiveCacheStats AwaitProjection Balance BalanceAt BatchFailures CacheStats CaptureFixture
 	CompareFork CompareOperationPolicy ConsumedReactions DeadLetters DedupStats Diagnostics DismissedDeadLetters
 	Effects Entities Entity EstimateArchiveCost EvaluateShadow EventFloors ExportEvents GetBatch Head Health
 	HeldResources InspectHistory InspectResourceInventory InspectWorkflow Leading ListEntities ListRecords
 	ListResources Load LogStats LoopDue LoopsStatus MigrationPlan NamespaceLoopsStatus OperationInterventions
 	OperationMigrations OperationOutcome OperationPlan OperationRepair OperationRun OperationRunControl
-	OperationView OutboxDepth PlannedCommand PreviewArchive PreviewArchiveOrphans PreviewDeleteStream
+	OperationView OutboxDepth OverdrawnAccounts PendingTransfers PlannedCommand PreviewArchive PreviewArchiveOrphans PreviewDeleteStream
 	PreviewRetention QueryEntities QueryEntityGroups QueryLog QueryRecords QuerySeries QuerySeriesBuckets
 	Reactions ReadProjectionPage ReadTrustedProjectionPage RebuildOperationView Record Registry
 	RehearseRestoreStream ResourceBarrier ResourceBinding ResourceControllerElsewhere Resources Retries
 	RunnersBehind ServeFile Setting SettingBool SettingFloat SettingHistory SettingInt SettingString
-	SettingValue Settings Status VerifyArchiveScope VerifyArchives VerifyReplaySample Watch WatchReplay
+	SettingValue Settings Statement Status Total TotalChanges Totals Transfer VerifyArchiveScope VerifyArchives VerifyLedgers VerifyReplaySample Watch WatchReplay
 	WorkflowInbox WorkflowRecords WorkflowVersions
 
 	Close Every ClearAggregateCache ClearArchiveCache
-	HTTPHandler MeshHook StartRelay
+	HTTPHandler LedgerGateway MeshHook StartRelay
 `) // the last two lines: memory alone, and those with no error to return, which have tests of their own
 
 // touched is a store, a blob store and an archive that note each use of them.

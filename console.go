@@ -17,7 +17,8 @@ import (
 // in-doubt effects with resolve,
 // runner lag, overdue timers) and Performance (throughput, fold duration
 // and lag history with per-runner drill-down, perf.go), Resources (held
-// attempts, resource_report.go), and Retention
+// attempts, resource_report.go), Ledgers (balances, pending transfers and
+// overdrawn accounts, api_ledger.go), and Retention
 // (archive previews and stream restores). It is a single
 // embedded page speaking to the sibling JSON endpoints — no build step,
 // no external assets.
@@ -44,6 +45,13 @@ type registryDoc struct {
 	Projections []registryProj   `json:"projections"`
 	Series      []registrySeries `json:"series,omitempty"`
 	Uploads     []registryUpload `json:"uploads,omitempty"`
+	Ledgers     []registryLedger `json:"ledgers,omitempty"`
+}
+
+type registryLedger struct {
+	Name  string `json:"name"`
+	Unit  string `json:"unit,omitempty"` // empty if each transfer says its own
+	Scale int    `json:"scale"`
 }
 
 type registrySeries struct {
@@ -101,6 +109,13 @@ type registryProj struct {
 
 func (c *Client) apiRegistry(w http.ResponseWriter, r *http.Request) {
 	doc := registryDoc{Service: c.reg.Service, Namespaces: []string{}}
+	for _, l := range c.reg.Ledgers {
+		shown := registryLedger{Name: l.Name, Scale: l.Scale}
+		if !l.UnitPerTransfer {
+			shown.Unit = l.Unit
+		}
+		doc.Ledgers = append(doc.Ledgers, shown)
+	}
 	rows, err := c.db.Query(r.Context(), `
 		SELECT DISTINCT namespace FROM loom_events WHERE service=$1 ORDER BY namespace LIMIT 100`, c.reg.Service)
 	if err == nil {

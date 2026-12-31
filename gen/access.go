@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/go-apis/loom/internal/ledgername"
 	"github.com/go-apis/loom/schema"
 )
 
@@ -43,6 +44,16 @@ func Access(s *schema.Schema) ([]byte, error) {
 			commands = append(commands, command{r.Name, c})
 		}
 	}
+	var closed []string
+	for _, l := range s.Ledgers {
+		for _, c := range l.Commands() {
+			if l.Gate(c.Name) == nil {
+				closed = append(closed, "`"+c.Name+"`")
+			} else {
+				commands = append(commands, command{l.Name, c})
+			}
+		}
+	}
 	sort.Slice(commands, func(i, j int) bool { return lowerFirst(commands[i].c.Name) < lowerFirst(commands[j].c.Name) })
 	b.WriteString("## Commands\n\n")
 	if len(commands) == 0 {
@@ -57,6 +68,10 @@ func Access(s *schema.Schema) ([]byte, error) {
 			fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s |\n", lowerFirst(cmd.c.Name), cmd.on, accessRoles(cmd.c.Roles), accessRules(cmd.c.Allow), runs)
 		}
 		b.WriteString("\n")
+	}
+	if len(closed) > 0 {
+		sort.Strings(closed)
+		fmt.Fprintf(&b, "These commands of a ledger are for the service itself, and the gateway does not have them: %s.\n\n", strings.Join(closed, ", "))
 	}
 
 	type read struct {
@@ -77,6 +92,20 @@ func Access(s *schema.Schema) ([]byte, error) {
 	for _, e := range s.Entities {
 		reads = append(reads, read{lowerFirst(e.Name), e.Name, e.ReadRoles, e.ReadAllow}, read{lowerFirst(e.Name) + "s", e.Name, e.ReadRoles, e.ReadAllow})
 	}
+	for _, l := range s.Ledgers {
+		for _, a := range l.Accounts {
+			names := []string{ledgername.Balance(l.Name, a.Name), ledgername.Statement(l.Name, a.Name)}
+			for _, t := range l.Totals {
+				if t.On == a.Name {
+					names = append(names, ledgername.Total(l.Name, a.Name, t.Name))
+				}
+			}
+			for _, name := range names {
+				reads = append(reads, read{name, l.Name + " " + a.Name, a.ReadRoles, a.ReadAllow})
+			}
+		}
+		reads = append(reads, read{ledgername.Transfer(l.Name), l.Name, nil, nil})
+	}
 	sort.Slice(reads, func(i, j int) bool { return reads[i].name < reads[j].name })
 	b.WriteString("## Reads\n\nA read's subscription (`…Changed`) is gated as the read is.\n\n")
 	if len(reads) == 0 {
@@ -86,6 +115,10 @@ func Access(s *schema.Schema) ([]byte, error) {
 		for _, r := range reads {
 			fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", r.name, r.of, accessRoles(r.roles), accessRules(r.rules))
 		}
+	}
+
+	if len(s.Ledgers) > 0 {
+		b.WriteString("\nA transfer of a ledger is shown to a caller who may read the balance of both of its accounts. To any other it is not there.\n")
 	}
 
 	// fields a caller may be shown or not on a record it can read

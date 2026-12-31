@@ -18,10 +18,17 @@ declaration must end in the file it starts in.
 schema      := file+                    // joined in path order, parsed once
 file        := header? decl*            // header required on the first file by path; decls never span files
 header      := "service" IDENT          // later files: omit, or repeat the same name
-decl        := aggregate | record | entity | series | event | consume
+decl        := aggregate | record | ledger | entity | series | event | consume
              | policy | process | projection | type | upcast | enum
 aggregate   := "aggregate" IDENT directives? "{" (state | command | event | upload)* "}"
 record      := "record" IDENT "{" (state | command | event | upload)* "}"
+ledger      := "ledger" IDENT "{" (unit | account | transfer | total | step)* "}"   // one unit, in any order
+step        := ("settle" | "fail" | "return") gate+      // opens the command to callers from outside
+gate        := "@role(" … ")" | "@allow(" … ")"          // @role once, @allow any number of times
+unit        := "unit" IDENT ("{" "scale" ":" NUM "}")?   // "currency": each transfer gives its unit
+account     := "account" IDENT ("(" "id" ":" "uuid" ")")? gate* ("{" "min" ":" NUM "}")?
+transfer    := "transfer" IDENT gate* "{" (("from" IDENT | "to" IDENT | "instant"
+             | "timeout" ":" DUR | "fields" fields) ","?)* "}"   // each once, in any order
 state       := "state" fields
 command     := "command" IDENT fields? "->" identList
 event       := "event" IDENT directives? fields?
@@ -67,6 +74,11 @@ Rules enforced at parse/validate time:
   code flat and contracts referencable across languages)
 - foreign events (`consume`/qualified refs) are implicitly published
   contracts
+- a ledger's commands and events follow from it and are not declared
+  ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+  Refused with `path:line`: an account, transfer or field declared twice, an unknown account, `from` and `to` the same
+  account without an id, a `timeout` on `instant`, `@pii`, `@secret` or `@allow` in `fields`, a rule that
+  compares anything but the accounts, and a name that clashes with another declaration or another read of the gateway. Nothing else may emit a ledger's events
 - `@from` is a process's start position on its first run and belongs to
   processes only (a policy runs inside the producing transaction and has
   no start position): `@from(head)` — the default when omitted — means a
@@ -333,7 +345,8 @@ what it declares: its enums, its types' required fields and docs, its shared
 events, its entities' joins and `@table` definitions, and its series. A
 projection loom folds itself and a schedule each get a file holding their
 definition alone (`<snake name>_projection_gen.go`,
-`<snake name>_schedule_gen.go`). The fixed scaffolding is `loom_gen.go`:
+`<snake name>_schedule_gen.go`). A ledger gets `<snake name>_ledger_gen.go`: its account
+types, commands, events and definition. The fixed scaffolding is `loom_gen.go`:
 `Impl`, `NewRegistry`, and the two tables the other files add themselves to
 in `init` — declarations that need an implementation, and those that do
 not. It names nothing the schema declares but the service. The two
@@ -695,17 +708,15 @@ generated switches, folds from generated assignments.
   its stored deadline as untimed. Expiry uses the legacy cancellation reason,
   and a late signed end records termination evidence without scheduling a look.
   See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation).
-- **An event type has a floor.** The release that first writes an event
-  type is recorded with that event, in `loom_event_floors`, on the
-  appending transaction: first write wins. `Start` refuses, with a
-  `*FloorError`, a build whose `Config.Release` (else `LOOM_RELEASE`) is
-  older than any floor in the store, naming the type and the release to
-  start instead, because it could not decode what its runners would
-  read. A release is the code's number, the same on every deploy of one
-  build; a generation is the deploy's, and a rollback gets a new one. A
-  build that states no release writes floors of zero and is never
-  refused; so are the types a log held before floors were kept, seeded
-  at zero by the first `Migrate` (`floor.go`, ADR 0013). The first release
+- **An event type has a floor.** The first write of an event type leaves
+  a number in `loom_event_floors`, on the appending transaction, and
+  `Start` compares the release of a build (`Config.Release`, else
+  `LOOM_RELEASE`) with these. A release is the code's number, the
+  same on every deploy of one build; a generation is the deploy's, and a
+  rollback gets a new one. What that guarantees, and what
+  each build has to state for it, is
+  [the rule in ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule)
+  (`floor.go`). The first release
   that declares a workflow version writes a floor named `workflow versions
   (@v)`, on its own and before any work that has a version
   (`keepVersionFloor`, ADR 0022). A build with no release writes none, not a
@@ -994,8 +1005,10 @@ generated switches, folds from generated assignments.
   fields `Fields` leaves out. The GraphQL list resolvers (`{x}s`,
   `{x}sChanged`) opt in automatically from the list field's own selection
   ([ADR 0009](docs/adr/0009-a-list-read-selects-only-asked-fields.md)).
-- **Records** (`loom_records`): state-of-record persistence for the
-  ledger/balance class. Row-locked writes, version per write; emitted
+- **Records** (`loom_records`): state-of-record persistence for one value
+  that is set, such as payment terms. A balance is not one: an amount that
+  moves is a [ledger](docs/notes/ledgers.md#a-ledger-a-record-or-an-aggregate).
+  Row-locked writes, version per write; emitted
   events enter the log with the record's stream identity (projections and
   processes see them) but never rebuild the record. Deliberately a separate
   table from `loom_entities`: projection Rebuild empties entities and
@@ -1012,7 +1025,7 @@ generated switches, folds from generated assignments.
   still as it was read and the first of its lane (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
   separates concurrent pollers only while that statement runs; after it, the
   pushed-out `fire_at` keeps them apart. What waits for a slot is unclaimed
-  and spends no lease. Rows of one aggregate instance share a **lane**, which
+  and spends no lease. Rows of one aggregate instance share a **lane**, and so do those of one transfer of a ledger (`Registry.timerJSON`). A lane
   fires one at a time in due order, also across processes; lanes take turns.
   The claim is what keeps that order (`timer_lane.go`): a row's lane is that of
   the command it has now, also after its key was armed again for another one.
@@ -1262,6 +1275,10 @@ console, redrive) never face the internet. GraphQL numbers: schema
 `int` is int64 and emits/serves the `Long` scalar everywhere — money in
 cents must not squeeze through a 32-bit Int (decided 2026-07-17).
 
+A ledger is served by one piece of the runtime, `Client.LedgerGateway`, for REST, GraphQL and MCP. It asks
+the gateway's `Auth` and `Policy` through the context, before it reads the store, and `LedgerOutside` says
+which part of a refusal a caller may have ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+
 The gateway serves agents too. `graphql.New` builds the MCP server
 (package `mcp`: search, describe, dispatch, get, list) over its own
 executor, and the handler answers any path ending in `/mcp` with it and
@@ -1359,7 +1376,7 @@ dispatch contracts via `ReactorDef.Subs`, effects, PII markers), Events
 (log browser), Issues (checkpoint lag per runner — the stuck-detection
 signal — with a stalled projection's failing seq, error, and a skip
 button over `POST /runners/{name}/skip`; in-doubt effect resolution,
-dead-letter redrive, overdue timers).
+dead-letter redrive, overdue timers), Ledgers (balances, what is pending, accounts below their minimum).
 Deliberately no framework UI dependency and no build step; a topology
 graph and the Performance tab are the deferred follow-ons.
 

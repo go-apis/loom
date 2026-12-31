@@ -62,9 +62,9 @@ and `Close` waits for whatever it launched.
 reaction or a `Client.Every` function on to whatever it calls. A bus delivery has
 the context of its transport, which `Close` does not cancel. Never call `Close`
 from the client's own work, such as a reaction, a hook or the `Progress` function of
-`RebuildOnline`: it would wait for itself.
+`RebuildOnline` or `RebuildLedgers`: it would wait for itself.
 
-A long call, such as `RebuildOnline`, `ReplayProcess` or `ArchiveEvents`, holds up
+A long call, such as `RebuildOnline`, `RebuildLedgers`, `ReplayProcess` or `ArchiveEvents`, holds up
 `Close` until it ends. Cancel the context you called it with to end it sooner. Only
 `BackfillSnapshots` stops by itself, between two streams: it returns `loom.ErrClosed`
 with its report so far, and what it had saved stays.
@@ -84,7 +84,7 @@ If it begins after `Close` was called, also if that timed out, each of these ret
 | Settings, series and files | `SetSetting`, `ResetSetting`, `AppendSeries`, `RetractSeries`, `MaintainSeries`, `CreateUpload`, `FinalizeUpload` |
 | Held resources | `BindResources`, `TrustResources`, `ResetResourceTrust`, `ReleaseResource`, `ReauthorizeResource`, `SettleResourceGrant`, `ResolveResource` |
 | Streams and archives | `DeleteStream`, `Shred`, `ForkStream`, `ArchiveEvents`, `OffloadArchives`, `RestoreStream`, `ClearArchiveDisk` |
-| Projections and upkeep | `Rebuild`, `RebuildOnline`, `SkipStalled`, `EnableProjectionPaging`, `BackfillSnapshots`, `CompactDedup` |
+| Projections and upkeep | `Rebuild`, `RebuildOnline`, `SkipStalled`, `EnableProjectionPaging`, `BackfillSnapshots`, `RebuildLedgers`, `CompactDedup` |
 | The store and the client | `Migrate`, `LoadFixture`, `Reset`, `Start` |
 
 These have no error to return. `StartRelay` does nothing. `HTTPHandler` answers every

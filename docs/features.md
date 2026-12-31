@@ -436,7 +436,7 @@ A look can say which children of a plan this build can run (`OperationAdvance.Su
 cannot [holds the operation](notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)
 before anything of it is advanced. An operator can [move an open operation's policy](notes/workflow-recovery.md#migrating-the-policy-of-an-operation)
 to another revision with a registered function. That leaves a record, and the frozen plan as it was. The first one
-also leaves a release floor, so that a Loom from before such migrations refuses to start.
+also leaves a release floor, so that a Loom from before such migrations refuses to start, if both builds state a release.
 Roll a version out in two deploys, so that a rollback holds nothing
 ([guide](notes/workflow-versions.md),
 [ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
@@ -529,6 +529,74 @@ A service can go to another key-encryption key while it runs, in five steps ([ru
 
 Makes unnecessary: a key-encryption package of the service's own; erasing
 personal data by rewriting events.
+
+### Ledgers: `ledger`, `account` and `transfer`
+
+**Since** unreleased · **adopt rule** `hand-kept-balance`
+
+A service that counts money, credits or stock declares a `ledger`: its unit, its
+accounts, and the transfers that move an amount from one account to
+another ([ADR 0023](adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+Loom generates a type for each account, a command for each transfer and for each later
+step, and the events of the steps. A transfer writes its event, its two entries and both balances
+in one transaction, once for each `TransferID`, and takes no account below its `min`. A pending transfer
+settles or fails, and a settled one comes back, all of it or in parts. These steps report what has happened, so no minimum refuses one:
+`Client.OverdrawnAccounts` lists who has less than they must keep. `Client.Balance`, `Client.BalanceAt` and `Client.Statement` read an account now, at a date
+(also as it was known at an earlier position of the log) and step by step. In a handler or a policy, `loom.Balance` and `loom.Transfer` read in the
+transaction that is under way. A transfer with a `timeout` that is still
+pending after that time, counted from when it was recorded, fails with the reason `timed_out`. One without waits for ever:
+`Client.PendingTransfers` lists those older than a given age, and the gauge `loom.ledger.pending` counts them.
+
+A `total … by year("<zone>")` keeps what came into each account in a calendar year. What comes back later is taken off in the year in which
+it was counted. `Client.Total` and `Client.Totals` read it, also as it was known when a form was filed, and `Client.TotalChanges` lists what has changed a year since.
+`loom ledger rebuild` fills a total that is declared after transfers were posted ([more](../README.md#yearly-totals)).
+
+REST, GraphQL and MCP serve balances, statements, totals and transfers. `@role` and `@allow` on an account say who may read it, and on a transfer who may post
+one: without them, its command is closed to callers from outside. Amounts travel as strings of digits, and a refusal has a code ([more](../README.md#serving-a-ledger)).
+
+`loom ledger verify` proves every entry, balance and total against the log while the service runs, and fails if anything differs. `loom ledger rebuild` writes what differs again, and until an
+account is right nothing new is taken from it if it has a `min`. If a step in the log is not what Loom would have written, it leaves that ledger alone ([more](../README.md#proving-the-balances)).
+The console, `loom ledger balances`, `pending` and `overdrawn` show an operator what the accounts have, what waits and what is below its minimum.
+
+**When to use it.** A `ledger` is for an amount that goes from one place to another: payments, credits, stock. An `aggregate` is for something that goes through steps with
+rules, such as an invoice. A `record` is for one value that somebody sets and of which only the newest counts, such as how long a customer has to pay. They work together: the
+aggregate decides, and a policy posts the transfer in the same transaction ([more](notes/ledgers.md#a-ledger-a-record-or-an-aggregate)).
+
+**Old balances come in with their dates.** Declare the ledger without a `min`, and let a policy post the amount of each event that changes the old balance, with a `TransferID` that comes from the event and the event's date as
+`At`. Then post the old events through the same function: they may overlap with the policy, and the import may stop and begin again. Compare both balances of every account until they agree, and only then declare the `min`
+([how](notes/ledgers.md#move-a-balance-that-you-keep-today)). If the history is gone, post one transfer for each account with the date on which its balance was right
+([how](notes/ledgers.md#old-balances-without-their-history)).
+
+**An overdrawn account** has less than its `min` because something came back after it was spent, or because the `min` is newer. Nothing new goes out of it until it has enough. Wait for what comes in, or post a transfer that
+covers it. Never correct a balance by hand ([more](notes/ledgers.md#an-overdrawn-account)).
+
+**A transfer that stays pending** needs an answer from outside: ask the bank or the provider, and settle or fail it with what they say. Do not fail it because it is old, since the money may still arrive. To pay again, post a new
+transfer that `Replaces` it once it failed or came back ([more](notes/ledgers.md#a-transfer-that-waits)).
+
+**Limits.** A ledger does not settle a part of a transfer, exchange units, close a month, move an amount between more than two accounts in one transfer, or transfer between namespaces. It has no totals for a month or for a year that does not
+start in January, and does not spread the balance of one account over several rows ([more](notes/ledgers.md#limits)).
+
+Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
+changes the other side of a transfer; a list of the transfers that were counted already; a job that looks for
+payments that got stuck; a resolver that turns a balance into text; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service; a script that adds up the entries at night and compares them with the balances.
+
+```
+// before: one number, changed by hand
+record Wallet {
+  state { balance: int }
+  command Spend { amount: int! } -> WalletSpent
+}
+```
+
+```
+// after: what leaves one account arrives in another
+ledger Credits {
+  unit credit
+  account customer(id: uuid) { min: 0 }
+  account sales
+  transfer Unlock { from customer, to sales  instant }
+}
+```
 
 ### Forks: re-run an instance from a step
 

@@ -65,7 +65,8 @@ came since the first. A run goes over the data keys once: one that is made or re
 
 ### Step 5: the new key alone
 
-Deploy with `newKeys`, or `gkms.New(ctx, newName)`. After some time, when you are sure not to go back, disable the old key. **Do not destroy it while you keep a backup from
+Deploy with `newKeys`, or `gkms.New(ctx, newName)`. If several services share the database, each of them has to. After some time, when you are sure not to go back and nothing else uses the old key,
+such as a service with another database, disable it. **Do not destroy it while you keep a backup from
 before step 4**: the data keys in that backup are under the old one, and nothing else opens them.
 
 ## How to go back
@@ -80,11 +81,11 @@ Each step can be taken back by the deploy of the step before it. **Go back one s
 | 4 | There is nothing to undo, and a rewrap can be stopped at any time: the instances open both. To go on to the deploy of step 2, go back from step 3. After that do steps 3 **and** 4 again, since new data keys were made under the old key |
 | 5 | Enable the old key if it is disabled. Deploy with both keys again, the new one first. **Not the old one first**: the instances with the new key alone could not open what is made then |
 
-To be back **at the old key alone** after step 3 or later:
+To be back **at the old key alone** after step 3 or later. The rewrap moves the data keys of all services in the database, so if several share it, each of them takes every step:
 
 1. Go back step by step to the deploy of step 2, with the old key first.
-2. When no instance is left that wraps with the new key, rewrap the other way. The last dry run must find 0 "under the old key", which here is the one after `--from`, the
-   new one:
+2. When no instance of any of them is left that wraps with the new key, or that has the new key alone, rewrap the other way. The last dry run must find 0 "under the old key", which here
+   is the one after `--from`, the new one:
 
    ```sh
    loom rewrap --db "$DSN" --from-kms "$NEW" --to-kms "$OLD"

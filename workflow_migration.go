@@ -463,7 +463,7 @@ func (m *workflowMigration) settle(ctx context.Context, said *lookSaid, cmds []C
 	}
 	// Not dispatch: it writes the version floor by itself, which would stay.
 	for _, cmd := range cmds {
-		if v, ok := cmd.(Validator); ok {
+		if v, ok := c.reg.validator(cmd); ok {
 			if err := v.Validate(); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}

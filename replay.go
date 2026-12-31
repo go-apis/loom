@@ -115,6 +115,11 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 		if len(events) == 0 {
 			return res, nil
 		}
+		if !opts.DryRun {
+			if err := c.looksAgain(ctx, c.db); err != nil {
+				return res, err
+			}
+		}
 		for _, evt := range events {
 			after = evt.GlobalSeq
 			res.Events++

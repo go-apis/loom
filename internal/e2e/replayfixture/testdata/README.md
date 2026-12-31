@@ -1,6 +1,6 @@
 # The committed replay fixtures
 
-All three files were made by the code of **v0.223.0**, the release before replay
+The first three files were made by the code of **v0.223.0**, the release before replay
 existed. The first two hold the same moment of the same workflow:
 
 - `release.v0.223.0.sqlite.gz` is the whole SQLite store that v0.223.0 left.
@@ -13,6 +13,9 @@ existed. The first two hold the same moment of the same workflow:
   every row. `TestReplayLeavesAUsedStoreAlone` uses it.
 
 The data is invented. There is no customer in it.
+
+`release.v0.225.1.sqlite.gz` and `release.v0.225.1.postgres.sql.gz` are the stores that **v0.225.1** left after the same workflow.
+`TestMigrateApplyBringsALedger` upgrades them, and those of v0.223.0. Nothing replays them.
 
 ## How they were made
 
@@ -40,6 +43,13 @@ sh internal/e2e/replayfixture/testdata/make/make.sh postgres
 ```
 
 PostgreSQL has its own clock, so the times in it are those of the run.
+
+The stores of a later release are made by its tag. Their times are those of the run too:
+
+```sh
+LOOM_FIXTURE_OF=v0.225.1 sh internal/e2e/replayfixture/testdata/make/make.sh
+LOOM_FIXTURE_OF=v0.225.1 sh internal/e2e/replayfixture/testdata/make/make.sh postgres
+```
 
 `../scenario.go` must keep compiling against v0.223.0: use no newer API in it. A
 fixture of a later release belongs beside these, not in their place.

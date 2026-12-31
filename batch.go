@@ -70,6 +70,10 @@ type BatchFailure struct {
 	CommandType string          `json:"command_type"`
 	Command     json.RawMessage `json:"command"`
 	Error       string          `json:"error"`
+	// Code and Details are what a caller from outside gets of the refusal of a ledger (LedgerRefusal),
+	// empty for any other failure.
+	Code    string            `json:"code,omitempty"`
+	Details map[string]string `json:"details,omitempty"`
 }
 
 // EnqueueBatch persists a batch outside any unit of work (API-layer use)
@@ -90,6 +94,9 @@ func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Comm
 	defer tx.Rollback(ctx)
 	id := uuid.New()
 	if err := c.enqueueBatchTx(ctx, tx, id, namespace, cmds); err != nil {
+		return uuid.Nil, err
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
 		return uuid.Nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -116,7 +123,7 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 	}
 	rows := make([][]any, 0, len(cmds))
 	for i, cmd := range cmds {
-		raw, err := json.Marshal(cmd)
+		raw, err := c.reg.storedJSON(cmd)
 		if err != nil {
 			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
 		}
@@ -170,24 +177,7 @@ func (c *Client) GetBatch(ctx context.Context, id uuid.UUID) (*Batch, error) {
 
 // BatchFailures lists a batch's failed items.
 func (c *Client) BatchFailures(ctx context.Context, id uuid.UUID) ([]BatchFailure, error) {
-	rows, err := c.db.Query(ctx, `
-		SELECT seq, command_type, command, error FROM loom_batch_items
-		WHERE service=$1 AND batch_id=$2 AND status='failed'
-		ORDER BY seq`,
-		c.reg.Service, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []BatchFailure
-	for rows.Next() {
-		var f BatchFailure
-		if err := rows.Scan(&f.Seq, &f.CommandType, &f.Command, &f.Error); err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, rows.Err()
+	return c.batchFailures(ctx, id)
 }
 
 func (c *Client) startBatchRunner(ctx context.Context, poll time.Duration) {
@@ -350,7 +340,7 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 			status, msg, counter = "failed", keptText(dispatchErr), "failed"
 		}
 		c.tel.count(ctx, c.tel.batchItems, 1, attribute.String("loom.status", status))
-		if err := c.batchItemEnded(ctx, it.batchID, it.seq, status, msg, counter); err != nil {
+		if err := c.batchItemEnded(ctx, it.batchID, it.seq, status, msg, counter, refusalOf(ctx, dispatchErr)); err != nil {
 			return 0, err
 		}
 	}
@@ -361,26 +351,35 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 
 // batchItemEnded is markBatchItem for an item whose command has ended, also if the runner
 // stops now: it would run again otherwise.
-func (c *Client) batchItemEnded(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string) error {
-	return c.markBatchItem(recording(ctx), batchID, seq, status, msg, counter)
+func (c *Client) batchItemEnded(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string, refused *LedgerRefusal) error {
+	return c.markBatchItem(recording(ctx), batchID, seq, status, msg, counter, refused)
 }
 
 // markBatchItem records how a claimed item ended and counts it, once. The last
 // item completes its batch in the same transaction, so nothing can stop between
 // the two. Instances that settle items of one batch at the same time take turns
 // at its row, and the later one counts from what the earlier one committed.
-func (c *Client) markBatchItem(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string) error {
+func (c *Client) markBatchItem(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string, refused *LedgerRefusal) error {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	claimed := `NULL`
+	if refused != nil {
+		claimed = `claimed_at` // says that its refusal is kept, to a build without a ledger too (batchFailures). Nothing else reads it once an item has ended
+	}
 	marked, err := tx.Exec(ctx, `
-		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=NULL
+		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=`+claimed+`
 		WHERE service=$1 AND batch_id=$2 AND seq=$3 AND status='working'`,
 		c.reg.Service, batchID, seq, status, msg)
 	if err != nil || marked.RowsAffected() == 0 {
 		return err
+	}
+	if refused != nil {
+		if err := c.keepBatchRefusal(ctx, tx, batchID, seq, refused); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`
 		UPDATE loom_batches SET %s = %s + 1, updated_at=now(),

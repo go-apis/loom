@@ -230,6 +230,9 @@ func (c *Client) BackfillSnapshots(ctx context.Context, o SnapshotBackfillOption
 			aggs = append(aggs, a)
 		}
 	}
+	if err := c.reg.notForLedgers("snapshots", o.Aggregate, hasNoSnapshots); err != nil {
+		return report, err
+	}
 	if o.Aggregate != "" && len(aggs) == 0 {
 		return report, fmt.Errorf("loom: %s has no aggregate %q with @snapshot", c.reg.Service, o.Aggregate)
 	}

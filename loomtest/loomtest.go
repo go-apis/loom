@@ -14,6 +14,9 @@
 // testing/synctest bubble a week of looks and timers takes no real time
 // (loop.go, timers.go).
 //
+// Ledgers holds the ledgers of a service in memory: it posts transfers, takes
+// their later steps, and answers balances, statements and totals (ledger.go).
+//
 // Not covered: policies-in-transaction wiring, projections, effects
 // (loom.Once needs the journal) and batches — this harness tests domain
 // decisions, not delivery. For those, and for anything else that needs
@@ -40,6 +43,8 @@ type Reader struct {
 	Aggregates map[string]loom.AggregateState // key: name/namespace/id
 	Entities   map[string]loom.EntityState
 	Records    map[string]any
+	// Ledgers is what loom.Balance, loom.Total and loom.Transfer read, a LedgerScenario for example.
+	Ledgers loom.LedgerReader
 }
 
 func key(name, ns string, id uuid.UUID) string { return name + "/" + ns + "/" + id.String() }

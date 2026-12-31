@@ -58,7 +58,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	names := make([]string, len(cmds))
 	for i, cmd := range cmds {
 		names[i] = cmd.LoomCommand()
-		if v, ok := cmd.(Validator); ok {
+		if v, ok := c.reg.validator(cmd); ok {
 			if err := v.Validate(); err != nil {
 				return fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 			}
@@ -117,6 +117,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
 	}
+	ctx, floors := c.trackFloors(ctx)
 	of := attemptDispatchOf(ctx)
 	if of != nil {
 		of.asked, of.began = false, c.workflowNow() // an earlier try was rolled back
@@ -191,6 +192,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	if err != nil {
 		return err
 	}
+	c.floorsCommitted(floors)
 	c.broadcastLog() // local fast path
 	c.notifyLog()    // other instances, via LISTEN
 	if published {
@@ -208,6 +210,7 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 // to maxPolicyDepth. Dispatch commits what it wrote; a plan (plans.go)
 // passes the scope it records under and rolls it back.
 func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metadata, plan *planScope) (published, batched bool, err error) {
+	ctx = withLedgerUnit(ctx)
 	type queued struct {
 		cmd   Command
 		cause string
@@ -302,6 +305,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	if def == nil {
 		if rec, rdef := c.reg.recordForCommand(cmdName); rdef != nil {
 			return c.handleRecordCommand(ctx, tx, rec, rdef, cmd, meta)
+		}
+		if l := c.reg.ledgerForCommand(cmdName); l != nil {
+			return c.handleLedgerCommand(ctx, tx, l, cmd, meta)
 		}
 		return nil, fmt.Errorf("loom: nothing handles command %s", cmdName)
 	}

@@ -315,9 +315,11 @@ func (c *Client) planPool(ctx context.Context, stands bool) (poolPlan, error) {
 }
 
 // mayFireTimers says whether this client has anything to fire: schedules or functions, processes, which may arm
-// timers and retry with one, or timers in the store. If it cannot look there it may.
+// timers and retry with one, transfers that time out, or timers in the store. If it cannot look there it may.
 func (c *Client) mayFireTimers(ctx context.Context) (may bool) {
-	if len(c.allSchedules()) > 0 || len(c.reg.Processes) > 0 {
+	if len(c.allSchedules()) > 0 || len(c.reg.Processes) > 0 || slices.ContainsFunc(c.reg.Ledgers, func(l *LedgerDef) bool {
+		return slices.ContainsFunc(l.Transfers, func(t LedgerTransferDef) bool { return t.Timeout > 0 })
+	}) {
 		return true
 	}
 	err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_timers WHERE service=$1)`, c.reg.Service).Scan(&may)

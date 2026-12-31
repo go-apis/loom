@@ -12,6 +12,9 @@ import (
 // collide with a process identifier in the schema.
 const ProjectionInbox = "loom-projections"
 
+// anothersStream begins the aggregate type of each event of another service in the log. No name in a schema does.
+const anothersStream = "@"
+
 func (c *Client) subscribeProjectionInbox(lifetime context.Context, ready <-chan struct{}) error {
 	sources := make(map[string]*EventDef)
 	for _, p := range c.reg.Projections {
@@ -66,9 +69,10 @@ func (c *Client) ingestProjection(ctx context.Context, def *EventDef, env *Envel
 	}
 	// Keep the source id and namespace for EntityID and key management,
 	// but separate remote streams from local aggregates of the same name.
-	evt.AggregateType = "@" + env.Service + "/" + evt.AggregateType
+	evt.AggregateType = anothersStream + env.Service + "/" + evt.AggregateType
 	evt.Service = c.reg.Service
 	evt.SchemaVersion = def.SchemaVersion // eventFromEnvelope already upcast
+	ctx, floors := c.trackFloors(ctx)
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -96,6 +100,7 @@ func (c *Client) ingestProjection(ctx context.Context, def *EventDef, env *Envel
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	c.floorsCommitted(floors)
 	c.broadcastLog()
 	c.notifyLog()
 	return nil

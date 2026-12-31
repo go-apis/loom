@@ -146,12 +146,12 @@ func (c *Client) CompareOperationPolicy(ctx context.Context, parent ChildRef, op
 	differ := map[string][]OperationCommandDifference{}
 	for _, a := range actions {
 		d := OperationCommandDifference{Action: a.Kind, Attempt: a.Child.Attempt, Version: a.version, At: a.at, PolicyRevision: a.policy}
-		if d.Recorded, err = trial.command(inUse(a.version, a.policy), a); err != nil {
+		if d.Recorded, err = trial.command(c.reg, inUse(a.version, a.policy), a); err != nil {
 			return none, err
 		}
 		if d.Unsupported = refused[a.Child.ID]; d.Unsupported == "" {
 			var unsupported *unsupportedChildError
-			if d.Compared, err = trial.command(tried, a); errors.As(err, &unsupported) {
+			if d.Compared, err = trial.command(c.reg, tried, a); errors.As(err, &unsupported) {
 				d.Unsupported = unsupported.reason
 			} else if err != nil {
 				return none, err
@@ -174,13 +174,13 @@ func (c *Client) CompareOperationPolicy(ctx context.Context, parent ChildRef, op
 }
 
 // command is what the product's builder makes of an action under a policy.
-func (t OperationPolicyTrial) command(policy OperationPolicy, a recordedAction) ([]ComparedCommand, error) {
+func (t OperationPolicyTrial) command(reg *Registry, policy OperationPolicy, a recordedAction) ([]ComparedCommand, error) {
 	_, cmds, err := operationCommands([]OperationAction{a.OperationAction}, func(action OperationAction) (Command, error) {
 		return t.Build(policy.own(), action)
 	})
 	var described []ComparedCommand
 	if err == nil {
-		described, err = describeCommand(cmds[0], a.at, "", func(sc *scheduledCommand) time.Time {
+		described, err = reg.describeCommand(cmds[0], a.at, "", func(sc *scheduledCommand) time.Time {
 			if sc.in != nil {
 				return a.at.Add(*sc.in) // as if After had been called then
 			}

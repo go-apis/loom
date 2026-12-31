@@ -67,6 +67,8 @@ type PlannedEvent struct {
 	// (Client.Reactions), each with what it decided when the plan ran
 	// it.
 	Reactions []PlannedReaction `json:"reactions"`
+
+	namespace string // of its stream, which may be another than that of the plan (LedgerPlan)
 }
 
 // ErrNoPlan is a plan id that names nothing runnable here: never made,
@@ -105,7 +107,7 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 		return nil, err
 	}
 	defer leave()
-	if v, ok := cmd.(Validator); ok {
+	if v, ok := c.reg.validator(cmd); ok {
 		if err := v.Validate(); err != nil {
 			return nil, fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 		}
@@ -139,7 +141,7 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 	}
 	plan := &Plan{ID: uuid.New(), Command: name, Namespace: ns, TargetID: id, Version: version, Events: events, ExpiresAt: nowUTC().Add(ttl)}
 
-	raw, err := json.Marshal(cmd)
+	raw, err := c.reg.storedJSON(cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +217,9 @@ func (c *Client) targetVersion(ctx context.Context, q dbConn, cmd Command) (vers
 	}
 	rec, def := c.reg.recordForCommand(name)
 	if def == nil {
+		if l := c.reg.ledgerForCommand(name); l != nil {
+			return c.transferVersion(ctx, q, l, ns, id)
+		}
 		return 0, fmt.Errorf("loom: nothing handles command %s", name)
 	}
 	err = q.QueryRow(ctx, `
@@ -282,7 +287,7 @@ func (s *planScope) emitted(evt *Event, cmd Command, by string) *plannedEvent {
 		Aggregate: evt.AggregateType, AggregateID: evt.AggregateID,
 		Command: cmd.LoomCommand(), Cause: by,
 		Published: def != nil && def.Publish,
-		Reactions: s.run.c.Reactions(evt.Type),
+		Reactions: s.run.c.Reactions(evt.Type), namespace: evt.Namespace,
 	}}
 	s.run.events = append(s.run.events, e)
 	return e
@@ -397,7 +402,7 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 		case IsNotYet(err):
 			pr.Outcome, pr.Detail = OutcomeNotYet, err.Error()
 		default:
-			pr.Outcome, pr.Detail = OutcomeFails, err.Error()
+			pr.Outcome, pr.Detail, pr.err = OutcomeFails, err.Error(), err
 		}
 		return
 	}
@@ -419,6 +424,7 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 		r.events = r.events[:before]
 		if !lost(err) {
 			pr.Outcome, pr.Detail = OutcomeFails, "what it dispatches is refused: "+err.Error()
+			pr.err = err
 		}
 		return
 	}

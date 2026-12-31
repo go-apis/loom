@@ -1,0 +1,38 @@
+== sqlite
+ok   v0.223.0, release 7, migrated 1 times, and 0 more after a deadlock
+ok   v0.223.0, release 7, was at work for 2s: 1884 dispatches, none failed, 0 were repeated after a deadlock, the longest took 2.148s
+ok   this Loom, release 8, migrated 20 times, and 0 more after a deadlock
+ok   this Loom, release 8, was at work for 2s: 668 dispatches, none failed, 0 were repeated after a deadlock, the longest took 2.376s
+ok   now back, before the first transfer
+ok   v0.223.0, release 7, migrated 1 times, and 0 more after a deadlock
+ok   v0.223.0, release 7, starts
+ok   v0.223.0, release 7, was at work for 2s: 1164 dispatches, none failed, 0 were repeated after a deadlock, the longest took 1.44s
+ok   this Loom, release 8: pay
+     v0.223.0, release 7, does not start: loom: books release 7 cannot start: the store holds PayoutsPending, first written by release 8 — a build older than release 8 does not know every event stored. Start release 8 or newer
+ok   this Loom, release 9, migrated 1 times, and 0 more after a deadlock
+ok   this Loom, release 9, starts
+ok   this Loom, release 9: settle
+ok   now back to a release that has the ledger
+ok   this Loom, release 8, starts
+ok   this Loom, release 8, was at work for 1s: 351 dispatches, none failed, 0 were repeated after a deadlock, the longest took 1.139s
+     {Steps:3 Balances:2 Totals:0 Differences:0}
+ok   this Loom, release 8: verify
+== postgres
+ok   v0.223.0, release 7, migrated 1 times, and 0 more after a deadlock
+ok   this Loom, release 8, migrated 20 times, and 0 more after a deadlock
+ok   this Loom, release 8, was at work for 3s: 863 dispatches, none failed, 0 were repeated after a deadlock, the longest took 81ms
+ok   v0.223.0, release 7, was at work for 15s: 10886 dispatches, none failed, 0 were repeated after a deadlock, the longest took 150ms
+ok   now back, before the first transfer
+ok   v0.223.0, release 7, migrated 1 times, and 0 more after a deadlock
+ok   v0.223.0, release 7, starts
+ok   v0.223.0, release 7, was at work for 2s: 1744 dispatches, none failed, 0 were repeated after a deadlock, the longest took 23ms
+ok   this Loom, release 8: pay
+     v0.223.0, release 7, does not start: loom: books release 7 cannot start: the store holds PayoutsPending, first written by release 8 — a build older than release 8 does not know every event stored. Start release 8 or newer
+ok   this Loom, release 9, migrated 1 times, and 0 more after a deadlock
+ok   this Loom, release 9, starts
+ok   this Loom, release 9: settle
+ok   now back to a release that has the ledger
+ok   this Loom, release 8, starts
+ok   this Loom, release 8, was at work for 1s: 978 dispatches, none failed, 0 were repeated after a deadlock, the longest took 20ms
+     {Steps:3 Balances:2 Totals:0 Differences:0}
+ok   this Loom, release 8: verify
