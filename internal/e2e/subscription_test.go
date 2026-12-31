@@ -192,10 +192,26 @@ type subFixture struct {
 	url string
 	// closed holds the batches the Final hook calls finished
 	closed sync.Map
+	// held keeps the hook from answering for a batch until the hold is lifted
+	held sync.Map
 	// deadline is when a grant asked for with "Authorization: expiring" ends
 	deadline atomic.Pointer[time.Time]
 	// halt ends the "endless" subscription field
 	halt chan struct{}
+}
+
+// hold stops a subscription between two reads.
+type hold struct {
+	reached, lifted chan struct{}
+	once            sync.Once
+}
+
+func (h *hold) wait(ctx context.Context) {
+	h.once.Do(func() { close(h.reached) })
+	select {
+	case <-h.lifted:
+	case <-ctx.Done():
+	}
 }
 
 func newSubFixture(t *testing.T, store e2e.ResourceStore) *subFixture {
@@ -233,9 +249,9 @@ func newSubFixture(t *testing.T, store e2e.ResourceStore) *subFixture {
 			}
 			return loomgql.DefaultPolicy(d)
 		},
-		Final: func(_ context.Context, on loomgql.Following) (bool, error) {
+		Final: func(ctx context.Context, on loomgql.Following) (bool, error) {
 			switch on.Field {
-			case "partsAdded", "partsChanged", "partsPaged":
+			case "partsAdded", "partsChanged", "partsPaged", "partsDelta":
 				where, _ := on.Args["where"].([]any)
 				if len(where) == 0 {
 					return false, nil
@@ -243,6 +259,9 @@ func newSubFixture(t *testing.T, store e2e.ResourceStore) *subFixture {
 				batch := where[0].(map[string]any)["value"].(string)
 				if batch == "broken" {
 					return false, fmt.Errorf("final: %w", &refusal{"cannot tell"})
+				}
+				if h, ok := f.held.Load(batch); ok {
+					h.(*hold).wait(ctx)
 				}
 				_, closed := f.closed.Load(batch)
 				return closed, nil

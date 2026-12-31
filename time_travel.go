@@ -199,7 +199,7 @@ func beginSQLiteHistory(ctx context.Context, store Storage) (Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sqliteTx{tx: tx, state: &sqliteTxState{}}, nil
+	return &sqliteTx{tx: tx, state: &sqliteTxState{first: -1}}, nil
 }
 
 func (c *Client) historyCut(ctx context.Context, q querier, r HistoryRequest) (int64, error) {

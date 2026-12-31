@@ -35,7 +35,7 @@ type Limits struct {
 	// `limit` (or `first`/`last`) argument, literal or variable, else
 	// DefaultListSize. So a list of 100 rows, each joining a list of 100
 	// rows, costs ~10 000. A subscription is charged for one payload: of
-	// {x}sPaged, one page. Zero means unbounded.
+	// {x}sPaged, one page, and of {x}sDelta, `limit` changes. Zero means unbounded.
 	MaxCost int
 	// DefaultListSize is the size a list field without a limit argument
 	// is assumed to return. Zero means 100.
@@ -341,8 +341,8 @@ type measurer struct {
 	memo     map[string][2]int64
 	visiting map[string]bool
 	// pagedSubs is handler.pagedSubs. The `limit` of one is the size of its
-	// payload's `rows`: paged is that payload's type, and pageSize the limit.
-	pagedSubs map[string]bool
+	// payload's list: paged is that payload's type, and pageSize the limit.
+	pagedSubs map[string][]string
 	paged     gql.Type
 	pageSize  int64
 }
@@ -426,7 +426,7 @@ func (m *measurer) field(s *ast.Field, parent gql.Type) (int64, int64) {
 			mult = m.pageSize
 		case list:
 			mult = m.listSize(s)
-		case m.pagedSubs[s.Name.Value] && parent == gql.Type(m.schema.SubscriptionType()):
+		case m.pagedSubs[s.Name.Value] != nil && parent == gql.Type(m.schema.SubscriptionType()):
 			m.paged, m.pageSize = t, m.listSize(s)
 		}
 	}

@@ -1277,6 +1277,22 @@ a bare list of rows cannot say which page it is or that the list got
 shorter. A change still requeries, the whole list this time; only a digest
 of each page is kept between.
 
+`{x}sDelta` sends the changes alone: the list once, then the rows added,
+changed or removed. A bare list cannot say that a row left either, so each
+row comes under the kind of its change. Requerying would lose the
+first of two commits between two reads, so `loom.Follower` reads a journal
+of the table's committed rows, which triggers write while somebody follows
+it ([following](docs/notes/following.md)). A row can also enter or leave
+because of a related one. The journal holds each row before and after a
+transaction, for the related tables too, so the list is read as each commit
+to a related row left it. Commits are replayed in the order they became
+visible: on PostgreSQL a deferred trigger numbers each transaction as it
+commits, under a lock, since one may write first and commit last. The server
+keeps a digest of each row it sent, of the selected fields only, so nothing is sent
+that looks the same to the caller. It reads by `updated_at` and offers no
+`order`: a read of several pages in any other order can miss a row that
+moves, and would report it removed and then added.
+
 A feed is `{x}sAdded`, for `@table` aggregates: each row once, resumable.
 Its cursor is the log position of the aggregate's first event, not a value
 of the row. Positions commit in order, so nothing can appear behind a

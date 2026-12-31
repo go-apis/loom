@@ -282,6 +282,11 @@ var (
 		"op":    {Type: gql.NewNonNull(filterOp)},
 		"value": {Type: gql.NewNonNull(gql.String)},
 	}})
+	liveChangeKind = gql.NewEnum(gql.EnumConfig{Name: "LiveChangeKind", Description: "What became of a row of a followed list.", Values: gql.EnumValueConfigMap{
+		"ADDED":   {Value: "ADDED", Description: "It is in the list, and was not."},
+		"CHANGED": {Value: "CHANGED", Description: "It is still in the list, and something selected of it is different."},
+		"REMOVED": {Value: "REMOVED", Description: "It is not in the list any more: deleted, or no longer matching."},
+	}})
 	dispatchResult = gql.NewObject(gql.ObjectConfig{Name: "DispatchResult", Fields: gql.Fields{
 		"status": {Type: gql.NewNonNull(gql.String)},
 	}})

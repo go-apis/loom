@@ -20,6 +20,14 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `{x}sDelta(namespace, where, limit)`, beside every `{x}sChanged`, sends the list once and then only what changed:
+  each added, changed or removed row, once, as `{ changes { change namespace id row } more }`. Commits to one row that
+  follow each other quickly are each sent, and so are commits to related rows that let a row in or out.
+  `{x}sChanged` still sends the whole list again
+  ([guide](README.md#the-gateway)). The first subscription to a list installs triggers on its table; where the
+  service's database role may not, run `Client.EnableFollowing` as the owner at deployment.
+- `Client.Follow` reads a list and then every change committed to its rows or to the rows its conditions relate them to
+  ([guide](docs/notes/following.md)).
 - `{x}sPaged(namespace, where, order, limit)`, beside every `{x}sChanged`, follows a list longer than its `limit`. It
   sends every page as `{ page rows more }`, then each page that a changed, added or removed row alters, on any page.
   `{x}sChanged` still sends the first `limit` rows ([guide](README.md#the-gateway)).

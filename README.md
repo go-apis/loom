@@ -1800,6 +1800,30 @@ asking for another `charset` leaves them out. A subscription selects one root fi
   the ones behind it, so their pages come too; an `order` by a field that
   does not change keeps an update to a row on one page. Every change reads
   the whole list again, so keep it to lists of a size to hold.
+- `{x}sDelta(namespace, where, limit)` sends what changed and nothing else.
+  Each payload is `{ changes { change namespace id row { … } } more }`: first
+  every matching row, as `ADDED`, then for each change to the list the rows
+  that were `ADDED`, `CHANGED` or `REMOVED`, once each; `row` is `null` for a
+  removed one. The first payload is always sent, and is empty when there is
+  nothing yet. `limit` is the most changes in one payload, not the length of
+  the list: `more: true` says that the next payload goes on with the same
+  answer. A row has changed when a field selected under `row` has, so a write
+  to anything else sends nothing; select `version` or `updatedAt` to have
+  every write. With a joined field selected, any field of the row counts.
+  A change is a commit: commits to one row that follow each other quickly are
+  each sent, in order, and what one transaction does to a row (one `Dispatch`,
+  or the events a projection folds in one batch) is one change, with the row
+  as the transaction left it. Triggers keep the changes in a journal while a
+  subscription is open; the first subscription to a list installs them, or
+  [`EnableFollowing`](docs/notes/following.md) does at deployment, for a
+  database role that may not. A subscriber that takes nothing for two minutes
+  is ended with an error, not sent a list with changes missing. Rows come in
+  the order they were last written: keep them by `namespace` and `id`, and
+  sort them as you show them. A new subscription starts from the whole list.
+  When a rule or a filter depends on related rows, each commit to those rows
+  is a change of the list too: a grant revoked and restored sends its rows
+  `REMOVED` and then `ADDED`. Each such commit reads the whole list; a commit
+  to the list's own rows reads only those.
 - `{x}sAdded(namespace, where, limit, after)`, for a `@table` aggregate, is
   the incremental one: each row once, oldest first, in pages. The first
   payload is always sent, and is empty when there is nothing yet. Select

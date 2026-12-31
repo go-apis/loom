@@ -114,7 +114,7 @@ func selectedFields(p gql.ResolveParams) []string {
 // hand-written one anything — so the read keeps the whole row (nil). On a
 // @table read, state fields with no column (@pii, @secret) are dropped:
 // the row never carries them and they resolve null, as before the read
-// was narrowed.
+// was narrowed. What is left can be nothing, which is empty and not nil.
 func (b *builder) narrower(typeName string, table *loom.TableDef) func([]string) []string {
 	own := map[string]bool{}
 	e, ok := b.types[typeName]
@@ -131,7 +131,7 @@ func (b *builder) narrower(typeName string, table *loom.TableDef) func([]string)
 		}
 	}
 	return func(asked []string) []string {
-		var out []string
+		out := []string{}
 		for _, f := range asked {
 			if !own[f] {
 				if e != nil && e.version != "" && f == camelToSnake(e.version) {

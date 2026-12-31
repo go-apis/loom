@@ -605,11 +605,7 @@ func (w *openAPIWriter) streams(endpoint string) ([]any, error) {
 		for _, a := range f.Args {
 			args[a.Name] = nil
 		}
-		var paths []string
-		if w.h.pagedSubs[name] {
-			paths = []string{"page", "more", "rows"}
-		}
-		query, err := w.cat.Document(&gateway.Operation{Kind: gateway.KindRead, Field: f}, args, paths, plain)
+		query, err := w.cat.Document(&gateway.Operation{Kind: gateway.KindRead, Field: f}, args, w.h.pagedSubs[name], plain)
 		if err != nil {
 			return nil, err
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -210,6 +211,47 @@ func sqliteExec(ctx context.Context, ex sqlExecer, sqlStr string, args ...any) (
 	return sqliteTag(n), nil
 }
 
+// sqliteBeginner is what *sql.DB and *sql.Conn share.
+type sqliteBeginner interface {
+	sqlExecer
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
+// sqliteExecAlone runs a statement outside of a transaction. One that writes
+// rows gets its own, for the journal of followed tables to have as one commit.
+func sqliteExecAlone(ctx context.Context, db sqliteBeginner, sqlStr string, args ...any) (CommandTag, error) {
+	verb := strings.TrimSpace(sqlStr)
+	if i := strings.IndexAny(verb, " \t\r\n"); i > 0 {
+		verb = verb[:i]
+	}
+	if !slices.Contains([]string{"INSERT", "UPDATE", "DELETE", "WITH"}, strings.ToUpper(verb)) {
+		return sqliteExec(ctx, db, sqlStr, args...)
+	}
+	tx, err := beginSQLite(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	return tag, tx.Commit(ctx)
+}
+
+func beginSQLite(ctx context.Context, db sqliteBeginner) (Tx, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, translateSQLiteErr(err)
+	}
+	first, err := followedFrom(ctx, tx)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, translateSQLiteErr(err)
+	}
+	return &sqliteTx{tx: tx, state: &sqliteTxState{first: first}}, nil
+}
+
 type sqliteRows struct{ rows *sql.Rows }
 
 func (r *sqliteRows) Scan(dest ...any) error { return translateSQLiteErr(r.rows.Scan(dest...)) }
@@ -237,15 +279,11 @@ func (s *sqliteStorage) QueryRow(ctx context.Context, sqlStr string, args ...any
 }
 
 func (s *sqliteStorage) Exec(ctx context.Context, sqlStr string, args ...any) (CommandTag, error) {
-	return sqliteExec(ctx, s.db, sqlStr, args...)
+	return sqliteExecAlone(ctx, s.db, sqlStr, args...)
 }
 
 func (s *sqliteStorage) Begin(ctx context.Context) (Tx, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, translateSQLiteErr(err)
-	}
-	return &sqliteTx{tx: tx, state: &sqliteTxState{}}, nil
+	return beginSQLite(ctx, s.db)
 }
 
 func (s *sqliteStorage) Acquire(ctx context.Context) (Conn, error) {
@@ -263,6 +301,7 @@ type sqliteTxState struct {
 	mu     sync.Mutex
 	closed bool
 	seq    int
+	first  int64 // of its writes in the journal of followed tables, or -1
 }
 
 // sqliteTx adapts *sql.Tx to Tx. A nested Begin opens a SAVEPOINT on the
@@ -288,6 +327,11 @@ func (t *sqliteTx) Exec(ctx context.Context, sqlStr string, args ...any) (Comman
 
 func (t *sqliteTx) Commit(ctx context.Context) error {
 	if t.name == "" {
+		if t.state.first >= 0 {
+			if err := sealFollowed(context.WithoutCancel(ctx), t.tx, t.state.first); err != nil {
+				return translateSQLiteErr(err)
+			}
+		}
 		err := t.tx.Commit()
 		if err == nil {
 			t.state.mu.Lock()
@@ -374,7 +418,7 @@ func (c *sqliteConn) QueryRow(ctx context.Context, sqlStr string, args ...any) S
 }
 
 func (c *sqliteConn) Exec(ctx context.Context, sqlStr string, args ...any) (CommandTag, error) {
-	return sqliteExec(ctx, c.conn, sqlStr, args...)
+	return sqliteExecAlone(ctx, c.conn, sqlStr, args...)
 }
 
 func (c *sqliteConn) Release()        { _ = c.conn.Close() }

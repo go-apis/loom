@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -241,7 +242,7 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 // Requery-and-diff per log wake-up; no delta bookkeeping, so rows
 // entering and leaving the filter just work. Sized for UI tables, not
 // unbounded feeds — use where/limit, or {x}sAdded. A list longer than its
-// limit is followed whole by {x}sPaged.
+// limit is followed whole by {x}sPaged, and by its changes alone by {x}sDelta.
 func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query func(ctx context.Context, q loom.Query) ([]loom.Row, error), narrow func([]string) []string) *gql.Field {
 	return &gql.Field{
 		Type:    gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
@@ -277,6 +278,15 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 	}
 }
 
+// pages records a subscription whose `limit` is the size of a list in its
+// payload, and what a document that opens it selects.
+func (b *builder) pages(field string, selects ...string) {
+	if b.pagedSubs == nil {
+		b.pagedSubs = map[string][]string{}
+	}
+	b.pagedSubs[field] = selects
+}
+
 // livePageType is what {x}sPaged sends: one page of the list of obj.
 func livePageType(name string, obj *gql.Object) *gql.Object {
 	return gql.NewObject(gql.ObjectConfig{
@@ -293,10 +303,7 @@ func livePageType(name string, obj *gql.Object) *gql.Object {
 // addPaged adds the {x}sPaged subscription beside a list's {x}sChanged.
 func (b *builder) addPaged(cli *loom.Client, name string, obj *gql.Object, g gate, query loom.ListRead, narrow func([]string) []string) error {
 	field := lowerFirst(name) + "sPaged"
-	if b.pagedSubs == nil {
-		b.pagedSubs = map[string]bool{}
-	}
-	b.pagedSubs[field] = true
+	b.pages(field, "page", "more", "rows")
 	return b.addSub(field, g, b.described(b.listPaged(cli, name, obj, g, query, narrow),
 		"Every "+name+" matching a filter, a page of `limit` rows at a time to the end of the list, then each page again when it changes.", name))
 }
@@ -397,6 +404,219 @@ func pageAfter(ctx context.Context, query loom.ListRead, q loom.Query, rows []lo
 	}
 	q.After = &after
 	return query(ctx, q)
+}
+
+// liveDeltaType is what {x}sDelta sends: how rows of obj came to differ.
+func liveDeltaType(name string, obj *gql.Object) *gql.Object {
+	change := gql.NewObject(gql.ObjectConfig{
+		Name:        name + "LiveChange",
+		Description: "How one " + name + " of a followed list differs from what was received before.",
+		Fields: gql.Fields{
+			"change":    {Type: gql.NewNonNull(liveChangeKind), Resolve: mapField("change")},
+			"namespace": {Type: gql.NewNonNull(scalarNamespace), Resolve: mapField("namespace")},
+			"id":        {Type: gql.NewNonNull(scalarUUID), Resolve: mapField("id")},
+			"row":       {Type: obj, Resolve: mapField("row"), Description: "The " + name + " as this change left it, null when it was removed."},
+		},
+	})
+	return gql.NewObject(gql.ObjectConfig{
+		Name:        name + "LiveDelta",
+		Description: "What changed in a list of " + name + " since the payload before.",
+		Fields: gql.Fields{
+			"changes": {Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(change))), Resolve: mapField("changes")},
+			"more":    {Type: gql.NewNonNull(gql.Boolean), Resolve: mapField("more"), Description: "Whether the next payload goes on with the same answer, which was longer than `limit`."},
+		},
+	})
+}
+
+// addDelta adds the {x}sDelta subscription beside a list's {x}sChanged.
+func (b *builder) addDelta(cli *loom.Client, name string, obj *gql.Object, g gate, narrow func([]string) []string) error {
+	field := lowerFirst(name) + "sDelta"
+	b.pages(field, "more", "changes.change", "changes.namespace", "changes.id", "changes.row")
+	return b.addSub(field, g, b.described(b.listDelta(cli, name, obj, g, narrow),
+		"Every "+name+" matching a filter, then only the rows added, changed or removed, each change once.", name))
+}
+
+// listDelta is the {x}sDelta subscription: the whole filtered list however
+// long it is, every row as ADDED, then each change that was committed to it
+// and no other row. A row has changed when what the caller selected of it has.
+// A loom.Follower gives every commit in turn, so two that fall between two
+// reads are both sent, and so is what a commit to a related row made of the
+// list: it is then read whole, as that commit left it, holding a page of it, a
+// payload and a digest of each row sent. The order is the commits': there is
+// no `order` to ask for.
+func (b *builder) listDelta(cli *loom.Client, name string, obj *gql.Object, g gate, narrow func([]string) []string) *gql.Field {
+	args := listArgs()
+	delete(args, "after")
+	delete(args, "order")
+	args["limit"] = &gql.ArgumentConfig{Type: gql.Int, Description: "The most changes in one payload."}
+	return &gql.Field{
+		Type:    gql.NewNonNull(liveDeltaType(name, obj)),
+		Args:    args,
+		Resolve: payloadSource,
+		Subscribe: func(p gql.ResolveParams) (any, error) {
+			// from here on the selection is the rows', as in every list
+			list := p
+			list.Info.FieldASTs = childFields(list, "changes")
+			list.Info.FieldASTs = childFields(list, "row")
+			q, err := queryFromArgs(list, g)
+			if err != nil {
+				return nil, err
+			}
+			limit := q.Limit
+			if limit <= 0 {
+				limit = 100 // what every list reads
+			}
+			limit = min(limit, loom.MaxPage)
+			ctx, asked := p.Context, listFields(list)
+			ruled := g.rowFields(ctx, asked)
+			fields := narrow(asked)
+			if fields != nil && len(fields) == 0 {
+				fields = []string{"id"} // nothing of the state, where none is all of it
+			}
+			q.Fields = ruled.fetch(fields)
+			unseen := b.unseen(ctx, name, g, asked, selectedFields(list))
+			ruledFields := slices.Sorted(maps.Keys(ruled.rows))
+			tests := make([]loom.Where, len(ruledFields))
+			for i, f := range ruledFields {
+				tests[i] = ruled.rows[f]
+			}
+			return streamed(ctx, func(emit func(any) error) error {
+				type key struct{ ns, id string }
+				sent := map[key][sha256.Size]byte{}
+				listed := map[key]bool{} // by the pages of the list read so far
+				opened := false
+				rows, err := cli.Follow(ctx, name, q, tests...)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer cancel()
+					if err := rows.Close(ctx); err != nil { // its lease ends by itself
+						slog.Warn("graphql: stop following a list", "list", name, "err", err)
+					}
+				}()
+				return watched(ctx, cli, func() (bool, error) {
+					done, err := b.isFinal(p, nil)
+					if err != nil {
+						return false, err
+					}
+					changes := []map[string]any{}
+					add := func(kind string, k key, row any) error {
+						if len(changes) == limit {
+							if err := emit(map[string]any{"changes": changes, "more": true}); err != nil {
+								return err
+							}
+							changes = nil
+						}
+						changes = append(changes, map[string]any{"change": kind, "namespace": k.ns, "id": k.id, "row": row})
+						return nil
+					}
+					there := func(k key, doc map[string]any) error {
+						sum, err := seenDigest(doc, unseen)
+						if err != nil {
+							return err
+						}
+						last, ok := sent[k]
+						if ok && last == sum {
+							return nil
+						}
+						sent[k] = sum
+						if ok {
+							return add("CHANGED", k, doc)
+						}
+						return add("ADDED", k, doc)
+					}
+					gone := func(k key) error {
+						if _, ok := sent[k]; !ok {
+							return nil
+						}
+						delete(sent, k)
+						return add("REMOVED", k, nil)
+					}
+					err = rows.Read(ctx, func(step loom.FollowStep) error {
+						for _, c := range step.Changes {
+							k := key{c.Namespace, c.ID}
+							if c.Row == nil {
+								if err := gone(k); err != nil {
+									return err
+								}
+								continue
+							}
+							doc := rowDocs([]loom.Row{*c.Row}, "updated_at")[0]
+							if len(ruledFields) > 0 {
+								marks := make(map[string]bool, len(ruledFields))
+								for i, f := range ruledFields {
+									marks[f] = c.Matches[i]
+								}
+								ruled.shown(doc, marks)
+							}
+							if step.List {
+								listed[k] = true
+							}
+							if err := there(k, doc); err != nil {
+								return err
+							}
+						}
+						if !step.Last {
+							return nil
+						}
+						for k := range sent {
+							if !listed[k] {
+								if err := gone(k); err != nil {
+									return err
+								}
+							}
+						}
+						clear(listed)
+						return nil
+					})
+					if err != nil {
+						return false, err
+					}
+					if opened && len(changes) == 0 {
+						return done, nil
+					}
+					opened = true // with an empty payload when there is nothing yet
+					return done, emit(map[string]any{"changes": changes, "more": false})
+				})
+			}), nil
+		},
+	}
+}
+
+// unseen is what a list's documents hold that the caller will not see on any
+// row: the identity fields every row carries and it did not select, and the
+// fields asked for that no row shows it.
+func (b *builder) unseen(ctx context.Context, name string, g gate, asked, selected []string) []string {
+	var out []string
+	for field, key := range map[string]string{"updatedAt": "updatedAt", "cursor": "cursor", b.types[name].version: versionKey} {
+		if !slices.Contains(selected, field) {
+			out = append(out, key)
+		}
+	}
+	for _, f := range asked {
+		if rows, every := fieldRows(ctx, g.fields[f]); !every && !rows.Possible("") {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// seenDigest is a digest of what a caller sees of a marked document.
+func seenDigest(doc map[string]any, unseen []string) ([sha256.Size]byte, error) {
+	seen := maps.Clone(doc)
+	for _, f := range unseen {
+		delete(seen, f)
+	}
+	marks, _ := doc[shownKey].(map[string]bool)
+	for f, shown := range marks {
+		if !shown {
+			delete(seen, f)
+		}
+	}
+	raw, err := json.Marshal(seen)
+	return sha256.Sum256(raw), err
 }
 
 // listAdded is the {x}sAdded subscription of a @table aggregate: each row

@@ -45,6 +45,12 @@ enum FilterOp {
   LIKE
 }
 
+enum LiveChangeKind {
+  ADDED
+  CHANGED
+  REMOVED
+}
+
 type DispatchResult {
   status: String!
 }
@@ -106,16 +112,16 @@ type UploadSession {
 	for _, a := range s.Aggregates {
 		gqlType(&b, "type", a.Name, a.State, enums)
 		if a.Table {
-			gqlLivePage(&b, a.Name)
+			gqlLiveTypes(&b, a.Name)
 		}
 	}
 	for _, r := range s.Records {
 		gqlType(&b, "type", r.Name, r.State, enums)
-		gqlLivePage(&b, r.Name)
+		gqlLiveTypes(&b, r.Name)
 	}
 	for _, e := range s.Entities {
 		gqlType(&b, "type", e.Name, e.State, enums)
-		gqlLivePage(&b, e.Name)
+		gqlLiveTypes(&b, e.Name)
 	}
 	if len(s.Series) > 0 {
 		// the shared series shapes: bucketed aggregation rows and the
@@ -197,6 +203,7 @@ type SeriesRetractResult {
 			queries = append(queries, fmt.Sprintf("  %ss(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
 			subscriptions = append(subscriptions, fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
 			subscriptions = append(subscriptions, fmt.Sprintf("  %ssPaged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int): %sLivePage!%s", lowerFirst(a.Name), a.Name, gate))
+			subscriptions = append(subscriptions, fmt.Sprintf("  %ssDelta(namespace: Namespace!, where: [FilterInput!], limit: Int): %sLiveDelta!%s", lowerFirst(a.Name), a.Name, gate))
 			subscriptions = append(subscriptions, fmt.Sprintf("  %ssAdded(namespace: Namespace!, where: [FilterInput!], limit: Int, after: String): [%s!]!%s", lowerFirst(a.Name), a.Name, gate))
 		}
 	}
@@ -207,7 +214,8 @@ type SeriesRetractResult {
 			fmt.Sprintf("  %ss(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(r.Name), r.Name, gate))
 		subscriptions = append(subscriptions,
 			fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(r.Name), r.Name, gate),
-			fmt.Sprintf("  %ssPaged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int): %sLivePage!%s", lowerFirst(r.Name), r.Name, gate))
+			fmt.Sprintf("  %ssPaged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int): %sLivePage!%s", lowerFirst(r.Name), r.Name, gate),
+			fmt.Sprintf("  %ssDelta(namespace: Namespace!, where: [FilterInput!], limit: Int): %sLiveDelta!%s", lowerFirst(r.Name), r.Name, gate))
 	}
 	for _, e := range s.Entities {
 		gate := rolesDirective(e.ReadRoles)
@@ -217,7 +225,8 @@ type SeriesRetractResult {
 		subscriptions = append(subscriptions,
 			fmt.Sprintf("  %sChanged(namespace: Namespace!, id: UUID!): %s%s", lowerFirst(e.Name), e.Name, gate),
 			fmt.Sprintf("  %ssChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [%s!]!%s", lowerFirst(e.Name), e.Name, gate),
-			fmt.Sprintf("  %ssPaged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int): %sLivePage!%s", lowerFirst(e.Name), e.Name, gate))
+			fmt.Sprintf("  %ssPaged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int): %sLivePage!%s", lowerFirst(e.Name), e.Name, gate),
+			fmt.Sprintf("  %ssDelta(namespace: Namespace!, where: [FilterInput!], limit: Int): %sLiveDelta!%s", lowerFirst(e.Name), e.Name, gate))
 	}
 
 	queries = append(queries, gqlReads(s, enums)...)
@@ -301,9 +310,11 @@ func gqlType(b *strings.Builder, kind, name string, pl *schema.Payload, enums ma
 	b.WriteString("}\n\n")
 }
 
-// gqlLivePage writes what {x}sPaged sends.
-func gqlLivePage(b *strings.Builder, name string) {
+// gqlLiveTypes writes what {x}sPaged and {x}sDelta send.
+func gqlLiveTypes(b *strings.Builder, name string) {
 	fmt.Fprintf(b, "type %sLivePage {\n  page: Int!\n  rows: [%s!]!\n  more: Boolean!\n}\n\n", name, name)
+	fmt.Fprintf(b, "type %sLiveChange {\n  change: LiveChangeKind!\n  namespace: Namespace!\n  id: UUID!\n  row: %s\n}\n\n", name, name)
+	fmt.Fprintf(b, "type %sLiveDelta {\n  changes: [%sLiveChange!]!\n  more: Boolean!\n}\n\n", name, name)
 }
 
 // gqlNaturalKey writes the input a @key type is addressed by and answers its

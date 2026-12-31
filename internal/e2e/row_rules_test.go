@@ -103,6 +103,7 @@ type rowsFixture struct {
 	// gateway answers subscriptions with what there is and ends them; live
 	// goes on, and narrowed has a policy of its own.
 	gateway, live_, narrowed http.Handler
+	config                   loomgql.Config // of live
 }
 
 func openRows(t *testing.T, store e2e.ResourceStore) *rowsFixture {
@@ -159,7 +160,7 @@ func openRows(t *testing.T, store e2e.ResourceStore) *rowsFixture {
 		}
 		return h
 	}
-	f.live_ = open(config)
+	f.live_, f.config = open(config), config
 	config.Final = func(context.Context, loomgql.Following) (bool, error) { return true, nil }
 	f.gateway = open(config)
 	config.Policy = func(_ context.Context, d loomgql.Decision) error {

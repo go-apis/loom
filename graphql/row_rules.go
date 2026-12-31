@@ -253,12 +253,17 @@ func (r *rowFields) mark(ctx context.Context, docs []map[string]any) error {
 		}
 	}
 	for i, doc := range docs {
-		doc[shownKey] = marks[i]
-		for _, f := range r.extra {
-			delete(doc, f)
-		}
+		r.shown(doc, marks[i])
 	}
 	return nil
+}
+
+// shown is mark for one document whose fields have been tested.
+func (r *rowFields) shown(doc map[string]any, marks map[string]bool) {
+	doc[shownKey] = marks
+	for _, f := range r.extra {
+		delete(doc, f)
+	}
 }
 
 // rowShown reports whether doc is one of the rows a field is shown on. A
