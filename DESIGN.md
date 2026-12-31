@@ -1402,6 +1402,9 @@ enums stay nullable, and a required one left out is refused when the
 operation runs, by the gateway before a resolver or `Prepare`
 (`builder.validInput`) and by the command's generated `Validate()`
 ([ADR 0004](docs/adr/0004-nested-input-nullability-follows-the-schema.md)).
+The lists of a nested output type follow the same required list: a nil
+slice in a stored value is `[]` where the list is required and null where
+it is not.
 
 ## Uploads: large files without bytes in the domain
 

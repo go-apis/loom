@@ -44,7 +44,8 @@ type builder struct {
 	subs      gql.Fields
 
 	// typeRequired is each schema type's required field set (snake
-	// case), keyed by type name — the Go type name nestedInput sees.
+	// case), keyed by type name — the Go type name nestedInput and
+	// nestedObject see.
 	typeRequired map[string]map[string]bool
 	// docs is what the schema's comments say, by declaration and by
 	// field (registerDocs).

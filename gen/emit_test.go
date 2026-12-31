@@ -247,6 +247,7 @@ type Account { id: string! }
 type Scaling {
   accounts: [Account]?
   tiers: [string]!
+  zones: [string]?!
 }
 aggregate A {
   state { x: string }
@@ -308,6 +309,10 @@ aggregate A {
 	}
 	if got := fieldLine("tiers"); got != "tiers: [String!]!" {
 		t.Errorf("required list: got %q, want tiers: [String!]!", got)
+	}
+	// present but nullable: neither the SDL nor the registry calls it NonNull
+	if got := fieldLine("zones"); got != "zones: [String!]" {
+		t.Errorf("required nullable list: got %q, want zones: [String!]", got)
 	}
 }
 

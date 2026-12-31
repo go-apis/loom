@@ -181,20 +181,20 @@ func (g *generator) enumEntry(e *schema.Enum) string {
 }
 
 // typeEntry renders a named type's registry entry: its required fields,
-// so the gateway's nested inputs follow the schema's required lists
-// (ADR 0004), and its docs.
+// so the gateway's nested inputs (ADR 0004) and the lists of its nested
+// objects follow the schema's required lists, and its docs.
 func (g *generator) typeEntry(t *schema.NamedType) string {
 	var b strings.Builder
 	if t.Doc != "" || len(fieldDocs(t.Payload)) > 0 {
 		fmt.Fprintf(&b, "\t\t\t{\n\t\t\t\tName: %q,\n", t.Name)
-		if req := requiredFields(t.Payload); len(req) > 0 {
+		if req := nonNullFields(t.Payload); len(req) > 0 {
 			fmt.Fprintf(&b, "\t\t\t\tRequired: %s,\n", stringSlice(req))
 		}
 		writeDocs(&b, "\t\t\t\t", "Doc", t.Doc, "FieldDocs", t.Payload)
 		b.WriteString("\t\t\t},\n")
 		return b.String()
 	}
-	if req := requiredFields(t.Payload); len(req) > 0 {
+	if req := nonNullFields(t.Payload); len(req) > 0 {
 		return fmt.Sprintf("\t\t\t{Name: %q, Required: %s},\n", t.Name, stringSlice(req))
 	}
 	return fmt.Sprintf("\t\t\t{Name: %q},\n", t.Name)

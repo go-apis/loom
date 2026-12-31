@@ -669,6 +669,13 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A nil list in a nested stored value no longer nulls the object around it.
+  In GraphQL results a required list is `[]`, also inside another list, and an
+  optional one (`[T]?` or `[T]`) is null and served nullable, as `loom graphql`
+  already published it. Go cannot tell the two apart, so the type's required
+  list (`loom.TypeDef`) decides, as it does for nested inputs. A type without a
+  `TypeDef` serves every plain slice as required. A `?!` field of a `type` is
+  now nullable in the served nested input too: regenerate to get that part.
 - A process's dead letter commits in one transaction with the checkpoint that passes the event. A crash between the two parked the event a second time after the restart. A foreign
   event's letter commits with its dedup receipt, so **a bus redelivery of a parked foreign event now does
   nothing: redrive the letter instead**. Before, it reacted again and could park again. A foreign event the

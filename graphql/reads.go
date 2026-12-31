@@ -60,11 +60,16 @@ func readTypesOf(services []*loom.Client) (readTypes, error) {
 	return out, nil
 }
 
-// optional reports a field that can be null in what a read answers: one the
-// schema does not require. In a type no read answers, Go's pointers say.
+// optional reports a field of a nested type that is served nullable. Go's
+// pointers say it, but not of a list: `[T]?` and `[T]!` are the same slice,
+// and a nil one is stored as null, so there the schema's required list
+// decides, as in nestedInput. In a type a read answers it decides for every
+// field. A type without a TypeDef has only its pointers: its slices are
+// required.
 func (b *builder) optional(typ string, f fieldInfo) bool {
 	required, fromSchema := b.typeRequired[typ]
-	return f.nullable || b.reads.all[typ] && fromSchema && !required[f.snake]
+	isList := f.t.Kind() == reflect.Slice && f.t.Elem().Kind() != reflect.Uint8
+	return f.nullable || (isList || b.reads.all[typ]) && fromSchema && !required[f.snake]
 }
 
 // complete gives the lists and maps a read left nil, and its type requires,

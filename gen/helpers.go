@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -283,4 +284,13 @@ func requiredFields(pl *schema.Payload) []string {
 	out := append([]string(nil), pl.Required...)
 	sort.Strings(out)
 	return out
+}
+
+// nonNullFields is requiredFields without the nullable ones (`?!`): the
+// fields gqlFieldType marks NonNull.
+func nonNullFields(pl *schema.Payload) []string {
+	return slices.DeleteFunc(requiredFields(pl), func(f string) bool {
+		p := pl.Properties[f]
+		return p != nil && p.Nullable
+	})
 }

@@ -242,13 +242,17 @@ type EnumDef struct {
 }
 
 // TypeDef mirrors a schema `type`: a named struct reused inside commands,
-// events and state. The gateway serves it as a nested input.
+// events and state. The gateway serves it as a nested object and input.
 type TypeDef struct {
 	Name string
 	// Required names the schema-required fields (snake case) — the
 	// gateway serves exactly these as NonNull fields of the nested
 	// input, as CommandDef.Required does for a command's top level. Go
 	// value-ness can't say it: `[T]?` and `[T]` are both a plain slice.
+	// The nested object's lists follow it too: a nil slice is [] for a
+	// required list and null for any other. A field that is required and
+	// nullable (`?!`) is not named: GraphQL has no such field, and null is
+	// a value of it.
 	Required []string
 	// Doc and FieldDocs — see AggregateDef.Doc.
 	Doc       string

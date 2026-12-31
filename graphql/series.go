@@ -66,7 +66,7 @@ func (b *builder) seriesObjectFor(def *loom.SeriesDef) (*gql.Object, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s.%s: %w", def.Name, f.snake, err)
 		}
-		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: mapField(f.snake)}
+		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: valueField(f.snake, out)}
 	}
 	obj := gql.NewObject(gql.ObjectConfig{Name: def.Name, Fields: gqlFields})
 	b.types[def.Name] = &typeEntry{obj: obj, fields: sig}
