@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,7 +47,8 @@ type WorkflowOpen struct {
 	Agents    []OpenItem `json:"agents,omitempty"`
 	// Resources are the attempts that are not released.
 	Resources []OpenItem `json:"resources,omitempty"`
-	// Operations are those that have a run and have not joined.
+	// Operations are those whose plan is frozen and that have not joined. One that
+	// no look has advanced yet has the Revision 0.
 	Operations []OpenItem `json:"operations,omitempty"`
 	// Commands are the stored commands for the instance: timers, batches and
 	// plans of a command. They are not the workflow's, and need no naming.
@@ -115,9 +117,11 @@ type workflowSnapshot struct {
 	Parked, Held                 bool
 	Failure                      string // of an instance that is not held
 	Ending                       bool   // LookDone is releasing its resources
+	Log                          int    // the version of the last event in the log
 	Open                         WorkflowOpen
 
-	waits []Wait // all of them, as they are on the row
+	waits  []Wait // all of them, as they are on the row
+	missed bool   // the last event is not noted on the row (eventMissed)
 }
 
 func (s workflowSnapshot) token() string {
@@ -131,9 +135,10 @@ func (s workflowSnapshot) token() string {
 
 // fence is the token without what the commands and releases of a migration
 // change themselves in its transaction. An event from anywhere else is in
-// Outside as well.
+// Outside as well, or a build without the loop has appended it
+// (workflowMigration.appended).
 func (s workflowSnapshot) fence() string {
-	s.Event, s.EventVersion, s.Open.Resources = 0, 0, nil
+	s.Event, s.EventVersion, s.Log, s.Open.Resources = 0, 0, 0, nil
 	return s.token()
 }
 
@@ -144,9 +149,32 @@ func unixMicros(t *time.Time) int64 {
 	return t.UnixMicro()
 }
 
+// eventMissed reads the version of an instance's last event, and whether it came after
+// the last one that its row, which is $1 to $4 of args, has noted: a build without the
+// loop appends events and notes none. Whatever creates a row notes the events that are in
+// the log by then. Only a wait in v0.223.0 did not. Its row has no event_at until the next
+// event, and there an event is missed if it came after the row, or after its last look.
+func eventMissed(ctx context.Context, q querier, args ...any) (last int, missed bool, err error) {
+	var (
+		at            time.Time
+		noted, looked *time.Time
+	)
+	err = q.QueryRow(ctx, `SELECT e.version, e.at, d.event_at, d.looked_at
+		FROM loom_events e JOIN loom_loop_due d ON d.service=e.service AND d.aggregate_type=e.aggregate_type AND d.namespace=e.namespace AND d.aggregate_id=e.aggregate_id
+		WHERE e.service=$1 AND e.aggregate_type=$2 AND e.namespace=$3 AND e.aggregate_id=$4 ORDER BY e.version DESC LIMIT 1`, args...).Scan(&last, &at, &noted, &looked)
+	if errors.Is(err, ErrNoRows) {
+		return 0, false, nil
+	}
+	if noted == nil {
+		noted = looked
+	}
+	return last, err == nil && (noted == nil || at.After(*noted)), err
+}
+
 // readWorkflow reads an instance and its open work. Whatever changes these in
-// another transaction locks the loop row too, but for resources and stored
-// commands. So with that row locked by q it is what stands until q commits.
+// another transaction locks the loop row too, but for resources, stored commands
+// and the events of a build without the loop. So with that row locked by q it is
+// what stands until q commits.
 func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (s workflowSnapshot, found bool, err error) {
 	var (
 		version             *int
@@ -169,6 +197,9 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 	s.Version, s.Event, s.Outside, s.Notes, s.Fired = versionOf(version), unixMicros(event), unixMicros(outside), string(notes), string(fired)
 	hold, err := storedHold(holdRaw, s.Parked, failureRaw)
 	if err != nil {
+		return s, false, err
+	}
+	if s.Log, s.missed, err = eventMissed(ctx, q, instance...); err != nil {
 		return s, false, err
 	}
 	if s.Held = hold != nil; !s.Held {
@@ -205,10 +236,8 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 		return s, false, err
 	}
 	if err := list(&open.Operations, func(row ScanRow, o *OpenItem) error { return row.Scan(&o.Name, &o.Revision, &o.Version) }, `
-		SELECT r.operation_id, r.revision, coalesce(r.advanced_by, p.definition_version, 1)
-		FROM loom_operation_runs r LEFT JOIN loom_operation_plans p ON p.service=r.service AND p.aggregate_type=r.aggregate_type
-			AND p.namespace=r.namespace AND p.aggregate_id=r.aggregate_id AND p.operation_id=r.operation_id
-		WHERE r.service=$1 AND r.aggregate_type=$2 AND r.namespace=$3 AND r.aggregate_id=$4 AND NOT r.joined ORDER BY r.operation_id`, instance...); err != nil {
+		SELECT p.operation_id, coalesce(r.revision, 0), `+planVersionSQL+` FROM loom_operation_plans p LEFT JOIN `+planRunSQL+`
+		WHERE p.service=$1 AND p.aggregate_type=$2 AND p.namespace=$3 AND p.aggregate_id=$4 AND `+planOpenSQL+` ORDER BY p.operation_id`, instance...); err != nil {
 		return s, false, err
 	}
 	// The store says what is held, whatever this build's schema declares.
@@ -232,6 +261,13 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 			return s, false, err
 		}
 	}
+	args := []any{c.reg.Service, in.namespace, in.id.String(), retryTimerType}
+	bind := func(arg any) string { args = append(args, arg); return "$" + strconv.Itoa(len(args)) }
+	asked, err := c.askedCommands(ctx, q)
+	if err != nil {
+		return s, false, err
+	}
+	isAsked, asks := c.isAsked(asked, bind), c.timerSQL()
 	// One query each: SQLite does not say that a column of a UNION is a time.
 	for _, stored := range []struct {
 		kind, query string
@@ -239,12 +275,13 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 	}{
 		{"batch", `SELECT i.command_type, i.command_version, NULL FROM loom_batch_items i
 			JOIN loom_batches b ON b.service=i.service AND b.id=i.batch_id AND b.status='running'
-			WHERE i.service=$1 AND i.status IN ('pending','working') AND i.command->>'aggregate_id'=$3 AND i.command->>'namespace'=$2
-			ORDER BY i.command_type, i.batch_id`, nil},
+			WHERE i.service=$1 AND i.status IN ('pending','working') AND ` + c.member(`i.command`, `aggregate_id`) + `=$3 AND ` + c.member(`i.command`, `namespace`) + `=$2
+			ORDER BY i.command_type, i.batch_id`, args[:3]},
 		{"plan", `SELECT command_type, command_version, expires_at FROM loom_plans
-			WHERE service=$1 AND namespace=$2 AND target_id::text=$3 ORDER BY command_type, id`, nil},
+			WHERE service=$1 AND namespace=$2 AND target_id::text=$3 ORDER BY command_type, id`, args[:3]},
 		{"timer", `SELECT command_type, command_version, fire_at FROM loom_timers
-			WHERE service=$1 AND namespace=$2 AND command_type<>$4 AND command->>'aggregate_id'=$3 ORDER BY command_type, key`, []any{retryTimerType}},
+			WHERE service=$1 AND ` + asks.namespace + `=$2 AND command_type<>$4 AND ` + asks.target + `=$3 AND NOT ` + isAsked + `
+			ORDER BY command_type, key`, args},
 	} {
 		var found []OpenItem
 		if err := list(&found, func(row ScanRow, o *OpenItem) error {
@@ -254,10 +291,38 @@ func (c *Client) readWorkflow(ctx context.Context, q querier, in loopInstance) (
 				o.Deadline = at(*due)
 			}
 			return err
-		}, stored.query, append([]any{c.reg.Service, in.namespace, in.id.String()}, stored.args...)...); err != nil {
+		}, stored.query, stored.args...); err != nil {
 			return s, false, err
 		}
 		open.Commands = append(open.Commands, found...)
+	}
+	if len(asked) > 0 || c.pool == nil { // each timer of these, since only the command itself says where it goes
+		args = []any{c.reg.Service, in.namespace, in.id.String()}
+		which := asks.target + ` = ''` // the index has these
+		if len(asked) > 0 {
+			which = c.isAsked(asked, bind)
+		}
+		var found []OpenItem
+		if err := list(&found, func(row ScanRow, o *OpenItem) error {
+			var due time.Time
+			var command []byte
+			var is bool
+			if err := row.Scan(&o.Name, &o.Version, &due, &command, &is); err != nil {
+				return err
+			}
+			o.Owner, o.Deadline = "timer", at(due)
+			if namespace, id, ok := c.storedTarget(o.Name, o.Version, command); ok {
+				is = namespace == in.namespace && id == in.id
+			}
+			if !is {
+				*o = OpenItem{}
+			}
+			return nil
+		}, `SELECT command_type, command_version, fire_at, command, `+asks.namespace+`=$2 AND `+asks.target+`=$3 FROM loom_timers
+			WHERE service=$1 AND `+which+` ORDER BY command_type, key`, args...); err != nil {
+			return s, false, err
+		}
+		open.Commands = append(open.Commands, slices.DeleteFunc(found, func(o OpenItem) bool { return o.Name == "" })...)
 	}
 	// Another aggregate may have an instance of the same ID.
 	open.Commands = slices.DeleteFunc(open.Commands, func(o OpenItem) bool {

@@ -169,7 +169,7 @@ func (s LoopState) AfterLook(at time.Time, err error) LoopState {
 	s.Looked = at
 	if err != nil {
 		s.Failures++
-		s.LastError = err.Error()
+		s.LastError = keptText(err)
 		s.Failure = classifiedWorkflowFailure(err)
 		s.RetryAt = nil
 	} else {
@@ -352,8 +352,10 @@ func LookingAt(ctx context.Context) Looking {
 
 // lookSaid is what a look says beside the commands it returns.
 type lookSaid struct {
-	done  bool
-	again time.Duration
+	// version is the instance's, which its look has: see dueLook.version
+	version *int
+	done    bool
+	again   time.Duration
 	// sent is how many commands the look answered with, and sentAs what
 	// stands for them (LookTurn.Sent)
 	sent   int

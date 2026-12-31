@@ -1,0 +1,103 @@
+What v0.223.0 does with a due timer, whatever the columns command and meta of its row hold. A row is a command, a durable retry or the tick of a
+Client.Every function. Its command says where it goes, and is no record of a retry, so each retry is parked. TestATimerFiresWhateverIsStoredOfIt has these
+shapes, but for the large namespace. This release does the same but for the one row that is marked.
+Run on 29 December 2026 on `git archive v0.223.0` and on this release, with the test below as a file of the root package:
+go test -count=1 -v -run TestZZShapes .
+
+postgres
+  a command, ran: 999 levels, 1000 levels, 1001 levels, 5000 levels, id twice, namespace twice, id null, event is a list, large, meta list, meta text, meta number, meta null, meta deep, meta twice
+  a command, parked: list, text, number, null, empty object, namespace null, id number, namespace number, namespace true, namespace 1.50, id list, namespace list, namespace object
+  a command, the store refuses it: empty text, meta empty
+  a command, ran 3 times, parked: large namespace
+  a retry, parked: 999 levels, 1000 levels, 1001 levels, 5000 levels, list, text, number, null, empty object, id twice, namespace twice, id null, namespace null, id number, namespace number, namespace true, namespace 1.50, id list, namespace list, namespace object, event is a list, large, large namespace, meta list, meta text, meta number, meta null, meta deep, meta twice
+  a retry, the store refuses it: empty text, meta empty
+  a tick, ran, waits for its next time: 999 levels, 1000 levels, 1001 levels, 5000 levels, list, text, number, null, empty object, id twice, namespace twice, id null, namespace null, id number, namespace number, namespace true, namespace 1.50, id list, namespace list, namespace object, event is a list, large, large namespace, meta list, meta text, meta number, meta null, meta deep, meta twice
+  a tick, the store refuses it: empty text, meta empty
+
+sqlite
+  a command, ran: 999 levels, 1000 levels, 1001 levels, 5000 levels, id twice, namespace twice, id null, event is a list, large, large namespace, meta list, meta text, meta number, meta null, meta empty, meta deep, meta twice
+  a command, parked: list, text, number, null, empty object, namespace null, id number, namespace number, namespace true, namespace 1.50, id list, namespace list, namespace object
+  a command, stays due: it cannot be parked, since loom_dead_letters.envelope may not be NULL (this release: parked): empty text
+  a retry, parked: 999 levels, 1000 levels, 1001 levels, 5000 levels, list, text, number, null, empty object, empty text, id twice, namespace twice, id null, namespace null, id number, namespace number, namespace true, namespace 1.50, id list, namespace list, namespace object, event is a list, large, large namespace, meta list, meta text, meta number, meta null, meta empty, meta deep, meta twice
+  a tick, ran, waits for its next time: 999 levels, 1000 levels, 1001 levels, 5000 levels, list, text, number, null, empty object, empty text, id twice, namespace twice, id null, namespace null, id number, namespace number, namespace true, namespace 1.50, id list, namespace list, namespace object, event is a list, large, large namespace, meta list, meta text, meta number, meta null, meta empty, meta deep, meta twice
+
+The test:
+
+package loom
+
+import (
+	"context"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-apis/loom/internal/e2e"
+)
+
+type shapeNote struct {
+	CommandBase
+	Name string
+}
+
+func (*shapeNote) LoomCommand() string { return "ShapeNote" }
+
+func TestZZShapes(t *testing.T) {
+	const id = `"aggregate_id":"6c1f3d0e-8a52-4b7c-9d3e-2f5a7b9c1d4e"`
+	nested := func(n int) string {
+		return `{` + id + `,"namespace":"ns","p":` + strings.Repeat("[", n) + strings.Repeat("]", n) + `}`
+	}
+	good := `{` + id + `,"namespace":"ns"}`
+	shapes := []struct{ name, command, meta string }{
+		{"999 levels", nested(998), `{}`}, {"1000 levels", nested(999), `{}`}, {"1001 levels", nested(1000), `{}`}, {"5000 levels", nested(4999), `{}`},
+		{"list", `[1]`, `{}`}, {"text", `"a"`, `{}`}, {"number", `5`, `{}`}, {"null", `null`, `{}`}, {"empty object", `{}`, `{}`}, {"empty text", ``, `{}`},
+		{"id twice", `{` + id + `,` + id + `,"namespace":"ns"}`, `{}`}, {"namespace twice", `{` + id + `,"namespace":"a","namespace":"ns"}`, `{}`},
+		{"id null", `{"aggregate_id":null,"namespace":"ns"}`, `{}`}, {"namespace null", `{` + id + `,"namespace":null}`, `{}`},
+		{"id number", `{"aggregate_id":5,"namespace":"ns"}`, `{}`}, {"namespace number", `{` + id + `,"namespace":5}`, `{}`}, {"namespace true", `{` + id + `,"namespace":true}`, `{}`}, {"namespace 1.50", `{` + id + `,"namespace":1.50}`, `{}`},
+		{"id list", `{"aggregate_id":[1],"namespace":"ns"}`, `{}`}, {"namespace list", `{` + id + `,"namespace":["ns", 1]}`, `{}`}, {"namespace object", `{` + id + `,"namespace":{"a": 1}}`, `{}`},
+		{"event is a list", `{` + id + `,"namespace":"ns","event":[1]}`, `{}`},
+		{"large", `{` + id + `,"namespace":"ns","p":"` + strings.Repeat("x", 3<<20) + `"}`, `{}`}, {"large namespace", `{` + id + `,"namespace":"` + strings.Repeat("x", 1<<20) + `"}`, `{}`},
+		{"meta list", good, `[1]`}, {"meta text", good, `"a"`}, {"meta number", good, `5`}, {"meta null", good, `null`}, {"meta empty", good, ``}, {"meta deep", good, strings.Repeat("[", 1001) + strings.Repeat("]", 1001)}, {"meta twice", good, `{"actor":"a","actor":"b"}`},
+	}
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		for _, typ := range []string{"ShapeNote", "loom:retry", "loom:tick"} {
+			for _, s := range shapes {
+				ran := 0
+				st := store.Another(t)
+				c, err := New(Config{DB: st.DB, SQLitePath: st.SQLitePath, Generation: -1, Bus: NewMemoryBus(), Logger: slog.New(slog.DiscardHandler),
+					Registry: &Registry{Service: "Lease", Aggregates: []*AggregateDef{{Name: "Lease", NewState: func() AggregateState { return &intentState{} },
+						Commands: []*CommandDef{{Name: "ShapeNote", New: func() Command { return &shapeNote{} }, Emits: []string{"LeaseNoted"},
+							Handle: func(context.Context, AggregateState, Command) ([]any, error) {
+								ran++
+								return []any{&intentEvent{}}, nil
+							}}}}},
+						Events: []*EventDef{{Name: "LeaseNoted", SchemaVersion: 1, New: func() any { return &intentEvent{} }}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Migrate(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if typ == "loom:tick" {
+					if err := c.Every("e", time.Hour, func(context.Context) error { ran++; return nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
+				key := map[string]string{"loom:tick": "loom:schedule:e"}[typ]
+				if key == "" {
+					key = "k"
+				}
+				if _, err := c.db.Exec(t.Context(), `INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at) VALUES ('Lease','ns',$1,$2,$3,$4,$5)`,
+					key, typ, []byte(s.command), []byte(s.meta), time.Now().Add(-time.Hour).UTC()); err != nil {
+					t.Logf("%s %s: refused %.90s", typ, s.name, err)
+					continue
+				}
+				n, err := c.fireDueTimers(t.Context(), 10)
+				var left, letters int
+				_ = c.db.QueryRow(t.Context(), `SELECT count(*) FROM loom_timers`).Scan(&left)
+				_ = c.db.QueryRow(t.Context(), `SELECT count(*) FROM loom_dead_letters`).Scan(&letters)
+				t.Logf("%s %s: fired %d ran %d left %d letters %d err %.90v", typ, s.name, n, ran, left, letters, err)
+			}
+		}
+	})
+}

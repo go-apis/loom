@@ -113,7 +113,7 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 		}
 		for _, event := range events {
 			args[2] = event.GlobalSeq
-			event, err = reader.decodeEvent(event)
+			event, err = reader.decodeEvent(ctx, event)
 			if err != nil {
 				return HistoricalState{}, err
 			}

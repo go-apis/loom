@@ -332,7 +332,7 @@ func (m *memoryLedgers) Statement(_ context.Context, query StatementQuery) (out 
 }
 
 // Transfer is Client.Transfer.
-func (m *memoryLedgers) Transfer(_ context.Context, ledger, namespace string, id uuid.UUID) (*LedgerTransfer, error) {
+func (m *memoryLedgers) Transfer(ctx context.Context, ledger, namespace string, id uuid.UUID) (*LedgerTransfer, error) {
 	defer m.mu.Unlock()
 	l, err := m.reads(namespace, ledger)
 	var was *transferSoFar
@@ -342,7 +342,7 @@ func (m *memoryLedgers) Transfer(_ context.Context, ledger, namespace string, id
 	if err != nil {
 		return nil, fmt.Errorf("loom: transfer: %w", err)
 	}
-	return m.c.transferView(l, namespace, id, was)
+	return m.c.transferView(ctx, l, namespace, id, was)
 }
 
 // Total is Client.Total. It counts as countStep does: in the year of the step that is counted, and what fails or comes back

@@ -1,6 +1,7 @@
 package loom
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,16 @@ import (
 // a live call: everything outside that Loom calls for a service is replaced by
 // something that refuses, and counts what it refused. An effect that had
 // settled returns its recorded result, as it does in any retry.
+//
+// These are all the places where a client calls outside, and what a replay has there:
+//
+//   - Once and Do, OnceReconciled's submit and lookup, and the Reconcile hook that Once asks: refuseEffect, right
+//     before the callback is called (effects.go, effects_reconciled.go). What a
+//     replay read of the journal before that does not let a call through;
+//   - the bus, Mesh, resource drivers, blob stores, key wrappers and the hooks of Config: something that
+//     refuses, in place of each (isolatedConfig). The client does not have the real one. Of a driver it can only ask what
+//     it says of a spec and of itself;
+//   - the archive store and its cache: none (isolatedConfig).
 //
 // Loom can refuse only what goes through Loom. A look, a handler, a policy, a
 // reaction or a projection that opens a connection of its own, or uses a
@@ -90,7 +101,7 @@ func (i *isolation) first(key string) bool {
 func (i *isolation) failed(runner string, err error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.failures = append(i.failures, replay.Failure{At: i.now(), Runner: runner, Error: err.Error()})
+	i.failures = append(i.failures, replay.Failure{At: i.now(), Runner: runner, Error: asked(err).Error()})
 }
 
 func (i *isolation) calls() []replay.Call {
@@ -104,50 +115,40 @@ func (i *isolation) calls() []replay.Call {
 	return out
 }
 
-// refuseEffect refuses the external call of an effect. The reaction must not
-// go on without its result, whatever it does with the error, so its scope
-// remembers it.
+// refuseEffect refuses the external call of an effect. It is called in place of the callback, with
+// nothing between the two that could change. The reaction must not go on without the result, whatever
+// it does with the error, so its scope remembers it.
 func (es *effectScope) refuseEffect(kind, key, provider string) error {
 	i := es.c.isolated
 	err := i.refuse(kind, effectName(key), es.scope+" "+key)
-	i.mu.Lock()
-	i.effects[[2]string{es.scope, key}] = effectAsked{provider: provider, refused: true}
-	i.mu.Unlock()
+	i.asked(es.scope, key, effectAsked{provider: provider, refused: true})
+	es.mu.Lock()
+	defer es.mu.Unlock()
 	es.refused = errors.Join(es.refused, err)
 	return err
+}
+
+// refusal is every call of the reaction that was refused so far, or nil.
+func (es *effectScope) refusal() error {
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	return es.refused
 }
 
 // replayedEffect notes that a reaction was given a recorded result.
 func (c *Client) replayedEffect(scope, key string) {
 	if i := c.isolated; i != nil {
-		i.mu.Lock()
-		i.effects[[2]string{scope, key}] = effectAsked{replayed: true}
-		i.mu.Unlock()
+		i.asked(scope, key, effectAsked{replayed: true})
 	}
 }
 
-// refuseOnce refuses a Once that would run its function, or ask a Reconcile
-// hook, before anything is written. One that is done goes on to be replayed,
-// and one that an operator must settle stays in doubt.
-func (es *effectScope) refuseOnce(ctx context.Context, key string) error {
-	var status string
-	var provider *string
-	err := es.c.db.QueryRow(ctx, `SELECT status, provider_key FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
-		es.c.reg.Service, es.scope, key).Scan(&status, &provider)
-	switch {
-	case errors.Is(err, ErrNoRows):
-		return es.refuseEffect(liveOnce, key, "")
-	case err != nil:
-		return err
-	case status == "done" || provider != nil:
-		return nil
-	case status == "running" && !es.p.idempotentEffect(key):
-		if es.c.reconcile[effectName(key)] != nil {
-			return es.refuseEffect(liveHook+".Reconcile", key, "")
-		}
-		return nil
-	}
-	return es.refuseEffect(liveOnce, key, "")
+// asked adds what became of an effect to what became of it before.
+func (i *isolation) asked(scope, key string, now effectAsked) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	at := [2]string{scope, key}
+	was := i.effects[at]
+	i.effects[at] = effectAsked{cmp.Or(now.provider, was.provider), now.refused || was.refused, now.replayed || was.replayed}
 }
 
 // commandTap collects the commands of one unit of work. Only those of its
@@ -168,11 +169,12 @@ func (c *Client) tapCommands(ctx context.Context, cmds []Command) (context.Conte
 				t.note(cmd, MetaFrom(ctx))
 			}
 		}
+		said := asked(err)
 		t.i.mu.Lock()
 		defer t.i.mu.Unlock()
 		for _, n := range t.notes {
 			if err != nil {
-				n.Error = err.Error()
+				n.Error = said.Error()
 			}
 			t.i.commands = append(t.i.commands, n)
 		}
@@ -207,7 +209,7 @@ func describeCommand(cmd Command, now time.Time, cause string, fireAt func(*sche
 		data, err := json.Marshal(cmd)
 		if err != nil {
 			failed = errors.Join(failed, err)
-			data, _ = json.Marshal(err.Error())
+			data, _ = json.Marshal(asked(err).Error())
 		}
 		notes = append(notes, replay.Command{At: now, Cause: cause, How: how,
 			Command: cmd.LoomCommand(), Namespace: ns, Target: id.String(), Key: key, FireAt: at, Data: data})
@@ -235,8 +237,8 @@ func isolatedConfig(cfg Config, i *isolation, f *InstanceFixture) (Config, error
 	if cfg.Blobs != nil {
 		cfg.Blobs = refusedBlobs{i}
 	}
-	if _, local := cfg.Keys.(*localKeys); !local && cfg.Keys != nil {
-		cfg.Keys = refusedKeys{i}
+	if cfg.Keys != nil {
+		cfg.Keys = isolatedKeys(cfg.Keys, i)
 	}
 	cfg.ArchiveStore, cfg.ArchiveOffload, cfg.Cache = nil, false, CacheConfig{}
 	cfg.Retention, cfg.RetentionDryRun = 0, true
@@ -349,6 +351,21 @@ func (d refusedDriver) List(context.Context, ResourceScope) ([]ResourceHandle, e
 
 func (d refusedDriver) Watch(context.Context, ResourceScope) (<-chan ResourceHandle, error) {
 	return nil, d.refuse("watch", "")
+}
+
+// isolatedKeys keeps LocalKeys, which calls nothing, also among those of MultiKeys.
+func isolatedKeys(keys KeyWrapper, i *isolation) KeyWrapper {
+	switch k := keys.(type) {
+	case *localKeys:
+		return k
+	case *multiKeys:
+		all := make([]KeyWrapper, len(k.all))
+		for n, one := range k.all {
+			all[n] = isolatedKeys(one, i)
+		}
+		return &multiKeys{all: all}
+	}
+	return refusedKeys{i}
 }
 
 type refusedKeys struct{ i *isolation }

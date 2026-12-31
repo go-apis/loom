@@ -293,6 +293,9 @@ func TestClientClose(t *testing.T) {
 					gates[f] = newCloseGate(t)
 					want = append(want, running)
 				}
+				if held["process:react"] != "" && held["process lease"] == "" {
+					want = append(want, "process lease") // which it keeps until that step has ended (drain)
+				}
 				slices.Sort(want)
 				c.db = &heldStorage{c.db, gates}
 				startCloseTest(t, c)

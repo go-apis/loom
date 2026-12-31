@@ -26,6 +26,7 @@ type replayRun struct {
 	i     *isolation
 	clock *faultschedule.Clock
 	steps []replayStep
+	began time.Time // as the clock was made
 
 	deadlines []replay.Deadline
 	seen      map[string]bool // the deadlines collected
@@ -68,7 +69,7 @@ func newReplayClient(ctx context.Context, cfg Config, f *InstanceFixture) (_ *Cl
 	if err := c.LoadFixture(ctx, f); err != nil {
 		return nil, nil, err
 	}
-	r := &replayRun{c: c, i: i, clock: clock, seen: map[string]bool{}}
+	r := &replayRun{c: c, i: i, clock: clock, began: clock.Now(), seen: map[string]bool{}}
 	if err := r.start(ctx, f.Head); err != nil {
 		return nil, nil, err
 	}
@@ -105,7 +106,7 @@ func (r *replayRun) start(ctx context.Context, head int64) error {
 	r.steps = append(r.steps,
 		replayStep{"timers", r.fireTimer},
 		replayStep{"loops", r.look},
-		replayStep{"batches", c.batchStep},
+		replayStep{"batches", c.batchTurn},
 		replayStep{"relay", r.relay},
 		replayStep{"resources", r.workResources},
 		replayStep{"watchdog", r.watch},
@@ -124,12 +125,18 @@ func (r *replayRun) start(ctx context.Context, head int64) error {
 const replayRounds = 10000
 
 // run does all that is due, moves the clock to what is due next, and so on
-// for span of the replay's time.
+// for span of the replay's time. It ends at that time, with nothing left that is due by then. The
+// stores keep whole microseconds, and so does the replay's time: a part of one is cut off span, since
+// no time that it leads to could be told from the one before.
 func (r *replayRun) run(ctx context.Context, span time.Duration) error {
 	if span < 0 {
 		return errors.New("loom: replay: cannot run backwards")
 	}
-	for end := r.i.now().Add(span); ; {
+	end := r.i.now().Add(span.Truncate(time.Microsecond))
+	if end.Sub(r.began) == math.MaxInt64 { // which is what Sub says of anything longer
+		return fmt.Errorf("loom: replay: a run of %s would end more than %s after the capture, which is as far as its clock goes", span, time.Duration(math.MaxInt64))
+	}
+	for {
 		if err := r.settle(ctx); err != nil {
 			return err
 		}
@@ -149,25 +156,24 @@ func (r *replayRun) run(ctx context.Context, span time.Duration) error {
 }
 
 // settle repeats every step until none has work left at this instant. A step
-// that fails is done for the instant, as a runner is until its next poll.
+// that fails may have made work for the others before that, so they get another turn, and so does it, as
+// a runner does at its next poll. If it only fails again it is left at that until the next instant.
 func (r *replayRun) settle(ctx context.Context) error {
 	failed := map[string]bool{}
 	for range replayRounds {
 		worked := false
 		for _, s := range r.steps {
-			if failed[s.runner] {
-				continue
-			}
 			n, err := s.step(ctx)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err != nil {
-				failed[s.runner] = true
+			did := n > 0
+			if err != nil && !failed[s.runner] {
+				failed[s.runner], did = true, true
 				r.i.failed(s.runner, err)
 			}
-			worked = worked || n > 0
-			if n > 0 {
+			if did {
+				worked = true
 				if err := r.collect(ctx); err != nil {
 					return err
 				}
@@ -180,20 +186,20 @@ func (r *replayRun) settle(ctx context.Context) error {
 	return fmt.Errorf("loom: replay: there is still work after %d rounds at %s", replayRounds, r.i.now().Format(time.RFC3339Nano))
 }
 
-// fireTimer fires the timers that are due, one after another.
+// fireTimer fires the timers that are due, one after another. One that fails keeps no other from firing.
 func (r *replayRun) fireTimer(ctx context.Context) (n int, err error) {
 	t := r.c.newTimerRunner(1)
 	for {
-		if err := t.fillAll(ctx); err != nil || len(t.firing) == 0 {
-			return n, err
+		if e := t.fillAll(ctx); e != nil || len(t.firing) == 0 {
+			return n, errors.Join(err, e)
 		}
 		select {
 		case f := <-t.done:
 			if f.err != nil {
-				return n, f.err
+				err = errors.Join(err, fmt.Errorf("timer %s: %w", f.row.key, f.err))
 			}
 			t.finished(f)
-			if _, still := t.firing[f.row.key]; !still && !f.lost {
+			if _, still := t.firing[f.row.key]; !still && !f.lost && f.err == nil {
 				n++
 			}
 		case <-ctx.Done():
@@ -286,16 +292,20 @@ func (r *replayRun) workResources(ctx context.Context) (int, error) {
 	return 0, nil
 }
 
-func (r *replayRun) watch(ctx context.Context) (int, error) {
+// watch is one sweep of the watchdog, in the order of Client.watch. A sweep that fails keeps none of the others from its turn, as there.
+// Its work is the letters that it redrives and those that it tells the hooks of: each sweep takes
+// one page, and there may be more. checkLag goes through all runners.
+func (r *replayRun) watch(ctx context.Context) (n int, err error) {
 	if !r.c.watching() {
 		return 0, nil
 	}
-	for _, sweep := range []func(context.Context) error{r.c.redriveDue, r.c.notifyDeadLetters, r.c.checkLag, r.c.notifyInDoubt} {
-		if err := sweep(ctx); err != nil {
-			return 0, err
-		}
+	for _, sweep := range []func(context.Context) (int, error){
+		r.c.stepLadder, r.c.tellDeadLetters, func(ctx context.Context) (int, error) { return 0, r.c.checkLag(ctx) }, r.c.tellInDoubt,
+	} {
+		did, e := sweep(ctx)
+		n, err = n+did, errors.Join(err, e)
 	}
-	return 0, nil
+	return n, err
 }
 
 // refusedCall reports that err comes from a call this replay refused.
@@ -318,7 +328,10 @@ func (c *Client) refuseOffer(ctx context.Context, r AgentRecord) {
 	}
 }
 
-// next is the first time after now at which something is due, or zero.
+// next is the first time after now at which something is due, or zero. It is that of a look, a timer, a
+// letter to redrive or a batch, and for each the first at which the condition of whoever claims it holds,
+// also if a process had claimed it when it was captured. The calls to drivers and hooks are asked for at the
+// next of these or at the end: they are refused, and nothing comes of them.
 func (r *replayRun) next(ctx context.Context) (next time.Time, err error) {
 	now := r.i.now()
 	take := func(at time.Time) {
@@ -352,12 +365,22 @@ func (r *replayRun) next(ctx context.Context) (next time.Time, err error) {
 	}); err != nil {
 		return next, err
 	}
-	queries := []string{`SELECT fire_at FROM loom_timers WHERE service=$1`}
-	if len(r.c.ladder) > 0 {
-		queries = append(queries, `SELECT redrive_at FROM loom_dead_letters WHERE service=$1 AND redrive_at IS NOT NULL`)
+	type source struct {
+		query string
+		after time.Duration // from the time read until it is due
 	}
-	for _, query := range queries {
-		rows, err := r.c.db.Query(ctx, query, service)
+	sources := []source{
+		{`SELECT fire_at FROM loom_timers WHERE service=$1`, 0},
+		// a claim lapses just after its time (batchStep)
+		{`SELECT claimed_at FROM loom_batch_items WHERE service=$1 AND status='working' AND claimed_at IS NOT NULL ORDER BY claimed_at LIMIT 1`, batchStaleReclaim + time.Microsecond},
+	}
+	if len(r.c.ladder) > 0 {
+		sources = append(sources,
+			source{`SELECT redrive_at FROM loom_dead_letters WHERE service=$1 AND redrive_at IS NOT NULL AND (redriving_until IS NULL OR redriving_until <= redrive_at)`, 0},
+			source{`SELECT redriving_until FROM loom_dead_letters WHERE service=$1 AND redriving_until > redrive_at`, 0})
+	}
+	for _, s := range sources {
+		rows, err := r.c.db.Query(ctx, s.query, service)
 		if err != nil {
 			return next, err
 		}
@@ -366,7 +389,7 @@ func (r *replayRun) next(ctx context.Context) (next time.Time, err error) {
 			return next, err
 		}
 		for _, at := range times {
-			take(at)
+			take(at.Add(s.after))
 		}
 	}
 	return next, nil
@@ -440,11 +463,22 @@ func (r *replayRun) collect(ctx context.Context) error {
 		WHERE service=$1 AND escalated_at IS NULL AND completed_at IS NULL`, named("ending")); err != nil {
 		return err
 	}
-	if err := each(`SELECT namespace, key, command_type, fire_at FROM loom_timers WHERE service=$1`, func(row ScanRow) error {
-		var namespace, key, command string
+	asked, err := r.c.askedCommands(ctx, r.c.db)
+	if err != nil {
+		return err
+	}
+	if err := each(`SELECT `+r.c.timerSQL().namespace+`, `+r.c.timerSQL().target+`, key, command_type, fire_at, command_version, command FROM loom_timers WHERE service=$1`, func(row ScanRow) error {
+		var namespace, target, key, command string
 		var at time.Time
-		if err := row.Scan(&namespace, &key, &command, &at); err != nil {
+		var version int
+		var stored []byte
+		if err := row.Scan(&namespace, &target, &key, &command, &at, &version, &stored); err != nil {
 			return err
+		}
+		if target == "" || slices.Contains(asked, command) { // as isAsked
+			if to, _, ok := r.c.storedTarget(command, version, stored); ok {
+				namespace = to
+			}
 		}
 		add(replay.Instance{Namespace: namespace}, "timer", key, command, at)
 		return nil

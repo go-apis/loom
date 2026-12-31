@@ -98,7 +98,7 @@ func (h *lawHome) open(reg *Registry, path string, turns *lawTurns) *lawClient {
 		db := sql.OpenDB(&lawConnector{driver: plain.Driver(), dsn: dsn})
 		db.SetMaxIdleConns(10)
 		h.t.Cleanup(func() { plain.Close(); db.Close() })
-		store = &sqliteStorage{db}
+		store = &sqliteStorage{db: db}
 	}
 	p.c.db = &workflowTestStorage{workflowTestSQL{store, p.clock, h.pool == nil}, store}
 	p.die = func() {

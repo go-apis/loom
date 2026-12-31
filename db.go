@@ -41,6 +41,12 @@ type dbConn interface {
 	executor
 }
 
+// dbStore is the pool or a transaction on it, in which another one can begin.
+type dbStore interface {
+	dbConn
+	Begin(ctx context.Context) (Tx, error)
+}
+
 // Tx is a transaction on Storage. Begin opens a SAVEPOINT nested inside
 // it — a reactor step (plans.go) rolls that back without losing the rest
 // of the plan's work. Closed reports whether the underlying connection

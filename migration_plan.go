@@ -110,13 +110,14 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 			sqlitedialect.LoopWakeColumnDDL + sqlitedialect.LoopEventColumnDDL + sqlitedialect.LoopOutsideColumnDDL +
 			sqlitedialect.LoopEventObservedColumnDDL + sqlitedialect.LoopOutsideObservedColumnDDL +
 			sqlitedialect.LoopFailureColumnDDL + sqlitedialect.LoopRetryAtColumnDDL + sqlitedialect.LoopContentionColumnDDL +
+			sqlitedialect.DedupEventColumnDDL + sqlitedialect.DedupDismissedColumnDDL +
 			sqlitedialect.DeadLetterClaimColumnDDL + sqlitedialect.DeadLetterRedrivingColumnDDL + sqlitedialect.DeadLetterRetryKeyColumnDDL +
 			sqlitedialect.DeadLetterFailureColumnDDL + sqlitedialect.AgentOfferAttemptsColumnDDL +
 			sqlitedialect.AgentOfferUncertainColumnDDL + sqlitedialect.AgentOfferFailureColumnDDL + sqlitedialect.AgentOfferRetryAtColumnDDL +
 			sqlitedialect.AgentTimingColumnDDL +
 			sqlitedialect.LoopVersionColumnDDL + sqlitedialect.LoopHoldColumnDDL + sqlitedialect.LoopHeldIndexDDL +
-			sqlitedialect.PlanVersionColumnDDL + sqlitedialect.RunAdvancedByColumnDDL + sqlitedialect.RunPolicyColumnDDL +
-			sqlitedialect.EffectProviderKeyDDL + sqlitedialect.EffectIntentDDL + sqlitedialect.EffectSubmitUntilDDL + sqlitedialect.EffectVersionColumnDDL +
+			sqlitedialect.PlanVersionColumnDDL + sqlitedialect.PlanAdvancedByColumnDDL + sqlitedialect.RunAdvancedByColumnDDL + sqlitedialect.RunPolicyColumnDDL +
+			sqlitedialect.EffectProviderKeyDDL + sqlitedialect.EffectIntentDDL + sqlitedialect.EffectSubmitUntilDDL + sqlitedialect.EffectVersionColumnDDL + sqlitedialect.EffectEndedColumnDDL +
 			dedupDDL + shredEpochDDL + sqliteArchiveTableDDL + sqliteArchiveColumnDDL + ";"
 		if listIndexes {
 			core += sqlitedialect.ListIndexDDL

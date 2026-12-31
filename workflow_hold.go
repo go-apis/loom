@@ -459,14 +459,13 @@ func (c *Client) releaseHold(ctx context.Context, in loopInstance, version int) 
 	var (
 		waitsRaw, failureRaw, holdRaw []byte
 		parked                        bool
-		event                         *time.Time
 		at                            time.Time
 		failure                       *WorkflowFailure
 	)
 	args := []any{c.reg.Service, in.aggregate, in.namespace, in.id}
 	const loopIs = ` WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`
-	err = tx.QueryRow(ctx, `SELECT waits, parked, workflow_failure, version_hold, event_at FROM loom_loop_due`+loopIs+` AND version_hold IS NOT NULL FOR UPDATE`, args...).
-		Scan(&waitsRaw, &parked, &failureRaw, &holdRaw, &event)
+	err = tx.QueryRow(ctx, `SELECT waits, parked, workflow_failure, version_hold FROM loom_loop_due`+loopIs+` AND version_hold IS NOT NULL FOR UPDATE`, args...).
+		Scan(&waitsRaw, &parked, &failureRaw, &holdRaw)
 	if errors.Is(err, ErrNoRows) {
 		return nil // released or ended meanwhile
 	}
@@ -513,14 +512,9 @@ func (c *Client) releaseHold(ctx context.Context, in loopInstance, version int) 
 		append(args, waitsRaw, before.Failures, before.LastError, before.Parked, failureRaw, before.RetryAt)...); err != nil {
 		return err
 	}
-	// A build without the loop does not note the instance's events on its row.
-	var last time.Time
-	err = tx.QueryRow(ctx, `SELECT at FROM loom_events
-		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 ORDER BY version DESC LIMIT 1`, args...).Scan(&last)
-	if err != nil && !errors.Is(err, ErrNoRows) {
+	if _, missed, err := eventMissed(ctx, tx, args...); err != nil {
 		return err
-	}
-	if err == nil && (event == nil || last.After(*event)) {
+	} else if missed {
 		if err := c.noteLoopAnswer(ctx, tx, in.aggregate, in.namespace, in.id); err != nil {
 			return err
 		}
@@ -548,7 +542,8 @@ func (c *Client) hasLoops(ctx context.Context) (has bool, err error) {
 // WorkflowVersion counts the open work at one version.
 type WorkflowVersion struct {
 	// Kind is "loop" for instances of a @loop aggregate, "operation" for
-	// operations that have not joined, and "delivery" for unfinished deliveries
+	// operations that have not joined, also if their plan has not been advanced
+	// yet or their instance has ended, and "delivery" for unfinished deliveries
 	// to a process. Those are the ones with a recorded version, and also the dead
 	// letters, waiting retries and cut off calls that have none.
 	Kind string `json:"kind"`
@@ -571,14 +566,12 @@ func (c *Client) WorkflowVersions(ctx context.Context) ([]WorkflowVersion, error
 			SELECT 'loop' AS kind, aggregate_type AS name, coalesce(definition_version, 1) AS version, version_hold AS hold
 			FROM loom_loop_due WHERE service=$1
 			UNION ALL
-			SELECT 'operation', r.aggregate_type, coalesce(r.advanced_by, p.definition_version, 1), NULL
-			FROM loom_operation_runs r LEFT JOIN loom_operation_plans p ON p.service=r.service AND p.aggregate_type=r.aggregate_type
-				AND p.namespace=r.namespace AND p.aggregate_id=r.aggregate_id AND p.operation_id=r.operation_id
-			WHERE r.service=$1 AND NOT r.joined
+			SELECT 'operation', p.aggregate_type, `+planVersionSQL+`, NULL
+			FROM loom_operation_plans p LEFT JOIN `+planRunSQL+` WHERE p.service=$1 AND `+planOpenSQL+`
 			UNION ALL
 			SELECT 'delivery', process, version, NULL FROM loom_delivery_versions WHERE service=$1 AND version > 0
 			UNION ALL
-			SELECT 'delivery', process, version, NULL FROM (`+unrecordedDeliveriesSQL+`) unrecorded
+			SELECT 'delivery', process, version, NULL FROM (`+c.unrecordedDeliveriesSQL()+`) unrecorded
 		) work GROUP BY kind, name, version ORDER BY kind, name, version`, c.reg.Service)
 	if err != nil {
 		return nil, err

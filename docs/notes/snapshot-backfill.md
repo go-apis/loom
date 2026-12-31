@@ -20,7 +20,7 @@ case "backfill-snapshots":
 ./orders-ops backfill-snapshots --aggregate Order --rebuild --apply
 ```
 
-Give it a context that ends on an interrupt. The client needs the keys and the archive store of the service, and `Migrate` must have run. The plan only reads. `--apply` writes `loom_snapshots`, a row in `loom_shred_epochs`, and a key in `loom_keys` if a state has a sealed field and nothing of its stream was ever sealed.
+It sees to the streams of the service whose registry the client has, and to no other's on the same database. Give it a context that ends on an interrupt. The client needs the keys and the archive store of the service, and `Migrate` must have run. The plan only reads. `--apply` writes `loom_snapshots`, a row in `loom_shred_epochs`, and a key in `loom_keys` if a state has a sealed field and nothing of its stream was ever sealed.
 
 It prints a JSON line after each batch of streams (`--batch`, 100 unless set), with the streams it found and the counts so far, and a last line for the run:
 
@@ -32,7 +32,7 @@ It prints a JSON line after each batch of streams (`--batch`, 100 unless set), w
 | --- | --- | --- |
 | `missing` | `n` events or more, and no snapshot | yes |
 | `stale` | A multiple of `n` was crossed after the snapshot | yes |
-| `other_shape` | Not of this build's state, or from before shapes. No load takes it | yes |
+| `other_shape` | Not of this build's state, or from before shapes. No load takes it, but for [one from before shapes](snapshot-shape.md#snapshots-from-before-this-change) if a sealed value or the key does not open | yes |
 | `current` | What a dispatch would have left. Counted only | with `--rebuild` |
 | `short` | Fewer than `n` events and no snapshot. Counted only | no |
 | `ahead` | Of a later version than the stream's last event | no, it fails |
@@ -51,7 +51,7 @@ Loom does not see a fold that changed [while the state's fields stayed the same]
 
 ## Interrupt and repeat
 
-What is saved stays saved. If the context ends, also within a stream, the last line has `"done":false` and `next`, the last stream it finished with. Go on there with the same flags, or begin again without `--after`: finished streams are `current` by then, and looking at one is a few index reads.
+What is saved stays saved. If the context ends, also within a stream, the last line has `"done":false` and `next`, the last stream it finished with. Go on there with the same flags, or begin again without `--after`: finished streams are `current` by then, and looking at one is a few index reads. **To have every stream that failed, begin again**: what an interrupted run did since its last full batch is in no batch line, and `next` is already past it. A stream that failed is tried and listed again.
 
 ```sh
 ./orders-ops backfill-snapshots --apply --after Order/0b7c…/west
@@ -69,16 +69,28 @@ A process that was killed prints no last line. Use the `next` of its last batch,
 
 ## Streams that get none
 
-Such a stream is reported and the run goes on. Its snapshot stays as it was. When the run is done the command returns an error, so that a script notices. The last line lists the first 100, and the batches list all.
+Such a stream is reported and the run goes on. Its snapshot stays as it was. When the run is done the command returns an error, so that a script notices. The last line lists the first 100, and the batches of a finished run list all.
 
 | Reason | What to do |
 | --- | --- |
-| `undecodable_event`, `fold_failed`, `panicked` | The build cannot fold the event at `event_version`. Loads without a snapshot fail there too. Correct the event's upcast or the fold. The error is not printed, since it can quote the event |
-| `unreadable` | An event, an archive block or the key cannot be read. See `detail`, and [archive verification](archive-verification.md). A sealed event that does not open is among them, unless it is [known to be erased](shredded-streams.md) |
-| `incomplete_history` | The events do not start at version 1, or `event_version` is not there |
-| `unsealable` | The stream is shredded and has no key, and a sealed field of the state still gets a value, from an event field without `@pii` |
-| `not_saved` | The state could not be sealed or written. See `detail` |
-| `ahead` | The snapshot is of a later version than the last event, as after a partial restore. Find out why before you delete it |
+| `undecodable_event`, `fold_failed`, `panicked` | Correct the upcast or the fold of the event at `event_version`. Loads without a snapshot fail there too. The error is not printed, since it can quote the event. Without an `event_version` the finished state cannot be written as JSON: correct its type. Loads work, but a dispatch that is due for a snapshot fails until then |
+| `unreadable` | Restore the event, the archive block or the key that `detail` names ([archive verification](archive-verification.md)). If it is a sealed value that was erased, [shred the stream again](shredded-streams.md#when-it-is-too-close-to-tell), which erases its newer `@pii` data too. If a value does not open or the key does not unwrap, a load can still succeed [from a snapshot of `v0.223.0`](snapshot-shape.md#snapshots-from-before-this-change) |
+| `incomplete_history` | Restore the missing events. `event_version` is the first of them. A load without a snapshot folds the events that are left, and can give a wrong state without an error |
+| `unsealable` | Leave it. Loads work, from the events, and the next dispatch that is due saves a snapshot. The stream is shredded and has no key, and a sealed field of the state gets a value from an event field without `@pii`. The backfill makes no key for it |
+| `not_saved` | The state could not be sealed or written. Correct what `detail` names, and run it again |
+| `ahead` | The snapshot is of a later version than the last event, as after a partial restore. Restore the missing events, and do not rely on a load until then: its state can lack them. Delete the snapshot only if they are lost for good |
 | `busy` | Dispatches or shreds overtook five attempts. Run it again |
 
-An error of the database itself ends the run.
+The run ends if the database no longer answers.
+
+## What it does not find
+
+It goes through the streams that have events. A snapshot whose events are all missing is not reported. If the aggregate has `@snapshot`, `v0.223.0` loads such a snapshot. This release does not load one of `v0.223.0`: it answers the initial state at version 0. This lists them for the service `orders`:
+
+```sql
+SELECT aggregate_type, namespace, aggregate_id FROM loom_snapshots s
+WHERE s.service = 'orders' AND NOT EXISTS (SELECT 1 FROM loom_events e WHERE e.service = s.service AND e.namespace = s.namespace
+  AND e.aggregate_type = s.aggregate_type AND e.aggregate_id = s.aggregate_id);
+```
+
+Restore the events, or delete the snapshot if the stream is not needed any more.

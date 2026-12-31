@@ -53,11 +53,16 @@ must refresh its own, and its ticker stays.
 
 **Since** the next release (`Config.TimerConcurrency`)
 
-One client fires up to `Config.TimerConcurrency` due timers, schedules,
-`Client.Every` functions and `@retry` reactions at a time: half the pool, at
-most 8, unless set, and fewer on a small pool, which they share with the steps of
-processes. A call that hangs delays none of the others while a slot is
-free. Commands to the same aggregate instance keep their due order, and instances take
+**Do not wait, inside an open transaction, for something that a timer or a process has to do first**, in a handler, a
+reaction or any other code. This holds for every setting, also for one timer at a time: the store cannot see such a wait, and it can
+last for ever. For example, the transaction holds the row of a timer that another timer cancels too, and that one then takes the only slot. Or it cancels
+more than 500 earlier timers of one instance and waits for a later one. `v0.223.0` got through both, so look for such code
+before you upgrade. Commit first, then wait ([why, and what to do](cloud-run.md#waits-inside-a-transaction)).
+
+One client fires one timer at a time, on every pool and on both stores: due commands, schedules,
+`Client.Every` functions and `@retry` reactions together. Set `Config.TimerConcurrency` above 1 to fire that many
+side by side. A call that hangs then delays none of the others while a slot is
+free. Functions and reactions that run at once must guard what they share. Commands to the same aggregate instance keep their due order, and instances take
 turns, so a large backlog of one delays no other for long. On SQLite, what
 a killed process was firing is fired again at the next process's first poll.
 
@@ -69,9 +74,13 @@ for it); a second service for the slow ones.
 loom.New(loom.Config{DB: pool, Registry: reg, TimerConcurrency: 4})
 ```
 
-`Start` refuses a pool that is too small for it
+`Start` lowers it, with a warning, on a pool that is too small for it
 ([connections](cloud-run.md#postgres-connections),
 [measurements](measurements/timers.md)).
+
+**What it costs:** a service on PostgreSQL with nothing set fires timers about 6 to 7 percent slower than `v0.223.0`, 0.03 to
+0.05 ms for each, and about 9 percent slower on a pool of 4 beside 8 processes. Each claim now checks that no earlier timer of the
+same instance is still to fire ([measurements](measurements/timers.md#one-at-a-time-by-default)).
 
 ## Instances that wait or must be watched
 
@@ -161,7 +170,8 @@ command's `@v`, and a stored command behind the current version is lifted
 through its declared `upcast X @from(n)` hops (the `CommandUpcasts` stub)
 before the handler sees it. `Migrate` refuses, naming the command and the
 stored rows, while one holds a version no hop brings forward. Rows stored
-before the version existed read as v1.
+before the version existed read as v1. A hop must keep `aggregate_id` and
+`namespace`: a timer waits in the order of the instance that its stored form names.
 
 Makes unnecessary: keeping a command's fields additive forever because a
 timer might still hold the old shape; draining timers and waits before a
@@ -446,8 +456,9 @@ paged, and filtered by namespace, process and aggregate instance.
 `loom workflow inspect` shows those of its instance.
 
 A reason is shown to operators, as errors are. The event's payload is never
-listed, and the values of its `@pii` fields are replaced in the reason
-([what that finds](../README.md#seeing-why-a-reaction-waits)).
+listed. The values of its `@pii` fields that Loom recognises in the reason are
+replaced, but a search cannot recognise every form, so do not write personal data
+into one ([what it looks for](../README.md#seeing-why-a-reaction-waits)).
 
 Makes unnecessary: a status field or a log line that says what a reaction
 waits for; a query on `loom_timers`.
@@ -511,8 +522,10 @@ Makes unnecessary: hand-written `for cursor != ""` loops over a list read.
 **Since** v0.8.0 · **adopt rule** none yet
 
 A field marked `@pii` is encrypted at rest under a key per stream;
-shredding the stream's key makes the data unreadable everywhere, the log
-included, and every instance drops its cached key.
+shredding the stream's key makes the sealed data unreadable everywhere, the log
+included, and every instance drops its cached key. A text, such as an error, is not
+sealed ([what a shred does not reach](notes/shredded-streams.md#what-a-shred-does-not-reach)).
+A service can go to another key-encryption key while it runs, in five steps ([runbook](notes/key-move.md)).
 
 Makes unnecessary: a key-encryption package of the service's own; erasing
 personal data by rewriting events.
@@ -604,11 +617,21 @@ Makes unnecessary: hand SQL or a redrive to retry a failed run after a
 fix; waiting for new runs to try changed look or agent code; recorded
 fixtures kept by hand for an eval.
 
-### Replay a captured instance
+### Replay a captured instance (a trial)
 
 **Since** unreleased · **adopt rule** none yet
 
-`Client.CaptureFixture` reads everything the store holds of one workflow
+**This is a trial. It may change, and it does not do everything yet.** Use it for debugging, in a store of its own, never in one that
+holds real data. These do not hold yet ([what you see, and what to do instead](notes/instance-replay.md#what-does-not-hold-yet)):
+
+- After the newest events of the store were deleted, a process can pass over new events in silence.
+- Instances that share a data key, such as a stream and its fork, do not load together.
+- A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+- On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+- The release of a resource that never started can stay undone, and then its replacement does not start.
+- Items of a batch can stay pending if the store fails twice in a row.
+
+`Client.CaptureFixture` reads what the store holds of one workflow
 instance, and `Client.LoadFixture` writes it into an empty store of either kind.
 `loomtest.OpenReplay` runs a build on it from the time of the capture. Every
 live call that goes through Loom is refused and counted, and a settled effect

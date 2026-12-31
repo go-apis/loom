@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +77,12 @@ type unopenedError struct {
 func (e *unopenedError) Error() string { return fmt.Sprintf("loom: field %s: %v", e.field, e.err) }
 func (e *unopenedError) Unwrap() error { return e.err }
 
+// unwrapError is a stream's key that the KeyWrapper does not unwrap.
+type unwrapError struct{ wrapped }
+
+// keyRefused is that error in the context of a load that is done again without the key (foldState).
+type keyRefused struct{}
+
 // openPIIFields opens fields of doc in place, and drops those that are erased.
 // It answers how many it dropped.
 func (c *Client) openPIIFields(ctx context.Context, q querier, namespace string, id uuid.UUID, doc map[string]json.RawMessage, fields []string, key *dataKey, when sealedWhen) (erased int64, err error) {
@@ -84,7 +91,7 @@ func (c *Client) openPIIFields(ctx context.Context, q querier, namespace string,
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
 		raw, ok := doc[f]
-		if !ok || !isSealed(raw) {
+		if !ok || !isSealed(raw) || slices.Contains(fields[:i], f) { // the value of one that is opened can look sealed
 			continue
 		}
 		if key == nil { // shredded: redact

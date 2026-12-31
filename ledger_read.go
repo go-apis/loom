@@ -342,16 +342,16 @@ func (c *Client) transfer(ctx context.Context, q querier, ledger, namespace stri
 	if err != nil {
 		return nil, fmt.Errorf("loom: transfer: %w", err)
 	}
-	return c.transferView(l, namespace, id, was)
+	return c.transferView(ctx, l, namespace, id, was)
 }
 
 // transferView is a transfer as a reader gets it, nil if it has no steps.
-func (c *Client) transferView(l *LedgerDef, namespace string, id uuid.UUID, was *transferSoFar) (*LedgerTransfer, error) {
+func (c *Client) transferView(ctx context.Context, l *LedgerDef, namespace string, id uuid.UUID, was *transferSoFar) (*LedgerTransfer, error) {
 	if len(was.steps) == 0 {
 		return nil, nil
 	}
 	ledger, first := l.Name, was.steps[0]
-	posted, err := c.decodeEvent(first.evt)
+	posted, err := c.decodeEvent(ctx, first.evt)
 	if err != nil {
 		return nil, fmt.Errorf("loom: transfer %s: %w", id, err)
 	}

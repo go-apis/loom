@@ -2,9 +2,8 @@ package loom
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
-	"strings"
+	"strconv"
 	"time"
 )
 
@@ -22,11 +21,75 @@ import (
 //     are due again, or were written late;
 //   - a check, at a poll, asks whether rows that others had are due again.
 //
+// Those that have something to read take turns (timerReadKinds), and so do the
+// backlogs. A poll gives a look back and checks something to do, and where a page takes
+// longer to read than the poll there is one after each read: with turns the sweep and the
+// refills go on all the same.
+//
+// So there is a bound on how long a due row waits, whatever the poll, however slow a read is and
+// however many slots there are. A row can start while a slot of its backlog is free and nothing of
+// its lane fires, here or elsewhere. Only the reads that are made while some due row can start and has
+// not are counted here: a start waits for those. While no row can, polls may have pages read again
+// and again for as long as the commands run, such as with two slots and one lane. Then a
+// row waits for the end of a command, and not for a read.
+//
+//   - A row that is known and can start does so before anything is read (fill). So as a
+//     counted read is made each lane with known rows is one that fires. Those are fewer than the
+//     slots, and timerLanesFew or more allow for twice as many: the sweep is not paused, and there
+//     is room for what it and the refills read.
+//   - The row that can start is one that the sweep has yet to read, or its lane is waiting for a
+//     refill. That kind of read then has something to do. Kinds that have had their turn since go
+//     behind it, so of timerReadKinds counted reads of its backlog one is of that kind. There are
+//     one or two backlogs, which take turns.
+//   - Each page of a sweep, and of the refills of a lane, goes on from the one before, and
+//     none is lost if it was read while no row could start. With n rows due the sweep has read all of
+//     them after n/timerPage+1 pages, and so have the refills of one lane.
+//   - A claim is lost if somebody else has claimed, armed again or cancelled the row since it was read, or has
+//     given back one before it. The lane then forgets what it knows and waits for the next poll,
+//     and until that there is one read of each kind at most that is not counted above. Then it needs a check,
+//     and if that row is no longer due a refill, from its place on. So each lost claim adds timerReadKinds times
+//     n/timerPage+3 counted reads at most, however short the time in which its lane is free.
+//
+// A row that comes due or is armed again meanwhile counts as one more in n, each time.
+//
+// Until every due row has been claimed, here or elsewhere, there are therefore at most
+//
+//	backlogs * timerReadKinds * ((1 + lanes that need refills) * (n/timerPage + 2) + claims lost * (n/timerPage + 3))
+//
+// counted reads, and each row starts once those, the rows before it in its lane, and the commands
+// that have the slots, are done. A row that is written late, due before the place of the sweep, may have to wait for
+// the next sweep first, as said below. The claims lost are finite too: each needs something else that was done to a due
+// row, and an instance that claims one fires it, unless it is stopped or fails. So even a runner that loses
+// every claim sees all of them fire (TestTimersPastTheFirstPageFire).
+//
+// Only while another transaction holds a row locked on PostgreSQL is a claim lost at each poll and nothing fires for it. Such a
+// row cannot start before that transaction ends. What is behind it in its lane waits for timerLockedWait, and then fires (timer_locked.go).
+//
 // So the first sweep reads each due row once. A sweep from the start again has
 // to be saved up for: timerSweepEvery fires pay for a page, and each poll gives
 // timerPollPages. What is read for each timer that fires and for each poll
 // therefore does not grow with the backlog. The price is that a row written late, due
-// before more than a page of rows that cannot start, waits for that sweep.
+// behind more than a page of rows that cannot start and before the place of the sweep, waits for the next one.
+//
+// That one costs as many pages as were due when the one before first came to its end, which is counted then, and no more than that one had read. It
+// is not known what is due now. So for this wait n is the largest number of rows that were due at one time since the sweep before began, also
+// if they have been cancelled meanwhile. However often a row was armed again and read, it counts once. Before such a row has been read
+//
+//   - the sweep under way comes to its end. It has n/timerPage+1 pages to read at most;
+//   - the next one is saved up for. Each poll pays for more than one of its n/timerPage+1 pages. The poll that has them all begins it,
+//     or if the sweep still has to read what has come due since, the first poll after that;
+//   - the next one reads as many pages again.
+//
+// A page waits for its turn: that comes once in a round, which is timerReadKinds reads for each backlog. If each read takes longer than the
+// poll there is a poll after each, so a round is also more than enough for whatever waits for a poll. So n/timerPage+2 rounds are enough for each of the three, and
+//
+//	3 * (n/timerPage + 2) * backlogs * timerReadKinds
+//
+// reads, with a poll after each, for all. That is more than it takes, and meant to be: it is simple, and grows with n alone. What comes due or is armed again
+// ahead of the sweep meanwhile adds a round for each page of it. From then on the row waits as any other (TestALateTimerFiresAfterACancelledBacklog).
+//
+// If it turns out that some timers share a lane (Client.widen), all of this begins again. That happens once for each aggregate or
+// record at most, and once for the retries, for as long as the client lives.
 
 const (
 	// timerPage is how many due rows are read at a time.
@@ -40,6 +103,18 @@ const (
 	// See above.
 	timerSweepEvery = 64
 	timerPollPages  = 2
+)
+
+// timerSizes are the first three of those. Only a test has others (Client.timerSizes).
+type timerSizes struct{ page, laneRows, few int }
+
+// The kinds of reads.
+const (
+	timerCheck = iota
+	timerBack
+	timerRefill
+	timerSweep
+	timerReadKinds
 )
 
 // timerPos is a place in the due order. That of keys is the store's, so only
@@ -66,6 +141,9 @@ type timerQueue struct {
 	// head is the key of that row. It goes before all others if it is due again,
 	// so nothing starts until that is known.
 	head string
+
+	locked []lockedTimer // the first rows, if they were found locked (timer_locked.go)
+	over   []timerRow    // those of them that are passed over until the next poll
 
 	sweep  int  // the last sweep that found it
 	closed bool // which has no more to add: a refill does
@@ -95,19 +173,20 @@ func (q *timerQueue) halt() {
 // had is halt for a lane of which somebody else has a row, or had it.
 func (q *timerQueue) had(key string) {
 	q.halt()
-	q.head = key
+	q.head, q.over = key, nil
 }
 
 // timerBacklog is what is known of the due rows that share slots.
 type timerBacklog struct {
+	timerSizes
 	has   func(writes bool) bool // which rows are in it
 	slots int
-	few   int
 
 	running int
 	lanes   map[string]*timerQueue
 	turns   []*timerQueue // those with rows. The first that can start is next
 	rows    int           // how many those have
+	locked  int           // how many locked rows are counted
 	refills []*timerQueue // those without that have more
 	checks  []*timerQueue // those whose head may be due again
 
@@ -115,35 +194,44 @@ type timerBacklog struct {
 	at      timerPos  // where the next page of it begins
 	last    *timerRow // the last row of the page before, if that page was the last
 	over    bool      // it has read all that is due
-	pages   int       // how many it has read
+	pages   int       // how many it had read when it first came to the end, or fewer if what was due then fills only those
+	ended   bool      // it has come there
 	since   int       // starts since the last one
 	credit  int       // fires that a new sweep can be paid with
 	back    bool      // a look back is due
-	swept   bool      // the last read was the sweep's
 	started bool      // a page of this sweep has been read
+	order   []int     // the kinds of reads. The one that had a turn last comes last
 }
 
-func newTimerBacklog(has func(bool) bool, slots, few int) *timerBacklog {
-	b := &timerBacklog{has: has, slots: slots, few: few}
+func newTimerBacklog(has func(bool) bool, slots int, sizes timerSizes) *timerBacklog {
+	b := &timerBacklog{timerSizes: sizes, has: has, slots: slots, order: []int{timerCheck, timerBack, timerRefill, timerSweep}}
 	b.reset()
 	return b
 }
 
-// reset forgets all but which lanes are busy.
+// reset forgets all but which lanes are busy, and since when rows are locked.
 func (b *timerBacklog) reset() {
 	lanes := map[string]*timerQueue{}
 	for lane, q := range b.lanes {
 		if q.busy {
 			lanes[lane] = &timerQueue{lane: lane, busy: true}
 		}
+		if len(q.locked) > 0 {
+			lanes[lane] = &timerQueue{lane: lane, busy: q.busy, locked: q.locked, more: true, from: q.locked[0].row.pos(), closed: true}
+		}
 	}
 	b.lanes, b.turns, b.rows, b.refills, b.checks = lanes, nil, 0, nil, nil
 	b.begin()
+	for _, q := range lanes {
+		if q.more {
+			b.settle(q)
+		}
+	}
 }
 
 func (b *timerBacklog) begin() {
 	b.sweep++
-	b.at, b.last, b.over, b.started, b.pages, b.back = timerPos{}, nil, false, false, 0, false
+	b.at, b.last, b.over, b.started, b.ended, b.pages, b.back = timerPos{}, nil, false, false, false, 0, false
 }
 
 // goOn has a sweep that is over look for more: from the start if that is paid
@@ -165,6 +253,13 @@ func (b *timerBacklog) poll() {
 	b.goOn()
 	b.back = b.started
 	for _, q := range b.lanes {
+		if q.over != nil { // it begins again with the rows that were passed over
+			from := q.over[0].pos()
+			if q.more && q.from.at.Before(from.at) {
+				from = q.from
+			}
+			q.rows, q.over, q.more, q.from, q.closed, q.waits = nil, nil, true, from, true, true
+		}
 		if q.waits {
 			q.waits = false
 			b.settle(q)
@@ -190,7 +285,9 @@ func (b *timerBacklog) settle(q *timerQueue) {
 	set(&b.turns, &q.inTurns, known && len(q.rows) > 0)
 	set(&b.refills, &q.inRefills, known && len(q.rows) == 0 && q.more)
 	set(&b.checks, &q.inChecks, !q.waits && q.head != "")
-	if known && len(q.rows) == 0 && !q.more && !q.busy {
+	if known && len(q.rows) == 0 && !q.more && !q.busy && q.over == nil {
+		b.locked -= len(q.locked)
+		q.locked = nil
 		delete(b.lanes, q.lane)
 	} else {
 		b.lanes[q.lane] = q
@@ -222,7 +319,7 @@ func (b *timerBacklog) first() int {
 func (b *timerBacklog) take(i int) (row timerRow) {
 	q := b.turns[i]
 	row, q.rows = q.rows[0], q.rows[1:]
-	q.busy = true
+	row.over, q.busy = q.over, true
 	if q.inTurns = false; i == 0 {
 		b.turns[0], b.turns = nil, b.turns[1:]
 	} else {
@@ -243,11 +340,29 @@ func (b *timerBacklog) finished(row timerRow, lost bool) {
 	q.busy = false
 	if lost {
 		q.had(row.key)
+	} else if len(row.over) == 0 { // it was the first, so none before it is locked any more
+		b.locked -= len(q.locked)
+		q.locked = nil
 	}
 	b.settle(q)
 	if !lost && len(b.turns)+len(b.refills)+len(b.checks) == 0 {
 		b.goOn()
 	}
+}
+
+// goesFirst notes for a lane that waits for the poll that row was not fired, since another
+// one goes before it. What is due between the two is not known.
+func (b *timerBacklog) goesFirst(row, before timerRow) {
+	q := b.queue(row.lane)
+	from := row.pos()
+	if before.at.Before(from.at) {
+		from = before.pos()
+	}
+	if !q.more || !q.from.at.Before(from.at) {
+		q.more, q.from = true, from
+	}
+	q.head, q.closed = before.key, true
+	b.settle(q)
 }
 
 // timerRead is one page of due rows, and what is needed to judge it, since
@@ -258,6 +373,8 @@ type timerRead struct {
 	lane   *timerQueue   // for a refill
 	heads  []string      // for a check: the keys
 	back   bool          // for a look back
+	lanes  int64         // Client.widened when it was asked for
+	counts bool          // for a sweep: if it comes to its end, it is counted how many rows are due
 	from   timerPos
 	before *timerPos // for a look back: where the sweep is
 
@@ -266,6 +383,7 @@ type timerRead struct {
 
 	rows           []timerRow
 	next           *timerPos // where the page after it begins, if there is one
+	due            int       // what was counted
 	claimed        []timerRow
 	held           []timerClaim
 	early, resumed []timerClaim // rows that are due again, from before and after the page was read
@@ -276,29 +394,39 @@ func (p *timerRead) sweeps() bool { return p.heads == nil && p.lane == nil && !p
 
 // wants says what to read next, if anything.
 func (b *timerBacklog) wants() *timerRead {
-	if n := min(len(b.checks), timerPage); n > 0 {
-		p := &timerRead{of: b}
-		for _, q := range b.checks[:n] {
-			p.heads = append(p.heads, q.head)
+	for i, kind := range b.order {
+		if p := b.wantsOf(kind); p != nil {
+			b.order = append(slices.Delete(b.order, i, i+1), kind)
+			return p
 		}
-		return p
-	}
-	if b.back {
-		at := b.at
-		return &timerRead{of: b, back: true, before: &at}
-	}
-	sweep := b.sweeps()
-	if len(b.refills) > 0 && b.room() && (b.swept || !sweep) {
-		return &timerRead{of: b, lane: b.refills[0], from: b.refills[0].from}
-	}
-	if sweep {
-		return &timerRead{of: b, from: b.at}
 	}
 	return nil
 }
 
+func (b *timerBacklog) wantsOf(kind int) *timerRead {
+	switch {
+	case kind == timerCheck && len(b.checks) > 0:
+		p := &timerRead{of: b}
+		for _, q := range b.checks[:min(len(b.checks), b.page)] {
+			p.heads = append(p.heads, q.head)
+		}
+		return p
+	case kind == timerBack && b.back:
+		at := b.at
+		return &timerRead{of: b, back: true, before: &at}
+	case kind == timerRefill && len(b.refills) > 0 && b.room():
+		return &timerRead{of: b, lane: b.refills[0], from: b.refills[0].from}
+	case kind == timerSweep && b.sweeps():
+		return &timerRead{of: b, from: b.at, counts: b.counts()}
+	}
+	return nil
+}
+
+// counts says whether the pages that the sweep has read may be more than what is due fills.
+func (b *timerBacklog) counts() bool { return !b.ended && b.pages > 0 }
+
 // room says whether more may be remembered.
-func (b *timerBacklog) room() bool { return b.rows < b.few*timerLaneRows }
+func (b *timerBacklog) room() bool { return b.rows < b.few*b.laneRows }
 
 // sweeps says whether the sweep is to go on.
 func (b *timerBacklog) sweeps() bool {
@@ -310,6 +438,7 @@ func (r *timerRunner) wants() *timerRead {
 	if r.reading != nil || r.stopped {
 		return nil
 	}
+	r.relane()
 	// The one that read last comes last.
 	for i, b := range r.backlogs {
 		if r.reading = b.wants(); r.reading != nil {
@@ -323,10 +452,10 @@ func (r *timerRunner) wants() *timerRead {
 	}
 	for _, b := range r.backlogs {
 		if p.sweeps() && b != p.of && b.sweeps() && b.at == p.from {
-			p.with = b
+			p.with, p.counts = b, p.counts || b.counts()
 		}
 	}
-	p.ours, p.unsure = map[string]time.Time{}, map[string]bool{}
+	p.lanes, p.ours, p.unsure = r.widened, map[string]time.Time{}, map[string]bool{}
 	for key, row := range r.firing {
 		p.ours[key] = row.at
 	}
@@ -345,6 +474,7 @@ func (r *timerRunner) read(ctx context.Context) {
 	polls := p.heads != nil || p.back || p.sweeps() && !p.of.started
 	r.c.goClocked(ctx, "timers", func(ctx context.Context) {
 		defer func() { r.pages <- p }()
+		defer r.c.caught(ctx, "reading the due timers", &p.err)
 		p.err = r.c.readTimers(ctx, p, polls)
 	})
 }
@@ -353,7 +483,9 @@ func (r *timerRunner) read(ctx context.Context) {
 // are firing from. In this order a claim cannot slip between the two: a row
 // claimed before the page is not in it, but is found by the second statement
 // for as long as it fires, and one claimed after it is in the page, ahead of
-// the rest of its lane, and is lost when this process tries to claim it.
+// the rest of its lane, and is lost when this process tries to claim it. One that is given
+// back between the two is found by neither. Then the claim of what is behind it fails, and
+// says what goes first (timer_lane.go).
 //
 // On SQLite the first read of a poll begins with the claims whose process has
 // gone: their rows are due again before the page is read, so they are in their
@@ -364,40 +496,56 @@ func (c *Client) readTimers(ctx context.Context, p *timerRead, polls bool) (err 
 			return err
 		}
 	}
-	where, args := `fire_at <= now() AND (fire_at, key) >= ($2, $3) `, []any{p.from.at, p.from.key, timerPage + 1}
+	var args []any
+	bind := func(arg any) string { args = append(args, arg); return "$" + strconv.Itoa(len(args)+1) } // after the service
+	inOrder := c.timerOrder(`fire_at`, `key`)
+	where := `fire_at <= now() ` + c.timerOrdered()
+	if p.from != (timerPos{}) { // the beginning, and not a time: a deadline may be before Go's first
+		where += `AND (` + inOrder + `) >= (` + c.timerOrder(bind(p.from.at), bind(p.from.key)) + `) `
+	}
 	switch {
-	case p.heads != nil && c.pool != nil:
-		where, args = `fire_at <= now() AND key = ANY($2)`, []any{p.heads}
 	case p.heads != nil:
-		heads, err := json.Marshal(p.heads)
-		if err != nil {
-			return err
-		}
-		where, args = `fire_at <= now() AND key IN (SELECT value FROM json_each($2))`, []any{string(heads)}
+		args = nil
+		where = `fire_at <= now() AND ` + c.oneOf("key", p.heads, bind)
 	case p.before != nil:
-		where += `AND (fire_at, key) < ($5, $6) `
-		args = append(args, p.before.at, p.before.key)
+		where += `AND (` + inOrder + `) < (` + c.timerOrder(bind(p.before.at), bind(p.before.key)) + `) `
 		fallthrough
 	default:
-		where += `ORDER BY fire_at, key LIMIT $4`
+		where += `ORDER BY ` + inOrder + ` LIMIT ` + bind(p.of.page+1)
 	}
 	if p.rows, err = c.timerRows(ctx, where, args...); err != nil {
 		return err
 	}
-	if len(p.rows) > timerPage {
-		next := p.rows[timerPage].pos()
-		p.next, p.rows = &next, p.rows[:timerPage]
+	if len(p.rows) > p.of.page {
+		next := p.rows[p.of.page].pos()
+		p.next, p.rows = &next, p.rows[:p.of.page]
+	} else if p.counts {
+		if err = c.db.QueryRow(ctx, `SELECT count(*) FROM loom_timers WHERE service = $1 AND fire_at <= now()`, c.reg.Service).Scan(&p.due); err != nil {
+			return err
+		}
 	}
-	marked := `meta->>'` + timerClaimed + `' = ` + timerClaimMark
+	marked := timerClaimMark
 	if c.pool == nil {
-		marked = `meta->>'` + timerClaimed + `' = fire_at`
+		marked = `fire_at`
 	}
+	until := c.timerSQL().until
 	if p.claimed, err = c.timerRows(ctx, `fire_at > now() AND fire_at <= now() + make_interval(secs => $2)
-		AND meta->>'`+timerClaimed+`' IS NOT NULL AND `+marked, timerLease.Seconds()); err != nil {
+		AND `+until+` IS NOT NULL AND `+until+` = `+marked, timerLease.Seconds()); err != nil {
 		return err
 	}
 	p.held, p.resumed, err = c.sweepTimerHolds(ctx)
 	return err
+}
+
+// relane has the runner forget what it knows if some timers share a lane since (Client.widen). That is once for each aggregate or record at
+// most, and once for the retries. A row that fires stays in the lane it was in: the claim of the next one finds it all the same.
+func (r *timerRunner) relane() {
+	if widened := r.c.widened.Load(); widened != r.widened {
+		r.widened = widened
+		for _, b := range r.backlogs {
+			b.reset()
+		}
+	}
 }
 
 // took takes in what was read.
@@ -411,6 +559,9 @@ func (r *timerRunner) took(p *timerRead) error {
 		}
 		return p.err
 	}
+	if r.relane(); p.lanes != r.widened { // its rows, or some, are not in their lanes any more: it is read again
+		return nil
+	}
 
 	// Lanes that others fire from.
 	had := func(lane, key string) {
@@ -420,6 +571,7 @@ func (r *timerRunner) took(p *timerRead) error {
 		b := r.backlogOf(lane)
 		q := b.queue(lane)
 		q.had(key)
+		b.claimed(q, key)
 		b.settle(q)
 	}
 	fires := map[string]bool{}
@@ -490,7 +642,6 @@ func (r *timerRunner) took(p *timerRead) error {
 			b.pages = min(b.pages, 1) // that is all there is before the sweep
 		}
 	case p.lane != nil:
-		b.swept = false
 		b.refilled(p.lane, p)
 	default:
 		b.sweptTo(p)
@@ -515,8 +666,7 @@ func (r *timerRunner) took(p *timerRead) error {
 }
 
 func (r *timerRunner) backlogOf(lane string) *timerBacklog {
-	writes := strings.HasPrefix(lane, `["command"`) // timerLane
-	i := slices.IndexFunc(r.backlogs, func(b *timerBacklog) bool { return b.has(writes) })
+	i := slices.IndexFunc(r.backlogs, func(b *timerBacklog) bool { return b.has(laneWrites(lane)) })
 	return r.backlogs[i]
 }
 
@@ -524,21 +674,30 @@ func (r *timerRunner) backlogOf(lane string) *timerBacklog {
 func (b *timerBacklog) checked(q *timerQueue, due map[string]timerRow) {
 	row, ok := due[q.head]
 	q.head = ""
-	if ok && row.lane == q.lane && (!q.more || !row.at.After(q.from.at)) {
+	if ok && row.lane == q.lane && (!q.more || row.marked || !row.at.After(q.from.at)) {
 		q.rows, q.closed = []timerRow{row}, true
 	}
 	b.settle(q)
+	if ok && row.lane != q.lane && !row.at.After(b.at.at) {
+		// Its key was armed again for another lane, behind the sweep.
+		b.late(b.queue(row.lane), []timerRow{row})
+	}
 }
 
 func (b *timerBacklog) sweptTo(p *timerRead) {
-	b.swept, b.started, b.since = true, true, 0
-	b.pages++
+	b.started, b.since = true, 0
+	if !b.ended { // or timers that come due one by one, and are found at the end, would put the next one off for good
+		b.pages++
+	}
 	b.last = nil
 	if p.next != nil {
 		b.at = *p.next
 		return
 	}
-	b.over = true
+	if b.counts() && p.counts {
+		b.pages = min(b.pages, p.due/b.page+1)
+	}
+	b.over, b.ended = true, true
 	if n := len(p.rows); n > 0 {
 		b.last = &p.rows[n-1]
 		b.at = b.last.pos()
@@ -580,7 +739,7 @@ func (b *timerBacklog) found(row timerRow) {
 		}
 	}
 	switch {
-	case q.closed && q.more, q.closed && len(q.rows) > 0, q.waits, q.head != "", len(q.rows) >= timerLaneRows:
+	case q.closed && q.more, q.closed && len(q.rows) > 0, q.waits, q.head != "", len(q.rows) >= b.laneRows:
 		q.passed(row)
 	default:
 		q.closed = false
@@ -592,7 +751,7 @@ func (b *timerBacklog) found(row timerRow) {
 
 // refill takes a row that was read for its lane.
 func (b *timerBacklog) refill(q *timerQueue, row timerRow) {
-	if !q.waits && q.head == "" && len(q.rows) < timerLaneRows {
+	if !q.waits && q.head == "" && len(q.rows) < b.laneRows {
 		row.lane = q.lane
 		q.rows = append(q.rows, row)
 	}

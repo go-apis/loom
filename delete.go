@@ -156,7 +156,7 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 	// unpublished and published alike: every outbox row is this stream's
 	ct, err = tx.Exec(ctx, `
 		DELETE FROM loom_outbox WHERE service=$1
-		AND envelope->>'namespace'=$2 AND envelope->>'aggregate_id'=$3`,
+		AND `+c.member(`envelope`, `namespace`)+`=$2 AND `+c.member(`envelope`, `aggregate_id`)+`=$3`,
 		c.reg.Service, namespace, id.String())
 	if err != nil {
 		return nil, err

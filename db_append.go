@@ -43,7 +43,11 @@ func (c *Client) appendEvents(ctx context.Context, tx Tx, evts []*Event) error {
 			return fmt.Errorf("marshal %s: %w", e.Type, err)
 		}
 		if def := c.reg.eventDef(e.Type); def != nil && len(def.PII) > 0 {
-			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, def.PII); err != nil {
+			fields := def.PII
+			if copied, ok := e.Data.(json.RawMessage); ok { // by a fork, as the log has it
+				fields = unsealed(copied, fields)
+			}
+			if data, err = c.encryptFields(ctx, tx, e.Namespace, e.AggregateID, data, fields); err != nil {
 				return err
 			}
 		}
@@ -190,7 +194,14 @@ const defaultLogLockWait = 15 * time.Second
 func (c *Client) lockLog(ctx context.Context, tx Tx) error {
 	lctx, cancel := context.WithTimeout(ctx, c.logLockWait)
 	defer cancel()
-	_, err := tx.Exec(lctx, `SELECT pg_advisory_xact_lock(hashtext('loom_log_' || $1))`, c.reg.Service)
+	var err error
+	if of := attemptDispatchOf(ctx); of != nil && of.a.version == 0 {
+		// a reaction's dispatch asks here what became of its delivery
+		// (workflow_attempt.go), which is no statement more
+		err = of.ask(lctx, tx, `pg_advisory_xact_lock(hashtext('loom_log_' || $1))::text`)
+	} else {
+		_, err = tx.Exec(lctx, `SELECT pg_advisory_xact_lock(hashtext('loom_log_' || $1))`, c.reg.Service)
+	}
 	if err == nil {
 		return nil
 	}

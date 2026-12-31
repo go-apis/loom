@@ -20,7 +20,7 @@ var versionedStore = struct {
 }{
 	[][2]string{
 		{"loom_loop_due", "definition_version"}, {"loom_loop_due", "version_hold"},
-		{"loom_operation_plans", "definition_version"},
+		{"loom_operation_plans", "definition_version"}, {"loom_operation_plans", "advanced_by"},
 		{"loom_operation_runs", "advanced_by"}, {"loom_operation_runs", "policy_revision"},
 		{"loom_effects", "definition_version"},
 	},
@@ -230,8 +230,9 @@ func TestWorkflowVersionLegacyInstanceIsVersionOne(t *testing.T) {
 			}
 		}
 
-		legacy := ChildRef{"Item", "ns", uuid.New()}
+		legacy, planless := ChildRef{"Item", "ns", uuid.New()}, ChildRef{"Item", "ns", uuid.New()}
 		v0223Event(t, c, legacy)
+		v0223Event(t, c, planless)
 		undeclared := begin()
 		want("an instance of a loop without @v", loopVersion(t, c, undeclared), "null")
 		freeze(undeclared, "U")
@@ -301,18 +302,21 @@ func TestWorkflowVersionLegacyInstanceIsVersionOne(t *testing.T) {
 		}
 		want("a parent created by a child's note", loopVersion(t, c, noted), "2")
 
-		// LookDone ends the work. What comes after it is new
+		// LookDone ends the work. What comes after it is new, but for a plan that is still open
 		look := item.Look
 		item.Look = func(ctx context.Context) ([]Command, error) { LookDone(ctx); return nil, nil }
 		w04Exec(t, c, `UPDATE loom_loop_due SET next_look=$1`, at)
-		w04Exec(t, c, `UPDATE loom_loop_due SET waits='[]', next_look=$1 WHERE aggregate_id=$2`, nowUTC().Add(-time.Minute), legacy.ID)
-		pollWorkflow(t, c, 1, 1)
+		w04Exec(t, c, `UPDATE loom_loop_due SET waits='[]', next_look=$1 WHERE aggregate_id=$2 OR aggregate_id=$3`, nowUTC().Add(-time.Minute), legacy.ID, planless.ID)
+		pollWorkflow(t, c, 2, 2)
 		item.Look = look
-		if _, there := w04Due(t, c, legacy); there {
-			t.Fatal("the loop did not end")
+		for _, ref := range []ChildRef{legacy, planless} {
+			if _, there := w04Due(t, c, ref); there {
+				t.Fatal("the loop did not end")
+			}
+			event(ref)
 		}
-		event(legacy)
-		want("an instance that began again after LookDone", loopVersion(t, c, legacy), "2")
+		want("an instance that began again after LookDone", loopVersion(t, c, planless), "2")
+		want("one that left a plan without a run", loopVersion(t, c, legacy), "1")
 	})
 }
 

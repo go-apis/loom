@@ -526,7 +526,10 @@ func TestALiveClientKeepsItsTimers(t *testing.T) {
 		if err := c.Close(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		// Close canceled that call, so it was not recorded and is due again.
+		// That call ended after Close, and well, so it is recorded and not made again.
+		r.step()
+		r.fires()
+		clock.Jump(time.Hour)
 		r.step()
 		r.fires(scheduleKeyPrefix + "tick")
 		r.ends()

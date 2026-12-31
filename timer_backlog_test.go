@@ -119,6 +119,7 @@ func TestTimerBacklogKeepsFiring(t *testing.T) {
 				fired, behind := 0, 0 // behind: how many had when the last one did
 				last := map[uuid.UUID]int{}
 				cfg := timerConfig(store.Another(t))
+				cfg.TimerConcurrency = 4
 				notes := cfg.Registry.Aggregates[0].Commands
 				notes[len(notes)-1].Handle = func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
 					note := cmd.(*timerNote)
@@ -216,7 +217,7 @@ func (failedRow) Scan(...any) error { return errors.New("scripted") }
 
 func (s *failsOnce) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
 	s.mu.Lock()
-	fails := strings.HasPrefix(sql, "WITH fired AS") && !s.failed
+	fails := handsOver(ctx) && !s.failed
 	s.failed = s.failed || fails
 	s.mu.Unlock()
 	if fails {
@@ -237,7 +238,7 @@ func (s *failsOnce) Exec(ctx context.Context, sql string, args ...any) (CommandT
 }
 
 // A fire on PostgreSQL deletes its row and claims the next one of its instance in one
-// statement. If that fails its row is deleted alone, and it does not fire again. If
+// transaction. If that fails its row is deleted alone, and it does not fire again. If
 // that fails too both are due, and the first one goes first.
 func TestATimerThatCannotGoOnKeepsTheOrder(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
@@ -518,5 +519,23 @@ func TestAScheduleTicksOnAmongTimers(t *testing.T) {
 		if want := []string{"1", "2", "3", "4", "tick", "tick", "tick"}; !slices.Equal(ran, want) {
 			t.Errorf("ran %q, want %q", ran, want)
 		}
+	})
+}
+
+// A deadline is any time, also one before Go's zero time, and is met by a runner that has read all
+// there was before it was written as well.
+func TestADeadlineBeforeTheYearOneIsDue(t *testing.T) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		c := openTimerTest(t, timerConfig(store.Own(t)), faultschedule.NewClock(timerTestStart))
+		log := &noteLog{}
+		note := log.note(t)
+		timerSchedule(t, c, note("zero"), time.Time{}, "zero")
+		timerSchedule(t, c, note("before"), time.Time{}.Add(-time.Second), "before")
+		r := timersOf(t, c, 4)
+		r.untilIdle()
+		log.want(t, "before", "zero")
+		timerSchedule(t, c, note("late"), time.Time{}.Add(-time.Hour), "late")
+		r.untilIdle()
+		log.want(t, "before", "zero", "late")
 	})
 }

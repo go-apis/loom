@@ -32,6 +32,8 @@ func timerBlock(ctx context.Context, clock *faultschedule.Clock, g *closeGate) {
 type timerNote struct {
 	CommandBase
 	Name string
+
+	validate func(id uuid.UUID, name string) error // of the build that decodes it, instead of timerNotes
 }
 
 func (*timerNote) LoomCommand() string { return "NoteTimer" }
@@ -39,6 +41,9 @@ func (*timerNote) LoomCommand() string { return "NoteTimer" }
 var timerNotes sync.Map // by instance: func(name string) error
 
 func (c *timerNote) Validate() error {
+	if c.validate != nil {
+		return c.validate(c.AggregateID, c.Name)
+	}
 	if f, ok := timerNotes.Load(c.AggregateID); ok {
 		return f.(func(string) error)(c.Name)
 	}
@@ -133,6 +138,7 @@ func TestASlowTimerDoesNotDelayOthers(t *testing.T) {
 		evt := &Event{Service: "Lease", Namespace: "ns", AggregateType: "Lease", AggregateID: uuid.New(), GlobalSeq: 1000,
 			Version: 1, Type: "LeaseNoted", SchemaVersion: 1, Data: &intentEvent{}}
 		cfg := timerConfig(store)
+		cfg.TimerConcurrency = 4
 		react := &ReactorDef{Name: "react", Events: []string{"LeaseNoted"}, Retry: &RetryPolicy{Max: 3, Min: time.Second, MaxBackoff: time.Second},
 			React: func(_ context.Context, got *Event) ([]Command, error) {
 				if got.AggregateID == evt.AggregateID {

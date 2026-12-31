@@ -103,7 +103,10 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
 CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
-CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
+-- SQLite cannot read each text that Go stores, and no row with one could be written if an index failed on it (timerSQL)
+CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE CASE WHEN json_valid(meta) THEN meta->>'claimed_until' END IS NOT NULL;
+-- the rows of each lane (timer_lane.go), claimed ones first: a claim asks whether any goes before its own
+CREATE INDEX IF NOT EXISTS loom_timers_lane ON loom_timers (service, (CAST(CASE WHEN json_valid(command) THEN COALESCE(command->>'aggregate_id', command->'event'->>'aggregate_id', '') ELSE '' END AS TEXT)), (CAST(CASE WHEN json_valid(command) THEN COALESCE(command->>'namespace', command->'event'->>'namespace', namespace) ELSE namespace END AS TEXT)), (COALESCE(CASE WHEN json_valid(meta) THEN meta->>'claimed_until' END, 'waits')), fire_at, key);
 
 -- What tells the files of the timer claims from others (timer_files.go): one
 -- row, with id 1, written with the first claim. PostgreSQL has no such files.
@@ -256,8 +259,11 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
 
--- the version of a delivery that is not finished, by process and event (the
--- event_key of loom_dedup). Only for processes that declare @v
+-- the version of a delivery, by process and event (the event_key of
+-- loom_dedup), for processes that declare @v and for retries and redrives.
+-- Below 0 it was settled at that version, and 0 is not one: the delivery was
+-- dismissed. Such a row goes once its process has passed the event and no dead
+-- letter or retry names it
 CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	service   text NOT NULL,
 	process   text NOT NULL,
@@ -265,6 +271,21 @@ CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	version   int NOT NULL,
 	began_at  timestamp NOT NULL,
 	PRIMARY KEY (service, process, event_key)
+);
+
+-- the attempts at a delivery that have dispatched, or that go on for a while after a
+-- call, and have not ended. With loom_effects.ended it says that nobody may move the
+-- delivery. Each attempt writes, renews and deletes its own row. One that a process left
+-- which died counts until alive_until, and anybody may delete it then. The attempt
+-- 'unlisted' is a marker for all those without versions that may have dispatched without a
+-- row. It lapses, and each new one deletes a few that have
+CREATE TABLE IF NOT EXISTS loom_delivery_attempts (
+	service     text NOT NULL,
+	process     text NOT NULL,
+	event_key   text NOT NULL,
+	attempt     text NOT NULL,
+	alive_until timestamp NOT NULL,
+	PRIMARY KEY (service, process, event_key, attempt)
 );
 
 -- one record for each migration of an operation's policy. revision is the
@@ -665,6 +686,12 @@ const LoopContentionColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN handoff_co
 const DeadLetterFailureColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN workflow_failure text;`
 const DeadLetterClaimColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redrive_claim text;`
 const DeadLetterRedrivingColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redriving_until timestamp;`
+
+// DedupEventColumnDDL is for which event with that number the receipt is of. NULL is from an older Loom, which does not say.
+const DedupEventColumnDDL = `ALTER TABLE loom_dedup ADD COLUMN event text;`
+
+// DedupDismissedColumnDDL marks the receipt that a dismissal left.
+const DedupDismissedColumnDDL = `ALTER TABLE loom_dedup ADD COLUMN dismissed boolean NOT NULL DEFAULT false;`
 const DeadLetterRetryKeyColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN retry_key text;`
 const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_attempts integer NOT NULL DEFAULT 0;`
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
@@ -677,11 +704,13 @@ const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_wor
 // See the PostgreSQL schema: NULL means version 1, or what the plan says.
 // The index needs its column, so it is made after the columns are added.
 const (
-	LoopVersionColumnDDL   = `ALTER TABLE loom_loop_due ADD COLUMN definition_version int;`
-	LoopHoldColumnDDL      = `ALTER TABLE loom_loop_due ADD COLUMN version_hold text;`
-	LoopHeldIndexDDL       = `CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;`
-	PlanVersionColumnDDL   = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
-	RunAdvancedByColumnDDL = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
-	RunPolicyColumnDDL     = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
-	EffectVersionColumnDDL = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
+	LoopVersionColumnDDL    = `ALTER TABLE loom_loop_due ADD COLUMN definition_version int;`
+	LoopHoldColumnDDL       = `ALTER TABLE loom_loop_due ADD COLUMN version_hold text;`
+	LoopHeldIndexDDL        = `CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;`
+	PlanVersionColumnDDL    = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
+	PlanAdvancedByColumnDDL = `ALTER TABLE loom_operation_plans ADD COLUMN advanced_by int;`
+	RunAdvancedByColumnDDL  = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
+	RunPolicyColumnDDL      = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
+	EffectVersionColumnDDL  = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
+	EffectEndedColumnDDL    = `ALTER TABLE loom_effects ADD COLUMN ended int;`
 )

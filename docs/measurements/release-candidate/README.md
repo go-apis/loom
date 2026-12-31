@@ -109,6 +109,34 @@ go build -o NEW ./$D/testdata/compat
 mkdir OUT && sh $D/upgrade.sh ./old ./NEW OUT sqlite postgres together
 ```
 
+## Settled deliveries, and a rollback
+
+Run on 2026-12-29 for the change that keeps a delivery at one version until its process has passed it
+([ADR 0022](../../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)).
+The rest of this page is of the commit named at the top, this section is of the code tree that its two results name.
+
+[`rollback.sh`](rollback.sh) runs [`testdata/settled`](testdata/settled) on PostgreSQL ([output](results/rollback.txt)).
+This Loom is killed after it parked an event and before it wrote the checkpoint. A redrive then settles the delivery.
+
+- **The next version of this Loom** passes the event and does not run it again. Each of the 3 events had its reaction.
+- **After a rollback to v0.223.0, and back:** each of the 4 events had its reaction, so none is lost. v0.223.0 runs the
+  settled delivery once more, as it always did, since it does not know the row.
+- No dead letter and no row of a delivery is left in either.
+
+[`upgrade.sh`](upgrade.sh) was run again with that code, and all three parts pass
+([output](results/upgrade-deliveries.txt)). With both builds on one database, 13,117 events are accounted for. Each had its
+reaction once, but for the 188 made to fail, and each of the 1,179 timers fired once.
+
+To repeat it, with `OLD` from [above](#upgrade-from-v02230):
+
+```sh
+cp -r $D/testdata/settled OLD/$D/testdata/
+(cd OLD && go build -tags v0223 -o ../old.settled ./$D/testdata/settled)
+go build -o NEW.settled ./$D/testdata/settled
+# createdb of PostgreSQL does. So does ./NEW -mode createdb -pg "..." of testdata/compat.
+mkdir OUT2 && CREATEDB=createdb sh $D/rollback.sh ./old.settled ./NEW.settled OUT2
+```
+
 ## Benchmarks
 
 Median of 6 rounds (lowest to highest, standard deviation as a share of the mean). The two builds took turns,
@@ -134,7 +162,8 @@ and the order changed each round. For `ms` less is better, for `timers/s` more.
 | Timers/sqlite/wait=5ms | timers/s | 55.50 (44.61 to 64.28, 13%) | 47.02 (43.21 to 56.80, 11%) | -15% |
 
 - **Timers on PostgreSQL** fire 2.2 times as fast, and 4.5 times with a 5 ms wait in each. The client uses up to 10
-  connections for it, where it used 6 ([why](../timers.md)).
+  connections for it, where it used 6 ([why](../timers.md)). That was with 5 at a time, which Loom chose by the pool then. Since 2026-12-30 one
+  fires at a time unless `Config.TimerConcurrency` is set, and that is 6 to 9 percent slower than v0.223.0 ([measured](../timers.md#one-at-a-time-by-default)).
 - **Dispatch and snapshots** differ by less than they vary. `SnapshotDispatch` and the `PerfDispatch` pair are on PostgreSQL.
 - Two SQLite rows looked slower, so they were run again, 20 rounds of the first and 8 of the second. The
   difference did not hold:

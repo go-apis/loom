@@ -88,7 +88,7 @@ func prepare(s *schema.Schema, cfg Config) (*generator, error) {
 		return nil, fmt.Errorf("gen: Config.Target must be postgres or sqlite, got %q", cfg.Target)
 	}
 	g := &generator{s: s, cfg: cfg, genPkg: filepath.Base(cfg.GenDir)}
-	return g, nil
+	return g, g.mistakable()
 }
 
 // render returns the regenerated loomgen files (path -> final bytes, gofmt

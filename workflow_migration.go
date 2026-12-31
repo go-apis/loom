@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/panics"
+	"github.com/google/uuid"
 )
 
 // The migration of one instance of a @loop to another version (ADR 0022).
@@ -161,8 +164,8 @@ func (c *Client) MigrateWorkflow(ctx context.Context, ref ChildRef, req Workflow
 
 // refuseWorkflow makes a record that of a refusal for cause, and writes it.
 func (c *Client) refuseWorkflow(ctx context.Context, r *WorkflowRecord, cause error, write bool) error {
-	r.Outcome, r.Error = workflowRefused, storableText(cause.Error())
-	err := fmt.Errorf("%w: %w", ErrWorkflowMigrationRefused, cause)
+	r.Outcome, r.Error = workflowRefused, keptText(cause)
+	err := errorf("%w: %w", ErrWorkflowMigrationRefused, cause)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if r.At.IsZero() {
@@ -191,7 +194,8 @@ type workflowMigration struct {
 	before workflowSnapshot
 	target *AggregateDef // the loop at the target version
 	lease  dueLook
-	sent   bool // the transaction may have committed
+	sent   bool   // the transaction may have committed
+	unit   string // the correlation ID of its events
 	out    WorkflowMigrationResult
 }
 
@@ -317,9 +321,10 @@ func (m *workflowMigration) ask(ctx context.Context, migrate LookFunc) (said *lo
 	cmds, err = func() (cmds []Command, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("the migration panicked: %v", r)
+				text := panics.Text(r)
+				err = fmt.Errorf("the migration panicked: %s", text)
 				c.log.ErrorContext(ctx, "workflow migration panicked", "aggregate", in.aggregate, "namespace", in.namespace, "id", in.id,
-					"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+					"panic", text, "stack", string(debug.Stack()))
 			}
 		}()
 		return migrate(context.WithValue(WithLooking(withReader(ctx, c), told), lookSaidKey{}, said))
@@ -433,7 +438,8 @@ func (m *workflowMigration) settle(ctx context.Context, said *lookSaid, cmds []C
 	// The events of its commands are the instance's own doing, as a look's are.
 	// Whatever key the caller's own dispatches have is not for these.
 	ctx = context.WithValue(withOwnLook(ctx, in), idempotencyKey{}, nil)
-	ctx = WithMeta(ctx, Metadata{CausationID: "migration:" + in.aggregate + "/" + in.id.String(), Actor: m.out.Actor})
+	m.unit = uuid.NewString()
+	ctx = WithMeta(ctx, Metadata{CorrelationID: m.unit, CausationID: "migration:" + in.aggregate + "/" + in.id.String(), Actor: m.out.Actor})
 	prepare := func(ctx context.Context, tx Tx) error {
 		// A dispatch that conflicts runs again, from what the function said.
 		decision := *said
@@ -474,6 +480,11 @@ func (m *workflowMigration) settleTx(ctx context.Context, tx Tx, said *lookSaid)
 	row := []any{c.reg.Service, in.aggregate, in.namespace, in.id}
 	const rowIs = ` WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`
 	lost := errors.New("the lease of the instance was lost before the migration could commit: ask again")
+	// Before the row, as whoever appends an event. From here on no build appends one, also
+	// none that would not note it on the row.
+	if err := c.lockLog(ctx, tx); err != nil {
+		return err
+	}
 	var one int
 	err := tx.QueryRow(ctx, `SELECT 1 FROM loom_loop_due`+rowIs+` AND leased_until=$5 FOR UPDATE`, append(row, m.lease.leaseTo)...).Scan(&one)
 	if errors.Is(err, ErrNoRows) {
@@ -486,7 +497,9 @@ func (m *workflowMigration) settleTx(ctx context.Context, tx Tx, said *lookSaid)
 	if err != nil {
 		return err
 	}
-	if now.fence() != m.before.fence() {
+	if appended, err := m.appended(ctx, tx); err != nil {
+		return err
+	} else if appended || now.fence() != m.before.fence() {
 		return ErrWorkflowChanged
 	}
 	// The row's lock does not cover the resources.
@@ -497,6 +510,10 @@ func (m *workflowMigration) settleTx(ctx context.Context, tx Tx, said *lookSaid)
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE loom_operation_runs SET advanced_by=$5`+rowIs+` AND NOT joined`, append(row, m.req.To)...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE loom_operation_plans SET advanced_by=$5`+rowIs+` AND operation_id NOT IN (
+		SELECT operation_id FROM loom_operation_runs`+rowIs+`)`, append(row, m.req.To)...); err != nil {
 		return err
 	}
 	waits, err := json.Marshal(withoutWait(settleWaits(now.waits, Looking{}, said), LoopParkedWait))
@@ -526,12 +543,26 @@ func (m *workflowMigration) settleTx(ctx context.Context, tx Tx, said *lookSaid)
 	if tag.RowsAffected() == 0 {
 		return lost
 	}
+	if m.before.missed { // the look that follows is told of it, as after a release
+		if err := c.noteLoopAnswer(ctx, tx, in.aggregate, in.namespace, in.id); err != nil {
+			return err
+		}
+	}
 	after, _, err := c.readWorkflow(ctx, tx, in)
 	if err != nil {
 		return err
 	}
 	m.out.Before, m.out.After = &m.before.Open, &after.Open
 	return c.writeWorkflowRecord(ctx, tx, m.out.WorkflowRecord)
+}
+
+// appended reports an event of the instance, other than the migration's own, that came after
+// what the migration was told. If it is noted on the row too, the fence has it as well.
+func (m *workflowMigration) appended(ctx context.Context, tx Tx) (found bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_events
+		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND version>$5 AND correlation_id<>$6)`,
+		m.c.reg.Service, m.in.aggregate, m.in.namespace, m.in.id, m.before.Log, m.unit).Scan(&found)
+	return found, err
 }
 
 // committed reports that the migration is on record although it ended with an

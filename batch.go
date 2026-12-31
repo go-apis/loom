@@ -104,8 +104,20 @@ func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Comm
 }
 
 func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namespace string, cmds []Command) error {
-	// Sealed before the batch gets its row, whose time tells whether they are
-	// older than a key (pii_replaced.go): they can be what the key is made for.
+	// keyed batches converge: a redelivered reaction re-enqueueing the same
+	// id is a no-op rather than a duplicate fan-out. So this comes first: a
+	// duplicate seals nothing, and needs no key.
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO loom_batches (service, namespace, id, status, total)
+		VALUES ($1,$2,$3,'running',$4)
+		ON CONFLICT DO NOTHING`,
+		c.reg.Service, namespace, id, len(cmds))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
 	rows := make([][]any, 0, len(cmds))
 	for i, cmd := range cmds {
 		raw, err := c.reg.storedJSON(cmd)
@@ -117,18 +129,18 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 		}
 		rows = append(rows, []any{c.reg.Service, id, i, cmd.LoomCommand(), raw, c.commandVersion(cmd.LoomCommand())})
 	}
-	// keyed batches converge: a redelivered reaction re-enqueueing the same
-	// id is a no-op rather than a duplicate fan-out
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO loom_batches (service, namespace, id, status, total)
-		VALUES ($1,$2,$3,'running',$4)
-		ON CONFLICT DO NOTHING`,
-		c.reg.Service, namespace, id, len(cmds))
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return nil
+	if c.pool == nil && c.keys != nil {
+		// The time of the batch tells whether its commands are older than a key
+		// (pii_replaced.go), and they can be what the key was made for. On PostgreSQL
+		// both have the time of the transaction. On SQLite each has its own, and so has
+		// each now() of a statement.
+		sealed, err := sqliteNow(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE loom_batches SET created_at=$3, updated_at=$3 WHERE service=$1 AND id=$2`, c.reg.Service, id, sealed); err != nil {
+			return err
+		}
 	}
 	_, err = tx.CopyFrom(ctx,
 		pgx.Identifier{"loom_batch_items"},
@@ -314,36 +326,51 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 	}
 
 	for _, it := range chunk {
+		if err := ctx.Err(); err != nil { // no command starts after a stop
+			return 0, err
+		}
 		var dispatchErr error
 		for range keyAttempts { // more than one only if the stream is shredded meanwhile
 			ctx, _ := c.trackKeys(ctx)
-			raw, err := c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID))
-			var cmd Command
-			if err == nil {
-				cmd, err = c.decodeStoredCommand(it.cmdType, it.version, raw)
-			}
-			if err != nil {
-				dispatchErr = err
-			} else {
-				dispatchErr = c.Dispatch(ctx, cmd)
-			}
+			var raw []byte
+			err := func() (err error) {
+				defer c.caught(ctx, "the command of a batch", &err)
+				if raw, err = c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID)); err != nil {
+					return err
+				}
+				cmd, err := c.decodeStoredCommand(it.cmdType, it.version, raw)
+				if err != nil {
+					return err
+				}
+				return c.Dispatch(ctx, cmd)
+			}()
+			dispatchErr = asked(c.hideCommand(it.cmdType, raw, err))
 			if !errors.Is(dispatchErr, errKeyReplaced) {
 				break
 			}
 		}
+		if cutOff(ctx, dispatchErr) {
+			return 0, ctx.Err()
+		}
 		status, msg := "done", ""
 		counter := "done"
 		if dispatchErr != nil {
-			status, msg, counter = "failed", dispatchErr.Error(), "failed"
+			status, msg, counter = "failed", keptText(dispatchErr), "failed"
 		}
 		c.tel.count(ctx, c.tel.batchItems, 1, attribute.String("loom.status", status))
-		if err := c.markBatchItem(ctx, it.batchID, it.seq, status, msg, counter, refusalOf(ctx, dispatchErr)); err != nil {
+		if err := c.batchItemEnded(ctx, it.batchID, it.seq, status, msg, counter, refusalOf(ctx, dispatchErr)); err != nil {
 			return 0, err
 		}
 	}
 
 	c.broadcastLog() // progress watchers wake like everything else
 	return len(chunk), nil
+}
+
+// batchItemEnded is markBatchItem for an item whose command has ended, also if the runner
+// stops now: it would run again otherwise.
+func (c *Client) batchItemEnded(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string, refused *LedgerRefusal) error {
+	return c.markBatchItem(recording(ctx), batchID, seq, status, msg, counter, refused)
 }
 
 // markBatchItem records how a claimed item ended and counts it, once. The last

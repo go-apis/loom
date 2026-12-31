@@ -85,6 +85,32 @@ var registerSQLiteFuncs = sync.OnceFunc(func() {
 	}); err != nil {
 		panic("loom: register sqlite loom_lower(): " + err.Error())
 	}
+	// SQLite cannot parse each text that is stored: see Client.member.
+	if err := modernsqlite.RegisterDeterministicScalarFunction("loom_member", 2, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		name, _ := args[1].(string)
+		switch stored := args[0].(type) {
+		case string:
+			return storedMember([]byte(stored), name), nil
+		case []byte:
+			return storedMember(stored, name), nil
+		}
+		return nil, nil
+	}); err != nil {
+		panic("loom: register sqlite loom_member(): " + err.Error())
+	}
+	for name, reads := range map[string]func([]byte) any{"loom_letter_key": storedLetterKey, "loom_retry_named": storedRetryNamed} {
+		if err := modernsqlite.RegisterDeterministicScalarFunction(name, 1, func(_ *modernsqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			switch stored := args[0].(type) {
+			case string:
+				return reads([]byte(stored)), nil
+			case []byte:
+				return reads(stored), nil
+			}
+			return nil, nil
+		}); err != nil {
+			panic("loom: register sqlite " + name + "(): " + err.Error())
+		}
+	}
 	now := func(*modernsqlite.FunctionContext, []driver.Value) (driver.Value, error) {
 		return time.Now().UnixMicro(), nil
 	}
@@ -196,7 +222,10 @@ func sqliteQueryRow(ctx context.Context, ex sqlExecer, sqlStr string, args ...an
 }
 
 func sqliteExec(ctx context.Context, ex sqlExecer, sqlStr string, args ...any) (CommandTag, error) {
-	res, err := ex.ExecContext(ctx, sqlitedialect.Translate(sqlStr), args...)
+	return sqliteResult(ex.ExecContext(ctx, sqlitedialect.Translate(sqlStr), args...))
+}
+
+func sqliteResult(res sql.Result, err error) (CommandTag, error) {
 	if err != nil {
 		return nil, translateSQLiteErr(err)
 	}
@@ -223,17 +252,55 @@ type sqliteTag int64
 func (t sqliteTag) RowsAffected() int64 { return int64(t) }
 
 // sqliteStorage adapts *sql.DB to Storage.
-type sqliteStorage struct{ db *sql.DB }
+type sqliteStorage struct {
+	db   *sql.DB
+	kept sync.Map // SQL text: *sql.Stmt (withSQLiteKept)
+}
+
+type sqliteKeptKey struct{}
+
+// withSQLiteKept is for a QueryRow or an Exec outside a transaction whose text is one of a few,
+// and is run often: it stays compiled until the store is closed. The driver compiles any other each
+// time. It is said by the context, as the Storage may be wrapped.
+func withSQLiteKept(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sqliteKeptKey{}, true)
+}
+
+// keptStmt is that statement, or nil for any other. It is nil also if it cannot be compiled: then
+// the plain call says why.
+func (s *sqliteStorage) keptStmt(ctx context.Context, sqlStr string) *sql.Stmt {
+	if ctx.Value(sqliteKeptKey{}) == nil {
+		return nil
+	}
+	if stmt, ok := s.kept.Load(sqlStr); ok {
+		return stmt.(*sql.Stmt)
+	}
+	stmt, err := s.db.PrepareContext(ctx, sqlitedialect.Translate(sqlStr))
+	if err != nil {
+		return nil
+	}
+	if first, ok := s.kept.LoadOrStore(sqlStr, stmt); ok {
+		_ = stmt.Close()
+		return first.(*sql.Stmt)
+	}
+	return stmt
+}
 
 func (s *sqliteStorage) Query(ctx context.Context, sqlStr string, args ...any) (Rows, error) {
 	return sqliteQuery(ctx, s.db, sqlStr, args...)
 }
 
 func (s *sqliteStorage) QueryRow(ctx context.Context, sqlStr string, args ...any) ScanRow {
+	if stmt := s.keptStmt(ctx, sqlStr); stmt != nil {
+		return &sqliteScanRow{row: stmt.QueryRowContext(ctx, args...)}
+	}
 	return sqliteQueryRow(ctx, s.db, sqlStr, args...)
 }
 
 func (s *sqliteStorage) Exec(ctx context.Context, sqlStr string, args ...any) (CommandTag, error) {
+	if stmt := s.keptStmt(ctx, sqlStr); stmt != nil {
+		return sqliteResult(stmt.ExecContext(ctx, args...))
+	}
 	return sqliteExec(ctx, s.db, sqlStr, args...)
 }
 

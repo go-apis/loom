@@ -123,44 +123,59 @@ func LoadOperationPlan(ctx context.Context, operationID string) (OperationPlan, 
 // given instance. It returns false for a missing plan. Plans remain readable
 // after LookDone. The caller authorizes access to the requested namespace.
 func (c *Client) OperationPlan(ctx context.Context, aggregate, namespace string, id uuid.UUID, operationID string) (OperationPlan, bool, error) {
-	raw, err := c.readOperationPlan(ctx, c.db, aggregate, namespace, id, operationID)
+	plan, _, found, err := c.operationPlanAt(ctx, aggregate, namespace, id, operationID)
+	return plan, found, err
+}
+
+// operationPlanAt is OperationPlan with the version of the look that may advance it.
+func (c *Client) operationPlanAt(ctx context.Context, aggregate, namespace string, id uuid.UUID, operationID string) (plan OperationPlan, at int, found bool, err error) {
+	raw, at, err := c.readOperationPlanAt(ctx, c.db, aggregate, namespace, id, operationID)
 	if errors.Is(err, ErrNoRows) {
-		return OperationPlan{}, false, nil
+		return OperationPlan{}, 0, false, nil
 	}
 	if err != nil {
-		return OperationPlan{}, false, err
+		return OperationPlan{}, 0, false, err
 	}
-	var plan OperationPlan
 	if err := json.Unmarshal(raw, &plan); err != nil {
-		return OperationPlan{}, false, fmt.Errorf("loom: decode operation plan: %w", err)
+		return OperationPlan{}, 0, false, fmt.Errorf("loom: decode operation plan: %w", err)
 	}
 	if plan.Version != OperationPlanVersion {
-		return OperationPlan{}, false, fmt.Errorf("loom: unsupported operation plan version %d", plan.Version)
+		return OperationPlan{}, 0, false, fmt.Errorf("loom: unsupported operation plan version %d", plan.Version)
 	}
-	return plan, true, nil
+	return plan, at, true, nil
 }
 
 func (c *Client) readOperationPlan(ctx context.Context, q querier, aggregate, namespace string, id uuid.UUID, operationID string) ([]byte, error) {
-	var raw []byte
-	err := q.QueryRow(ctx, `SELECT plan FROM loom_operation_plans
-		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`,
-		c.reg.Service, aggregate, namespace, id, operationID).Scan(&raw)
+	raw, _, err := c.readOperationPlanAt(ctx, q, aggregate, namespace, id, operationID)
 	return raw, err
 }
 
-func (c *Client) writeOperationPlan(ctx context.Context, tx Tx, l dueLook, plan *operationPlanDraft) error {
+func (c *Client) readOperationPlanAt(ctx context.Context, q querier, aggregate, namespace string, id uuid.UUID, operationID string) (raw []byte, at int, err error) {
+	err = q.QueryRow(ctx, `SELECT p.plan, `+planVersionSQL+` FROM loom_operation_plans p LEFT JOIN `+planRunSQL+`
+		WHERE p.service=$1 AND p.aggregate_type=$2 AND p.namespace=$3 AND p.aggregate_id=$4 AND p.operation_id=$5`,
+		c.reg.Service, aggregate, namespace, id, operationID).Scan(&raw, &at)
+	return raw, at, err
+}
+
+// writeOperationPlan freezes the plan at the version of the look. If the same plan is frozen
+// already, it keeps its version, and the look may advance it only if that is its own. advances
+// says that it changes the run: AdvanceOperation had only the look's copy, and could not tell.
+func (c *Client) writeOperationPlan(ctx context.Context, tx Tx, l dueLook, plan *operationPlanDraft, advances bool) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO loom_operation_plans (service, aggregate_type, namespace, aggregate_id, operation_id, plan, definition_version)
 		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (service, aggregate_type, namespace, aggregate_id, operation_id) DO NOTHING`,
 		c.reg.Service, l.aggregate, l.namespace, l.id, plan.id, plan.raw, l.version)
 	if err != nil || tag.RowsAffected() != 0 {
 		return err
 	}
-	prior, err := c.readOperationPlan(ctx, tx, l.aggregate, l.namespace, l.id, plan.id)
+	prior, at, err := c.readOperationPlanAt(ctx, tx, l.aggregate, l.namespace, l.id, plan.id)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(prior, plan.raw) {
 		return fmt.Errorf("%w: %q", ErrOperationPlanConflict, plan.id)
+	}
+	if look := versionOf(l.version); advances && at != look {
+		return fmt.Errorf("loom: operation %q: %s", plan.id, otherVersion(at, look))
 	}
 	return nil
 }

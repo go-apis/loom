@@ -2,7 +2,7 @@
 title: "ADR 0010 — a newer generation takes the process lease"
 status: accepted
 date: 2026-11-01
-summary: An instance with a generation (Config.Generation, else LOOM_GENERATION set by the deploy, else the Cloud Run revision's createTime; amended 2026-11-01, no longer the sequence in K_REVISION) names it on its process-lease session; a follower of a strictly newer generation asks the leader to yield (NOTIFY), the leader drains its in-flight reaction and releases, and a leader that does not answer within two polls has its session ended; equal, older or unnamed never preempts; no generation is the election as before. Amended 2026-11-18: a run of events a process ignores is passed in one guarded checkpoint write.
+summary: An instance with a generation (Config.Generation, else LOOM_GENERATION set by the deploy, else the Cloud Run revision's createTime; amended 2026-11-01, no longer the sequence in K_REVISION) names it on its process-lease session; a follower of a strictly newer generation asks the leader to yield (NOTIFY), the leader drains its in-flight reaction and releases, and a leader that does not answer within two polls has its session ended; equal, older or unnamed never preempts; no generation is the election as before. Amended 2026-11-18: a run of events a process ignores is passed in one guarded checkpoint write. Amended 2026-12-29: a leader that stops drains its in-flight reaction too before it releases.
 ---
 
 # ADR 0010 — a newer generation takes the process lease
@@ -288,3 +288,22 @@ The generation mechanism fully replaced the revision sequence approach,
 so the deprecated export is no longer available. Services using loom
 should rely on the generation mechanism described in the 2026-11-01
 amendment and do not need `RevisionSequence`.
+
+## Amendment 2026-12-29 — a leader that stops hands over the same way
+
+Up to v0.223.0 a leader released the lease as soon as its context ended, also
+in the middle of step 3 above. A follower that was there took it while the old
+leader was still to write its checkpoint, so it reacted to the same event again
+and repeated the commands that had committed.
+
+Now a leader that stops does what one that yields does (`drain`), with a
+generation or without: it clears its leader flag, waits for the process steps in
+flight, at most `handoverDrain` (30s), and then unlocks. Nor does a stop cut the
+wait of a yielding leader short. With a generation it marks its session yielding
+as well, so that a newer follower waits for it. `Close` waits for that too, for
+as long as its context allows, and names `process lease` in `CloseError.Running`
+beside the process.
+
+The hand-over is still at-least-once if the leader's process or its lease session
+dies before the checkpoint, if that takes longer than 30s, or if the
+leader is a v0.223.0 or older.

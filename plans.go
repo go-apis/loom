@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -379,15 +380,19 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 	}
 	undo := func() { _ = sp.Rollback(context.WithoutCancel(ctx)) }
 
-	effects := &plannedEffects{}
+	outer, _ := ctx.Value(effectScopeKey{}).(*effectScope)
+	es := &effectScope{c: c, p: p, plan: &plannedEffects{}, outer: outer}
 	rctx := withTxReader(ctx, c, sp)
-	rctx = context.WithValue(rctx, effectScopeKey{}, &effectScope{c: c, p: p, plan: effects})
+	rctx = context.WithValue(rctx, effectScopeKey{}, es)
 	cmds, err := p.React(rctx, e.evt)
+	es.mu.Lock()
+	reached := slices.Clone(es.plan.reached)
+	es.mu.Unlock()
 	switch {
-	case len(effects.reached) > 0:
+	case len(reached) > 0:
 		// whatever it answered, it answered without the call's result
 		undo()
-		pr.Outcome, pr.Calls = OutcomeCalls, effects.reached
+		pr.Outcome, pr.Calls = OutcomeCalls, reached
 		pr.Detail = "what it does next depends on what the call answers, and a plan does not make the call"
 		return
 	case err != nil:

@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS loom_dedup (
 	at        timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (service, process, event_key)
 );
+-- event says which event with that number the receipt is of (letterEvent.id). NULL is from an
+-- older Loom, or of a letter that does not say it
+ALTER TABLE loom_dedup ADD COLUMN IF NOT EXISTS event text;
+-- dismissed: a dismissal left it, and nothing with that number was settled
+ALTER TABLE loom_dedup ADD COLUMN IF NOT EXISTS dismissed boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS loom_records (
 	service     text NOT NULL,
@@ -120,9 +125,15 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
 -- the due order, so that a page of a large backlog is read from its place,
--- also where many rows are due at the same time; and the rows that fire
-CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
+-- also where many rows are due at the same time; and the rows that fire.
+-- An entry has room for about 2,700 bytes, so this one has only the beginning of a
+-- key, and a hash of it, and no row of a service with a very long name (timerOrdered):
+-- then it takes what the primary key takes
+CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, (left(key, 100)), (hashtextextended(key, 0))) WHERE octet_length(service) < 1000;
 CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
+-- the rows of each lane (timer_lane.go), claimed ones first: a claim asks whether any goes before its own.
+-- The hash stands for the service, the instance and its namespace, of any length
+CREATE INDEX IF NOT EXISTS loom_timers_lane ON loom_timers ((hashtextextended(service || ' ' || COALESCE(command->>'aggregate_id', command->'event'->>'aggregate_id', '') || ' ' || COALESCE(command->>'namespace', command->'event'->>'namespace', namespace), 0)), (COALESCE(meta->>'claimed_until', 'waits')), fire_at, (left(key, 100)), (hashtextextended(key, 0)));
 
 CREATE TABLE IF NOT EXISTS loom_idempotency (
 	service text NOT NULL,
@@ -241,8 +252,11 @@ CREATE TABLE IF NOT EXISTS loom_operation_plans (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
 -- the version of the look that froze the plan. Not part of plan, whose bytes
--- an exact replay compares. The row is never updated
+-- an exact replay compares. Neither is ever updated
 ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS definition_version int;
+-- the version that a migration of the instance moved the plan to before its first
+-- run. NULL means none did. Once it has a run, that one's advanced_by comes first
+ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS advanced_by int;
 
 CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	service        text NOT NULL,
@@ -296,10 +310,11 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
 
--- the version of a delivery that is not finished, by process and event (the
--- event_key of loom_dedup). Only for processes that declare @v. Version 0 is
--- not one: the delivery was dismissed before its process had passed the event,
--- and the row goes once it has
+-- the version of a delivery, by process and event (the event_key of
+-- loom_dedup), for processes that declare @v and for retries and redrives.
+-- Below 0 it was settled at that version, and 0 is not one: the delivery was
+-- dismissed. Such a row goes once its process has passed the event and no dead
+-- letter or retry names it
 CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	service   text NOT NULL,
 	process   text NOT NULL,
@@ -307,6 +322,21 @@ CREATE TABLE IF NOT EXISTS loom_delivery_versions (
 	version   int NOT NULL,
 	began_at  timestamptz NOT NULL,
 	PRIMARY KEY (service, process, event_key)
+);
+
+-- the attempts at a delivery that have dispatched, or that go on for a while after a
+-- call, and have not ended. With loom_effects.ended it says that nobody may move the
+-- delivery. Each attempt writes, renews and deletes its own row. One that a process left
+-- which died counts until alive_until, and anybody may delete it then. The attempt
+-- 'unlisted' is a marker for all those without versions that may have dispatched without a
+-- row. It lapses, and each new one deletes a few that have
+CREATE TABLE IF NOT EXISTS loom_delivery_attempts (
+	service     text NOT NULL,
+	process     text NOT NULL,
+	event_key   text NOT NULL,
+	attempt     text NOT NULL,
+	alive_until timestamptz NOT NULL,
+	PRIMARY KEY (service, process, event_key, attempt)
 );
 
 -- one record for each migration of an operation's policy. revision is the
@@ -502,6 +532,9 @@ ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_until timestamptz;
 -- the version of the delivery that the effect is of, which a fork's copy of
 -- the delivery goes on at. NULL means version 1, as in loom_loop_due
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS definition_version int;
+-- ended is how many of the attempts belong to an attempt at the delivery that has
+-- ended. NULL is from an older Loom, which does not say
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS ended int;
 
 CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

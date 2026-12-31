@@ -6,7 +6,9 @@ resource calls, timers, batches, the relay, projections, processes, bus
 deliveries, elections, the watchdog, the listener, retention and series
 maintenance. A call that writes and that a caller has under way, such as `Dispatch`
 or `RedriveDeadLetter`, is waited for too, and is not canceled. So whatever it does
-outside is still recorded. Then it closes the SQLite file that `Config.SQLitePath` named, and
+outside is still recorded. So is a timer, a look, a batch item, a process's reaction or a `Client.Every` function that was
+running and ended without an error, however long the store takes for that. The instance that leads the service's processes gives
+the lead up only after that, or after 30 seconds, so no other instance reacts to the same event meanwhile. Then it closes the SQLite file that `Config.SQLitePath` named, and
 last gives up the controller lock of a local resource driver.
 
 ## Order for a server
@@ -45,7 +47,7 @@ pool.Close()
 
 - `nil`: nothing of the client runs any more, and its store is closed.
 - A `*loom.CloseError`: `ctx` ended first. `Running` names what still runs, such
-  as `timers`, `loops`, `redrive` or `process:billing`, and `errors.Is` finds the context's
+  as `timers`, `loops`, `redrive` or `process:billing` (and `process lease` with that, which it still holds for it), and `errors.Is` finds the context's
   error. The store is still open and the controller lock is held, so no second
   controller with a local driver can start. On SQLite no other client takes a timer
   that this one still fires. Call `Close` again to go on waiting.
@@ -95,7 +97,7 @@ with another context is refused.
 Whatever only reads is not refused. On SQLite it returns `loom.ErrClosed` once the file
 is closed. On PostgreSQL it goes on working for as long as your pool is open. A read of
 archived events may still fill the cache in `Config.Cache.ArchiveDisk`. `Rewrap` takes
-a pool and not a client, so no `Close` concerns it.
+a pool and `RewrapKeys` a pool or a file, and neither a client, so no `Close` concerns them.
 
 ## Only canceling the context
 
@@ -108,12 +110,18 @@ is gone. That is why step 2 comes before step 5.
 
 ## Back up a SQLite store
 
-With the service stopped:
+The file holds every service that uses it. With all of them stopped:
 
 1. Stop everything else that has the file open: other clients, a `sqlite3` shell.
    SQLite folds its log into the main file only when the last connection closes.
 2. Call `Close`, and go on only if it returned `nil`. After a `CloseError` the newest
-   events may be in `loom.db-wal` alone.
+   events may be in `loom.db-wal` alone. **`v0.223.0` has no `Close`**: cancel the context of
+   `Start`, and wait until the process has ended. It leaves events in `loom.db-wal`, so fold them in:
+
+   ```sh
+   sqlite3 loom.db 'PRAGMA wal_checkpoint(TRUNCATE);'
+   ```
+
 3. Check that there is no `loom.db-wal` beside the file. If there is one, something
    still has the file open, or did when it crashed.
 4. Copy `loom.db`. It alone holds every event up to the newest.

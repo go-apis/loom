@@ -64,7 +64,8 @@ type Config struct {
 	Logger   *slog.Logger
 
 	// Keys wraps per-stream data keys for @pii fields. Required when the
-	// schema declares any @pii field; see LocalKeys.
+	// schema declares any @pii field; see LocalKeys, and MultiKeys to move
+	// from one master key to another, in the steps that Rewrap has.
 	Keys KeyWrapper
 
 	// Blobs stores uploaded files. Required when the schema declares any
@@ -89,26 +90,42 @@ type Config struct {
 	// connection. Default: half the pool's MaxConns, floor 2.
 	//
 	// A process step that reacts may hold a connection and wait for another, as
-	// a timer may, so the two share the pool (TimerConcurrency, docs/cloud-run.md).
-	// By default fewer processes react at once than this if the pool is small. If
-	// it is set, Start refuses a pool without room for that many beside a timer.
+	// a timer may (docs/cloud-run.md). If this is set above 1, Start refuses a pool without room
+	// for that many beside one timer.
 	// Only as many count as there are processes of the service's own events.
 	StepConcurrency int
 
-	// TimerConcurrency is how many due timers one client fires at a time:
-	// commands from At and After, schedules, Every functions and @retry
-	// reactions together. One that hangs takes one of these and delays none
-	// of the others while another is free. Commands to the same aggregate
+	// TimerConcurrency is how many due timers one client fires at a time.
+	//
+	// Whatever it is, also for one timer at a time: a handler, a reaction or any
+	// other code must not wait, inside an open transaction, for something that a
+	// timer or a process has to do first. The store cannot see such a wait, and it
+	// can last for ever. Two examples: the transaction holds the row of a timer
+	// that another timer cancels too, which then takes the only slot; or it cancels
+	// more than 500 earlier timers of one instance and waits for a later one.
+	// v0.223.0 got through both, so look for such code before you upgrade. Commit
+	// first, then wait (docs/cloud-run.md, "Waits inside a transaction").
+	//
+	// Timers are commands from At and After, schedules, Every functions and @retry
+	// reactions together. Zero (the default) is one, on every pool and on both
+	// stores: each waits until the one before it has ended, so one that hangs
+	// delays all the rest.
+	//
+	// Set it above 1 to fire them side by side. One that hangs then takes one of
+	// these and delays none of the others while another is free. Functions and
+	// reactions that run at once must guard what they share. Commands to the same aggregate
 	// instance keep their due order, and so do an instance's events that one
 	// process retries. On SQLite, which has one writer, commands take turns
-	// whatever this says. 1 fires everything in turn.
+	// whatever this says.
 	//
-	// Each timer that fires may hold a connection, so Start refuses a pool
-	// with fewer than this many, one for a process step, one more to work with,
-	// and those the client keeps for as long as it runs (docs/cloud-run.md). At
-	// 1 the timer and the process steps can take turns, and need one less. Zero
-	// (the default) takes half the pool's MaxConns, at most 8, and no more than
-	// fit. On SQLite, where Loom opens the connections, that is 5.
+	// As many processes react at once as Config.StepConcurrency says, whatever
+	// this is. If more than one timer fires, each of them and each reaction may
+	// hold two connections. What does not fit beside one connection to work with,
+	// and those the client keeps for as long as it runs, is lowered, to 1 at the
+	// least: Start logs a warning that says to what, and which MaxConns would do
+	// (docs/cloud-run.md). Reactions to events of another service, redrives of
+	// RedriveLadder and the looks of loops come on top: add 2 to MaxConns for each
+	// that can run at once. On SQLite Loom opens the connections, and any number fits.
 	TimerConcurrency int
 
 	// RunnerIdlePoll is how long a projection or process runner with
@@ -146,7 +163,8 @@ type Config struct {
 	// redrive, at which a process or timer dead letter is redriven before
 	// OnDeadLetter is called: []time.Duration{time.Minute, 10 *
 	// time.Minute} redrives a letter a minute after it parks and ten
-	// minutes after that, then reports it. Empty (the default) redrives
+	// minutes after that, then reports it. A reaction that panicked in its
+	// last @retry attempt is reported at once. Empty (the default) redrives
 	// nothing on its own.
 	RedriveLadder []time.Duration
 
@@ -313,6 +331,14 @@ type Client struct {
 	cacheAggregates map[string]bool
 	entityCache     byteCache
 	cacheEntities   map[string]*entityReuse
+	wideLanes       sync.Map // by timerOwner: whether its timers share a lane (timer_lane.go)
+	ownedOnce       sync.Once
+	owned           map[timerOwner][]*CommandDef // the commands of each owner (ownedCommands)
+	widened         atomic.Int64                 // how often an owner was added to those that share a lane (widen)
+	spelled         atomic.Pointer[[]string]     // the commands that say otherwise than CommandBase where they go; nil until asked (askedCommands)
+	timerSizes      timerSizes                   // of a test; zero for those in timer_backlog.go
+	stopGrace       time.Duration                // timerStopGrace, but in a test
+	leaseDrain      time.Duration                // handoverDrain, but in a test
 	db              Storage
 	// pool is the raw pool db wraps, kept for the one piece of Postgres
 	// session machinery (migrateLock) that must key and operate on the
@@ -336,7 +362,7 @@ type Client struct {
 	stepSem          chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
 	stepsAsked       bool          // Config.StepConcurrency was set, and not taken from the pool
 	shares           *poolShares   // what timers and reactions may take of the pool; nil until Start (pool_shares.go)
-	timerConcurrency int           // Config.TimerConcurrency; 0 for what fits the pool
+	timerConcurrency int           // Config.TimerConcurrency; 0 for one
 	runnerIdlePoll   time.Duration // Config.RunnerIdlePoll
 	checkpointEvery  time.Duration // Config.CheckpointEvery
 	posMu            sync.Mutex    // guards positions
@@ -387,6 +413,8 @@ type Client struct {
 	// background-work hooks (hooks.go)
 	onDeadLetter    func(context.Context, DeadLetter)
 	redriveLease    time.Duration
+	attemptLease    time.Duration
+	attemptsSwept   atomic.Int64 // when, in Unix nanoseconds (sweepAttemptsDue)
 	onRunnerLag     func(context.Context, RunnerLag)
 	onEffectInDoubt func(context.Context, EffectRecord)
 	onLoopActing    func(context.Context, LoopActing)
@@ -559,7 +587,7 @@ func New(cfg Config) (*Client, error) {
 		sqlite:            sdb,
 		bus:               cfg.Bus,
 		reg:               cfg.Registry,
-		log:               cfg.Logger.With("service", cfg.Registry.Service),
+		log:               slog.New(serviceLog{cfg.Logger.Handler()}).With("service", cfg.Registry.Service),
 		readerNudge:       make(chan struct{}, 1),
 		fan:               &logFanout{},
 		relayNudge:        make(chan struct{}, 1),
@@ -570,6 +598,8 @@ func New(cfg Config) (*Client, error) {
 		meshTenant:        cfg.MeshTenant,
 		meshSecret:        cfg.MeshHookSecret,
 		timerConcurrency:  cfg.TimerConcurrency,
+		stopGrace:         timerStopGrace,
+		leaseDrain:        handoverDrain,
 		runnerIdlePoll:    cfg.RunnerIdlePoll,
 		checkpointEvery:   cfg.CheckpointEvery,
 		watchers:          map[chan struct{}]bool{},
@@ -590,6 +620,7 @@ func New(cfg Config) (*Client, error) {
 		onLoopActing:      cfg.OnLoopActing,
 		ladder:            cfg.RedriveLadder,
 		redriveLease:      redriveLease,
+		attemptLease:      attemptLease,
 		lagThreshold:      cfg.RunnerLagThreshold,
 		seriesAhead:       cfg.SeriesPartitionAhead,
 		gen:               generationFrom(cfg.Generation, cfg.Revision),

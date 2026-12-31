@@ -108,12 +108,14 @@ Rules enforced at parse/validate time:
   They land on `AggregateDef.Version`, `.Looks` and `.Migrations`, and on
   `ReactorDef.Version` and `.Carried`. The insert that creates a loop's row
   pins the current version (`loom_loop_due.definition_version`,
-  `newLoopVersion`), and a plan takes that of the look that froze it
-  (`loom_operation_plans.definition_version`). Only a migration changes the first, and
+  `newLoopVersion`), or that of a plan that the instance left open as it ended
+  (`newLoopVersionSQL`). A plan takes that of the look that froze it
+  (`loom_operation_plans.definition_version`), and no look of another advances it. Only a migration changes the first, and
   none changes the second. Null means version 1. `Client.MigrateWorkflow`
   (`workflow_migration.go`) runs the registered function under the row's lease, with the
-  lock on the row only where a look settles, and compares there what it read before. An operation goes on at
-  `loom_operation_runs.advanced_by`. `loom_workflow_audit` has the record. `runLook` takes the look, deadlines, agents and resources of that version
+  lock on the row only where a look settles, and compares there what it read before. It is refused after an event that its inspection
+  did not have, and tells the next look of one that is not on the row. An operation goes on at
+  `loom_operation_runs.advanced_by`, or before its first run at that of its plan. `loom_workflow_audit` has the record. `runLook` takes the look, deadlines, agents and resources of that version
   (`AggregateDef.ForVersion`). If the build has none, it holds the row
   (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
   said before, for the build that releases it. Election does not look at versions.
@@ -126,9 +128,13 @@ Rules enforced at parse/validate time:
   the policy. Null means that of the plan, also after a return to it. The run's revision
   fences a look that raced it, and an attempt keeps the revision that it began with.
   A process that declares a version writes that of a delivery to
-  `loom_delivery_versions` before the reaction, and removes it with the write that finishes
-  the delivery (`workflow_delivery.go`). Retries and redrives take the reaction and
-  effects of that version (`ReactorDef.reactionAt`). If the build has none, the delivery
+  `loom_delivery_versions` before the reaction (`workflow_delivery.go`). Whoever settles the
+  delivery says so in the row, which stays until the checkpoint has passed the event and no dead
+  letter or retry names it. The claim of an effect and a dispatch hold only while the row is at the
+  attempt's version, so an attempt whose delivery was moved or settled gets `ErrDeliveryLost`,
+  and a move is refused while an attempt that has acted has not ended
+  (`workflow_attempt.go`). Retries and redrives take the reaction and
+  effects of that version (`ReactorDef.reactionTo`). If the build has none, or it does not subscribe to the event, or an event of the log is another service's there (`reactsToLogged`), the delivery
   is a dead letter with the code `no_workflow_handler`. `Client.RedriveDeadLetterAs`
   (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt.
   A dismissal before the checkpoint has passed the event leaves version 0 there, and a later
@@ -375,7 +381,9 @@ generated switches, folds from generated assignments.
   generated hash of the state's fields, and with the version that was written
   for. Both reads load it only if the shape is this build's and that version is
   the row's, which an older build's upsert breaks. Any other snapshot, and one
-  from before shapes, is ignored until the next due write replaces it
+  from before shapes, is ignored until the next due write replaces it. If a
+  sealed value of the stream or its key does not open, one from before shapes is loaded
+  after all, as v0.223.0 does, and no snapshot is saved from that state
   ([docs/notes/snapshot-shape.md](docs/notes/snapshot-shape.md)). Where
   generated code has no `StateShape`, the Go type of the state is hashed by
   reflection. A changed fold with the same fields is not detected.
@@ -755,8 +763,11 @@ generated switches, folds from generated assignments.
   the dispatches queued on the lock hold the pool, and a policy read on
   the pool hung mesh-api on 2026-10-30. A service's own handler can still
   read through a client that it holds, and an `Every` function can open a
-  transaction, so timers and process reactions share a bounded part of the
-  pool that always leaves one connection (`pool_shares.go`).
+  transaction. So one timer fires at a time, unless `Config.TimerConcurrency` asks for more, and beside it as many processes
+  react as in v0.223.0. Neither ever waits for the other's place. More timers fire at once only on a pool with room for all
+  that they and the reactions may hold (`pool_shares.go`, [the rule](docs/cloud-run.md#postgres-connections)). That is not
+  the default on any pool: two timers may also wait for each other through what their own code waits for, and
+  no count of connections can rule that out.
 - **The log lock is waited for with a deadline** (`Config.LogLockWait`,
   default 15s). A unit holds it for milliseconds; one that holds it for
   longer is stuck on something outside its transaction, and unbounded,
@@ -838,7 +849,8 @@ generated switches, folds from generated assignments.
   failure parks the event to `loom_dead_letters` in park's shape
   (actual immediate and durable attempts, runner `process:<name>`) and
   deletes the row in the same transaction. Keying by (process, event) makes it converge: arming
-  inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
+  inserts `ON CONFLICT DO NOTHING` (if an ordinary timer has that key by `WithKey`, it
+  stays and the event parks), and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
   like timers, not only the process leader — the lease is the election. **Visible while it waits**: between the immediate attempts
@@ -873,7 +885,8 @@ generated switches, folds from generated assignments.
   on the watchdog goroutine; a panic is recovered and logged.
   - **Redrive ladder** (`Config.RedriveLadder []time.Duration`): a
     process or timer letter parks with `redrive_at = now + ladder[0]`;
-    the watchdog redrives due letters (`RedriveDeadLetter`), and each
+    the watchdog redrives due letters (`RedriveDeadLetter`), looks just before each
+    reaction whether it still has the lease it began the sweep with, and leaves the rest to the next leader if not. Each
     failure bumps `redrives` and sets the next step, or `NULL` when the
     ladder is spent (or the error is Persistent). A live submission lease
     moves `redrive_at` to lease expiry without spending the step. A letter
@@ -886,9 +899,17 @@ generated switches, folds from generated assignments.
     its letter first (`redrive_claim`, `redriving_until`), renews the claim
     while it runs and is canceled if it cannot, and deletes the letter only
     under that claim; a dismissal refuses a claimed letter. Both take the row,
-    so there is one outcome. Effects are left alone and named in the answer.
-    @pii values are sealed in the record's envelope and replaced in its error
-    before it is written, since a Shred cannot reach a text. The records are
+    so there is one outcome. The effects and dispatches of a redrive ask for the
+    claim in their own statement or transaction (`attempt.fence`, `ownsLetter`),
+    so one that went on after its lease changes nothing. All lock the letter
+    first, then the delivery's row, then write its receipt. Effects are left alone and named in the answer.
+    @pii values are sealed in the record's envelope, with the key that was read and
+    never a new one. Those that are recognised in its error are replaced
+    before it is written, since a Shred cannot reach a text; a search cannot recognise every
+    form, so a text can still hold one. Whatever stores an
+    error of work on @pii values does the same (`hiddenError`), and whatever copies a
+    stored text into another record looks through it again, or withholds it if the
+    values cannot be read (`storedTexts`). The records are
     kept until `Reset`.
   - **OnDeadLetter(ctx, DeadLetter)**: called once for each letter with
     `redrive_at IS NULL` (ladder spent, Persistent, no ladder, or a runner
@@ -999,15 +1020,21 @@ generated switches, folds from generated assignments.
   + target) so redelivered reactions overwrite; `loom.CancelTimer` deletes
   by the same key. The runner (`timer_runner.go`) goes **claim -> commit ->
   fire**, and no transaction is open while it dispatches (ADR 0002). It fires
-  up to `Config.TimerConcurrency` rows side by side, so one whose call hangs
-  holds only its own slot. A row is claimed by the goroutine that fires it,
-  once it has a slot and a share of the pool (`pool_shares.go`): one
+  one row at a time, or up to `Config.TimerConcurrency` side by side if that is
+  set, and then one whose call hangs holds only its own slot. A row is claimed by the goroutine that fires it,
+  once it has a slot (`pool_shares.go`): one
   autocommitted statement moves its `fire_at` 5 minutes on, if the row is
-  still as it was read (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
+  still as it was read and the first of its lane (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
   separates concurrent pollers only while that statement runs; after it, the
   pushed-out `fire_at` keeps them apart. What waits for a slot is unclaimed
   and spends no lease. Rows of one aggregate instance share a **lane**, which
   fires one at a time in due order, also across processes; lanes take turns.
+  The claim is what keeps that order (`timer_lane.go`): a row's lane is that of
+  the command it has now, also after its key was armed again for another one.
+  On Postgres a row that another transaction holds locked holds up its lane for 30 seconds, and is
+  passed over then (`timer_locked.go`).
+  All timers of an aggregate share one lane if one of its commands is written by hand with
+  a `CommandTarget` or JSON methods of its own.
   What is due is read a page at a time and a bounded part is remembered, so
   the cost of a fire does not grow with the backlog (`timer_backlog.go`, which
   also says what a row that is written late may wait for). Each claimed timer
@@ -1075,6 +1102,12 @@ generated switches, folds from generated assignments.
 - **PII encryption** (`loom_keys`): `@pii` fields are sealed with
   AES-256-GCM under a per-stream data key wrapped by a `KeyWrapper`
   (`LocalKeys` master key today; a KMS wrapper is the same interface).
+  `MultiKeys` opens the keys of several, to move from one to another: a
+  refusal goes on to the next wrapper, and a failure that passes
+  (`ErrKeysUnavailable`, the end of a context) is returned at once, or an
+  outage of the right one would read like damaged data (`multi_keys.go`).
+  A rewrap of the stored keys is safe beside running services only as one
+  step of a sequence ([runbook](docs/notes/key-move.md)).
   Sealing happens at every rest boundary — log, snapshots, read models,
   records, parked dead letters — and opening happens on folds and typed
   reads (`Load`/`Entity`/`Record` and their GET endpoints). Raw list

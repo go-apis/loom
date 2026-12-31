@@ -229,7 +229,7 @@ func (c *Client) noteParent(ctx context.Context, tx Tx, parent ChildRef, notes [
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_at, outside_at, child_notes, event_version, outside_version, definition_version)
-		VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), clock_timestamp(), $5, 1, 1, $7)
+		VALUES ($1,$2,$3,$4, clock_timestamp(), clock_timestamp(), clock_timestamp(), $5, 1, 1, `+c.newLoopVersionSQL(parent.Aggregate, "$7")+`)
 		ON CONFLICT (service, aggregate_type, namespace, aggregate_id) DO UPDATE
 		SET child_notes = `+appendNotes+`,
 		    event_at = clock_timestamp(), outside_at = clock_timestamp(),

@@ -102,7 +102,7 @@ type recordedAction struct {
 // It dispatches nothing and writes nothing. Build, Supports and the registered
 // migration are the product's code, which Loom cannot keep from making calls of
 // their own. Use it on a service's client, or on that of a replay
-// (loomtest.OpenReplay) with a captured fixture.
+// (loomtest.OpenReplay) with a captured fixture, which is a trial and has gaps yet.
 //
 // It fails for an operation that has not joined, for one whose history does not
 // go back to its first turn (ErrOperationHistoryGap), and without a registered

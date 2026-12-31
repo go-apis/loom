@@ -66,6 +66,8 @@ func (c *Client) ClearAggregateCache() { c.stateCache.clear() }
 type foldSource struct {
 	last      int64
 	protected bool
+	old       bool  // folded from a snapshot of v0.223.0 (foldState); protected then too
+	shut      error // what Loom's own decryption answered if that failed, as it is and not wrapped (foldStateOnce)
 }
 
 // Every public read checks the authoritative stream head. global_seq is a

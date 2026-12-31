@@ -31,6 +31,10 @@ type Validator interface {
 
 // After Close it returns ErrClosed.
 func (c *Client) Dispatch(ctx context.Context, cmds ...Command) error {
+	ctx, err := c.fenceDispatch(ctx)
+	if err != nil {
+		return err
+	}
 	return c.dispatch(ctx, nil, nil, cmds...)
 }
 
@@ -75,12 +79,14 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	stored := keyUseOf(ctx) != nil // the commands were opened, by a caller who can do it again
 	for attempt, replaced := 0, 0; attempt <= c.retries; attempt++ {
 		err = c.dispatchOnce(ctx, cmds, prepare, settle)
-		if replaced++; errors.Is(err, errKeyReplaced) && !stored && replaced < keyAttempts {
+		// dispatchOnce answers this one as it is. An error of the service is not asked what it is: it can answer the caller only once.
+		if replaced++; err == errKeyReplaced && !stored && replaced < keyAttempts {
 			attempt--
 			continue
 		}
+		said := asked(err)
 		var stuck *LogLockError
-		if errors.As(err, &stuck) {
+		if errors.As(said, &stuck) {
 			// the unit's transaction is rolled back and its connection
 			// returned: name the holder now, loudly
 			stuck.Holder = c.logLockHolder()
@@ -90,7 +96,7 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 			return err
 		}
 		var conflict *ConflictError
-		if !errors.As(err, &conflict) {
+		if !errors.As(said, &conflict) {
 			return err
 		}
 		c.tel.count(ctx, c.tel.conflicts, 1)
@@ -112,12 +118,21 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 		meta.CorrelationID = uuid.NewString()
 	}
 	ctx, floors := c.trackFloors(ctx)
+	of := attemptDispatchOf(ctx)
+	if of != nil {
+		of.asked, of.began = false, c.workflowNow() // an earlier try was rolled back
+	}
 
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if of == nil { // a dispatch that the reaction makes itself is asked with its attempt
+		if err := c.ownsLetter(ctx, tx); err != nil {
+			return err
+		}
+	}
 	// handlers and policies read on this transaction: it holds the log
 	// lock from its first append, so a read that waited for a pooled
 	// connection would wait on the dispatches queued behind that lock
@@ -139,9 +154,24 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 
 	var published, batched bool
 	if run {
+		if of != nil && of.a.version > 0 {
+			if err := of.note(ctx, tx); err != nil {
+				return err
+			}
+		}
 		published, batched, err = c.runUnit(ctx, tx, cmds, meta, nil)
 		if err != nil {
 			return err
+		}
+		if of != nil && !of.asked {
+			if err := of.ask(ctx, tx, `''`); err != nil {
+				return err
+			}
+		}
+		if of != nil {
+			if err := of.commits(ctx, tx); err != nil {
+				return err
+			}
 		}
 	}
 	if settle != nil {
@@ -156,7 +186,10 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	// on the log lock. Other instances are told after commit, coalesced
 	// (notifyLog); a crash between commit and that notify leaves them to
 	// their poll, as for any lost wake.
-	if err := tx.Commit(ctx); err != nil {
+	commit, cancel := c.committing(ctx)
+	err = tx.Commit(commit)
+	cancel()
+	if err != nil {
 		return err
 	}
 	c.floorsCommitted(floors)
@@ -248,6 +281,9 @@ func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metada
 					if !contains(p.Events, evt.Type) {
 						continue
 					}
+					if err := ctx.Err(); err != nil {
+						return false, false, err
+					}
 					followups, err := p.React(ctx, evt)
 					if err != nil {
 						return false, false, fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
@@ -280,7 +316,8 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, fmt.Errorf("loom: command %s has no namespace", cmdName)
 	}
 
-	state, version, err := c.loadState(ctx, tx, agg, namespace, id)
+	source := foldSource{protected: true} // so that no event is looked up for it
+	state, version, err := c.foldState(ctx, tx, agg, namespace, id, &source)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +325,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil { // it may have ended while the state was read
+		return nil, err
+	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", cmdName, err)
@@ -332,7 +372,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	// held (see appendEvents, sealSnapshot).
 	needSnapshot := false
 	var sealedSnapshot []byte
-	if agg.SnapshotEvery > 0 {
+	if agg.SnapshotEvery > 0 && !source.old {
 		first := events[0].Version - 1
 		if version/agg.SnapshotEvery > first/agg.SnapshotEvery {
 			needSnapshot = true
@@ -403,6 +443,9 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil { // it may have ended while the state was read
+		return nil, err
+	}
 	payloads, err := def.Handle(ctx, state, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", def.Name, err)

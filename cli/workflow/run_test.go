@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -105,8 +106,12 @@ func TestWorkflowCommands(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
+		logged, err := c.QueryLog(ctx, loom.LogQuery{Type: "ItemNoted", Ascending: true, Limit: 1})
+		if err != nil || len(logged) != 1 {
+			t.Fatalf("the log has %+v, %v", logged, err)
+		}
 		event, err := json.Marshal(loom.Envelope{Service: "workflow", Namespace: "ns", AggregateType: "Item", AggregateID: id.String(), Version: 1,
-			GlobalSeq: 1, Type: "ItemNoted", SchemaVersion: 1, At: "2026-12-26T10:00:00Z", Data: json.RawMessage(`{}`)})
+			GlobalSeq: logged[0].GlobalSeq, Type: "ItemNoted", SchemaVersion: 1, At: logged[0].At.Format(time.RFC3339Nano), Data: json.RawMessage(`{}`)})
 		if err != nil {
 			t.Fatal(err)
 		}

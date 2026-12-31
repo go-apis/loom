@@ -1,0 +1,142 @@
+Which dead letters v0.223.0 leaves of an event that a process cannot handle, and what a redrive there does with each. TestAnUnreadableLetterStopsNothing has
+the shapes of the first list, and some that no Loom writes. v0.223.0 reads no letter in SQL while its processes run, so none of them stopped a process there.
+Run on 30 December 2026 on `git archive v0.223.0`, with the test below as a file of the root package:
+go test -count=1 -v -run TestZZLetters .
+"p" is a member of the event's data, so the letter has two levels more than p.
+
+An event from the bus, on both stores:
+  parked whole, the redrive ran it and wrote the receipt: p with 996, 997, 998, 999, 1000, 5000 and 9998 levels, p with 3 MB, p twice (the last counts), data null, no service, no number (0), a negative number,
+    the largest number, a service with a quote, a slash and a colon in its name, no aggregate_id, an aggregate_id that is no UUID, an "at" that is no time
+  parked whole, the redrive fails with "exceeded max depth" and the letter stays: p with 9999 levels
+  parked whole, a service of 6000 bytes that do not compress: on SQLite the redrive ran it and wrote the receipt. On PostgreSQL each redrive runs it, cannot write the receipt
+    ("index row size 6040 exceeds btree version 4 maximum 2704 for index loom_dedup_pkey"), and the letter stays
+  parked with its type, service and number alone, the redrive ran an empty event: p with 10000 levels, data that is a list, data that is missing
+  parked as {"type":"Billed"}, the redrive fails and the letter stays: an "at" with a zone of 24 hours
+  a zero byte in p: SQLite parks it whole, and the redrive ran it. PostgreSQL refuses the letter, and the bus is given the error
+
+A retry whose record cannot be read, parked by the runner "retry" with what the record has for its event. It has no redrive there, and the letter stays:
+  a list, a text, a number, null, a word for global_seq, a fraction for global_seq, 2000 levels
+  no event, or a record that is no JSON (PostgreSQL refuses to store such a record): {"retry_key":"loom:retry:process:notify/shop:1"}
+
+The test:
+
+package loom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/e2e"
+)
+
+type anyEvent struct {
+	P json.RawMessage `json:"p"`
+}
+
+type anyBus struct{ handler func(context.Context, *Envelope) error }
+
+func (*anyBus) Publish(context.Context, *Envelope) error { return nil }
+func (b *anyBus) Subscribe(_ context.Context, _ string, h func(context.Context, *Envelope) error) error {
+	b.handler = h
+	return nil
+}
+
+func levels(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+
+func TestZZLetters(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		st := store.Another(t)
+		fails, ran := true, 0
+		bus := &anyBus{}
+		c, err := New(Config{DB: st.DB, SQLitePath: st.SQLitePath, Generation: -1, Bus: bus, Logger: slog.New(slog.DiscardHandler),
+			Registry: &Registry{Service: "shop", Processes: []*ReactorDef{{Name: "notify", Events: []string{"Paid", "Billed"}, From: FromOrigin,
+				React: func(context.Context, *Event) ([]Command, error) {
+					ran++
+					if fails {
+						return nil, Persistent(errors.New("no"))
+					}
+					return nil, nil
+				}}},
+				Events: []*EventDef{{Name: "Paid", SchemaVersion: 1, New: func() any { return &anyEvent{} }}, {Name: "Billed", Service: "billing", SchemaVersion: 1, New: func() any { return &anyEvent{} }}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Migrate(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.subscribeForeign(t.Context(), c.reg.Processes[0], []string{"Billed"}); err != nil {
+			t.Fatal(err)
+		}
+		show := func(name string, err error) {
+			var id int64
+			var runner string
+			var env []byte
+			if e := c.db.QueryRow(t.Context(), `SELECT id, runner, envelope FROM loom_dead_letters ORDER BY id DESC LIMIT 1`).Scan(&id, &runner, &env); e != nil {
+				t.Logf("%s: err %.150v; no letter", name, err)
+				return
+			}
+			fails, ran = false, 0
+			red := c.RedriveDeadLetter(t.Context(), id)
+			var left int
+			_ = c.db.QueryRow(t.Context(), `SELECT count(*) FROM loom_dead_letters`).Scan(&left)
+			receipts := 0
+			_ = c.db.QueryRow(t.Context(), `SELECT count(*) FROM loom_dedup`).Scan(&receipts)
+			t.Logf("%s: err %.150v; letter %s %.260s (%d bytes); redrive ran %d, left %d, receipts %d: %.150v", name, err, runner, env, len(env), ran, left, receipts, red)
+			fails = true
+			_, _ = c.db.Exec(t.Context(), `DELETE FROM loom_dead_letters`)
+			_, _ = c.db.Exec(t.Context(), `DELETE FROM loom_dedup`)
+		}
+		seq := int64(0)
+		send := func(name string, change func(*Envelope)) {
+			seq++
+			env := &Envelope{Service: "billing", Namespace: "ns", AggregateType: "Bill", AggregateID: uuid.NewString(), Version: 1, GlobalSeq: seq, Type: "Billed", SchemaVersion: 1,
+				At: time.Now().UTC().Format(time.RFC3339Nano), Data: json.RawMessage(`{"p":1}`)}
+			change(env)
+			show("made: "+name, bus.handler(t.Context(), env))
+		}
+		data := func(s string) func(*Envelope) { return func(e *Envelope) { e.Data = json.RawMessage(s) } }
+		for _, n := range []int{996, 997, 998, 999, 1000, 5000, 9998, 9999, 10000} {
+			send(fmt.Sprintf("p has %d levels", n), data(`{"p":`+levels(n)+`}`))
+		}
+		send("p large", data(`{"p":"`+strings.Repeat("x", 3<<20)+`"}`))
+		send("data null", data(`null`))
+		send("data list", data(`[1]`))
+		send("data empty", data(``))
+		send("no service", func(e *Envelope) { e.Service = "" })
+		send("no number", func(e *Envelope) { e.GlobalSeq = 0 })
+		send("negative number", func(e *Envelope) { e.GlobalSeq = -5 })
+		send("largest number", func(e *Envelope) { e.GlobalSeq = 1<<63 - 1 })
+		send("odd service", func(e *Envelope) { e.Service = `a/"b":7` })
+		send("long service", func(e *Envelope) {
+			for e.Service = ""; len(e.Service) < 6000; {
+				e.Service += uuid.NewString()
+			}
+		})
+		send("no id", func(e *Envelope) { e.AggregateID = "" })
+		send("odd id", func(e *Envelope) { e.AggregateID = "x" })
+		send("odd time", func(e *Envelope) { e.At = "x" })
+		send("zone of 24 hours", func(e *Envelope) { e.At = "2026-01-01T00:00:00+24:00" })
+		send("zero byte in p", data(`{"p":"\u0000"}`))
+		send("p twice", data(`{"p":1,"p":2}`))
+		// Retries, which are parked with the event that their record names.
+		for name, rec := range map[string]string{"list": `{"event":[1]}`, "text": `{"event":"a"}`, "number": `{"event":5}`, "null": `{"event":null}`, "none": `{}`, "word for a number": `{"event":{"service":"shop","global_seq":"abc"}}`,
+			"fraction": `{"event":{"service":"shop","global_seq":1.5}}`, "deep": `{"event":{"service":"shop","global_seq":1,"p":` + levels(2000) + `}}`, "no JSON": ``} {
+			if _, err := c.db.Exec(t.Context(), `INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at) VALUES ('shop','ns','loom:retry:process:notify/shop:1',$1,$2,'{}',$3)`,
+				retryTimerType, []byte(rec), time.Now().Add(-time.Hour).UTC()); err != nil {
+				t.Logf("retry %s: refused %.90v", name, err)
+				continue
+			}
+			_, err := c.fireDueTimers(t.Context(), 10)
+			show("retry: "+name, err)
+			_, _ = c.db.Exec(t.Context(), `DELETE FROM loom_timers`)
+		}
+	})
+}
