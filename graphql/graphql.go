@@ -305,7 +305,7 @@ func New(cfg Config) (http.Handler, error) {
 			b.gated("mutation", gate{}, true, name)
 		}
 	}
-	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, subGates: b.subGates, settings: b.settings(), operator: b.operator, fieldRules: b.fieldRules}
+	h := &handler{schema: schema, auth: cfg.Auth, policy: cfg.Policy, maxDepth: maxDepth, limits: cfg.Limits, gates: b.gates, subGates: b.subGates, pagedSubs: b.pagedSubs, settings: b.settings(), operator: b.operator, fieldRules: b.fieldRules}
 	if err := h.mountMCP(cfg); err != nil {
 		return nil, err
 	}

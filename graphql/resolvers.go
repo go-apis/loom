@@ -159,6 +159,39 @@ var metaFields = map[string]bool{
 	"__typename": true,
 }
 
+// childFields is the selections of one field under p's own, fragments
+// included.
+func childFields(p gql.ResolveParams, name string) []*ast.Field {
+	var out []*ast.Field
+	var walk func(ss *ast.SelectionSet)
+	walk = func(ss *ast.SelectionSet) {
+		if ss == nil {
+			return
+		}
+		for _, sel := range ss.Selections {
+			switch f := sel.(type) {
+			case *ast.Field:
+				if f.Name != nil && f.Name.Value == name {
+					out = append(out, f)
+				}
+			case *ast.InlineFragment:
+				walk(f.SelectionSet)
+			case *ast.FragmentSpread:
+				if f.Name == nil {
+					continue
+				}
+				if frag, ok := p.Info.Fragments[f.Name.Value]; ok {
+					walk(frag.GetSelectionSet())
+				}
+			}
+		}
+	}
+	for _, fa := range p.Info.FieldASTs {
+		walk(fa.SelectionSet)
+	}
+	return out
+}
+
 // listFields derives the asked state fields from a list field's own
 // top-level selection — fragments resolved like selectedFields, but
 // unlike selectedFields it does not descend into a nested object's

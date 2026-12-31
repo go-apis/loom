@@ -1271,6 +1271,12 @@ re-send the whole list. No delta bookkeeping, so rows entering and
 leaving the filter just work; size it with where/limit (tables, not
 unbounded feeds).
 
+A list longer than one page is `{x}sPaged`: every page in turn, then the
+pages that differ, each under its number. It has a type of its own because
+a bare list of rows cannot say which page it is or that the list got
+shorter. A change still requeries, the whole list this time; only a digest
+of each page is kept between.
+
 A feed is `{x}sAdded`, for `@table` aggregates: each row once, resumable.
 Its cursor is the log position of the aggregate's first event, not a value
 of the row. Positions commit in order, so nothing can appear behind a

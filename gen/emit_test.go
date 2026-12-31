@@ -74,6 +74,8 @@ func TestGraphQL(t *testing.T) {
 		"orderSummarys(namespace: Namespace!, where: [FilterInput!]",
 		"orderSummaryChanged(namespace: Namespace!, id: UUID!): OrderSummary\n", // null while it does not exist
 		"orderSummarysChanged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int, after: String): [OrderSummary!]!",
+		"orderSummarysPaged(namespace: Namespace!, where: [FilterInput!], order: String, limit: Int): OrderSummaryLivePage!",
+		"type OrderSummaryLivePage {\n  page: Int!\n  rows: [OrderSummary!]!\n  more: Boolean!\n}",
 		"items: [OrderItemInput!]!",
 		"customerId: UUID!",
 		"scalar Long",

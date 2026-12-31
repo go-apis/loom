@@ -34,6 +34,7 @@ type handler struct {
 	fieldRules map[string]map[string][]loom.Rule
 	gates      map[string]rootGate
 	subGates   map[string]rootGate
+	pagedSubs  map[string]bool // builder.pagedSubs
 	operator   map[string]bool // builder.operator
 	settings   []declaredSetting
 	schema     gql.Schema

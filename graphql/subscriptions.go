@@ -3,6 +3,7 @@ package graphql
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -239,7 +240,8 @@ func (b *builder) docChanged(cli *loom.Client, obj *gql.Object, g gate, version 
 // stands, then the whole fresh list on every change — a live query.
 // Requery-and-diff per log wake-up; no delta bookkeeping, so rows
 // entering and leaving the filter just work. Sized for UI tables, not
-// unbounded feeds — use where/limit, or {x}sAdded.
+// unbounded feeds — use where/limit, or {x}sAdded. A list longer than its
+// limit is followed whole by {x}sPaged.
 func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query func(ctx context.Context, q loom.Query) ([]loom.Row, error), narrow func([]string) []string) *gql.Field {
 	return &gql.Field{
 		Type:    gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))),
@@ -273,6 +275,128 @@ func (b *builder) listChanged(cli *loom.Client, obj *gql.Object, g gate, query f
 			}), nil
 		},
 	}
+}
+
+// livePageType is what {x}sPaged sends: one page of the list of obj.
+func livePageType(name string, obj *gql.Object) *gql.Object {
+	return gql.NewObject(gql.ObjectConfig{
+		Name:        name + "LivePage",
+		Description: "One page of a list of " + name + " that is followed whole, in place of what was received as this page before.",
+		Fields: gql.Fields{
+			"page": {Type: gql.NewNonNull(gql.Int), Resolve: mapField("page"), Description: "Which page this is, from 1."},
+			"rows": {Type: gql.NewNonNull(gql.NewList(gql.NewNonNull(obj))), Resolve: mapField("rows"), Description: "The page's rows, in the list's order."},
+			"more": {Type: gql.NewNonNull(gql.Boolean), Resolve: mapField("more"), Description: "Whether a page follows. When false the list ends here: drop every later page received before."},
+		},
+	})
+}
+
+// addPaged adds the {x}sPaged subscription beside a list's {x}sChanged.
+func (b *builder) addPaged(cli *loom.Client, name string, obj *gql.Object, g gate, query loom.ListRead, narrow func([]string) []string) error {
+	field := lowerFirst(name) + "sPaged"
+	if b.pagedSubs == nil {
+		b.pagedSubs = map[string]bool{}
+	}
+	b.pagedSubs[field] = true
+	return b.addSub(field, g, b.described(b.listPaged(cli, name, obj, g, query, narrow),
+		"Every "+name+" matching a filter, a page of `limit` rows at a time to the end of the list, then each page again when it changes.", name))
+}
+
+// listPaged is the {x}sPaged subscription: the whole filtered list however
+// long it is, a page of `limit` rows at a time, then on every change the
+// pages that differ. A row that enters or leaves shifts those behind it, so
+// their pages are sent too; the last page says that none follows.
+// Every wake-up reads the list to its end, holding two pages at most and a
+// digest of each page sent. A row that changes its place while the pages are
+// read can be on none of them, or on two; the change that moved it wakes the
+// stream again, and the pages then read put it right.
+func (b *builder) listPaged(cli *loom.Client, name string, obj *gql.Object, g gate, query loom.ListRead, narrow func([]string) []string) *gql.Field {
+	args := listArgs()
+	delete(args, "after")
+	return &gql.Field{
+		Type:    gql.NewNonNull(livePageType(name, obj)),
+		Args:    args,
+		Resolve: payloadSource,
+		Subscribe: func(p gql.ResolveParams) (any, error) {
+			// from here on the selection is the rows', as in every list
+			list := p
+			list.Info.FieldASTs = childFields(p, "rows")
+			q, err := queryFromArgs(list, g)
+			if err != nil {
+				return nil, err
+			}
+			if q.Limit <= 0 {
+				q.Limit = 100 // what every list reads
+			}
+			q.Limit = min(q.Limit, loom.MaxPage)
+			ctx, asked := p.Context, listFields(list)
+			ruled := g.rowFields(ctx, asked)
+			q.Fields = ruled.fetch(withOrderField(narrow(asked), q.OrderBy))
+			return streamed(ctx, func(emit func(any) error) error {
+				var sent [][sha256.Size]byte // by page
+				send := func(n int, page map[string]any) error {
+					raw, err := json.Marshal(page)
+					if err != nil {
+						return err
+					}
+					sum := sha256.Sum256(raw)
+					if n < len(sent) && sent[n] == sum {
+						return nil
+					}
+					if n == len(sent) {
+						sent = append(sent, sum)
+					}
+					sent[n] = sum
+					return emit(page)
+				}
+				return watched(ctx, cli, func() (bool, error) {
+					done, err := b.isFinal(p, nil)
+					if err != nil {
+						return false, err
+					}
+					rows, err := query(ctx, q)
+					if err != nil {
+						return false, err
+					}
+					for n := 0; ; n++ {
+						next, err := pageAfter(ctx, query, q, rows)
+						if err != nil {
+							return false, err
+						}
+						docs := rowDocs(rows, q.OrderBy)
+						if err := ruled.mark(ctx, docs); err != nil {
+							return false, err
+						}
+						if err := send(n, map[string]any{"page": n + 1, "rows": docs, "more": len(next) > 0}); err != nil {
+							return false, err
+						}
+						if len(next) == 0 {
+							sent = sent[:n+1] // the caller has dropped the rest
+							return done, nil
+						}
+						rows = next
+					}
+				})
+			}), nil
+		},
+	}
+}
+
+// pageAfter reads the page past rows, which q read: none past a short one.
+func pageAfter(ctx context.Context, query loom.ListRead, q loom.Query, rows []loom.Row) ([]loom.Row, error) {
+	if len(rows) < q.Limit {
+		return nil, nil
+	}
+	last := rows[len(rows)-1]
+	after, err := last.Cursor(q.OrderBy)
+	if err != nil {
+		if len(q.Fields) > 0 {
+			return nil, err
+		}
+		// a whole document without the order field sorts as a null
+		after = loom.Cursor{ID: last.ID, Null: true}
+	}
+	q.After = &after
+	return query(ctx, q)
 }
 
 // listAdded is the {x}sAdded subscription of a @table aggregate: each row

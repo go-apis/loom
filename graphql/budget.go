@@ -34,7 +34,8 @@ type Limits struct {
 	// field's selection costs its expected size times over — the field's
 	// `limit` (or `first`/`last`) argument, literal or variable, else
 	// DefaultListSize. So a list of 100 rows, each joining a list of 100
-	// rows, costs ~10 000. Zero means unbounded.
+	// rows, costs ~10 000. A subscription is charged for one payload: of
+	// {x}sPaged, one page. Zero means unbounded.
 	MaxCost int
 	// DefaultListSize is the size a list field without a limit argument
 	// is assumed to return. Zero means 100.
@@ -300,7 +301,7 @@ func (h *handler) measure(doc *ast.Document, vars map[string]any, opName string)
 		defSize = 100
 	}
 	for _, op := range operations(doc, opName) {
-		m := &measurer{schema: h.schema, frags: frags, vars: vars, defSize: defSize,
+		m := &measurer{schema: h.schema, pagedSubs: h.pagedSubs, frags: frags, vars: vars, defSize: defSize,
 			memo: map[string][2]int64{}, visiting: map[string]bool{}, defaults: map[string]ast.Value{}}
 		for _, vd := range op.VariableDefinitions {
 			if vd.Variable != nil && vd.Variable.Name != nil && vd.DefaultValue != nil {
@@ -339,6 +340,11 @@ type measurer struct {
 	defSize  int64
 	memo     map[string][2]int64
 	visiting map[string]bool
+	// pagedSubs is handler.pagedSubs. The `limit` of one is the size of its
+	// payload's `rows`: paged is that payload's type, and pageSize the limit.
+	pagedSubs map[string]bool
+	paged     gql.Type
+	pageSize  int64
 }
 
 func (m *measurer) set(ss *ast.SelectionSet, parent gql.Type) (fields, cost int64) {
@@ -415,8 +421,13 @@ func (m *measurer) field(s *ast.Field, parent gql.Type) (int64, int64) {
 			break
 		}
 		child = t
-		if list {
+		switch {
+		case list && m.paged != nil && parent == m.paged:
+			mult = m.pageSize
+		case list:
 			mult = m.listSize(s)
+		case m.pagedSubs[s.Name.Value] && parent == gql.Type(m.schema.SubscriptionType()):
+			m.paged, m.pageSize = t, m.listSize(s)
 		}
 	}
 	f, c := m.set(s.SelectionSet, child)

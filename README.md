@@ -1791,6 +1791,15 @@ asking for another `charset` leaves them out. A subscription selects one root fi
 - `{x}sChanged(namespace, where, order, limit)` is a live filtered list: the
   whole fresh list on every change, which is how a masspayout screen
   watches its payments settle.
+  It holds the first `limit` rows and no others.
+- `{x}sPaged(namespace, where, order, limit)` follows a list longer than its
+  `limit`, to its end. Each payload is one page, `{ page rows { … } more }`:
+  every page once at first, then each page that changed. Keep the pages by
+  their number, from 1: a payload takes the place of the page it names, and
+  `more: false` drops the pages after it. A row that enters or leaves shifts
+  the ones behind it, so their pages come too; an `order` by a field that
+  does not change keeps an update to a row on one page. Every change reads
+  the whole list again, so keep it to lists of a size to hold.
 - `{x}sAdded(namespace, where, limit, after)`, for a `@table` aggregate, is
   the incremental one: each row once, oldest first, in pages. The first
   payload is always sent, and is empty when there is nothing yet. Select

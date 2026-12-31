@@ -670,7 +670,9 @@ to learn which version a list row was.
 
 **Since** the release after v0.224.0 · **adopt rule** none yet
 
-`{x}Changed` sends `null` while its object does not exist. `{x}sAdded` on a
+`{x}Changed` sends `null` while its object does not exist. `{x}sPaged`
+follows a list past its `limit`, page by page to the end, and sends each page
+again when a row in it changes, enters or leaves. `{x}sAdded` on a
 `@table` aggregate delivers each row once, in pages, and resumes from a
 row's `cursor`. `Config.Final` says when what a subscription follows is
 finished: the last page is delivered, then `complete`. `Access.ExpiresAt`

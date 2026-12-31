@@ -56,6 +56,8 @@ type builder struct {
 	// subGates is every subscription's gate. A subscription may have the
 	// name of a query.
 	subGates map[string]rootGate
+	// pagedSubs is the {x}sPaged subscriptions, whose rows are one level down.
+	pagedSubs map[string]bool
 	// operator is the root fields that administer the services and are no
 	// part of what they offer callers: a REST handler leaves them out.
 	operator map[string]bool
@@ -241,6 +243,9 @@ func (b *builder) service(cli *loom.Client) error {
 			if err := b.addSub(lowerFirst(name)+"sChanged", aggGate, b.described(b.listChanged(cli, obj, aggGate, aggQuery, narrow), "Every "+name+" matching a filter, then the whole list again on every change.", name)); err != nil {
 				return err
 			}
+			if err := b.addPaged(cli, name, obj, aggGate, aggQuery, narrow); err != nil {
+				return err
+			}
 			if err := b.addSub(lowerFirst(name)+"sAdded", aggGate, b.listAdded(cli, name, obj, aggGate, narrow)); err != nil {
 				return err
 			}
@@ -277,6 +282,9 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		if err := b.addSub(lowerFirst(rec.Name)+"sChanged", recGate, b.described(b.listChanged(cli, obj, recGate, recQuery, recNarrow), "Every "+rec.Name+" matching a filter, then the whole list again on every change.", rec.Name)); err != nil {
+			return err
+		}
+		if err := b.addPaged(cli, rec.Name, obj, recGate, recQuery, recNarrow); err != nil {
 			return err
 		}
 		for _, def := range rec.Commands {
@@ -330,6 +338,9 @@ func (b *builder) service(cli *loom.Client) error {
 			return err
 		}
 		if err := b.addSub(lowerFirst(entity)+"sChanged", entGate, b.described(b.listChanged(cli, obj, entGate, entityQuery, entityNarrow), "Every "+entity+" matching a filter, then the whole list again on every change.", entity)); err != nil {
+			return err
+		}
+		if err := b.addPaged(cli, entity, obj, entGate, entityQuery, entityNarrow); err != nil {
 			return err
 		}
 		if err := b.addSub(lowerFirst(entity)+"Changed", entGate, b.described(b.docChanged(cli, obj, entGate, "", entFrom), "The "+entity+" as it is now, null while it does not exist, then again on every change.", entity)); err != nil {

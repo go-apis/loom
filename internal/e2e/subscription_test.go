@@ -235,7 +235,7 @@ func newSubFixture(t *testing.T, store e2e.ResourceStore) *subFixture {
 		},
 		Final: func(_ context.Context, on loomgql.Following) (bool, error) {
 			switch on.Field {
-			case "partsAdded", "partsChanged":
+			case "partsAdded", "partsChanged", "partsPaged":
 				where, _ := on.Args["where"].([]any)
 				if len(where) == 0 {
 					return false, nil
