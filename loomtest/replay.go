@@ -45,7 +45,7 @@ type (
 // fixture was captured and moves only in Run. Every live call that goes
 // through Loom is refused and counted: Once and OnceReconciled, Mesh, resource
 // drivers, the bus, the hooks of Config, blob stores and key wrappers other
-// than loom.LocalKeys. An effect that had settled returns its recorded result.
+// than loom.LocalKeys, also those inside loom.MultiKeys. An effect that had settled returns its recorded result.
 //
 // Loom cannot refuse a call it does not see. Code of the registry that opens
 // its own connection, or uses a client it was built with, makes real calls.

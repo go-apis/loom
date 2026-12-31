@@ -246,14 +246,15 @@ In this order, for the service that goes back: here `orders`, so put its name in
   dismissed. Damaged data and a missing key still fail, unless there is
   [a snapshot of `v0.223.0` that hides them](docs/notes/snapshot-shape.md#snapshots-from-before-this-change), as there. `Migrate` adds the column `minted_after` to
   `loom_keys` ([how it is told, and when it cannot be](docs/notes/shredded-streams.md)).
-- **`Rewrap` (`loom rewrap`) no longer brings back a key that was shredded while it ran.** If the stream had new
+- **`Rewrap` and `loom rewrap` no longer bring back a key that was shredded while they ran.** If the stream had new
   `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
-  could not be read any more. It now wraps the new key instead. `v0.223.0` and older releases do this: do not run
-  `Rewrap` there while streams are being shredded.
+  could not be read any more. Now neither writes an older key over it. `Rewrap` looks again and wraps the new key too. The command no longer uses `Rewrap` ([what each does](README.md#what-a-rewrap-does)): it goes over the keys once,
+  and leaves a key that was replaced meanwhile for its next run. `v0.223.0` and older releases do this: do not run
+  `Rewrap` or `loom rewrap` there while streams are being shredded.
 - **When `Rewrap` answers without an error, no key needs the old master, as of its last look.** A stream that was shredded and written again
   while it ran could keep a key under the old one, and retiring that made the new data unreadable. It now looks again
   until it has wrapped every key itself, 30 times at most. Then it answers an error. Several at once take turns, and one that has waited a minute for its turn answers an error too: run it again. An instance that still wraps with the old master can make
-  a key right after, so the README says [when it is safe to retire it](README.md#pii-encrypted-at-rest-shreddable-forever).
+  a key right after, so the README says [when it is safe to retire it](README.md#move-to-another-master).
 - **Loom replaces the `@pii` values that it recognises in the error of a dead letter**, of a failed batch item and of a halted projection, in the reason of a retry
   and in the texts of the `WorkflowFailure` of a reaction (not of a look), by `[protected]`, before it stores the text. A `Shred` cannot reach a text. Loom looks for
   [the usual forms](docs/notes/shredded-streams.md#which-forms-loom-looks-for) of the event's or the command's values, also in a list and as the key of a map. A search cannot recognise every form, so
@@ -333,6 +334,21 @@ In this order, for the service that goes back: here `orders`, so put its name in
 
 ### Added
 
+- **A service can open data keys with more than one master key**, to move from one to another while it runs. `loom.MultiKeys(primary, older...)`
+  wraps with the primary and opens with each in order, whatever kind they are, and `gkms.NewMulti` does it for names of Cloud KMS
+  keys. A refusal goes on to the next one. A failure that passes, such as an outage or a quota, is returned as it is, with the new `loom.ErrKeysUnavailable`,
+  which a `KeyWrapper` of your own can add too ([how](README.md#more-than-one-master)). `gkms.Keys` now adds it to such errors, and the status of
+  Cloud KMS is still in them. An error that panics when it is asked what it is is no refusal: the other keys are asked, and if none opens the data key a dead letter stays as it is. In a replay the `LocalKeys` among several still answer.
+- **`loom rewrap` can run again, only count, and work on a SQLite file**, with `--dry-run` and `--sqlite FILE`. It passes over a data key that is
+  under the new master already, reads the keys in pages, and reports how many it has rewrapped, were done already, were gone meanwhile, or failed. It stops at the first
+  failure and names the stream. The new `loom.RewrapKeys` does this for a program. It goes over the keys once, so a key that is made or replaced
+  meanwhile may be left for the next run, and [a dry run tells when the old master can go](README.md#what-a-rewrap-does). The
+  command no longer uses `loom.Rewrap`, which works as above and looks again for such keys on PostgreSQL. It now refuses an argument that is not a flag, and its errors repeat no value that it was given.
+  Nor do they repeat the text of a `KeyWrapper` or of the database driver, which can have a key or a part of the connection string: they say the step that failed, the status of
+  Cloud KMS, and the code of the store or why it cannot be reached.
+- **A [runbook](docs/notes/key-move.md) says how to go to another key-encryption key without downtime**: five steps, how to go back from each, and what the calls to KMS
+  cost. A rewrap alone is not safe while services run, and the README, `loom rewrap --help` and the comment on `Rewrap` now say so and give the same steps.
+  A test walks through them on both stores, there and back, with instances of two steps at the same time.
 - **Moving events or instances between workflow versions is not ready for production.** That is `@v`, `migrate`,
   `Client.MigrateWorkflow` and `Client.RedriveDeadLetterAs` below. Do not declare a version in a service yet: the
   [known limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) are to be closed first. A service without `@v` is

@@ -174,7 +174,7 @@ would be made, or in place of what would be called, so nothing that changes in t
 | Resource drivers | every call to the backend is refused, and the attempt stays as it was; specs are still checked |
 | Bus | publishing and subscribing are refused |
 | Hooks of `Config` | counted and not called, `Reconcile` too |
-| Blob store, and key wrappers other than `LocalKeys` | refused |
+| Blob store, and key wrappers other than `LocalKeys` | refused; of `MultiKeys` only its `LocalKeys` answer |
 
 Archive stores and caches are not used, and nothing is archived. `Client.Every`
 functions and schedules do not run. The replay's client reads the store, but

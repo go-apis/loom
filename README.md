@@ -1290,43 +1290,99 @@ Data keys are wrapped by `Config.Keys`: `loom.LocalKeys` (32-byte master
 key from your secret manager) for dev and self-hosting, or
 [`gkms`](providers/gkms/gkms.go) for Cloud KMS envelope wrapping — the master key
 never leaves KMS, key use is IAM-gated and audit-logged, and loom's DEK
-cache keeps it to ~one Decrypt per stream per process. Switch wrappers (or
-rotate a master key) on PostgreSQL with `loom rewrap`: DEKs are re-wrapped in place,
-sealed data untouched.
+cache keeps it to ~one Decrypt per stream per process on PostgreSQL (on SQLite there is no such cache).
 
-```sh
-loom rewrap --db "$DSN" --from-local $OLD_HEX \
-  --to-kms projects/P/locations/L/keyRings/R/cryptoKeys/K
-```
+### Move to another master
 
-An instance that has only one of the two masters cannot read the keys of the other. So
-either stop the service for it, or go in this order. The last two steps tell
-**when it is safe to retire the old master**:
+To switch wrappers or rotate a master key, the data keys are wrapped again in place, with `loom rewrap`, and sealed data stays
+untouched. **A rewrap alone is not safe while services run**: an instance that has only the old master cannot open a data key that was moved. Either stop
+all that uses the database for it, or go in this order. No instance then meets a data key that it cannot open:
 
-1. Deploy a `KeyWrapper` that wraps with the new master and opens keys of both:
+1. **Make the new key**, and give the service the right to encrypt and decrypt with it.
+2. **Deploy with the old key first and the new one second.** New data keys still go under the old one, and every instance can now open both:
 
    ```go
-   type rotating struct{ loom.KeyWrapper; old loom.KeyWrapper } // the new one embedded
-
-   func (k rotating) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) {
-       if dek, err := k.KeyWrapper.Unwrap(ctx, wrapped); err == nil {
-           return dek, nil
-       }
-       return k.old.Unwrap(ctx, wrapped)
-   }
+   keys := loom.MultiKeys(oldKeys, newKeys) // wraps with the first, opens keys of both
    ```
 
-   During that deploy the instances from before cannot read a stream that a new one has made a key for.
-2. Wait until the last instance that wraps with the old master has stopped. Until then
-   it can make another key with it at any time.
-3. Run `loom rewrap`. It goes over the keys until it has wrapped every one of them with the new master itself, also if streams are
-   shredded and written again meanwhile. If it ends with an error, run it again. It does so too if keys are made or
-   replaced so fast, with either master, that each of 30 looks finds another: it cannot tell then, and says
-   that some may need the old one. Run it at a quieter time. And it does so if another `Rewrap` runs and it
-   has waited a minute for its turn, or for a connection to begin with: keys may still need the old master, so run it again. A `KeyWrapper` that starts a
-   `Rewrap` inside a `Rewrap` gets that error too.
-4. Once it has ended without an error after step 2, no key in this database needs the old master. Keep that
-   for as long as you keep backups from before: their keys do. Then deploy the new wrapper alone.
+3. When no instance of before step 2 is left: **deploy with the new key first and the old one second**, `loom.MultiKeys(newKeys, oldKeys)`.
+4. When no instance of before step 3 is left, of any service in this database: **`loom rewrap`**, with `--dry-run` first. Then `--dry-run` once
+   more: it must find nothing under the old key. If it does, or if one ends with an error, do this step again.
+
+   ```sh
+   loom rewrap --db "$DSN" --from-local $OLD_HEX \
+     --to-kms projects/P/locations/L/keyRings/R/cryptoKeys/K --dry-run
+   # or --sqlite FILE for --db; without --dry-run it moves them
+   ```
+
+5. **Deploy with the new key alone.** It is safe to retire the old master now: since that last dry run no data key in this database needs it.
+   After some time disable the old key, and do not destroy it yet: the data keys in a backup from before step 4 need it.
+
+Step 2 is needed. If the new key went first at once, an instance that still has the old one alone could not open what its neighbour just
+wrote, nor could any after a rollback.
+
+**To go back**, deploy what the step before had, one step at a time, and wait until no instance of the later one is left:
+
+- From step 1: nothing uses the new key yet.
+- From step 2: deploy with the old key alone, if no instance of step 3 has run.
+- From step 3: deploy with the old key first and the new one second, and not with the old key alone.
+- From step 4: there is nothing to undo, since every instance opens both. If you go on to the deploy of step 2, do steps 3 and 4 again later.
+- From step 5: enable the old key, and deploy with both keys again, the new one first.
+
+After step 3, the old key alone is safe again only once a rewrap the other way has moved the data keys back.
+
+**What it costs in calls to KMS**: step 4 with its two dry runs takes 5 for each data key that it moves and 6 for each that is on the new key already, 2 of them for the rewrap itself, and
+1 more for a run that moves any. From step 3 until a data key is moved, each instance that opens it
+makes 2 calls instead of 1. The [runbook](docs/notes/key-move.md) has the details of each step, of the way back and of the cost.
+
+### What a rewrap does
+
+`loom rewrap` is `loom.RewrapKeys`. It goes once over the data keys of all services in the store, in pages, so its memory does not
+grow with their number. It reports how many it has **rewrapped**, how many were **already on the new key**, how many were **gone
+meanwhile** (the stream was shredded, or another key or wrapping has replaced the one that it read) and whether one **failed**. With `--dry-run` it changes nothing, and
+counts those under the old key.
+
+- **It can run again.** A key that the new master opens is passed over and not written, so a second run changes only what came since.
+- **A key that is made behind the page during the run is found by the next run**, as is one that replaces a key there. So a run
+  without an error does not say that nothing needs the old master. The last dry run of [step 4](#move-to-another-master) does.
+- **It stops at the first failure**, names the service, the namespace and the ID of the stream, and keeps what is done. If a key service cannot answer, that is a
+  failure too, and never taken for the wrong key.
+- **It never prints a key.** The text of an error of a `KeyWrapper` can have one, and Loom cannot recognise it, so the error of a run leaves that text out. Nor does it have the text of the database driver, which can repeat the connection string. It says the step
+  that failed, whether the failure passes, and the code of the store or why it cannot be reached. The command adds the status of Cloud KMS, such as `PermissionDenied`. In a program `errors.Is` and `errors.As` find the
+  original error: look at its text before you print it. The error of `loom.Rewrap` still has that text, as in earlier releases.
+- **It writes only over the key that it read.** A stream that was shredded meanwhile stays shredded, and a newer key is not overwritten.
+- **Give it wrappers that open the keys of one master each**, `LocalKeys` or `gkms.Keys`, and not the `MultiKeys` of the service. A key that both open
+  counts as under the old one. With a `MultiKeys` as `From` each run would wrap every key again, and no dry run would get to 0. As `To`
+  it does no harm: what only an older key of it opens is not on the target. With `To` as a wrapper of your own that opens keys of several masters, those that `From` refuses count as moved.
+- **Calls for each data key**: a rewrap makes 2, one to the old key and then one to the new. A dry run makes 1 for one under the old key, and 2 for one that is on the new key already.
+  A rewrap that wraps any makes 1 more: before it stores the first one, it checks that the new key opens what it has wrapped.
+
+`loom.Rewrap` is for PostgreSQL only and has no dry run. It wraps every key again each time and remembers each until it ends, so its memory grows with their number. For
+that it goes over the keys until it has wrapped every one of them itself, also if streams are shredded and written again meanwhile. If it ends without an error when
+no instance of before step 3 is left, that stands for the last dry run of step 4. It needs the same steps around it. It ends with an error, and has to run again, if each of 30 looks finds another key, or if another `Rewrap` runs and it
+has waited a minute for its turn, or for a connection to begin with. A `KeyWrapper` that starts a `Rewrap` inside a `Rewrap` gets that error too.
+
+### More than one master
+
+`loom.MultiKeys(primary, older...)` takes wrappers of any kind, such as `LocalKeys` and `gkms.Keys` together. It wraps
+with the primary. It opens with the primary, then with each older one in order, and the first success counts.
+For Cloud KMS keys alone, `gkms.NewMulti` takes their names, for example from a list in the settings. It refuses a name that is
+empty or given twice, and `Close` closes the clients of all:
+
+```go
+keys, err := gkms.NewMulti(ctx, names[0], names[1:]...)
+```
+
+- **A refusal goes on to the next wrapper**: the key is another one, disabled or gone, or there is no right to use it. If all
+  refuse, the error has what each said.
+- **A failure that passes does not**: the key service is unavailable or too slow, a quota is used up, the context has ended. It is
+  returned as it is, so `errors.Is(err, loom.ErrKeysUnavailable)`, or the error of the context, says that a later try can
+  succeed. While one KMS is down, a data key of a wrapper after it does not open either, unless it is cached.
+- **An error that panics when it is asked what it is** is no refusal either. The next wrapper is asked, and if none opens the data key the error is
+  `loom.ErrKeysUnavailable`, so that nothing is taken for erased.
+- **A `KeyWrapper` of your own** tells the two apart by adding `loom.ErrKeysUnavailable` to an error that passes:
+  `fmt.Errorf("mykms: %w: %w", loom.ErrKeysUnavailable, err)`. One that does not still works, but its outage reads like a refusal.
+- Each data key of an older master costs a refused call to every wrapper before it, once per stream and process.
 
 ## Batches
 

@@ -237,8 +237,8 @@ func isolatedConfig(cfg Config, i *isolation, f *InstanceFixture) (Config, error
 	if cfg.Blobs != nil {
 		cfg.Blobs = refusedBlobs{i}
 	}
-	if _, local := cfg.Keys.(*localKeys); !local && cfg.Keys != nil {
-		cfg.Keys = refusedKeys{i}
+	if cfg.Keys != nil {
+		cfg.Keys = isolatedKeys(cfg.Keys, i)
 	}
 	cfg.ArchiveStore, cfg.ArchiveOffload, cfg.Cache = nil, false, CacheConfig{}
 	cfg.Retention, cfg.RetentionDryRun = 0, true
@@ -351,6 +351,21 @@ func (d refusedDriver) List(context.Context, ResourceScope) ([]ResourceHandle, e
 
 func (d refusedDriver) Watch(context.Context, ResourceScope) (<-chan ResourceHandle, error) {
 	return nil, d.refuse("watch", "")
+}
+
+// isolatedKeys keeps LocalKeys, which calls nothing, also among those of MultiKeys.
+func isolatedKeys(keys KeyWrapper, i *isolation) KeyWrapper {
+	switch k := keys.(type) {
+	case *localKeys:
+		return k
+	case *multiKeys:
+		all := make([]KeyWrapper, len(k.all))
+		for n, one := range k.all {
+			all[n] = isolatedKeys(one, i)
+		}
+		return &multiKeys{all: all}
+	}
+	return refusedKeys{i}
 }
 
 type refusedKeys struct{ i *isolation }
