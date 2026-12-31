@@ -2801,7 +2801,60 @@ tenant, so under `DefaultPolicy` only `All` access reads it; let your
 operators in from your `Policy` by its field name. Through `mcp.New` an
 agent finds it with `search` and reads it with `list`.
 
+### Serving until a signal
+
+`loom.Serve` runs a service built on a client, so that its `main` is the
+config, the client and one call:
+
+```go
+func main() {
+	client, err := loom.New(config())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := loom.Serve(context.Background(), client, handler(client), loom.ServeOptions{Addr: ":8080"}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+It starts the runners, then opens the listener. SIGINT, SIGTERM or the end
+of the context stops the service, in this order:
+
+1. The listener takes no more requests.
+2. The requests in progress get `DrainLimit` to finish, 30 seconds by
+   default. An open subscription counts as one, and lasts to the limit.
+3. At the limit the remaining connections are closed, those that a handler
+   took over (WebSockets) included, the contexts of their requests end, and
+   a warning is logged.
+4. The runners handle and publish what was dispatched meanwhile, for which
+   they have `DeliverLimit`, 30 seconds by default. That takes moments
+   unless a runner is stalled. What is left then is in the log for the next
+   instance, and Serve returns an error that names it.
+5. The runners stop. Serve returns when none is left.
+
+A second signal while this goes on ends the process at once, with exit
+status 130 for SIGINT and 143 for SIGTERM. It is also the way out when a
+tick, a reaction or a driver call does not heed the end of its context,
+which Serve waits for and logs after 10 seconds. Give the orchestrator a
+grace period longer than `DrainLimit`, with room for the last two steps:
+Kubernetes kills after 30 seconds unless told otherwise.
+
+Serve closes the client before it returns, whatever the outcome, but not a
+pool given as `Config.DB`. It returns nil after a stop that was asked for,
+and otherwise the error: a port that is taken, a listener that failed,
+runners that did not start, a change not delivered. It logs `listening`,
+`draining`, a forced close if there is one, and `stopped`, to `Logger` or else the
+client's. `Listener` replaces `Addr`, `OnListen` is called once requests
+are being served, `Poll` is the runners' poll, and `IgnoreSignals` leaves
+the signals to the caller. A request's header, the whole of a request and
+an idle connection time out after 10 seconds, 5 minutes and 2 minutes
+(`ReadHeaderTimeout`, `ReadTimeout`, `IdleTimeout`). Raise `ReadTimeout`
+for uploads that take longer. Answers have no time limit.
+
 ### Shutting down
+
+A service that `loom.Serve` runs needs none of this.
 
 Cancelling the context given to `Start` stops the background work, but
 does not wait for it. `Client.Close` does both:

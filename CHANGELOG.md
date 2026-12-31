@@ -20,6 +20,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- `loom.Serve(ctx, client, handler, loom.ServeOptions{...})` runs a service: it starts the client's runners, serves the
+  handler, and at SIGINT, SIGTERM or the end of `ctx` drains the requests in progress, for 30 seconds by default, and
+  then stops the runners and closes the client. A second signal ends the process at once
+  ([guide](README.md#serving-until-a-signal)).
 - A subscription that selects a field of a joined record sends the row again when that field alone changes, with its new
   value: `{x}Changed`, `{x}sChanged`, `{x}sPaged` and `{x}sDelta`, for declared and hand-written joins. Such a
   subscription resolves its joins at every look, and so at least every two seconds
@@ -628,6 +632,7 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Changed
 
+- A second SIGINT or SIGTERM ends `loom archive` and `loom verify-archives` at once, as it does `loom.Serve`.
 - The gateway refuses a variable of another type than its declaration, as it does a literal: a list or a number
   for a `String`, `1.9` for an `Int`, text for a `Boolean`, a number for a `UUID` or `Time`. Such a value was turned
   into text or cut short, and dispatched. The refusal comes before any resolver runs.

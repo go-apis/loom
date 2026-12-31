@@ -92,6 +92,8 @@ projection that can lag the log.
 | Change | Source | Symbol |
 | --- | --- | --- |
 | Startup | [runners](../../runner.go) | `Start` |
+| A service's whole run: serve, drain, stop | [serve](../../serve.go) | `Serve` |
+| Stop signals, shared with `cmd/loom` | [signals](../../internal/stopsignal/stopsignal.go) | `Context` |
 | Shutdown, and the workers it waits for | [shutdown](../../shutdown.go) | `Close` |
 | Claims, their owners and their release | [claims](../../claims.go) | `releaseClaims` |
 | The least pool that `Start` accepts | [pool](../../pool.go) | `refuseSmallPool` |

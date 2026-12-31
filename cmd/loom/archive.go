@@ -9,13 +9,12 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/stopsignal"
 	"github.com/go-apis/loom/providers/gcs"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -175,7 +174,7 @@ func runArchiveWithLister(args []string, out io.Writer, newLister func(context.C
 			return errors.New("archive: deployment registry does not allow restore")
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := stopsignal.Context(context.Background())
 	defer stop()
 	cfg := loom.Config{Registry: &loom.Registry{Service: m.Service}, RetentionDryRun: !c.execute}
 	if c.postgres {

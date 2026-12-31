@@ -724,6 +724,19 @@ service's MCP endpoint.
 
 ## Running
 
+### Serving until a signal
+
+**Since** the release after v0.224.0 · **adopt rule** none yet
+
+`loom.Serve(ctx, client, handler, loom.ServeOptions{...})` starts the
+client's runners, serves the handler, and at SIGINT, SIGTERM or the end of
+`ctx` drains the requests in progress, then stops the runners and closes the
+client ([guide](../README.md#serving-until-a-signal)).
+
+Makes unnecessary: `signal.NotifyContext`, an `http.Server` with its
+timeouts, `Shutdown` with a limit and `Close` after it, and a context for
+the runners that outlasts the signal.
+
 ### Generations and the process lease
 
 **Since** v0.86.0 (`LOOM_GENERATION`) · **adopt rule** none yet
