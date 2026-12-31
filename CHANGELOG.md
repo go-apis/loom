@@ -20,6 +20,10 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Added
 
+- An `upload` takes `max_bytes: N` and `media_types: ["application/pdf", ...]`. Loom checks the stored object's size and
+  the type its first bytes show before it dispatches `on uploaded`. A file outside the limits is deleted and answered
+  with `loom.ErrUploadRejected`, whatever `size` and `content_type` the client gave
+  ([guide](README.md#limits-on-size-and-type)).
 - `Config.Mutations` completes a command's generated mutation. `Mutation.Prepare` runs once a request, after the
   caller is authorized and outside any transaction: it fills in the values the server supplies, and `Write.Also`
   adds commands that commit with the caller's or not at all. A conflict in any of them runs all the handlers again.

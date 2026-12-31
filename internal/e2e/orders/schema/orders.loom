@@ -92,6 +92,14 @@ aggregate Order @snapshot(5) {
     on started -> RequestContract
     on uploaded -> AttachContract
   }
+
+  // the same contract as a scan: a small image and nothing else
+  upload ContractScan {
+    on started -> RequestContract
+    on uploaded -> AttachContract
+    max_bytes: 1024
+    media_types: ["image/png", "image/jpeg"]
+  }
 }
 
 // @table: this read model lives in its own typed table

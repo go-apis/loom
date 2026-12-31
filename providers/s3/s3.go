@@ -218,7 +218,10 @@ func (s *Store) Stat(ctx context.Context, key string) (*loom.BlobInfo, error) {
 		ContentType: resp.Header.Get("Content-Type"),
 		Metadata:    map[string]string{},
 	}
-	info.Size, _ = strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	info.Size, err = strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("s3blob: stat %s: Content-Length: %w", key, err)
+	}
 	for name := range resp.Header {
 		if meta, ok := strings.CutPrefix(strings.ToLower(name), "x-amz-meta-"); ok {
 			info.Metadata[meta] = resp.Header.Get(name)

@@ -545,9 +545,9 @@ async function loadDesign() {
   $("dProjections").innerHTML = table(["projection","entity","folds","pii"],
     (reg.projections||[]).map(p => `<tr><td class="mono">${esc(p.name)}</td>
       <td class="mono">${esc(p.entity)}</td><td>${tags(p.events)}</td><td>${tags(p.pii,"pii")}</td></tr>`), "none");
-  $("dUploads").innerHTML = table(["upload","owner","on started","on uploaded"],
+  $("dUploads").innerHTML = table(["upload","owner","on started","on uploaded","max bytes","media types"],
     (reg.uploads||[]).map(u => `<tr><td class="mono">${esc(u.name)}</td><td class="mono">${esc(u.owner)}</td>
-      <td>${u.on_started?tags([u.on_started]):""}</td><td>${tags([u.on_uploaded])}</td></tr>`), "none");
+      <td>${u.on_started?tags([u.on_started]):""}</td><td>${tags([u.on_uploaded])}</td><td>${u.max_bytes||""}</td><td>${u.media_types?tags(u.media_types):""}</td></tr>`), "none");
   $("dEvents").innerHTML = table(["event","v","flags","pii fields"],
     (reg.events||[]).map(e => `<tr><td class="mono">${e.service?esc(e.service)+".":""}${esc(e.name)}</td>
       <td class="mono">${e.version}</td>

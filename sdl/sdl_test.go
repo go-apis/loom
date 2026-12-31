@@ -1,6 +1,7 @@
 package sdl_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -491,6 +492,13 @@ aggregate A {
 `,
 			wantErr: "no `on uploaded` command",
 		},
+		"upload max_bytes of zero":      {src: uploadWith(`max_bytes: 0`), wantErr: "max_bytes wants a positive number of bytes"},
+		"upload max_bytes with a unit":  {src: uploadWith(`max_bytes: 10mb`), wantErr: "max_bytes wants a positive number of bytes"},
+		"upload max_bytes twice":        {src: uploadWith(`max_bytes: 1 max_bytes: 2`), wantErr: `repeated key "max_bytes"`},
+		"upload media_types twice":      {src: uploadWith(`media_types: ["image/png"] media_types: ["image/gif"]`), wantErr: `repeated key "media_types"`},
+		"upload media type not sniffed": {src: uploadWith(`media_types: ["text/csv"]`), wantErr: `media type "text/csv" cannot be told from a file's bytes`},
+		"upload media type not a type":  {src: uploadWith(`media_types: ["png"]`), wantErr: `media type "png" cannot be told from a file's bytes`},
+		"upload with no media types":    {src: uploadWith(`media_types: []`), wantErr: "expected a value"},
 		"upload command without file field": {
 			src: `
 service s
@@ -826,5 +834,32 @@ projection readBilling -> Summary { on billing.InvoicePaid }
 	}
 	if err := check(schema + "consume billing.InvoicePaid { status: string }\n"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// uploadWith is a schema whose upload declares limits.
+func uploadWith(limits string) string {
+	return `
+service s
+aggregate A {
+  state { doc: file }
+  command C { doc: file! } -> E
+  event E { doc: file! }
+  upload Doc {
+    on uploaded -> C
+    ` + limits + `
+  }
+}
+`
+}
+
+func TestUploadLimits(t *testing.T) {
+	s, err := sdl.Parse(uploadWith(`max_bytes: 5368709120 media_types: ["application/pdf", "image/jpg"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := s.Aggregates[0].Uploads[0]
+	if up.MaxBytes != 5<<30 || !slices.Equal(up.MediaTypes, []string{"application/pdf", "image/jpg"}) || up.OnUploaded != "C" {
+		t.Fatalf("upload misparsed: %+v", up)
 	}
 }

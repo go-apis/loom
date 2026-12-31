@@ -249,6 +249,7 @@ func init() {
 		)
 		r.Uploads = append(r.Uploads,
 			&loom.UploadDef{Name: "Contract", Owner: "Order", OnStarted: "RequestContract", StartedField: "contract", OnUploaded: "AttachContract", UploadedField: "contract"},
+			&loom.UploadDef{Name: "ContractScan", Owner: "Order", OnStarted: "RequestContract", StartedField: "contract", OnUploaded: "AttachContract", UploadedField: "contract", MaxBytes: 1024, MediaTypes: []string{"image/png", "image/jpeg"}},
 		)
 	}})
 }

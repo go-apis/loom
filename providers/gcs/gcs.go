@@ -309,7 +309,10 @@ func (s *Store) Stat(ctx context.Context, key string) (*loom.BlobInfo, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
 		return nil, fmt.Errorf("gblob: stat %s: %w", key, err)
 	}
-	size, _ := strconv.ParseInt(obj.Size, 10, 64)
+	size, err := strconv.ParseInt(obj.Size, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("gblob: stat %s: size: %w", key, err)
+	}
 	if obj.Metadata == nil {
 		obj.Metadata = map[string]string{}
 	}
@@ -387,7 +390,8 @@ func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
 // Pub/Sub subscription and hands each finished object to finalize —
 // pass loom's Client.FinalizeUpload. Errors nack for redelivery, so a
 // briefly-down service loses nothing; objects that aren't this
-// service's uploads (loom.ErrForeignObject) are acked and skipped.
+// service's uploads (loom.ErrForeignObject) are acked and skipped, and so
+// are files the upload does not take (loom.ErrUploadRejected).
 // Blocks until ctx is done.
 func (s *Store) Watch(ctx context.Context, projectID, subscription string, finalize func(ctx context.Context, key string) error) error {
 	client, err := pubsub.NewClient(ctx, projectID)
@@ -402,16 +406,27 @@ func (s *Store) Watch(ctx context.Context, projectID, subscription string, final
 			return
 		}
 		key := m.Attributes["objectId"]
-		switch err := finalize(ctx, key); {
-		case err == nil:
+		if s.settled(ctx, key, finalize(ctx, key)) {
 			m.Ack()
-		case errors.Is(err, loom.ErrForeignObject):
-			m.Ack()
-		default:
-			s.log.WarnContext(ctx, "gblob: finalize nack", "key", key, "error", err)
+		} else {
 			m.Nack()
 		}
 	})
+}
+
+// settled reports whether a finalize is over with, so that its notification
+// must not come again.
+func (s *Store) settled(ctx context.Context, key string, err error) bool {
+	switch {
+	case err == nil, errors.Is(err, loom.ErrForeignObject):
+		return true
+	case errors.Is(err, loom.ErrUploadRejected):
+		s.log.WarnContext(ctx, "gblob: upload rejected", "key", key, "error", err)
+		return true
+	default:
+		s.log.WarnContext(ctx, "gblob: finalize nack", "key", key, "error", err)
+		return false
+	}
 }
 
 // --- plumbing ---

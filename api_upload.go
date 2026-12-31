@@ -76,7 +76,7 @@ func (c *Client) apiUploadComplete(w http.ResponseWriter, r *http.Request) {
 		Actor:         r.Header.Get("X-Actor"),
 	})
 	if err := c.FinalizeUpload(ctx, key); err != nil {
-		if errors.Is(err, ErrForeignObject) {
+		if errors.Is(err, ErrForeignObject) || errors.Is(err, ErrUploadRejected) {
 			apiError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}

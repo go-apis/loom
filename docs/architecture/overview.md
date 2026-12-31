@@ -56,6 +56,7 @@ limits separate from normal project loading. For schema branches see
 | Command HTTP handler | [commands](../../api_service.go) | `apiDispatch` |
 | Batch jobs | [batches](../../api_batch.go) | `apiEnqueueBatch` |
 | Files | [uploads](../../api_upload.go) | `ServeFile` |
+| A file's type, from its bytes | [media types](../../internal/mediatype/mediatype.go) | `Sniff` |
 | Retention and admin operations | [operations](../../api_operations.go) | `apiRetentionAction` |
 | Series | [series](../../api_series.go) | `apiAppendSeries` |
 | Query decoding and JSON responses | [codec](../../api_codec.go) | `queryFromURL` |

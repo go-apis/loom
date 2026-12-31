@@ -9,12 +9,19 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/go-apis/loom/internal/mediatype"
 )
 
 // ErrForeignObject marks a finalize signal for an object that is not one
 // of this service's uploads (buckets are often shared): watchers skip it
 // instead of retrying it forever.
 var ErrForeignObject = errors.New("loom: not an upload object of this service")
+
+// ErrUploadRejected marks a file the upload's schema does not take: larger
+// than its max_bytes, or none of its media_types. The object is gone by
+// then, so watchers skip it too.
+var ErrUploadRejected = errors.New("loom: upload rejected")
 
 // Large files never enter the event log or cross the bus: the runtime
 // brokers a resumable upload session against a BlobStore (GCS in
@@ -25,6 +32,8 @@ var ErrForeignObject = errors.New("loom: not an upload object of this service")
 //	upload W9 {
 //	  on started  -> RequestW9   // optional: session created
 //	  on uploaded -> AttachW9    // required: object finalized, verified
+//	  max_bytes: 10485760        // optional: larger files are refused
+//	  media_types: ["application/pdf"] // optional: so are other types
 //	}
 //
 // Both are ordinary commands of the enclosing aggregate/record with one
@@ -168,6 +177,11 @@ type UploadDef struct {
 	StartedField  string
 	OnUploaded    string
 	UploadedField string
+	// MaxBytes is the largest object the upload takes, 0 for no limit;
+	// MediaTypes are the types it takes, none for any. Both are checked
+	// against the stored object before OnUploaded is dispatched.
+	MaxBytes   int64
+	MediaTypes []string
 }
 
 func (r *Registry) uploadDef(name string) *UploadDef {
@@ -233,6 +247,16 @@ func (c *Client) CreateUpload(ctx context.Context, req UploadRequest) (*Upload, 
 	if req.Size <= 0 {
 		return nil, fmt.Errorf("loom: upload %s needs a positive size", req.Upload)
 	}
+	// what the client says of the file only refuses it early: the stored
+	// bytes are checked whatever was said here
+	if err := def.checkSize(req.Size); err != nil {
+		return nil, err
+	}
+	if req.ContentType != "" {
+		if err := def.checkType(req.ContentType); err != nil {
+			return nil, err
+		}
+	}
 
 	fileID := uuid.New()
 	ref := FileRef{
@@ -273,10 +297,14 @@ func (c *Client) CreateUpload(ctx context.Context, req UploadRequest) (*Upload, 
 }
 
 // FinalizeUpload reacts to storage reporting an object complete: verify
-// it exists, rebuild the FileRef from what storage actually holds, and
-// dispatch the upload's `on uploaded` command. At-least-once callers are
-// expected (Pub/Sub redelivers); dispatches dedup on the object key like
-// foreign-event deliveries do.
+// it exists and is a file the upload takes, rebuild the FileRef from what
+// storage actually holds, and dispatch the upload's `on uploaded` command.
+// At-least-once callers are expected (Pub/Sub redelivers); dispatches dedup
+// on the object key like foreign-event deliveries do.
+//
+// An object over the upload's max_bytes, or whose bytes are none of its
+// media_types, is deleted and answered with ErrUploadRejected, now and at
+// every redelivery.
 func (c *Client) FinalizeUpload(ctx context.Context, key string) error {
 	upload, namespace, streamID, err := c.parseUploadKey(key)
 	if err != nil {
@@ -291,6 +319,13 @@ func (c *Client) FinalizeUpload(ctx context.Context, key string) error {
 		return fmt.Errorf("loom: finalize %s: %w", key, err)
 	}
 	if info == nil {
+		rejected, err := c.alreadyProcessed(ctx, rejectedUploads, key)
+		if err != nil {
+			return err
+		}
+		if rejected {
+			return fmt.Errorf("loom: finalize %s: %w: %s refused it before", key, ErrUploadRejected, def.Name)
+		}
 		return fmt.Errorf("loom: finalize %s: object does not exist", key)
 	}
 
@@ -299,12 +334,20 @@ func (c *Client) FinalizeUpload(ctx context.Context, key string) error {
 		return err
 	}
 
+	contentType, err := c.checkStored(ctx, def, info)
+	if errors.Is(err, ErrUploadRejected) {
+		return c.rejectUpload(ctx, key, err)
+	}
+	if err != nil {
+		return fmt.Errorf("loom: finalize %s: %w", key, err)
+	}
+
 	fileID, _ := uuid.Parse(info.Metadata[metaFileID])
 	ref := FileRef{
 		ID:          fileID,
 		Key:         key,
 		Name:        info.Metadata[metaName],
-		ContentType: info.ContentType,
+		ContentType: contentType,
 		Size:        info.Size,
 	}
 	cmd, err := c.uploadCommand(def.OnUploaded, def.UploadedField, namespace, streamID, ref)
@@ -320,6 +363,82 @@ func (c *Client) FinalizeUpload(ctx context.Context, key string) error {
 		return fmt.Errorf("loom: finalize %s: %s: %w", key, def.OnUploaded, err)
 	}
 	return c.markProcessed(ctx, "uploads", key)
+}
+
+// rejectedUploads is the loom_dedup process of refused objects: once the
+// object is deleted, a redelivered signal has nothing else to know it by.
+const rejectedUploads = "uploads-rejected"
+
+// rejectUpload deletes a refused object and answers reason. The receipt goes
+// first, so there is never an object missing without one.
+func (c *Client) rejectUpload(ctx context.Context, key string, reason error) error {
+	if err := c.markProcessed(ctx, rejectedUploads, key); err != nil {
+		return err
+	}
+	if err := c.blobs.Delete(ctx, key); err != nil {
+		return fmt.Errorf("loom: finalize %s: delete the rejected object: %w", key, err)
+	}
+	return fmt.Errorf("loom: finalize %s: %w", key, reason)
+}
+
+func (u *UploadDef) checkSize(size int64) error {
+	if u.MaxBytes > 0 && size > u.MaxBytes {
+		return fmt.Errorf("%w: %s takes at most %d bytes, got %d", ErrUploadRejected, u.Name, u.MaxBytes, size)
+	}
+	return nil
+}
+
+func (u *UploadDef) checkType(contentType string) error {
+	if len(u.MediaTypes) > 0 && !mediatype.In(u.MediaTypes, contentType) {
+		return fmt.Errorf("%w: %s takes %s, got %s", ErrUploadRejected, u.Name, strings.Join(u.MediaTypes, ", "), contentType)
+	}
+	return nil
+}
+
+// checkStored holds a stored object against its upload's limits: the size is
+// the store's own count, the type is read off the leading bytes. It answers
+// the content type to record, which is the one the client gave unless the
+// bytes say otherwise.
+func (c *Client) checkStored(ctx context.Context, def *UploadDef, info *BlobInfo) (string, error) {
+	if err := def.checkSize(info.Size); err != nil {
+		return "", err
+	}
+	if len(def.MediaTypes) == 0 {
+		return info.ContentType, nil
+	}
+	head, err := c.blobHead(ctx, info)
+	if err != nil {
+		return "", fmt.Errorf("read the stored bytes: %w", err)
+	}
+	actual := mediatype.Sniff(head)
+	if err := def.checkType(actual); err != nil {
+		return "", err
+	}
+	if mediatype.Same(info.ContentType, actual) {
+		return info.ContentType, nil
+	}
+	return actual, nil
+}
+
+// blobHead reads the leading bytes of an object that its type is told by.
+func (c *Client) blobHead(ctx context.Context, info *BlobInfo) ([]byte, error) {
+	head := make([]byte, min(info.Size, mediatype.SniffLen))
+	if len(head) == 0 {
+		return head, nil
+	}
+	var body io.ReadCloser
+	var err error
+	if ro, ok := c.blobs.(RangeOpener); ok {
+		body, err = ro.OpenRange(ctx, info.Key, 0, int64(len(head)))
+	} else {
+		body, err = c.blobs.Open(ctx, info.Key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	_, err = io.ReadFull(body, head)
+	return head, err
 }
 
 // parseUploadKey inverts uploadKey: service/namespace/streamID/upload/fileID.

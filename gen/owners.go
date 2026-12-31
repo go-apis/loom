@@ -364,7 +364,14 @@ func (g *generator) ownerUploads(owner string, commands []*schema.Command, uploa
 		if u.OnStarted != "" {
 			fmt.Fprintf(&b, " OnStarted: %q, StartedField: %q,", u.OnStarted, fileField(u.OnStarted))
 		}
-		fmt.Fprintf(&b, " OnUploaded: %q, UploadedField: %q},\n", u.OnUploaded, fileField(u.OnUploaded))
+		fmt.Fprintf(&b, " OnUploaded: %q, UploadedField: %q", u.OnUploaded, fileField(u.OnUploaded))
+		if u.MaxBytes > 0 {
+			fmt.Fprintf(&b, ", MaxBytes: %d", u.MaxBytes)
+		}
+		if len(u.MediaTypes) > 0 {
+			fmt.Fprintf(&b, ", MediaTypes: %#v", u.MediaTypes)
+		}
+		b.WriteString("},\n")
 	}
 	return b.String()
 }

@@ -58,6 +58,9 @@ type registryUpload struct {
 	Owner      string `json:"owner"`
 	OnStarted  string `json:"on_started,omitempty"`
 	OnUploaded string `json:"on_uploaded"`
+
+	MaxBytes   int64    `json:"max_bytes,omitempty"`
+	MediaTypes []string `json:"media_types,omitempty"`
 }
 
 type registryAgg struct {
@@ -154,7 +157,7 @@ func (c *Client) apiRegistry(w http.ResponseWriter, r *http.Request) {
 		doc.Series = append(doc.Series, registrySeries{Name: sr.Name, Table: sr.Table, Time: sr.Time, Dims: sr.Dims, Keys: sr.Keys})
 	}
 	for _, u := range c.reg.Uploads {
-		doc.Uploads = append(doc.Uploads, registryUpload{Name: u.Name, Owner: u.Owner, OnStarted: u.OnStarted, OnUploaded: u.OnUploaded})
+		doc.Uploads = append(doc.Uploads, registryUpload{Name: u.Name, Owner: u.Owner, OnStarted: u.OnStarted, OnUploaded: u.OnUploaded, MaxBytes: u.MaxBytes, MediaTypes: u.MediaTypes})
 	}
 	writeJSON(w, http.StatusOK, doc)
 }

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-apis/loom/internal/mediatype"
 )
 
 const Version = 2
@@ -255,6 +257,11 @@ type Upload struct {
 	Name       string `yaml:"name" json:"name"`
 	OnStarted  string `yaml:"on_started,omitempty" json:"on_started,omitempty"`
 	OnUploaded string `yaml:"on_uploaded" json:"on_uploaded"`
+	// MaxBytes is the largest file the upload takes; 0 sets no limit.
+	MaxBytes int64 `yaml:"max_bytes,omitempty" json:"max_bytes,omitempty"`
+	// MediaTypes are the types of file it takes, told from the stored
+	// bytes; empty takes any.
+	MediaTypes []string `yaml:"media_types,omitempty" json:"media_types,omitempty"`
 }
 
 type Command struct {
@@ -1376,6 +1383,14 @@ func (s *Schema) Validate() error {
 			uploadNames[u.Name] = true
 			if u.OnUploaded == "" {
 				fail("upload %s has no `on uploaded` command — an upload nobody records is a schema error", u.Name)
+			}
+			if u.MaxBytes < 0 {
+				fail("upload %s: max_bytes wants a positive number of bytes, got %d", u.Name, u.MaxBytes)
+			}
+			for _, t := range u.MediaTypes {
+				if !mediatype.Recognized(t) {
+					fail("upload %s: media type %q cannot be told from a file's bytes — declare any of %s", u.Name, t, strings.Join(mediatype.Known(), ", "))
+				}
 			}
 			for hook, cmdName := range map[string]string{"started": u.OnStarted, "uploaded": u.OnUploaded} {
 				if cmdName == "" {

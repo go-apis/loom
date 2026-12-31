@@ -25,7 +25,8 @@ record      := "record" IDENT directives? "{" (state | command | event | upload)
 state       := "state" fields
 command     := "command" IDENT fields? "->" identList
 event       := "event" IDENT directives? fields?
-upload      := "upload" IDENT "{" ("on" ("started"|"uploaded") "->" IDENT)* "}"
+upload      := "upload" IDENT "{" (("on" ("started"|"uploaded") "->" IDENT)
+             | ("max_bytes" ":" NUM) | ("media_types" ":" "[" STRING ("," STRING)* "]"))* "}"
 consume     := "consume" IDENT "." IDENT fields?
 upcast      := "upcast" eventRef "@from" "(" NUM ("," NUM)* ")"   // an unqualified name may be a command
 policy      := "policy" IDENT "{" on* "}"
@@ -219,7 +220,8 @@ Rules enforced at parse/validate time:
 - an `upload` needs an `on uploaded` command; both lifecycle commands must
   belong to the enclosing aggregate/record and carry exactly one required
   `file` field (loom fills it); upload names are service-unique — they
-  become API surface (`create{Name}Upload`)
+  become API surface (`create{Name}Upload`); its `media_types` must be types
+  that a file's first bytes tell
 - a projection's `key(field)` must name a required uuid field on that
   event's payload — a missing key would route to the nil row
 - an aggregate's state folds every event its commands emit and every
@@ -1432,6 +1434,15 @@ deliveries are at-least-once, dedup'd on the object key in
 merge by field name, so give the `started` event a different field
 name than the state's — a merely-requested file must not read as
 attached.
+
+`max_bytes` and `media_types` in the block limit what is taken.
+FinalizeUpload checks them between the Stat and the dispatch, on the size
+the store counted and the type sniffed from the object's first 512 bytes
+(a ranged read where the store has one). The client's `size` and
+`content_type` only refuse a session early. A refused object is deleted,
+so that a limit on size also limits what is stored, and leaves a receipt
+in `loom_dedup` (`uploads-rejected`), so that a redelivered signal is
+answered `ErrUploadRejected` again and not retried forever.
 
 Object keys are stream-prefixed (`service/namespace/streamID/upload/
 fileID`), which is Shred's lever: shredding a stream deletes its

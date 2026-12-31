@@ -784,6 +784,8 @@ func (p *parser) record() error {
 //	upload W9 {
 //	  on started -> RequestW9
 //	  on uploaded -> AttachW9
+//	  max_bytes: 10485760
+//	  media_types: ["application/pdf", "image/png"]
 //	}
 func (p *parser) upload() (*schema.Upload, error) {
 	p.next()
@@ -796,6 +798,12 @@ func (p *parser) upload() (*schema.Upload, error) {
 		return nil, err
 	}
 	for !p.accept("}") {
+		if at := p.peek(); at.kind == tIdent && (at.text == "max_bytes" || at.text == "media_types") {
+			if err := p.uploadLimit(up); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := p.expect("on"); err != nil {
 			return nil, err
 		}
@@ -821,6 +829,29 @@ func (p *parser) upload() (*schema.Upload, error) {
 		}
 	}
 	return up, nil
+}
+
+// uploadLimit parses what an upload block says of the files it takes.
+func (p *parser) uploadLimit(up *schema.Upload) error {
+	at := p.next()
+	if err := p.expect(":"); err != nil {
+		return err
+	}
+	if at.text == "max_bytes" && up.MaxBytes != 0 || at.text == "media_types" && up.MediaTypes != nil {
+		return p.errf(at, "upload %s: repeated key %q", up.Name, at.text)
+	}
+	if at.text == "media_types" {
+		var err error
+		up.MediaTypes, err = p.literals()
+		return err
+	}
+	value := p.next()
+	n, err := strconv.ParseInt(value.text, 10, 64)
+	if value.kind != tNumber || err != nil || n < 1 {
+		return p.errf(value, "upload %s: max_bytes wants a positive number of bytes, got %q", up.Name, value.text)
+	}
+	up.MaxBytes = n
+	return nil
 }
 
 // command parses a command declaration. `@role(owner, ...)` gates the

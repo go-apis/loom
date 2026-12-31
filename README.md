@@ -1354,6 +1354,36 @@ mux.Handle("/blobs/", http.StripPrefix("/blobs", store)) // dev store only
 // prod: go store.Watch(ctx, projectID, "loom-uploads-orders", cli.FinalizeUpload)
 ```
 
+### Limits on size and type
+
+An upload can say what files it takes:
+
+```
+upload Contract {
+  on uploaded -> AttachContract
+  max_bytes: 10485760
+  media_types: ["application/pdf", "image/png"]
+}
+```
+
+Loom checks the object that landed in storage, not what the client said of
+it: the size is the store's own count, and the type is read from the file's
+first 512 bytes. A file of exactly `max_bytes` is taken. One that is larger, or
+is none of the types, never runs `on uploaded`. It is deleted, and
+`FinalizeUpload` answers `loom.ErrUploadRejected`: a 422 from the dev store's
+last chunk and from an S3 upload's `/complete`. A GCS client is not told,
+because the check runs after its last chunk: `gcs.Watch` logs a warning and
+acknowledges the notification. A `size` or `content_type` that is already
+outside the limits is refused before a session opens, and before `on started`
+runs.
+
+`media_types` takes only types that the first bytes tell apart, and
+`loom check` lists them when it refuses another. A CSV or JSON file is
+`text/plain` by its bytes, and a `.docx` is `application/zip`: declare those,
+have the client send the same `content_type`, and check the rest in your
+own code. `FileRef.content_type` is the client's word when the bytes bear it
+out, and the type found otherwise.
+
 Shred deletes a stream's files along with its data key.
 
 ## Loops, waits and approvals

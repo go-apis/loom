@@ -3,6 +3,7 @@ package loom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -267,7 +268,11 @@ func (s *DirBlobStore) respondProgress(w http.ResponseWriter, r *http.Request, s
 	// repeated final chunk or probe lands here harmlessly
 	if s.finalize != nil {
 		if err := s.finalize(r.Context(), sess.init.Key); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			status := http.StatusInternalServerError
+			if errors.Is(err, ErrUploadRejected) {
+				status = http.StatusUnprocessableEntity
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 	}
