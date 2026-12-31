@@ -436,7 +436,7 @@ A look can say which children of a plan this build can run (`OperationAdvance.Su
 cannot [holds the operation](notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)
 before anything of it is advanced. An operator can [move an open operation's policy](notes/workflow-recovery.md#migrating-the-policy-of-an-operation)
 to another revision with a registered function. That leaves a record, and the frozen plan as it was. The first one
-also leaves a release floor, so that a Loom from before such migrations refuses to start.
+also leaves a release floor, so that a Loom from before such migrations refuses to start, if both builds state a release.
 Roll a version out in two deploys, so that a rollback holds nothing
 ([guide](notes/workflow-versions.md),
 [ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).

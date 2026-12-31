@@ -75,7 +75,7 @@ it decided, and proves it. Release and check each step before the next one.
 **1. Take the Loom version that has ledgers**, and change nothing else.
 
 **2. Post what happens from now on.** Declare the ledger **without** a `min`, with `instant` transfers. A policy looks at each event that changes the balance, and posts the amount
-that the event says. It works out nothing again and looks up no earlier entry. Without a minimum nothing can be refused, so the ledger cannot stop your service, and the
+that the event says. It works out nothing again and looks up no earlier entry. Without a minimum no transfer is refused because an account has too little, and the
 order does not matter: until the history is in, a customer who spends is below zero in the ledger.
 
 ```
@@ -145,8 +145,14 @@ Three things matter in `movement`:
 Two clawbacks in one dispatch are right because the aggregate decides: the second one sees what the first has left. A policy or a handler that asked the ledger would not, since the transfer of
 the first is posted after both commands.
 
-Run `Migrate` before the new build starts. It posts with the first event that moves something. From then on a build without the ledger does not start on this store if your builds state a
-[`Config.Release`](../adr/0013-an-event-type-has-a-release-floor.md), so you go back only to a build that has the ledger. An old build that already runs goes on, and posts nothing for its events: the import finds those too.
+Run `Migrate` before the new build starts, and give the roles [their rights](../../CHANGELOG.md#before-you-use-a-ledger) (step 3 there). The build posts with the first event that moves something. Give that build and each later one a `Config.Release`, a later one a higher number.
+
+If every build has a number: For a ledger, `Start` refuses every build with a lower number than the build that posted to that ledger first, whichever of its four events that was.
+A later build that takes the first settlement, failure or return does not raise that number. For every other event type, `Start` refuses every build with a lower number than the build that wrote that type first.
+Of all these numbers of the service the highest counts. If a build without a number has ever posted, `Start` gives no such guarantee, in either direction.
+So state a number before the first transfer, and run `Migrate` before each deployment ([the rule](../adr/0013-an-event-type-has-a-release-floor.md#the-rule)).
+
+An old build that already runs goes on, and posts nothing for its events: the import finds those too.
 
 **3. Bring in the history, with its dates.** The import posts old events through the same function:
 
@@ -269,6 +275,9 @@ A pending transfer waits for ever unless its declaration has a `timeout`. That i
 2. Ask the bank or the provider what became of it. Settle it or fail it with what they say, and with their date.
 3. Do not fail it because it is old. If the money arrives after all, it was paid and is free to be spent again.
 4. To pay again, first record that the old one failed or came back, then post a new transfer that `Replaces` it. The two can go in one dispatch, in this order.
+
+A command that you schedule for a transfer, such as a settle for tomorrow, fires after all that is due earlier for the same transfer, its timeout too, with the [limits](../../README.md#timers) that this order has for an aggregate. If the ledger refuses it, it is a
+[dead letter](../../README.md#dismissing-a-dead-letter) with the code of the refusal: put right what the error names and redrive it, or dismiss it.
 
 Declare a `timeout` only where nobody outside can still complete the transfer, such as credits that are reserved while somebody looks at a page.
 

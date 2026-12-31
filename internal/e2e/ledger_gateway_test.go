@@ -1565,7 +1565,7 @@ func testGatewayLateLedger(t *testing.T, store e2e.ResourceStore) {
 	b.exec(`INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts) VALUES ('books', 'x', ` +
 		fmt.Sprintf(letter, `{"command_type":"PostPay","command":`+fmt.Sprintf(command, large+2)+`}`) + `, 'ledger Payouts has another transfer', 1)`)
 	b.exec(fmt.Sprintf(`INSERT INTO loom_batches (id, service, namespace, status, total, done, failed) VALUES ('%s', 'books', 'eu', 'done', 1, 0, 1)`, batch))
-	b.exec(fmt.Sprintf(`INSERT INTO loom_batch_items (service, batch_id, seq, command_type, command, status, error) VALUES ('books', '%s', 0, 'PostPay', %s, 'failed', 'ledger Payouts has another transfer')`,
+	b.exec(fmt.Sprintf(`INSERT INTO loom_batch_items (service, batch_id, seq, command_type, command, status, error, claimed_at) VALUES ('books', '%s', 0, 'PostPay', %s, 'failed', 'ledger Payouts has another transfer', CURRENT_TIMESTAMP)`,
 		batch, fmt.Sprintf(letter, fmt.Sprintf(command, large+4))))
 	b.exec(fmt.Sprintf(`INSERT INTO loom_ledger_batch_refusals (service, batch_id, seq, refusal) VALUES ('books', '%s', 0, '{"code":"TRANSFER_MISMATCH","details":{"fields":"amount"}}')`, batch))
 

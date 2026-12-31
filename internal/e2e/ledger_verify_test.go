@@ -24,84 +24,204 @@ import (
 	booksgen "github.com/go-apis/loom/internal/e2e/books/loomgen"
 )
 
-// TestLedgerVerify: what loom ledger verify finds, and what loom ledger rebuild makes of it.
+// verifyCases runs each case in a store of its own, beside the others. What verify finds and what rebuild makes of it has some 190 cases that
+// all compute, so each of the tests below has about as many as end within 5 seconds.
+type verifyCases struct {
+	*testing.T
+	store e2e.ResourceStore
+}
+
+func verifyStores(t *testing.T, test func(c verifyCases)) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) { test(verifyCases{t, store}) })
+}
+
+func (c verifyCases) run(name string, test func(t *testing.T, b *ledgerBooks)) {
+	c.Run(name, func(t *testing.T) {
+		t.Parallel()
+		test(t, openBooks(t, c.store.Own(t)))
+	})
+}
+
+// split shares the damages of a longer case among some that run side by side.
+func (c verifyCases) split(name string, parts int, test func(t *testing.T, b *ledgerBooks, mine func(damage int) bool)) {
+	for part := range parts {
+		c.run(fmt.Sprintf("%s, %d of %d", name, part+1, parts), func(t *testing.T, b *ledgerBooks) {
+			test(t, b, func(damage int) bool { return damage%parts == part })
+		})
+	}
+}
+
+// TestLedgerVerify: what loom ledger verify finds, and what loom ledger rebuild makes of it. The tests after it have the rest of the cases.
 func TestLedgerVerify(t *testing.T) {
-	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
-		run := func(name string, test func(t *testing.T, b *ledgerBooks)) {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				test(t, openBooks(t, store.Own(t)))
-			})
+	verifyStores(t, func(c verifyCases) {
+		c.run("nothing differs", testVerifySound)
+		c.run("a step is gone from the log", testVerifyLost)
+		c.run("a step cannot be read", testVerifyUnread)
+		c.run("a ledger with the name of an aggregate", testVerifyAggregate)
+		c.run("a transfer commits meanwhile", testVerifyMeanwhile)
+		c.run("beside a busy service", testVerifyBusy)
+		c.run("a total that is not filled", testVerifyNotFilled)
+		c.run("steps that are other sound ones", testVerifyLimits)
+		c.run("a first step that the transfer never has", testVerifyInstant)
+		c.run("steps that do not follow each other", testVerifyFollow)
+		if c.store.Postgres() {
+			c.run("one connection", testVerifyOneConnection)
+			return
 		}
-		// split shares the damages of a longer test among some that run side by side, each in a store of its own
-		split := func(name string, parts int, test func(t *testing.T, b *ledgerBooks, mine func(damage int) bool)) {
-			for part := range parts {
-				run(fmt.Sprintf("%s, %d of %d", name, part+1, parts), func(t *testing.T, b *ledgerBooks) {
-					test(t, b, func(damage int) bool { return damage%parts == part })
-				})
+		c.run("an id in capitals", testVerifyCapitals)
+		c.run("an id in capitals and no step", testVerifyCapitalsLost)
+		c.run("a step with an id in capitals", testVerifyCapitalsLogged)
+		c.run("names that are blobs in a broken log", testVerifyBlobs)
+		c.run("a declaration that is a blob", testVerifyDeclared)
+	})
+}
+
+// TestLedgerVerifyPages: more of something than verify reads at a time.
+func TestLedgerVerifyPages(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		c.run("many units", testVerifyUnits)
+		c.run("more than a page", testVerifyPages)
+		c.run("more returns than a page has", testVerifyReturns)
+		c.run("more entries than a page has", testVerifyEntries)
+		c.run("more replacements than a page has", testVerifyReplacesPages)
+		if !c.store.Postgres() {
+			c.run("a thousand ids in capitals", testVerifyCapitalsPages)
+		}
+	})
+}
+
+// TestLedgerVerifyRebuild: a rebuild beside transfers and other repairs, and with a log that it cannot read.
+func TestLedgerVerifyRebuild(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		c.run("a step cannot be read, and its entry is too high", testRebuildUnread)
+		c.run("a step cannot be read any more during a rebuild", testRebuildUnreadMeanwhile)
+		c.run("totals of accounts without entries", testRebuildSpuriousTotals)
+		c.run("a balance too high is held", testRebuildHolds)
+		c.run("repaired while transfers go on", testRebuildBusy)
+		c.run("another repair takes over and is stopped", testRebuildTakenOver)
+		c.run("an entry of a step that is elsewhere and cannot be read", testRebuildElsewhere)
+		if c.store.Postgres() {
+			c.run("each write waits for the log lock", testRebuildLocks)
+			c.run("another repair takes over before the write", testRebuildTakenBefore)
+		}
+	})
+}
+
+// TestLedgerVerifyDamages: what somebody may do to each table (verifyDamages).
+func TestLedgerVerifyDamages(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.damages(false) })
+}
+
+// TestLedgerVerifyDamagedNames: the same with rows that lack a name.
+func TestLedgerVerifyDamagedNames(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.damages(true) })
+}
+
+func (c verifyCases) damages(nameless bool) {
+	for group, damages := range verifyDamages {
+		if (group == "rows without a name") == nameless {
+			c.split("damaged "+group, 1+len(damages)/6, func(t *testing.T, b *ledgerBooks, mine func(int) bool) { testVerifyDamages(t, b, damages, mine) })
+		}
+	}
+}
+
+// TestLedgerVerifyFormsOfEntries: values in a form that Loom does not write (formTables), here the ids and names of the entries, and the log.
+func TestLedgerVerifyFormsOfEntries(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		c.forms("entries")
+		c.split("a step in a form that Loom does not write", 3, testVerifyLogForms)
+	})
+}
+
+// TestLedgerVerifyFormsOfNumbers: the same in the numbers and dates of the entries and of the steps of the totals.
+func TestLedgerVerifyFormsOfNumbers(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.forms("numbers of entries", "numbers of steps of totals") })
+}
+
+// TestLedgerVerifyFormsOfTotals: the same in the totals, and in the ids and names of their steps.
+func TestLedgerVerifyFormsOfTotals(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.forms("totals", "steps of totals") })
+}
+
+// TestLedgerVerifyForms: the same in each table that no test above names.
+func TestLedgerVerifyForms(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		var others []string
+		for _, table := range formTables {
+			if !strings.HasSuffix(table.part, "entries") && !strings.HasSuffix(table.part, "totals") {
+				others = append(others, table.part)
 			}
 		}
-		run("nothing differs", testVerifySound)
-		for group, damages := range verifyDamages {
-			run("damaged "+group, func(t *testing.T, b *ledgerBooks) { testVerifyDamages(t, b, damages) })
+		c.forms(others...)
+	})
+}
+
+func (c verifyCases) forms(parts ...string) {
+	for _, part := range parts {
+		table := formTables[slices.IndexFunc(formTables, func(table formTable) bool { return table.part == part })]
+		c.split("a form that Loom does not write, "+part, 4, func(t *testing.T, b *ledgerBooks, mine func(int) bool) { testVerifyForms(t, b, table, mine) })
+	}
+}
+
+// TestLedgerVerifyFields: each field and column of the step that begins a transfer (damagedSteps).
+func TestLedgerVerifyFields(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.fields(func(of damagedStep) bool { return of.version == 1 }) })
+}
+
+// TestLedgerVerifyLaterFields: the same of each later step.
+func TestLedgerVerifyLaterFields(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.fields(func(of damagedStep) bool { return of.version != 1 }) })
+}
+
+func (c verifyCases) fields(mine func(of damagedStep) bool) {
+	for name, of := range damagedSteps {
+		if mine(of) {
+			c.run("each field and column of a step, "+name, func(t *testing.T, b *ledgerBooks) { testVerifySteps(t, b, of) })
 		}
-		run("a step is gone from the log", testVerifyLost)
-		run("a step cannot be read", testVerifyUnread)
-		run("a step cannot be read, and its entry is too high", testRebuildUnread)
-		run("a step cannot be read any more during a rebuild", testRebuildUnreadMeanwhile)
-		run("totals of accounts without entries", testRebuildSpuriousTotals)
-		run("many units", testVerifyUnits)
-		run("a ledger with the name of an aggregate", testVerifyAggregate)
-		run("more than a page", testVerifyPages)
-		run("more returns than a page has", testVerifyReturns)
-		run("more entries than a page has", testVerifyEntries)
-		run("a transfer commits meanwhile", testVerifyMeanwhile)
-		run("beside a busy service", testVerifyBusy)
-		run("a balance too high is held", testRebuildHolds)
-		run("repaired while transfers go on", testRebuildBusy)
-		run("another repair takes over and is stopped", testRebuildTakenOver)
-		run("a total that is not filled", testVerifyNotFilled)
-		for _, table := range formTables {
-			split("a form that Loom does not write, "+table.part, 4, func(t *testing.T, b *ledgerBooks, mine func(int) bool) { testVerifyForms(t, b, table, mine) })
-		}
-		split("a step in a form that Loom does not write", 3, testVerifyLogForms)
-		run("an entry of a step that is elsewhere and cannot be read", testRebuildElsewhere)
-		for name, of := range damagedSteps {
-			run("each field and column of a step, "+name, func(t *testing.T, b *ledgerBooks) { testVerifySteps(t, b, of) })
-		}
-		run("steps that are other sound ones", testVerifyLimits)
+	}
+}
+
+// TestLedgerVerifyDoubts: steps that are not sound, or that their entries contradict.
+func TestLedgerVerifyDoubts(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
 		for _, kind := range []string{"what was spent", "pending"} {
-			run("a step that its entries contradict, "+kind, func(t *testing.T, b *ledgerBooks) { testVerifyDoubted(t, b, kind) })
+			c.run("a step that its entries contradict, "+kind, func(t *testing.T, b *ledgerBooks) { testVerifyDoubted(t, b, kind) })
 		}
-		run("steps that their entries contradict", testVerifyDoubtedTogether)
-		run("one step that is not sound", testVerifyOneStep)
-		split("a declared field that every step of a transfer lacks", 3, testVerifyMissingField)
-		split("a step under another name", 2, testVerifyMisnamed)
-		split("one step under another name", 4, testVerifyMisnamedAlone)
-		run("a first step that the transfer never has", testVerifyInstant)
-		run("steps that do not follow each other", testVerifyFollow)
-		split("steps out of their order in the log", 2, testVerifyOrder)
-		run("a place before the first of the log", testVerifyFirstPlace)
-		split("a transfer that replaces another", 3, testVerifyReplaces)
-		run("more replacements than a page has", testVerifyReplacesPages)
-		run("a field of a later schema", testVerifyLaterSchema)
-		run("a field of an earlier schema", testVerifyEarlierSchema)
-		split("each column of a declaration", 3, testVerifyDeclaration)
-		run("whether a ledger has totals", testVerifyTotalsFlag)
-		run("every row of a declaration", testVerifyDeclarationRows)
-		if !store.Postgres() {
-			run("an id in capitals", testVerifyCapitals)
-			run("an id in capitals and no step", testVerifyCapitalsLost)
-			run("a step with an id in capitals", testVerifyCapitalsLogged)
-			run("names that are blobs in a broken log", testVerifyBlobs)
-			run("a declaration that is a blob", testVerifyDeclared)
-			run("a thousand ids in capitals", testVerifyCapitalsPages)
-		}
-		if store.Postgres() {
-			run("one connection", testVerifyOneConnection)
-			run("each write waits for the log lock", testRebuildLocks)
-			run("another repair takes over before the write", testRebuildTakenBefore)
-		}
+		c.run("steps that their entries contradict", testVerifyDoubtedTogether)
+		c.run("one step that is not sound", testVerifyOneStep)
+		c.split("a declared field that every step of a transfer lacks", 3, testVerifyMissingField)
+	})
+}
+
+// TestLedgerVerifyMisnamed: steps under the name of another.
+func TestLedgerVerifyMisnamed(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		c.split("a step under another name", 2, testVerifyMisnamed)
+		c.split("one step under another name", 4, testVerifyMisnamedAlone)
+	})
+}
+
+// TestLedgerVerifyOrder: steps out of their order.
+func TestLedgerVerifyOrder(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		c.split("steps out of their order in the log", 2, testVerifyOrder)
+		c.run("a place before the first of the log", testVerifyFirstPlace)
+	})
+}
+
+// TestLedgerVerifyReplacements: transfers that replace another.
+func TestLedgerVerifyReplacements(t *testing.T) {
+	verifyStores(t, func(c verifyCases) { c.split("a transfer that replaces another", 3, testVerifyReplaces) })
+}
+
+// TestLedgerVerifyDeclarations: what the store says of a ledger, and what a build with another schema makes of it.
+func TestLedgerVerifyDeclarations(t *testing.T) {
+	verifyStores(t, func(c verifyCases) {
+		c.run("a field of a later schema", testVerifyLaterSchema)
+		c.run("a field of an earlier schema", testVerifyEarlierSchema)
+		c.split("each column of a declaration", 3, testVerifyDeclaration)
+		c.run("whether a ledger has totals", testVerifyTotalsFlag)
+		c.run("every row of a declaration", testVerifyDeclarationRows)
 	})
 }
 
@@ -321,13 +441,16 @@ var verifyDamages = map[string][]verifyDamage{
 }
 
 // testVerifyDamages: verify finds each damage, and a rebuild leaves every table as it was.
-func testVerifyDamages(t *testing.T, b *ledgerBooks, damages []verifyDamage) {
+func testVerifyDamages(t *testing.T, b *ledgerBooks, damages []verifyDamage, mine func(damage int) bool) {
 	h := b.history()
 	right := b.kept()
 	if b.lite != nil && damages[0].want == verifyDamages["balances"][0].want {
 		damages = append(slices.Clone(damages), verifyDamage{"a number that is not whole", `UPDATE loom_ledger_balances SET available=0.5 WHERE account='customer'`, "balance 1"})
 	}
-	for _, d := range damages {
+	for i, d := range damages {
+		if !mine(i) {
+			continue
+		}
 		b.exec(strings.NewReplacer("{org}", h.org.String(), "{payee}", h.payee.String(), "{customer}", h.customer.String(), "{worker}", h.worker.String(),
 			"{waits}", h.waits.String(), "{came}", h.came.String(), "{new}", uuid.NewString()).Replace(d.sql))
 		found, _ := verify(t, b.Client)
@@ -975,7 +1098,7 @@ func (b *ledgerBooks) fakeUnits(n int, namespace string, account uuid.UUID) {
 func TestLedgerVerifyMemory(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		b := openBooks(t, store)
-		const units = 40000
+		const units = 16000 // eight times what verify adds up at a time
 		b.fakeUnits(units, "eu", uuid.New())
 		b.exec(`INSERT INTO loom_ledger_balances (service, namespace, ledger, account, account_id, unit, balance)
 			SELECT service, 'us', ledger, account, account_id, unit, 1 FROM loom_ledger_entries`)
@@ -998,7 +1121,8 @@ func TestLedgerVerifyMemory(t *testing.T) {
 		if want := int64(7 * units); !errors.Is(err, loom.ErrLedgerDiffers) || proof.Differences != want {
 			t.Fatalf("verify answered %+v, %v, want %d differences", proof, err, want)
 		}
-		if limit := int64(3 << 20); most > limit {
+		// 3 MiB for 40,000 units, so 78 bytes for each. What verify keeps of one page is within that too, and does not get less with fewer units
+		if limit := int64(3<<20) * units / 40000; most > limit {
 			t.Errorf("verify kept up to %d KiB, want at most %d", most>>10, limit>>10)
 		}
 		t.Logf("verify kept up to %d KiB", most>>10)
@@ -1067,7 +1191,7 @@ func testVerifyReturns(t *testing.T, b *ledgerBooks) {
 func TestLedgerVerifyReturnsMemory(t *testing.T) {
 	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		b := openBooks(t, store)
-		const n = 20000
+		const n = 8000
 		b.returnedOften(n)
 		var early, late int64
 		found := 0
@@ -1091,7 +1215,8 @@ func TestLedgerVerifyReturnsMemory(t *testing.T) {
 		if !errors.Is(err, loom.ErrLedgerDiffers) || found < 2*(n-1) {
 			t.Fatalf("verify answered %v, %d differences", err, found)
 		}
-		if limit := int64(256 << 10); late-early > limit {
+		// 8 bytes for each return, so that 16 more for each, which an id has, are found although the first 2,000 and a page do not count
+		if limit := int64(8 * n); late-early > limit {
 			t.Errorf("verify kept %d KiB more after %d returns than after 2000, want at most %d", (late-early)>>10, n, limit>>10)
 		}
 		t.Logf("verify kept %d KiB more after %d returns than after 2000", (late-early)>>10, n)
@@ -1571,7 +1696,7 @@ func testRebuildBusy(t *testing.T, b *ledgerBooks) {
 	}
 	both.Wait()
 	for rounds.Load() < before+3 && ctx.Err() == nil && !t.Failed() {
-		time.Sleep(time.Millisecond)
+		time.Sleep(time.Millisecond) // real time: the rounds write to a real database, and ctx has their limit
 	}
 	stop()
 	if got := rounds.Load() - before; got < 3 || stops < 3 {

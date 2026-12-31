@@ -528,24 +528,57 @@ func parseEffectScope(scope string) (process, service string, seq int64, ok bool
 }
 
 func (c *Client) resolveEffect(ctx context.Context, scope, key string, result json.RawMessage) error {
+	work := gatedWorkOf(ctx, c)
+	if work == nil {
+		return c.resolveEffectOn(ctx, c.db, "", scope, key, result)
+	}
+	if len(c.reg.Ledgers) == 0 && work.seen.is(ledgerView{}) {
+		// One statement looks and writes, so a service without a ledger pays for no transaction. An effect that the
+		// statement sees has the accounts of its ledger before it.
+		err := c.resolveEffectOn(ctx, c.db, c.ledgerLook(), scope, key, result)
+		if err == nil {
+			work.looked = true
+		}
+		return err
+	}
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := c.resolveEffectOn(ctx, tx, "", scope, key, result); err != nil {
+		return err
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// resolveEffectOn settles the effect if it is in doubt, and if look finds no ledger. An empty look does not look.
+func (c *Client) resolveEffectOn(ctx context.Context, q dbConn, look, scope, key string, result json.RawMessage) error {
+	also, came := ``, `false`
+	if look != "" {
+		also, came = ` AND NOT `+look, `(submit_until IS NULL OR submit_until <= now()) AND `+look
+	}
 	var tag CommandTag
 	var err error
 	if result != nil {
 		// The call was made, so nothing is left of it that a move of the delivery has to
 		// wait for (moveDeliveryTo). If there were several, any of them may go on. And
 		// one that was not made yet still can be, by a caller that stalled: that lapses.
-		tag, err = c.db.Exec(ctx, `
+		tag, err = q.Exec(ctx, `
 			UPDATE loom_effects SET status='done', result=$4, error='', settled_at=now(),
 				ended=CASE WHEN attempts=1 THEN 1 ELSE ended END, submit_until=NULL, in_doubt_at=NULL, doubt_notified_at=NULL
 			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'
-				AND (submit_until IS NULL OR submit_until <= now())`,
+				AND (submit_until IS NULL OR submit_until <= now())`+also,
 			c.reg.Service, scope, key, []byte(result))
 	} else {
-		tag, err = c.db.Exec(ctx, `
+		tag, err = q.Exec(ctx, `
 			UPDATE loom_effects SET status='failed', error='resolved by operator: call did not execute', settled_at=now(),
 				submit_until=NULL, in_doubt_at=NULL, doubt_notified_at=NULL
 			WHERE service=$1 AND scope=$2 AND key=$3 AND status='running'
-				AND (submit_until IS NULL OR submit_until <= now())`,
+				AND (submit_until IS NULL OR submit_until <= now())`+also,
 			c.reg.Service, scope, key)
 	}
 	if err != nil {
@@ -556,14 +589,19 @@ func (c *Client) resolveEffect(ctx context.Context, scope, key string, result js
 	}
 	var status string
 	var until *time.Time
-	err = c.db.QueryRow(ctx, `
-		SELECT status, submit_until FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
-		c.reg.Service, scope, key).Scan(&status, &until)
+	var refused bool // by look: the effect could be settled otherwise. A lease that has ended keeps its time
+	err = q.QueryRow(ctx, `
+		SELECT status, submit_until, `+came+` FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`,
+		c.reg.Service, scope, key).Scan(&status, &until, &refused)
 	if errors.Is(err, ErrNoRows) {
 		return fmt.Errorf("loom: no effect %s %s", scope, key)
 	}
 	if err != nil {
 		return err
+	}
+	if status == "running" && refused {
+		gatedWorkOf(ctx, c).came = true
+		return errLedgerCame
 	}
 	if status == "running" && until != nil {
 		return fmt.Errorf("loom: effect %s %s has an active submission lease until %s",

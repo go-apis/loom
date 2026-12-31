@@ -28,10 +28,15 @@ const (
 // bareBooks is the release of the books service from before it had ledgers.
 func bareBooks(t *testing.T, store e2e.ResourceStore) *loom.Client {
 	t.Helper()
+	return bareBooksAs(t, store, beforeLedgers)
+}
+
+func bareBooksAs(t *testing.T, store e2e.ResourceStore, release int64) *loom.Client {
+	t.Helper()
 	reg := books.NewRegistry()
 	reg.Events = slices.DeleteFunc(reg.Events, func(e *loom.EventDef) bool { return !strings.HasPrefix(e.Name, "Payment") })
 	reg.Ledgers, reg.Policies, reg.Processes, reg.Projections = nil, nil, nil, nil
-	return booksClient(t, store, beforeLedgers, reg)
+	return booksClient(t, store, release, reg)
 }
 
 // startsOn starts a build, which goes on until the test ends or it is closed.
@@ -51,8 +56,8 @@ func closes(t *testing.T, c *loom.Client) {
 	}
 }
 
-// TestLedgerOverlap: ledgers are added while the release without them is at work, it can come back until the first transfer, and after that only a
-// release that has the ledger starts. The older release is this Loom with a schema that has no ledger, and the statement with which
+// TestLedgerOverlap: ledgers are added while the release without them is at work, it can come back until the first transfer, and after that the
+// numbers of the releases decide which build starts. The older release is this Loom with a schema that has no ledger, and the statement with which
 // v0.223.0 looks at the floors. docs/measurements/ledger.md has the same with v0.223.0 itself.
 func TestLedgerOverlap(t *testing.T) {
 	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
@@ -66,6 +71,53 @@ func TestLedgerOverlap(t *testing.T) {
 		run("the floor", testOverlapFloor)
 		run("back to a release with the ledger", testOverlapBack)
 	})
+}
+
+// TestLedgerBuildsThatStart: which builds start after the first transfer, by who has a release number.
+func TestLedgerBuildsThatStart(t *testing.T) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		// Who posts the first transfer, who then writes the first settlement, and the oldest numbered release that starts after both. This is the table in ADR 0013.
+		for name, tc := range map[string]struct{ posts, settles, oldest int64 }{
+			"8 posts and settles":                      {8, 8, 8},
+			"8 posts and a later one settles":          {8, 9, 8},
+			"8 posts and one without a number settles": {8, 0, 8},
+			"9 posts and 8, still at work, settles":    {9, 8, 9},
+			"nobody has a number":                      {0, 0, 0},
+			"8 settles after one without a number":     {0, 8, 8},
+			"9 settles after one without a number":     {0, 9, 9},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				testBuildsThatStart(t, store.Own(t), tc.posts, tc.settles, tc.oldest)
+			})
+		}
+	})
+}
+
+// testBuildsThatStart: a build starts if it states no release, or one that is not lower than the oldest. Whether it has the ledger does not count.
+func testBuildsThatStart(t *testing.T, store e2e.ResourceStore, posts, settles, oldest int64) {
+	writers := map[int64]*ledgerBooks{posts: openBooksWith(t, store, ledgerClient(t, store, posts, nil))}
+	if posts != settles { // it is there before the first transfer, as in a rollout
+		writers[settles] = openBooksWith(t, store, ledgerClient(t, store, settles, nil))
+	}
+	starts := func(when string, oldest int64) {
+		t.Helper()
+		for _, release := range []int64{beforeLedgers, withLedgers, afterThat, 0} {
+			for ledger, c := range map[string]*loom.Client{"with": ledgerClient(t, store, release, nil), "without": bareBooksAs(t, store, release)} {
+				err := startsOn(t, c)
+				var floor *loom.FloorError
+				if want := release == 0 || release >= oldest; want && err != nil || !want && (!errors.As(err, &floor) || floor.Floor != oldest) {
+					t.Errorf("%s, release %d %s the ledger: %v, want that it starts: %t, from %d on", when, release, ledger, err, want, oldest)
+				}
+				closes(t, c)
+			}
+		}
+	}
+	cmd := pay(uuid.New(), uuid.New(), 5)
+	writers[posts].must(cmd)
+	starts("after the first transfer", posts)
+	writers[settles].must(settle(cmd.TransferID))
+	starts("after the first settlement", oldest)
 }
 
 func testOverlapMigrate(t *testing.T, store e2e.ResourceStore) {
@@ -153,9 +205,11 @@ func testOverlapFloor(t *testing.T, store e2e.ResourceStore) {
 	b := openBooksWith(t, store, ledgerClient(t, store, withLedgers, nil))
 	starts := func(what string) {
 		t.Helper()
-		if err := startsOn(t, bareBooks(t, store)); err != nil {
+		before := bareBooks(t, store)
+		if err := startsOn(t, before); err != nil {
 			t.Errorf("%s: the release before does not start: %v", what, err)
 		}
+		closes(t, before) // it has connections of the pool that the others need
 		if got := b.v0223Floor("7"); got != "" {
 			t.Errorf("%s: v0.223.0 is stopped by %q", what, got)
 		}
@@ -184,6 +238,19 @@ func testOverlapFloor(t *testing.T, store e2e.ResourceStore) {
 	}
 	if got := b.v0223Floor("7"); got != "PayoutsPending 8" {
 		t.Errorf("v0.223.0 is stopped by %q", got)
+	}
+
+	// Only the numbers are compared (CHANGELOG.md, "Which build starts after the first transfer").
+	for _, release := range []int64{afterThat, 0} {
+		without := bareBooksAs(t, store, release)
+		if err := startsOn(t, without); err != nil {
+			t.Errorf("release %d without the ledger does not start: %v", release, err)
+		}
+		closes(t, without)
+		// Migrate does look at what is in the log.
+		if err := bareBooksAs(t, store, release).Migrate(ctx); err == nil || !strings.Contains(err.Error(), "does not declare: PayoutsPending") {
+			t.Errorf("Migrate of release %d without the ledger says %v", release, err)
+		}
 	}
 }
 
@@ -225,11 +292,15 @@ func testOverlapBack(t *testing.T, store e2e.ResourceStore) {
 		t.Errorf("the release without a ledger starts with %v", err)
 	}
 
-	// Another ledger that the later release has first is one that the release before does not know.
+	// Another ledger that the later release is the first to post to. The release before has it too, but nothing in the store says so.
 	if err := ledgerClient(t, store, afterThat, nil).Dispatch(ctx, purchase(uuid.New(), 5)); err != nil {
 		t.Fatal(err)
 	}
 	if err := startsOn(t, ledgerClient(t, store, withLedgers, nil)); !errors.As(err, &floor) || floor.Floor != afterThat || floor.EventType != "CreditsSettled" {
 		t.Errorf("with the first transfer of a ledger by the later release, the one before starts with %v", err)
+	}
+	b.exec(`UPDATE loom_event_floors SET release=8 WHERE service='books' AND event_type LIKE 'Credits%'`)
+	if err := startsOn(t, ledgerClient(t, store, withLedgers, nil)); err != nil {
+		t.Errorf("with the number of the release before in the floors of the ledger, that one does not start: %v", err)
 	}
 }

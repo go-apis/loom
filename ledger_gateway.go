@@ -326,14 +326,41 @@ func (g LedgerGateway) readsTransfer(ctx context.Context, ledger, namespace stri
 // This build does not know who may read those, so it asks for a role that nobody has: only a caller for whom
 // no role counts may. So it is for a build that declares no ledger at all, if its store has one.
 func (g LedgerGateway) ReadsEvery(ctx context.Context) error {
-	if ledgerGate(ctx) == nil {
-		return nil
+	_, err := g.readsEvery(ctx)
+	return err
+}
+
+// ledgerView is what the store has that decides who may read every account.
+type ledgerView struct {
+	namespaces []string
+	undeclared []LedgerAccount
+}
+
+func (v ledgerView) is(other ledgerView) bool {
+	return slices.Equal(v.namespaces, other.namespaces) && slices.Equal(v.undeclared, other.undeclared)
+}
+
+// view reads it. It is empty if the store has no ledger of the service.
+func (g LedgerGateway) view(ctx context.Context, q querier) (v ledgerView, err error) {
+	if kept, err := g.c.keepsLedgers(ctx, q); err != nil || !kept {
+		return v, err
 	}
-	if kept, err := g.c.keepsLedgers(ctx); err != nil || !kept {
-		return err
+	if v.namespaces, err = g.namespaces(ctx, q); err != nil {
+		return v, err
+	}
+	v.undeclared, err = g.undeclared(ctx, q)
+	return v, err
+}
+
+// readsEvery is ReadsEvery, and answers what the caller was asked for.
+func (g LedgerGateway) readsEvery(ctx context.Context) (v ledgerView, err error) {
+	if ledgerGate(ctx) == nil {
+		return v, nil
+	}
+	if kept, err := g.c.keepsLedgers(ctx, g.c.db); err != nil || !kept {
+		return v, err
 	}
 	denied := &ledgerDeniedError{errors.New("access denied: this is for a caller who may read every account of every ledger, in all namespaces")}
-	var undeclared []LedgerAccount
 	ask := func(namespace string) error {
 		for _, l := range g.c.reg.Ledgers {
 			for _, d := range l.Accounts {
@@ -342,7 +369,7 @@ func (g LedgerGateway) ReadsEvery(ctx context.Context) error {
 				}
 			}
 		}
-		for _, a := range undeclared {
+		for _, a := range v.undeclared {
 			ask := LedgerAsk{Kind: "query", Field: ledgername.Balance(a.Ledger, a.Name), Namespace: namespace, Args: map[string]any{"namespace": namespace}, Fields: g.fields, Roles: []string{roleOfNobody}}
 			if ask.allowed(ctx) != nil {
 				return denied
@@ -351,24 +378,21 @@ func (g LedgerGateway) ReadsEvery(ctx context.Context) error {
 		return nil
 	}
 	if err := ask("*"); err != nil {
-		return err
+		return v, err
 	}
-	namespaces, err := g.namespaces(ctx)
-	if err != nil {
-		return err
+	if v, err = g.view(ctx, g.c.db); err != nil {
+		return v, err
 	}
-	if undeclared, err = g.undeclared(ctx); err != nil {
-		return err
-	}
-	if len(undeclared) > 0 {
+	namespaces := v.namespaces
+	if len(v.undeclared) > 0 {
 		namespaces = append([]string{"*"}, namespaces...)
 	}
 	for _, namespace := range namespaces {
 		if err := ask(namespace); err != nil {
-			return err
+			return v, err
 		}
 	}
-	return nil
+	return v, nil
 }
 
 // roleOfNobody is asked for an account whose rule this build does not have. A schema cannot say it.
@@ -376,8 +400,8 @@ const roleOfNobody = "(an account that this build does not declare)"
 
 // undeclared are the accounts that the store knows and this build does not. No transfer is posted to
 // an account before Migrate has written it there, so none with a balance is missing.
-func (g LedgerGateway) undeclared(ctx context.Context) ([]LedgerAccount, error) {
-	rows, err := g.c.db.Query(ctx, `SELECT ledger, account FROM loom_ledger_accounts WHERE service=$1 ORDER BY ledger, account`, g.c.reg.Service)
+func (g LedgerGateway) undeclared(ctx context.Context, q querier) ([]LedgerAccount, error) {
+	rows, err := q.Query(ctx, `SELECT ledger, account FROM loom_ledger_accounts WHERE service=$1 ORDER BY ledger, account`, g.c.reg.Service)
 	if err != nil {
 		return nil, noLedgerError("accounts", err)
 	}
@@ -390,8 +414,8 @@ func (g LedgerGateway) undeclared(ctx context.Context) ([]LedgerAccount, error) 
 
 // namespaces are those that have a balance. Each is one look into the index, however many accounts
 // it has.
-func (g LedgerGateway) namespaces(ctx context.Context) ([]string, error) {
-	rows, err := g.c.db.Query(ctx, `
+func (g LedgerGateway) namespaces(ctx context.Context, q querier) ([]string, error) {
+	rows, err := q.Query(ctx, `
 		WITH RECURSIVE found AS (
 			SELECT MIN(namespace) AS namespace FROM loom_ledger_balances WHERE service=$1
 			UNION ALL
@@ -1059,11 +1083,15 @@ func quoteAmounts(raw json.RawMessage) json.RawMessage {
 }
 
 // What a build that declares more has stored is told by its fields, since this one has no type for it: a
-// step of a transfer, and a command of a ledger. What this build declares is what it says.
+// step of a transfer, and a command of a ledger. What this build declares is what it says, and an event of another
+// service is never a step of this one. Commands are only of this one.
 
 func (r *Registry) isLedgerStep(stream string, data json.RawMessage) bool {
 	if r.ledger(stream) != nil {
 		return true
+	}
+	if strings.HasPrefix(stream, anothersStream) {
+		return false
 	}
 	declared := slices.ContainsFunc(r.Aggregates, func(d *AggregateDef) bool { return d.Name == stream }) ||
 		slices.ContainsFunc(r.Records, func(d *RecordDef) bool { return d.Name == stream })
@@ -1076,8 +1104,8 @@ func (r *Registry) isLedgerCommand(name string, raw json.RawMessage) bool {
 	}
 	_, aggregate := r.aggregateForCommand(name)
 	_, record := r.recordForCommand(name)
-	// the command of an aggregate has an aggregate_id
-	return aggregate == nil && record == nil && hasFields(raw, "namespace", "transfer_id") && !hasFields(raw, "aggregate_id")
+	// the command of an aggregate has an aggregate_id, and that of a transfer only in a timer, which says it twice (timerJSON)
+	return aggregate == nil && record == nil && hasFields(withoutTarget(raw), "namespace", "transfer_id") && !hasFields(withoutTarget(raw), "aggregate_id")
 }
 
 func hasFields(raw json.RawMessage, names ...string) bool {
@@ -1127,8 +1155,11 @@ func (r *Registry) outsideEnvelope(raw json.RawMessage) json.RawMessage {
 		_ = json.Unmarshal(fields[field], &s)
 		return s
 	}
+	// one that names no service may be this one's, so that no amount of a ledger goes out as a number
+	service := text("service")
+	another := service != "" && service != r.Service
 	switch {
-	case len(fields["data"]) > 0 && r.isLedgerStep(text("aggregate_type"), fields["data"]):
+	case len(fields["data"]) > 0 && !another && r.isLedgerStep(text("aggregate_type"), fields["data"]):
 		fields["data"] = quoteAmounts(fields["data"])
 	case len(fields["command"]) > 0 && r.isLedgerCommand(text("command_type"), fields["command"]):
 		fields["command"] = quoteAmounts(fields["command"])

@@ -414,17 +414,29 @@ An equal or older generation never takes the lease, and with no
 generation the election is as above. See
 [ADR 0010](docs/adr/0010-a-newer-generation-takes-the-process-lease.md).
 
-A rollback is checked the other way. The store remembers the release
-that first wrote each event type, and a build of an older release refuses
-to `Start` against it with a `*loom.FloorError` naming the type and the
-release to start instead, since it could not decode what is stored. Tell
-loom the build's release with `Config.Release`, else `LOOM_RELEASE`: a
-number that belongs to the code, the same every time one build is
-deployed and larger for every later build (a build number, a commit
-count). Not the generation, which a rollback's deploy raises. A build
-that states none is never refused, and the floors it writes are zero,
-which hold no build back. `Client.EventFloors` lists them. See
-[ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md).
+A rollback is checked the other way, by the number of a build's release,
+which the store keeps for each event type (its floor). `Start` refuses a
+build with too low a number with a `*loom.FloorError`:
+
+- **Each build that writes events or posts to a ledger states a number**,
+  `Config.Release`, else `LOOM_RELEASE`. It belongs to the code: the same
+  every time one build is deployed and larger for every later build (a
+  build number, a commit count). Not the generation, which a rollback's
+  deploy raises.
+- **If every build has a number:** For a ledger, `Start` refuses every build
+  with a lower number than the build that posted to that ledger first,
+  whichever of its four events that was. A later build that takes the first
+  settlement, failure or return does not raise that number. For every other
+  event type, `Start` refuses every build with a lower number than the build
+  that wrote that type first. Of all these numbers of the service the highest
+  counts.
+- **If a build without a number has ever written or posted, `Start` gives
+  no such guarantee, in either direction.** So state a number before the
+  first event or transfer, and run `Migrate` before each deployment: it
+  refuses a build that does not declare an event type of the log.
+
+`Client.EventFloors` lists the numbers. See
+[ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule).
 
 The first release that declares a [workflow version](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
 (`@v` on a loop or a process) leaves a floor too, under the name `workflow
@@ -650,7 +662,8 @@ several transfers in one dispatch are all posted or none, and a refused transfer
   date, or the `counts_from` of the step before if that is later. The event's own time is when Loom recorded it.
 - **A `timeout` runs from when Loom recorded the transfer**, not from its `At`. It is a timer, stored with the transfer, so it outlives a restart, and it
   is looked at with each poll of a started client. Whatever ends the transfer first wins, also after the time is up: a timeout then does nothing. A settle that comes after the
-  timeout is a `*loom.TransferStateError`. If a policy refuses the failure, the transfer stays pending and the timer becomes a dead letter. A changed `timeout` is for new transfers:
+  timeout is a `*loom.TransferStateError`. If a policy refuses the failure, the transfer stays pending and the timer becomes a dead letter. Timers with commands of the
+  same transfer fire in the order in which they are due, the timeout too, with the [limits](#timers) that this order has for an aggregate. One that the ledger refuses is a dead letter with the code of the refusal (`Failure.Code`). A changed `timeout` is for new transfers:
   those that wait keep the one that the build that posted them declared, or none.
 - **Without a `timeout` a transfer waits for ever.** `Client.PendingTransfers(ctx, olderThan, after, limit)` lists those of all ledgers that were recorded that long ago or
   before, page by page: pass the `GlobalSeq` of the last one as `after`. The gauge `loom.ledger.pending` counts all that are pending by ledger and transfer. Watch both.
@@ -671,14 +684,14 @@ several transfers in one dispatch are all posted or none, and a refused transfer
 - **`loom.Balance(ctx, …)` and `loom.Transfer(ctx, "Payouts", namespace, id)`** do the same in a handler or a policy, in the transaction that is under way, so they see what it has
   posted. A policy's commands run after those of the caller, so a later command in the same dispatch does not see them yet. They take no lock: what an account must never go
   below is a `min`, which the transfer itself checks. `Client.Transfer` is the same from outside.
-- **`*loom.InsufficientError`** has the account, what was available and what was asked. What is still pending on its way in cannot be spent.
+- **`*loom.InsufficientError`** has the account, what was available and what was asked. What is still pending on its way in does not count as available.
 - **`*loom.LedgerRangeError`**: a new transfer takes no balance further than 2^62-1 from zero, half of what 64 bits hold. All
   that came into an account, or went out of it, has to fit 64 bits too, less what failed or came back: 92 billion for each unit at 8 decimals. So a
   transfer that fails or comes back always has room.
-- **A transfer is never deleted.** `DeleteStream` refuses its id with `loom.ErrTransferStays`. A transfer is not archived, forked or captured either, and has no snapshots: what works on aggregates
+- **`DeleteStream` does not delete a transfer.** It refuses its id with `loom.ErrTransferStays`. A Loom from before ledgers does not know them, and would delete the stream. A transfer is not archived, forked or captured either, and has no snapshots: what works on aggregates
   says that the name is a ledger ([the whole list](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md#the-rest-of-loom)).
-- **`Reset` empties a ledger as a whole**, and keeps what it declares. On PostgreSQL it waits for a moment in which nobody writes, for at most `Config.LogLockWait`. After that it is a
-  `loom.ErrResetBusy`, and nothing is changed: stop the callers, and reset again.
+- **`Reset` empties a ledger as a whole**, and keeps what it declares. On PostgreSQL it needs a moment in which nobody writes, and may give up with
+  `loom.ErrResetBusy` and nothing changed ([how long it waits](CHANGELOG.md#how-long-a-reset-waits-on-postgresql)).
 - **A policy may go from a record to a ledger, or from a ledger to a record.** If both directions are busy on the same record at once, PostgreSQL may end one unit of work with a deadlock (`40P01`), as it may
   without a ledger. Nothing of it is kept, and Loom does not repeat it: ask again with the same `TransferID`.
 - **The store keeps the declaration.** `Migrate` writes the unit, the scale and the minimums, and every build obeys what is stored,
@@ -732,6 +745,10 @@ rolled out, its rule is not known, and only an operator without roles (`Access.A
 that declares no ledger, as after a rollback: it serves the lists of balances, pending and overdrawn once its store has a ledger, and nothing about one account. Without `Protect` the mount is open, as for everything else in a service. The commands that the
 schema does not open are closed there as well.
 
+**What writes there without going by an account**, such as a redrive, a dismissal or `/reset`, is for the same callers. If it is refused with 403, nothing was done, also if another build has added a ledger or an account while the request ran. Who may read that one too gets 409,
+and asks again. On SQLite `/effects/resolve` can get this 409 also because another service makes the first ledger of the store at that moment: nothing was done, and the same request works when it is sent again.
+[The changelog](CHANGELOG.md#a-write-that-is-refused-has-done-nothing) has the writes that cannot look for one in the transaction that they commit.
+
 A surface of your own asks `Client.LedgerGateway`, which applies the same rules, and answers its errors with `loom.LedgerOutside`.
 
 ### Yearly totals
@@ -759,7 +776,7 @@ After the zone come the step that counts, `pending` or `settled`, and the transf
 
 ### Proving the balances
 
-The log says what is right. Entries, balances and yearly totals are written with it, and only something other than Loom, such as SQL by hand, a disk or a restore of some of the tables, makes them differ.
+The log says what is right. Entries, balances and yearly totals are written with it, and differ only if something else has changed them: SQL by hand, a disk, a restore of some of the tables, or a Loom from before ledgers that deleted the stream of a transfer.
 
 **`loom ledger verify --service NAME (--postgres | --sqlite FILE)`** compares each entry with its step in the log, each balance with the sum of its entries, and each yearly total with the entries that it
 counts, and checks that the balances of each unit in a namespace add up to zero and that no transfer has two live replacements. It prints one JSON line for each difference, then one with what it has compared, and ends with an error if there was any difference, also if an entry is wrong and the balance is right.
@@ -959,7 +976,7 @@ What waits for a free slot is not claimed, so it spends none of its 5-minute
 lease and another instance may take it.
 
 Commands to the same aggregate instance keep their due order and never
-overlap, across instances of the service too, and so do the events of one
+overlap, across instances of the service too, and so do those of one transfer of a ledger, its timeout among them, and the events of one
 aggregate instance that one process retries. (Another instance can tell only
 while all run this release, and on PostgreSQL only for the 5 minutes of the
 lease. It cannot if a timer's key is armed again or cancelled after the timer was claimed: the earlier command still
@@ -1514,7 +1531,7 @@ cache keeps it to ~one Decrypt per stream per process on PostgreSQL (on SQLite t
 ### Move to another master
 
 To switch wrappers or rotate a master key, the data keys are wrapped again in place, with `loom rewrap`, and sealed data stays
-untouched. **A rewrap alone is not safe while services run**: an instance that has only the old master cannot open a data key that was moved. Either stop
+untouched. **A rewrap alone is not safe while services run**: an instance that has only the old master cannot open a data key that was moved, unless it has it cached. Either stop
 all that uses the database for it, or go in this order. No instance then meets a data key that it cannot open:
 
 1. **Make the new key**, and give the service the right to encrypt and decrypt with it.
@@ -1534,8 +1551,8 @@ all that uses the database for it, or go in this order. No instance then meets a
    # or --sqlite FILE for --db; without --dry-run it moves them
    ```
 
-5. **Deploy with the new key alone.** It is safe to retire the old master now: since that last dry run no data key in this database needs it.
-   After some time disable the old key, and do not destroy it yet: the data keys in a backup from before step 4 need it.
+5. **Deploy with the new key alone.** Since that last dry run no data key in this database needs the old one.
+   After some time, and if nothing else uses it, such as a service with another database, disable the old key, and do not destroy it yet: the data keys in a backup from before step 4 need it.
 
 Step 2 is needed. If the new key went first at once, an instance that still has the old one alone could not open what its neighbour just
 wrote, nor could any after a rollback.
@@ -1548,7 +1565,8 @@ wrote, nor could any after a rollback.
 - From step 4: there is nothing to undo, since every instance opens both. If you go on to the deploy of step 2, do steps 3 and 4 again later.
 - From step 5: enable the old key, and deploy with both keys again, the new one first.
 
-After step 3, the old key alone is safe again only once a rewrap the other way has moved the data keys back.
+After step 3, the old key alone is safe again only once a rewrap the other way has moved the data keys back. It moves those of all services in the database, so
+each of them has to be back at the deploy of step 2 before it.
 
 **What it costs in calls to KMS**: step 4 takes 5 for each data key, 2 of them for the rewrap itself. From step 3 until a data key is moved, each instance that opens it
 makes 2 calls instead of 1. The [runbook](docs/notes/key-move.md) has the details of each step, of the way back and of the cost.

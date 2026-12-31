@@ -27,7 +27,7 @@ func lawInMemory(t *testing.T, rules *ledgerlaws.Rules, check func(ledgerlaws.St
 }
 
 func (s *lawMemory) Do(m ledgerlaws.Move) []ledgerlaws.Result {
-	time.Sleep(time.Until(m.Now))
+	time.Sleep(time.Until(m.Now)) // real time: no, only called in the synctest bubble of lawInMemory
 	call := m.Calls[0]
 	if call.Read != nil {
 		says := lawAnswer(context.Background(), s.m, call.Read, s.last, false)

@@ -56,7 +56,8 @@ type Plain struct {
 var Plains = []string{"add", "again", "plan", "planned", "read", "preview", "delete"}
 
 // Cut ends a dispatch at one of its statements, counted from 1: the store answers with an error (fail), or the process of the client
-// dies before it (crash). With lost the process dies after the commit, before anybody hears of it.
+// dies before it (crash). With lost the process dies after the commit, before anybody hears of it: after the first
+// one that is that statement or a later one, and so the first of all for lost@0.
 type Cut struct {
 	How string
 	At  int

@@ -125,9 +125,12 @@ func (c *Client) floorsKept(ctx context.Context, q querier) (bool, error) {
 	return there, nil
 }
 
-// floorUse is the event types whose floor one transaction wrote or saw. The
-// row that an insert meets may be of the transaction itself, so neither says
-// that the floor is committed until the transaction is.
+// floorUse is the event types whose floor one transaction has asked for. It
+// asks once for each, so a row that its insert meets is another's, and is
+// committed: PostgreSQL waits for a transaction that has written the same row
+// and is still open, and SQLite has one writer. That floor is known at once,
+// whatever becomes of this transaction. One that it wrote itself is known only
+// once it has committed.
 type floorUse struct {
 	types []string
 	// forgets is floors.forgets when the transaction began
@@ -145,10 +148,12 @@ func (c *Client) trackFloors(ctx context.Context) (context.Context, *floorUse) {
 	return context.WithValue(ctx, floorUseKey{}, use), use
 }
 
-// floorsCommitted remembers the floors that a committed transaction wrote or
-// saw, unless a Reset may have deleted them since.
-func (c *Client) floorsCommitted(use *floorUse) {
-	if len(use.types) == 0 {
+// floorsCommitted remembers the floors that a committed transaction asked for,
+// unless a Reset may have deleted them since.
+func (c *Client) floorsCommitted(use *floorUse) { c.floorsKnown(use, use.types...) }
+
+func (c *Client) floorsKnown(use *floorUse, types ...string) {
+	if len(types) == 0 {
 		return
 	}
 	c.floors.mu.Lock()
@@ -156,7 +161,7 @@ func (c *Client) floorsCommitted(use *floorUse) {
 	if use.forgets != c.floors.forgets {
 		return
 	}
-	for _, typ := range use.types {
+	for _, typ := range types {
 		c.floors.sawLocked(typ)
 	}
 }
@@ -172,8 +177,9 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		return nil
 	}
 	use, _ := ctx.Value(floorUseKey{}).(*floorUse)
-	if use == nil {
-		use = new(floorUse) // nobody says when it commits: nothing is remembered
+	tracked := use != nil
+	if !tracked {
+		use = new(floorUse) // nobody says when it commits, or what it asked for before: nothing is remembered
 	}
 	var fresh []string
 	c.floors.mu.Lock()
@@ -191,10 +197,11 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		return err
 	}
 	for _, typ := range fresh {
+		var tag CommandTag
 		if l := c.reg.ledgerOfEvent(typ); l != nil {
-			err = c.recordLedgerFloor(ctx, tx, l, typ)
+			tag, err = c.recordLedgerFloor(ctx, tx, l, typ)
 		} else {
-			_, err = tx.Exec(ctx, `
+			tag, err = tx.Exec(ctx, `
 			INSERT INTO loom_event_floors (service, event_type, release)
 			VALUES ($1,$2,$3)
 			ON CONFLICT DO NOTHING`,
@@ -204,6 +211,9 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 			return err
 		}
 		use.types = append(use.types, typ)
+		if tracked && tag.RowsAffected() == 0 {
+			c.floorsKnown(use, typ)
+		}
 	}
 	return nil
 }
@@ -220,16 +230,16 @@ func (r *Registry) ledgerOfEvent(typ string) *LedgerDef {
 
 // recordLedgerFloor is recordFloors for an event of a ledger. A build has all four events of a ledger or none, so the
 // release that wrote the first of them knows the others too. If a later one takes the first return, it is that
-// earlier release that the return needs, and a rollback to it is not refused.
-func (c *Client) recordLedgerFloor(ctx context.Context, tx Tx, l *LedgerDef, typ string) error {
-	_, err := tx.Exec(ctx, `
+// earlier release that the return needs, and a rollback to it is not refused. A release of zero says nothing of who knows them, so
+// it is passed over: after a first transfer by a build without a number, the first step of a kind by one with a number has that one's (ADR 0013).
+func (c *Client) recordLedgerFloor(ctx context.Context, tx Tx, l *LedgerDef, typ string) (CommandTag, error) {
+	return tx.Exec(ctx, `
 		INSERT INTO loom_event_floors (service, event_type, release)
 		SELECT $1, $2, COALESCE((SELECT MIN(release) FROM loom_event_floors
 			WHERE service=$1 AND event_type IN ($4,$5,$6,$7) AND release>0 AND release<$3), $3)
 		WHERE true
 		ON CONFLICT DO NOTHING`,
 		c.reg.Service, typ, c.release, l.Pending, l.Settle.Event, l.Fail.Event, l.Return.Event)
-	return err
 }
 
 // keepVersionFloor writes the floor of workflow versions, if this build

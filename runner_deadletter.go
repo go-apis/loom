@@ -490,6 +490,10 @@ func (c *Client) redriveLetter(ctx context.Context, id int64, due *time.Time, be
 			err = lostRedrive(err)
 		}
 	}()
+	// The claim changes nothing of the letter, and is given back.
+	if err := c.looksAgain(ctx, c.db); err != nil {
+		return err
+	}
 	running = context.WithValue(running, redriveKey{}, &claim)
 	if before != nil {
 		if err := before(running, claim, runner, raw); err != nil {

@@ -435,6 +435,9 @@ func (c *Client) dismiss(ctx context.Context, id int64, seen, kept DeadLetter, a
 	if len(out.EffectsInDoubt) > 0 {
 		out.Note = effectsLeftInDoubt
 	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return nil, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}
@@ -495,6 +498,7 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 	var top map[string]json.RawMessage
 	var head struct {
 		Type        string    `json:"type"`
+		Aggregate   string    `json:"aggregate_type"`
 		CommandType string    `json:"command_type"`
 		Namespace   string    `json:"namespace"`
 		AggregateID uuid.UUID `json:"aggregate_id"`
@@ -511,6 +515,9 @@ func (c *Client) protectLetter(ctx context.Context, d DeadLetter, sealed sealedW
 			return withheld(), nil // what it is about cannot be told
 		}
 		return d, nil // no event and no command
+	}
+	if d.Runner == "timer" && c.reg.storedForLedger(head.CommandType, top["command"]) || head.Service == c.reg.Service && c.reg.loggedByLedger(head.Type, head.Aggregate) {
+		return d, nil // a text in it that begins like a sealed one is no sealed one
 	}
 	body := "data"
 	var declared, fields []string // by this build, and with those that are sealed already

@@ -112,7 +112,7 @@ func (c *Client) ensureSchedules(ctx context.Context) (err error) {
 		if s.Run == nil {
 			cmd := s.New()
 			var err error
-			if raw, err = c.reg.storedJSON(cmd); err != nil {
+			if raw, err = c.reg.timerJSON(cmd); err != nil {
 				return err
 			}
 			ns, _ = cmd.CommandTarget()

@@ -324,7 +324,7 @@ func (w *ledgerWalk) straysOf(ctx context.Context, service string, of map[string
 			for _, evt := range events {
 				last = evt.GlobalSeq
 				ledger := of[evt.Type]
-				if !looksLikeStep(evt.raw) {
+				if !strayStep(evt) {
 					continue
 				}
 				if err := w.found(LedgerDifference{Kind: DiffersLog, Namespace: evt.Namespace, Ledger: ledger, TransferID: evt.AggregateID, Version: evt.Version, GlobalSeq: evt.GlobalSeq,
@@ -337,6 +337,12 @@ func (w *ledgerWalk) straysOf(ctx context.Context, service string, of map[string
 			return err
 		}
 	}
+}
+
+// strayStep reports whether an event with the type of a step, which is not in the stream of its ledger, is a step all the same. One of another
+// service is not, which may have a ledger of the same name.
+func strayStep(evt *Event) bool {
+	return !strings.HasPrefix(evt.AggregateType, anothersStream) && looksLikeStep(evt.raw)
 }
 
 // looksLikeStep reports whether the content of an event is that of a step, also of one that is damaged: it has half of the fields that every
@@ -418,7 +424,7 @@ func (w *ledgerWalk) elsewhere(ctx context.Context, q querier, l ledgerOf, orpha
 				_, _, err := w.reader(evt.AggregateType).content(evt)
 				sound[evt.GlobalSeq], reported[evt.GlobalSeq] = err == nil, err != nil && evt.AggregateType == l.name
 			} else if _, is := stepTypes(l.name)[evt.Type]; is && w.log {
-				reported[evt.GlobalSeq] = looksLikeStep(evt.raw)
+				reported[evt.GlobalSeq] = strayStep(evt)
 			}
 		}
 		return err

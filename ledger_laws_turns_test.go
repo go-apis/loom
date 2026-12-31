@@ -42,6 +42,8 @@ type lawTask struct {
 
 	sent  []string // the statements, without those that roll back
 	isCut bool
+	// lastCommit is which of these was the last commit so far
+	lastCommit int
 }
 
 type lawTaskAt int
@@ -271,9 +273,11 @@ func (p *lawProcess) kill() {
 	}
 }
 
-// committed is after a transaction has committed, in which nothing may be lost any more.
+// committed is after a transaction has committed, in which nothing may be lost any more. A timer has commits of its own before that
+// of what it dispatches: lost@30 is after the first commit that is the 30th statement or a later one.
 func (t *lawTask) committed() {
-	if t.cut.How == "lost" && !t.process.dead {
+	t.lastCommit = len(t.sent)
+	if t.cut.How == "lost" && len(t.sent) >= t.cut.At && !t.process.dead {
 		t.isCut = true
 		t.process.kill()
 	}

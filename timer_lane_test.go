@@ -929,6 +929,8 @@ func TestEachCommandIsInTheGroupOfItsOwner(t *testing.T) {
 	}
 	agg := func(name string, commands ...string) entry { return entry{ownerAggregate, name, commands} }
 	rec := func(name string, commands ...string) entry { return entry{ownerRecord, name, commands} }
+	// The last three are the later steps, and its timeout comes by itself.
+	led := func(name string, commands ...string) entry { return entry{ownerLedger, name, commands} }
 	for name, entries := range map[string][]entry{
 		"nothing":                                {},
 		"an entry without commands":              {agg("A"), rec("R")},
@@ -941,6 +943,8 @@ func TestEachCommandIsInTheGroupOfItsOwner(t *testing.T) {
 		"one command in two entries":             {agg("A", "a"), agg("B", "a", "b"), rec("R", "a", "c"), rec("S", "c", "d")},
 		"one command twice in an entry":          {agg("A", "a", "a"), rec("R", "b", "b")},
 		"entries whose commands are all others'": {agg("A", "a"), agg("B", "a"), rec("R", "a")},
+		"ledgers":                                {led("L", "p", "q", "s", "f", "r"), led("M", "s2", "f2", "r2"), agg("A", "a"), rec("R", "d")},
+		"a ledger named like an aggregate":       {agg("L", "a"), led("L", "p", "s", "f", "r")},
 		"commands named like owners":             {agg("A", "R", "record R"), rec("R", "A", "aggregate A", "")},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -954,10 +958,18 @@ func TestEachCommandIsInTheGroupOfItsOwner(t *testing.T) {
 					a.Commands = append(a.Commands, &CommandDef{Name: command})
 					r.Commands = append(r.Commands, &RecordCommandDef{Name: command})
 				}
-				if e.kind == ownerAggregate {
+				switch e.kind {
+				case ownerAggregate:
 					c.reg.Aggregates = append(c.reg.Aggregates, a)
-				} else {
+				case ownerRecord:
 					c.reg.Records = append(c.reg.Records, r)
+				case ownerLedger:
+					posts, steps := e.commands[:len(e.commands)-3], e.commands[len(e.commands)-3:]
+					l := &LedgerDef{Name: e.name, Settle: LedgerStepDef{Command: steps[0]}, Fail: LedgerStepDef{Command: steps[1]}, Return: LedgerStepDef{Command: steps[2]}}
+					for _, post := range posts {
+						l.Transfers = append(l.Transfers, LedgerTransferDef{Name: post, Command: post})
+					}
+					c.reg.Ledgers, known[timeoutCommand(e.name)] = append(c.reg.Ledgers, l), true
 				}
 			}
 			in := map[string][]timerOwner{}

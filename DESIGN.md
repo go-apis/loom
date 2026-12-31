@@ -708,17 +708,15 @@ generated switches, folds from generated assignments.
   its stored deadline as untimed. Expiry uses the legacy cancellation reason,
   and a late signed end records termination evidence without scheduling a look.
   See [operation timing](docs/notes/workflow-recovery.md#bounding-an-agent-operation).
-- **An event type has a floor.** The release that first writes an event
-  type is recorded with that event, in `loom_event_floors`, on the
-  appending transaction: first write wins. `Start` refuses, with a
-  `*FloorError`, a build whose `Config.Release` (else `LOOM_RELEASE`) is
-  older than any floor in the store, naming the type and the release to
-  start instead, because it could not decode what its runners would
-  read. A release is the code's number, the same on every deploy of one
-  build; a generation is the deploy's, and a rollback gets a new one. A
-  build that states no release writes floors of zero and is never
-  refused; so are the types a log held before floors were kept, seeded
-  at zero by the first `Migrate` (`floor.go`, ADR 0013). The first release
+- **An event type has a floor.** The first write of an event type leaves
+  a number in `loom_event_floors`, on the appending transaction, and
+  `Start` compares the release of a build (`Config.Release`, else
+  `LOOM_RELEASE`) with these. A release is the code's number, the
+  same on every deploy of one build; a generation is the deploy's, and a
+  rollback gets a new one. What that guarantees, and what
+  each build has to state for it, is
+  [the rule in ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule)
+  (`floor.go`). The first release
   that declares a workflow version writes a floor named `workflow versions
   (@v)`, on its own and before any work that has a version
   (`keepVersionFloor`, ADR 0022). A build with no release writes none, not a
@@ -1027,7 +1025,7 @@ generated switches, folds from generated assignments.
   still as it was read and the first of its lane (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
   separates concurrent pollers only while that statement runs; after it, the
   pushed-out `fire_at` keeps them apart. What waits for a slot is unclaimed
-  and spends no lease. Rows of one aggregate instance share a **lane**, which
+  and spends no lease. Rows of one aggregate instance share a **lane**, and so do those of one transfer of a ledger (`Registry.timerJSON`). A lane
   fires one at a time in due order, also across processes; lanes take turns.
   The claim is what keeps that order (`timer_lane.go`): a row's lane is that of
   the command it has now, also after its key was armed again for another one.

@@ -139,7 +139,7 @@ func TestLedgerKept(t *testing.T) {
 				t.Errorf("one of this service: got %d %s", status, body)
 			}
 			counted.take()
-			if kept, err := c.keepsLedgers(t.Context()); err != nil || !kept || looks() > 0 {
+			if kept, err := c.keepsLedgers(t.Context(), c.db); err != nil || !kept || looks() > 0 {
 				t.Errorf("a ledger that was found: got %t, %v, want it without a statement", kept, err)
 			}
 		})

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,11 +22,23 @@ import (
 // anybody has heard of it. The process is this test binary again: a test that finds lawCrashEnv set is the child, which dispatches
 // one command and stops where it is to be killed. Then another process asks for the same again, and internal/ledgerlaws checks each time that all or
 // nothing was kept, that the repeat ends right, that each balance and total is what the steps add up to, and that verify finds nothing.
+// It has the posts, and the tests after it have the later steps.
 func TestLedgerCrash(t *testing.T) {
 	if raw := os.Getenv(lawCrashEnv); raw != "" {
 		lawCrashChild(t, raw)
 		return
 	}
+	lawCrashes(t, "post", "instant post")
+}
+
+func TestLedgerCrashLater(t *testing.T) { lawCrashes(t, "settle", "return") }
+
+func TestLedgerCrashFailure(t *testing.T) { lawCrashes(t, "fail", "time out") }
+
+func TestLedgerCrashTogether(t *testing.T) { lawCrashes(t, "two at once") }
+
+// lawCrashes kills processes that take these steps. It is a test for some of them at a time, so that each ends within 5 seconds.
+func lawCrashes(t *testing.T, names ...string) {
 	const rules = `instant Cash Take
 min Cash hand 0
 total Cash earned on hand pending America/New_York Lend,Take
@@ -40,6 +51,7 @@ total Cash paid on hand settled UTC Give,Lend
 	settled := append(slices.Clip(lent), `settle eu Cash t{2}`)
 	w05Stores(t, func(t *testing.T, store string) {
 		t.Parallel()
+		found := 0
 		for _, step := range []struct {
 			name   string
 			before []string
@@ -54,6 +66,10 @@ total Cash paid on hand settled UTC Give,Lend
 			{"return", settled, `return eu Cash t{2} r1 15 reason="R01"`, 1},
 			{"two at once", lent, `fail eu Cash t{2} reason="R01" + post eu Cash t{3} Lend hand{1} hand{2} 40 "USD" replaces=t{2}`, 2},
 		} {
+			if !slices.Contains(names, step.name) {
+				continue
+			}
+			found++
 			t.Run(step.name, func(t *testing.T) {
 				t.Parallel()
 				_, zone := lawZones()
@@ -103,11 +119,13 @@ total Cash paid on hand settled UTC Give,Lend
 					cuts = append(cuts, fmt.Sprintf("crash@%d", n+1))
 				}
 				// A timer goes on after the commit of what it dispatched, and the first of its commits is that of its claim. What it sends
-				// depends on the timers that are there, so it has a store for each cut.
+				// depends on the timers that are there, so it has a store for each cut. On SQLite its last commit is also the last that it sends.
 				timer := step.name == "time out"
-				if !timer {
-					cuts = append(cuts, "lost@0")
+				lost := "lost@0"
+				if timer {
+					lost = fmt.Sprintf("lost@%d", whole.lastCommit)
 				}
+				cuts = append(cuts, lost)
 				stopped := make([]string, len(cuts))
 				kept := make([]int, len(cuts))
 				t.Run("killed", func(t *testing.T) {
@@ -135,7 +153,7 @@ total Cash paid on hand settled UTC Give,Lend
 				})
 				committed := false
 				for i, at := range stopped {
-					committed = committed || cuts[i] == "lost@0" || timer && kept[i] > 0 // and from then on
+					committed = committed || cuts[i] == lost || timer && kept[i] > 0 // and from then on
 					if want := map[bool]int{true: step.steps}[committed]; kept[i] != want {
 						t.Errorf("%s, killed %s, and %d steps are kept, want %d", cuts[i], at, kept[i], want)
 					}
@@ -145,6 +163,9 @@ total Cash paid on hand settled UTC Give,Lend
 				}
 				t.Logf("killed before each of %d statements, and after the commit", whole.sent)
 			})
+		}
+		if found != len(names) {
+			t.Errorf("%d of the steps %q are there", found, names)
 		}
 	})
 }
@@ -165,6 +186,8 @@ type lawCrashStore struct {
 	at   []string // where each process was killed
 	kept []int    // how many steps the log then had more
 	sent int      // the statements of the last one that was not
+	// lastCommit is which of these was the last commit
+	lastCommit int
 }
 
 // lawCrashRegistry has a timeout for what is lent, which is over before any call that is cut off.
@@ -210,10 +233,10 @@ func (s *lawCrashStore) Do(m ledgerlaws.Move) []ledgerlaws.Result {
 	}
 	before := len(s.State().Steps)
 	s.close(s.clients[0]) // SQLite is for one process
-	at, sent := child.killed(s.t)
+	at, sent, lastCommit := child.killed(s.t)
 	s.clients[0] = s.open(lawCrashRegistry(s.service, s.rules), s.file, s.turns)
 	if at == "" {
-		s.sent = sent
+		s.sent, s.lastCommit = sent, lastCommit
 	} else {
 		s.at, s.kept = append(s.at, at), append(s.kept, len(s.State().Steps)-before)
 	}
@@ -223,8 +246,9 @@ func (s *lawCrashStore) Do(m ledgerlaws.Move) []ledgerlaws.Result {
 // What the child prints, each on a line of its own.
 const lawCrashStops, lawCrashOver = "stops ", "is over after "
 
-// killed runs the child until it stops, and kills it. It answers where that was, or how many statements the child sent if it ended its call.
-func (k lawCrash) killed(t testing.TB) (at string, sent int) {
+// killed runs the child until it stops, and kills it. It answers where that was, or how many statements the child sent if it ended its call,
+// and which of them was its last commit.
+func (k lawCrash) killed(t testing.TB) (at string, sent, lastCommit int) {
 	t.Helper()
 	raw, err := json.Marshal(k)
 	if err != nil {
@@ -250,7 +274,7 @@ func (k lawCrash) killed(t testing.TB) (at string, sent int) {
 		}
 		at = ""
 		if n, ok := strings.CutPrefix(lines.Text(), lawCrashOver); ok {
-			sent, err = strconv.Atoi(n)
+			_, err = fmt.Sscan(n, &sent, &lastCommit)
 			over = err == nil
 		}
 	}
@@ -259,7 +283,7 @@ func (k lawCrash) killed(t testing.TB) (at string, sent int) {
 	if !stopped && !over {
 		t.Fatalf("the child neither stopped nor ended its call:\n%s", all.String())
 	}
-	return at, sent
+	return at, sent, lastCommit
 }
 
 // lawCrashChild is the whole of the child.
@@ -312,5 +336,5 @@ func lawCrashChild(t *testing.T, raw string) {
 	if err != nil || failed != nil {
 		t.Fatalf("the call failed: %v, %v", err, failed)
 	}
-	fmt.Println(lawCrashOver + strconv.Itoa(len(task.sent)))
+	fmt.Printf("%s%d %d\n", lawCrashOver, len(task.sent), task.lastCommit)
 }

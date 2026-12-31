@@ -209,6 +209,9 @@ func (c *Client) checkProjectionHistory(ctx context.Context, q querier, ns strin
 	for _, a := range c.reg.Aggregates {
 		aggregates = append(aggregates, a.Name)
 	}
+	for _, l := range c.reg.Ledgers { // each step of a transfer has the next version
+		aggregates = append(aggregates, l.Name)
+	}
 	owners, names := c.typeIn("aggregate_type", 4, aggregates)
 	subscribed, types := c.typeIn("type", 5, p.Events)
 	var gap bool

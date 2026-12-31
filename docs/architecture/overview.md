@@ -79,8 +79,9 @@ limits separate from normal project loading. For schema branches see
 | Holding accounts that differ, and writing them again | [rebuild](../../ledger_rebuild.go) | `RebuildLedgers` |
 | Filling a total that was declared later | [totals](../../ledger_total_rebuild.go) | `rebuildAccountTotal` |
 | Who outside may read a ledger or move money, and what an error tells them | [ledger gateway](../../ledger_gateway.go) | `LedgerOutside` |
-| What a ledger refused of a batch | [batch refusals](../../ledger_batch.go) | `batchRefusals` |
+| What a ledger refused of a batch, and of a timer | [batch refusals](../../ledger_batch.go) | `batchFailures` |
 | Ledgers over HTTP, and which routes show nothing of one | [ledger API](../../api_ledger.go) | `showsNoLedger` |
+| What a write that goes by no account asks before it commits | [ledger API](../../api_ledger.go) | `looksAgain` |
 | Ledgers over GraphQL and MCP | [ledger queries](../../graphql/ledgers.go) | `ledgerMutation` |
 | Names of the reads of a ledger on every surface | [names](../../internal/ledgername/ledgername.go) | `Balance` |
 | What the rest of Loom does with a ledger: a reset that waits for its writers, and plain refusals | [lifecycle](../../ledger_lifecycle.go) | `fenceLedgers` |
@@ -163,7 +164,7 @@ On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)),
 is how others tell a claim of a dead process from that of a living client. Others may have
 files in the same folder: only [`timerFiles`](../../timer_files.go) knows
 Loom's own, so open, make and remove none without it.
-Rows that must keep an order share a lane (`timerLane`). The statement that claims a row
+Rows that must keep an order share a lane (`timerLane`): those of one aggregate instance, and those of one transfer of a ledger. The statement that claims a row
 checks that order (`firstOf`), for all instances of the service. Sizes of pages are fields (`timerSizes`) so that a test can have small ones. What a runner knows of the lanes
 only tells it what to try, and only its own goroutine touches that. Pages are read beside it, and what happened meanwhile (`timerRead`) is
 weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane, or of any if there is one slot (`fireOn`),

@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -19,8 +22,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/go-apis/loom"
+	loomgql "github.com/go-apis/loom/graphql"
+	"github.com/go-apis/loom/internal/e2e"
 	"github.com/go-apis/loom/internal/e2e/books"
 	booksgen "github.com/go-apis/loom/internal/e2e/books/loomgen"
+	"github.com/go-apis/loom/internal/postgres"
 )
 
 // Wallet is a record beside the ledger, as a service may have one: it counts what it was told. The policy topUp
@@ -366,6 +372,164 @@ func testLifeResetFirstLedger(t *testing.T, b *ledgerBooks) {
 	if got := b.everything(); got != "" {
 		t.Errorf("the reset left\n%s", got)
 	}
+}
+
+// ledgerTables are the tables of a ledger with a total, in the order in which Migrate makes them, each in a transaction of its own.
+func ledgerTables() (names []string) {
+	for _, made := range regexp.MustCompile(`CREATE TABLE IF NOT EXISTS (\w+)`).FindAllStringSubmatch(postgres.LedgerDDL+postgres.LedgerTotalDDL, -1) {
+		names = append(names, made[1])
+	}
+	return names
+}
+
+// testLifeResetHalfLedger: the first Migrate of a ledger has made the tables up to this one when a reset looks which there are. It makes
+// the others, and a transfer is posted, before the reset has a lock.
+func testLifeResetHalfLedger(t *testing.T, store e2e.ResourceStore, last string) {
+	traced := func(f onQuery) *pgxpool.Pool {
+		cfg := store.DB.Config()
+		cfg.ConnConfig.Tracer = f
+		pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	var looked, armed bool
+	var comes func()
+	other := store
+	other.DB = traced(func(sql string) {
+		if looked && armed {
+			armed = false
+			comes()
+		}
+		looked = strings.Contains(sql, "FROM pg_tables")
+	})
+	c := booksClient(t, other, 0, &loom.Registry{Service: "other"})
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped, goOn := make(chan struct{}), make(chan struct{})
+	var made, once bool
+	slow := store
+	slow.DB = traced(func(sql string) {
+		if made && !once {
+			once = true
+			close(stopped)
+			select {
+			case <-goOn:
+			case <-t.Context().Done():
+			}
+		}
+		made = made || strings.HasPrefix(sql, "CREATE TABLE IF NOT EXISTS "+last+" ")
+	})
+	migrating := booksClient(t, slow, 0, books.NewRegistry())
+	migrated := inBackground(func() error { return migrating.Migrate(t.Context()) })
+	arrives(t, "Migrate to make "+last, stopped)
+	if _, err := c.Reset(t.Context()); err != nil {
+		t.Errorf("a reset beside a ledger that is made up to %s: %v", last, err)
+	}
+	b := &ledgerBooks{Client: ledgerClient(t, store, 0, nil), t: t, store: store}
+	comes = func() {
+		close(goOn)
+		if err := arrives(t, "Migrate to end", migrated); err != nil {
+			t.Error(err)
+		}
+		b.must(purchase(uuid.New(), 5), pay(uuid.New(), uuid.New(), 7), &booksgen.PostBonus{Namespace: "eu", TransferID: uuid.New(),
+			Employer: booksgen.WagesEmployer(uuid.New()), Worker: booksgen.WagesWorker(uuid.New()), Amount: 9, Unit: "USD"})
+	}
+	armed = true
+	if _, err := c.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if armed {
+		t.Fatal("the reset did not look which tables there are")
+	}
+	b.sound()
+	b.proven()
+	got := b.everything() + strings.Join(append(b.lines(`SELECT 'total step', total FROM loom_ledger_total_steps`), b.lines(`SELECT 'total', total FROM loom_ledger_totals`)...), "\n")
+	if got != "" {
+		t.Errorf("the reset left\n%s", got)
+	}
+}
+
+// testLifeResetProtectedHalf: behind graphql.Protect, a build without a ledger is asked for a reset while another one migrates the first. The
+// first attempt sees no account, and is undone since a table came. Before the second the ledger is there, and a transfer is posted. So what the
+// first attempt found counts no more: the caller is refused, or told to ask again if they may read the new accounts, and the transfer stays.
+func testLifeResetProtectedHalf(t *testing.T, store e2e.ResourceStore, access loomgql.Access, want int) {
+	traced := func(f onQuery) e2e.ResourceStore {
+		cfg := store.DB.Config()
+		cfg.ConnConfig.Tracer = f
+		pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		own := store
+		own.DB = pool
+		return own
+	}
+	// Migrate stops after the first table of a ledger, and after the second.
+	type stop struct{ reached, goOn chan struct{} }
+	stops := []stop{{make(chan struct{}), make(chan struct{})}, {make(chan struct{}), make(chan struct{})}}
+	at, made := 0, false
+	migrating := booksClient(t, traced(func(sql string) {
+		if made {
+			made = false
+			close(stops[at].reached)
+			select {
+			case <-stops[at].goOn:
+			case <-t.Context().Done():
+			}
+			at++
+		}
+		made = at < len(stops) && strings.HasPrefix(sql, "CREATE TABLE IF NOT EXISTS "+ledgerTables()[at]+" ")
+	}), 0, books.NewRegistry())
+
+	const lists, listed, undone, again = 0, 1, 2, 3 // what the reset does, and is to do next
+	b := &ledgerBooks{Client: ledgerClient(t, store, 0, nil), t: t, store: store}
+	var migrated <-chan error
+	var before string
+	reset := lists
+	c := booksClient(t, traced(func(sql string) {
+		switch {
+		case reset == lists && strings.HasPrefix(sql, "SELECT tablename FROM pg_tables"):
+			reset = listed
+		case reset == listed: // one more table comes, and no account yet
+			reset = undone
+			close(stops[0].goOn)
+			arrives(t, "Migrate to make the second table", stops[1].reached)
+		case reset == undone && sql == "begin":
+			reset = again
+			close(stops[1].goOn)
+			if err := arrives(t, "Migrate to end", migrated); err != nil {
+				t.Error(err)
+			}
+			b.must(purchase(uuid.New(), 5))
+			before = b.everything()
+		}
+	}), 0, &loom.Registry{Service: "books"})
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	migrated = inBackground(func() error { return migrating.Migrate(t.Context()) })
+	arrives(t, "Migrate to make the first table", stops[0].reached)
+
+	rec := httptest.NewRecorder()
+	auth := func(*http.Request) (loomgql.Access, error) { return access, nil }
+	loomgql.Protect(auth, c.HTTPHandler()).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/reset", strings.NewReader(`{"confirm":"books"}`)))
+	if reset != again {
+		t.Fatalf("the reset was not made again, so nothing was tested: %d %s", rec.Code, rec.Body)
+	}
+	if rec.Code != want || want == http.StatusConflict && !strings.Contains(rec.Body.String(), "nothing was done") {
+		t.Errorf("got %d %s, want %d", rec.Code, rec.Body, want)
+	}
+	if after := b.everything(); before == "" || after != before {
+		t.Errorf("the reset changed something: before\n%s\nafter\n%s", before, after)
+	}
+	b.sound()
+	b.proven()
 }
 
 // testLifeResetRecord: a unit of work has locked a record and not yet asked for the log lock when a reset comes, which takes

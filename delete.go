@@ -189,6 +189,9 @@ func (c *Client) deleteStream(ctx context.Context, namespace string, id uuid.UUI
 		return nil, err
 	}
 	if forReal {
+		if err := c.looksAgain(ctx, tx); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return nil, err
 		}

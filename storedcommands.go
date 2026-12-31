@@ -130,7 +130,7 @@ func (c *Client) checkStoredCommands(ctx context.Context) error {
 		}
 		shape, ok := c.commandShape(cmdType)
 		if !ok || version >= shape.lowest() {
-			continue // a retry or a schedule's tick, or liftable
+			continue // a retry, a schedule's tick or a command of a ledger, which has no version (readStoredLedger), or liftable
 		}
 		stranded = append(stranded, fmt.Sprintf("%s v%d (%d stored rows; the command is @v(%d) and no upcast @from(%d) brings it forward)",
 			cmdType, version, n, shape.version, shape.lowest()-1))

@@ -233,7 +233,7 @@ func (c *Client) waitingRetry(raw []byte, sealed bool) Retry {
 	}
 	if rec.NotYet == nil {
 		// v0.223.0 stores an event unsealed if its key could not be had, so that nothing is sealed says nothing.
-		if def := c.reg.eventDef(evt.Type); sealed || def == nil || len(def.PII) > 0 {
+		if def := c.reg.eventDef(evt.Type); !c.reg.loggedByLedger(evt.Type, evt.AggregateType) && (sealed || def == nil || len(def.PII) > 0) {
 			r.Reason = "withheld until the next attempt: an older release recorded it, and the event can have @pii fields"
 		}
 	}
@@ -389,11 +389,11 @@ func (c *Client) openValues(ctx context.Context, q querier, namespace string, id
 // was made is a zero value there, like one that never was. fields are those that the build declares and those that are
 // sealed. found is false if the log has no such event.
 func (c *Client) loggedValues(ctx context.Context, q querier, seq int64, eventType string, id uuid.UUID) (known *knownValues, fields []string, found bool, err error) {
-	var namespace string
+	var namespace, aggregate string
 	var at time.Time
 	var raw, packed []byte
-	err = q.QueryRow(ctx, `SELECT namespace, at, `+eventPayloadSQL+` FROM loom_events
-		WHERE service=$1 AND global_seq=$2 AND type=$3 AND aggregate_id=$4`, c.reg.Service, seq, eventType, id).Scan(&namespace, &at, &raw, &packed)
+	err = q.QueryRow(ctx, `SELECT namespace, aggregate_type, at, `+eventPayloadSQL+` FROM loom_events
+		WHERE service=$1 AND global_seq=$2 AND type=$3 AND aggregate_id=$4`, c.reg.Service, seq, eventType, id).Scan(&namespace, &aggregate, &at, &raw, &packed)
 	if errors.Is(err, ErrNoRows) {
 		return nil, nil, false, nil
 	}
@@ -409,7 +409,9 @@ func (c *Client) loggedValues(ctx context.Context, q querier, seq int64, eventTy
 		fields = def.PII
 		shape, unknown = payloadType(def)
 	}
-	fields = withSealed(fields, raw)
+	if !c.reg.loggedByLedger(eventType, aggregate) {
+		fields = withSealed(fields, raw)
+	}
 	if unknown != nil {
 		return nil, fields, true, nil
 	}

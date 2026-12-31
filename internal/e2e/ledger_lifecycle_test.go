@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/go-apis/loom"
+	loomgql "github.com/go-apis/loom/graphql"
 	"github.com/go-apis/loom/internal/e2e"
 	"github.com/go-apis/loom/internal/e2e/books"
 	booksgen "github.com/go-apis/loom/internal/e2e/books/loomgen"
@@ -57,6 +59,18 @@ func TestLedgerLifecycle(t *testing.T) {
 			run("reset gives up", testLifeResetGivesUp)
 			run("reset beside a record", testLifeResetRecord)
 			run("reset and a first ledger", testLifeResetFirstLedger)
+			for _, last := range ledgerTables() {
+				t.Run("reset and a first ledger made up to "+last, func(t *testing.T) { t.Parallel(); testLifeResetHalfLedger(t, store.Own(t), last) })
+			}
+			for name, asks := range map[string]struct {
+				access loomgql.Access
+				want   int
+			}{
+				"who may not read it": {loomgql.Access{All: true, Roles: map[string]string{"*": "finance"}}, http.StatusForbidden},
+				"who may":             {loomgql.Access{All: true}, http.StatusConflict},
+			} {
+				t.Run("reset behind Protect and a first ledger, "+name, func(t *testing.T) { t.Parallel(); testLifeResetProtectedHalf(t, store.Own(t), asks.access, asks.want) })
+			}
 			run("record in crossing order", testLocksCrossing)
 			run("plan without the log lock", testLifePlanLock)
 			t.Run("reset without a ledger", func(t *testing.T) { t.Parallel(); testLifeResetNoLedger(t, store.Own(t)) })
@@ -84,6 +98,7 @@ func (b *ledgerBooks) untilBlocked(what string, n int) {
 	if b.lite != nil {
 		return
 	}
+	// real time: only PostgreSQL knows who waits for a lock, so it is asked until it says so
 	for deadline := time.Now().Add(waitLimit); ; time.Sleep(5 * time.Millisecond) {
 		if len(b.lines(`SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`)) >= n {
 			return
@@ -235,6 +250,7 @@ func testLifeResetBusy(t *testing.T, b *ledgerBooks) {
 			turns <- struct{}{}
 			turns <- struct{}{}
 		}
+		// real time: the callers write to a real database, and this looks until they have gone on
 		for deadline := time.Now().Add(waitLimit); done.Load() < from+3; time.Sleep(time.Millisecond) {
 			if time.Now().After(deadline) || t.Failed() {
 				t.Fatalf("the callers took %d steps", done.Load())
@@ -548,6 +564,15 @@ func testLifeHistory(t *testing.T, b *ledgerBooks) {
 	then, err := b.BalanceAt(t.Context(), loom.BalanceQuery{Namespace: "eu", Account: booksgen.PayoutsPayee(h.payee), Unit: "USD", At: time.Now().Add(time.Hour), RecordedBy: &head})
 	if err != nil || then.PendingIn != 100 {
 		t.Errorf("as known before the settle: %+v, %v", then, err)
+	}
+	// A projection may read the steps of a ledger. Each step has the next version, so one that is not in the log is missed.
+	of := loom.HistoryRequest{Namespace: "eu", Projection: "movements", ID: h.waits, Sequence: head + 1}
+	if row, err := b.InspectHistory(t.Context(), of); err != nil || len(row.State) == 0 {
+		t.Fatalf("the history of a projection of transfers: %+v, %v", row, err)
+	}
+	b.exec(`DELETE FROM loom_events WHERE type='PayoutsPending' AND aggregate_id='` + h.waits.String() + `'`)
+	if row, err := b.InspectHistory(t.Context(), of); err == nil || !strings.Contains(err.Error(), "incomplete projection input history") {
+		t.Errorf("with a step missing the history is %+v, %v", row, err)
 	}
 }
 

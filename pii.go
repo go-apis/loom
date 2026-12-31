@@ -467,6 +467,9 @@ func (c *Client) Shred(ctx context.Context, namespace string, id uuid.UUID) erro
 	}
 	defer leave()
 	if c.blobs != nil {
+		if err := c.looksAgain(ctx, c.db); err != nil { // the files do not come back
+			return err
+		}
 		if err := c.blobs.DeletePrefix(ctx, c.shredPrefix(namespace, id)); err != nil {
 			return fmt.Errorf("loom: shred %s/%s files: %w", namespace, id, err)
 		}
@@ -489,6 +492,9 @@ func (c *Client) Shred(ctx context.Context, namespace string, id uuid.UUID) erro
 		if _, err := tx.Exec(ctx, stmt, c.reg.Service, namespace, id); err != nil {
 			return err
 		}
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err

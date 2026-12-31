@@ -29,8 +29,15 @@ import (
 //
 // A store with a ledger is emptied in a moment in which nobody writes to it, so
 // that no transfer is left without its balances, nor a balance without its
-// transfer. Dispatches that come meanwhile wait. If no such moment comes within
-// Config.LogLockWait, the answer is ErrResetBusy and nothing is changed.
+// transfer. Dispatches that come meanwhile wait. On PostgreSQL it tries for about
+// Config.LogLockWait, counted from the start of the call. If no such moment comes,
+// the answer is ErrResetBusy and nothing is changed.
+//
+// That is no limit for the whole call. On PostgreSQL each attempt first waits,
+// without a limit, for the running steps of the service's projections and for
+// whoever writes to loom_entities, and at its end for the writers of a TableDef
+// whose name does not begin with loom_. In a store without a ledger no wait has a
+// limit. A deadline of ctx ends each of them, and nothing is changed.
 //
 // Scope: the WHOLE schema, every service sharing it — the log is one
 // table, so there is no per-service reset. Sequences are NOT restarted:
@@ -102,9 +109,15 @@ func (c *Client) resetOnce(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("no loom tables in the current schema")
 	}
 
-	ledgers := slices.Contains(tables, "loom_ledgers")
+	listed := slices.Clone(tables)                     // as they were before the reset had a lock
+	ledgers := slices.Contains(tables, "loom_ledgers") // Migrate makes it first of a ledger's tables
 	if ledgers && c.pool != nil {
 		if err := c.fenceLedgers(ctx, tx, tables); err != nil {
+			return nil, err
+		}
+	}
+	if ledgers { // nobody writes from here on, and the balances are still there
+		if err := c.looksAgain(ctx, tx); err != nil {
 			return nil, err
 		}
 	}
@@ -134,6 +147,12 @@ func (c *Client) resetOnce(ctx context.Context) ([]string, error) {
 	// no loom table references another, so the order is free; a
 	// partitioned series parent's DELETE also empties its partitions
 	var resetRevisions bool
+	empty := map[string]bool{}
+	if ledgers {
+		if empty, err = c.emptyTables(ctx, tx, tables, listed); err != nil {
+			return nil, err
+		}
+	}
 	logLast := !ledgers && c.pool != nil && slices.Contains(tables, "loom_events")
 	for _, t := range tables {
 		// Row triggers can recreate projection revision records during this sweep.
@@ -144,7 +163,7 @@ func (c *Client) resetOnce(ctx context.Context) ([]string, error) {
 			resetRevisions = true
 			continue
 		}
-		if t == "loom_events" && logLast {
+		if t == "loom_events" && logLast || empty[t] {
 			continue
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM `+pgx.Identifier{t}.Sanitize()); err != nil {
@@ -181,9 +200,12 @@ func (c *Client) resetOnce(ctx context.Context) ([]string, error) {
 		}
 	}
 	if logLast {
-		if err := emptyLogLast(ctx, tx); err != nil {
+		if err := emptyLogLast(ctx, tx, listed); err != nil {
 			return nil, err
 		}
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return nil, err
 	}
 	// the fan-out buffer holds pre-reset events, pre-decrypted: drop it
 	// while the projections are still held, so the first step after the

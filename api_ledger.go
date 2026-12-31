@@ -74,15 +74,19 @@ func (c *Client) ledgerRoutes(mux *http.ServeMux) {
 // whatever the method.
 func (c *Client) ifLedgerKept(list http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		kept, err := c.keepsLedgers(r.Context())
-		switch {
-		case err != nil:
-			apiError(w, http.StatusInternalServerError, err.Error())
-		case !kept || r.Method != http.MethodGet && r.Method != http.MethodHead:
-			http.NotFound(w, r)
-		default:
+		kept, err := c.keepsLedgers(r.Context(), c.db)
+		if err == nil && kept && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			list(w, r)
+			return
 		}
+		if late, is := w.(interface{ hasReadNothing() }); is {
+			late.hasReadNothing()
+		}
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		http.NotFound(w, r)
 	}
 }
 
@@ -205,24 +209,85 @@ func (c *Client) showsNoLedger(route string) bool {
 // asksWhoReads asks ReadsEvery for a route that shows whatever there is. If the caller may not have it, they have
 // been told so, and asked is false.
 //
-// It is asked before the handler runs, and again once it has read and before it says anything: another build may
-// add an account in between, and post to it. The first is left out where a build has seen no ledger at all, so
-// that a service without one is asked once, except for what writes.
-func (c *Client) asksWhoReads(w http.ResponseWriter, r *http.Request) (_ http.ResponseWriter, asked bool) {
+// It is asked before the handler runs, and there is a second look, since another build may add an account in
+// between, and post to it. One that reads has it once it has read and before it says anything. One that writes has
+// it before it commits (Client.looksAgain). The first is left out for a read where a build has seen no ledger at
+// all, so that a service without one is asked once, except for what writes.
+func (c *Client) asksWhoReads(w http.ResponseWriter, r *http.Request, route string) (_ http.ResponseWriter, _ *http.Request, asked bool) {
 	if ledgerGate(r.Context()) == nil {
-		return w, true
+		return w, r, true
 	}
-	if len(c.reg.Ledgers) > 0 || c.ledgerFound.Load() || r.Method == http.MethodPost {
-		if err := c.LedgerGateway().ReadsEvery(r.Context()); err != nil {
+	answer := &lateAnswer{ResponseWriter: w, c: c}
+	writes := strings.HasPrefix(route, "POST ")
+	if len(c.reg.Ledgers) > 0 || c.ledgerFound.Load() || writes {
+		seen, err := c.LedgerGateway().readsEvery(r.Context())
+		if err != nil {
 			apiFail(w, r, http.StatusForbidden, err)
-			return w, false
+			return w, r, false
+		}
+		if writes {
+			answer.write = &gatedWork{c: c, seen: seen}
+			r = r.WithContext(context.WithValue(r.Context(), gatedWorkKey{}, answer.write))
 		}
 	}
-	answer := &lateAnswer{ResponseWriter: w, c: c, r: r}
+	answer.r = r
 	if _, ok := w.(http.Flusher); ok {
-		return lateStream{answer}, true
+		return lateStream{answer}, r, true
 	}
-	return answer, true
+	return answer, r, true
+}
+
+// gatedWork is a write that goes by no account, for a caller who was asked for what seen has.
+type gatedWork struct {
+	c    *Client
+	seen ledgerView
+	// looked is set by the second look, if there is nothing new. The write may commit from then on, so nobody is
+	// refused after it, unless that attempt is undone (forgetsLook). came is set if there is.
+	looked, came bool
+}
+
+type gatedWorkKey struct{}
+
+// errLedgerCame ends a write that has changed nothing.
+var errLedgerCame = errors.New("nothing was done: an account or a namespace of a ledger was added meanwhile. Ask again")
+
+func gatedWorkOf(ctx context.Context, c *Client) *gatedWork {
+	if work, _ := ctx.Value(gatedWorkKey{}).(*gatedWork); work != nil && work.c == c {
+		return work
+	}
+	return nil
+}
+
+// looksAgain is the second look of a write behind graphql.Protect that goes by no account, and nothing for any other.
+// Its error means that there is more of a ledger than the caller was asked for: then the write changes nothing, and
+// lateAnswer says why.
+//
+// Each such write calls it, with its transaction as the last thing before the commit, so that a refusal has undone
+// everything. What it has read by then is of no ledger, since no step or letter is written before the accounts are.
+// One that has several transactions, or changes what is not in the store, calls it before the first change. It does not ask
+// who may read, as a policy may need a connection of its own.
+func (c *Client) looksAgain(ctx context.Context, q querier) error {
+	work := gatedWorkOf(ctx, c)
+	if work == nil || work.looked {
+		return nil
+	}
+	now, err := c.LedgerGateway().view(ctx, q)
+	if err != nil {
+		return err
+	}
+	if work.came = !now.is(work.seen); work.came {
+		return errLedgerCame
+	}
+	work.looked = true
+	return nil
+}
+
+// forgetsLook is for a write that is undone as a whole after it has looked, and is made again. A look counts for the attempt that it was made in:
+// a ledger may come between two of them, so the next one looks again before it changes anything.
+func (c *Client) forgetsLook(ctx context.Context) {
+	if work := gatedWorkOf(ctx, c); work != nil {
+		work.looked = false
+	}
 }
 
 // lateAnswer asks who may read what a handler has read, when the handler begins to answer.
@@ -230,18 +295,26 @@ type lateAnswer struct {
 	http.ResponseWriter
 	c              *Client
 	r              *http.Request
+	write          *gatedWork // nil for a read
 	asked, refused bool
 }
 
 var errLateRefused = errors.New("loom: the caller may not read this")
 
+// hasReadNothing is for an answer that has nothing of the store, so that nobody needs to be asked.
+func (a *lateAnswer) hasReadNothing() { a.asked = true }
+
 func (a *lateAnswer) may() bool {
-	if !a.asked {
-		a.asked = true
-		if err := a.c.LedgerGateway().ReadsEvery(a.r.Context()); err != nil {
-			a.refused = true
-			apiFail(a.ResponseWriter, a.r, http.StatusForbidden, err)
-		}
+	if a.asked || a.write != nil && a.write.looked {
+		return !a.refused
+	}
+	a.asked = true
+	if err := a.c.LedgerGateway().ReadsEvery(a.r.Context()); err != nil {
+		a.refused = true
+		apiFail(a.ResponseWriter, a.r, http.StatusForbidden, err)
+	} else if a.write != nil && a.write.came {
+		a.refused = true
+		apiError(a.ResponseWriter, http.StatusConflict, errLedgerCame.Error())
 	}
 	return !a.refused
 }

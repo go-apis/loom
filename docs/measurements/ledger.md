@@ -71,8 +71,8 @@ go test -run '^$' -bench '^BenchmarkLedger$/^postgres$' -benchtime 1000x .  # on
 
 ## A process that is killed
 
-`TestLedgerCrash` posts a transfer, posts one that settles at once, settles, fails, times out and returns one, and fails and replaces one in a single
-dispatch, on both stores. It first counts the statements of the dispatch, 21 to 45 with those that begin and commit. Then a
+The tests `TestLedgerCrash…` post a transfer, post one that settles at once, settle, fail, time out and return one, and fail and replace one in a single
+dispatch, on both stores. Each first counts the statements of the dispatch, 21 to 45 with those that begin and commit. Then a
 child process does the same and is stopped before the first statement, another one before the second, and so on, and one after the commit. The
 test ends each with SIGKILL, so nothing in it can tidy up. A new process looks at the store, dispatches the same again, and verifies the ledgers.
 
@@ -80,10 +80,10 @@ test ends each with SIGKILL, so nothing in it can tidy up. A new process looks a
 - The repeat then ends as if nobody had been killed, and the log has each step once.
 - `verify` finds no difference, and the store is what the [model](#breaking-the-laws-on-purpose) of the laws says.
 
-With the totals written in a transaction of their own, as one of the breaks below has it, the test fails and names law 6.
+With the totals written in a transaction of their own, as one of the breaks below has it, the tests fail and name law 6.
 
 ```sh
-go test -count=1 -run '^TestLedgerCrash$' .
+go test -count=1 -run '^TestLedgerCrash' .
 ```
 
 The server and the disk stay up. What a power failure leaves is a matter of the store's own settings, and the same as for any event.
@@ -104,8 +104,11 @@ The server and the disk stay up. What a power failure leaves is a matter of the 
 
 4. Release 9 settles the transfer. Release 8 starts again and works, and `verify` finds nothing.
 
-Step 4 did not work before this was tested: release 9 was the first to write `PayoutsSettled`, so the floor of that event refused release 8, which knows it. Now all
-events of a ledger have the floor of the first one ([ADR 0013](../adr/0013-an-event-type-has-a-release-floor.md)).
+Step 4 did not work before this was tested: release 9 was the first to write `PayoutsSettled`, so the floor of that event refused release 8, which knows it. Now it
+gets the number of release 8, as `recordLedgerFloor` in `floor.go` decides. [ADR 0013](../adr/0013-an-event-type-has-a-release-floor.md#the-rule) has the rule for a deployment.
+
+On 31 December 2026 the same script ran with v0.225.1 as release 7, with the same outcome on both stores: beside 20 migrations and release 8 it made 8,643 dispatches on PostgreSQL in 15 seconds, and none failed. (The
+script calls the old build v0.223.0 whatever it is.)
 
 The floor is checked when a process starts. One of v0.223.0 that already runs when the first transfer is posted goes on, so end the rollout before you post.
 

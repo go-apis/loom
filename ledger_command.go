@@ -13,9 +13,11 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 )
 
-// storedJSON is the command as a timer, a plan or a batch keeps it. A ledger's
+// storedJSON is the command as a plan or a batch keeps it, and a timer with its target (timerJSON). A ledger's
 // says what its caller asked, or is refused; any other is its JSON as it is.
 func (r *Registry) storedJSON(cmd Command) ([]byte, error) {
 	if r.ledgerForCommand(cmd.LoomCommand()) == nil {
@@ -26,6 +28,52 @@ func (r *Registry) storedJSON(cmd Command) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(content)
+}
+
+// timerJSON is storedJSON for a timer, whose lane the store reads from the JSON itself (timer_lane.go). There a command says
+// where it goes as CommandBase does, by "namespace" and "aggregate_id". A ledger's has the ID of its transfer under another name, and
+// leaves an empty namespace out. So both are added here, also if they are empty: one command that names no transfer is refused when it
+// fires, and until then it has a lane of its own like any other. No transfer declares a field with either name. A plan and a batch
+// keep what their caller asked and no more, since a failed item can be sent again as it is.
+func (r *Registry) timerJSON(cmd Command) ([]byte, error) {
+	if r.ledgerForCommand(cmd.LoomCommand()) == nil {
+		return json.Marshal(cmd)
+	}
+	content, err := ledgerContent(cmd)
+	if err != nil {
+		return nil, err
+	}
+	namespace, id := cmd.CommandTarget()
+	if content["namespace"], err = json.Marshal(namespace); err != nil {
+		return nil, err
+	}
+	if content["aggregate_id"], err = json.Marshal(id); err != nil {
+		return nil, err
+	}
+	return json.Marshal(content)
+}
+
+// withoutTarget is what timerJSON was given. What it did not write itself is left as it is, and refused like any
+// field that the command does not have.
+func withoutTarget(raw []byte) []byte {
+	var fields map[string]json.RawMessage
+	var said struct {
+		Namespace   *string    `json:"namespace"`
+		TransferID  uuid.UUID  `json:"transfer_id"`
+		AggregateID *uuid.UUID `json:"aggregate_id"`
+	}
+	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(raw, &said) != nil || said.AggregateID == nil || *said.AggregateID != said.TransferID {
+		return raw
+	}
+	delete(fields, "aggregate_id")
+	if said.Namespace != nil && *said.Namespace == "" {
+		delete(fields, "namespace")
+	}
+	asked, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return asked
 }
 
 // ledgerContent is what a ledger's command says, or the declared fields of its event, by the names that its fields have
@@ -152,13 +200,19 @@ func saysText(raw []byte) bool {
 // this build cannot say all of it, it is refused: a transfer is never changed, so
 // what is lost here would be lost for good, and a repeat would not be the same.
 func (r *Registry) readStoredLedger(name string, raw []byte) (Command, error) {
-	cmd := r.newLedgerCommand(name)
+	cmd, stored := r.newLedgerCommand(name), r.storedJSON
 	if cmd == nil {
+		stored = r.timerJSON
 		cmd = &transferTimeout{} // Loom's own, which no caller gives
+	} else {
+		raw = withoutTarget(raw)
 	}
 	err := readLedgerCommand(raw, cmd)
 	if err == nil {
-		err = r.saysAll(cmd, raw)
+		var again []byte
+		if again, err = stored(cmd); err == nil {
+			err = sameJSON(raw, again)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("loom: %s was stored by another build, and this build cannot run it as it was asked: %w", name, err)
@@ -166,19 +220,9 @@ func (r *Registry) readStoredLedger(name string, raw []byte) (Command, error) {
 	return cmd, nil
 }
 
-// saysAll reports what the command does not say as raw does: a field may have the
-// same name and another type, such as text that must be there for text that may
-// be left out.
-func (r *Registry) saysAll(cmd Command, raw []byte) error {
-	again, err := r.storedJSON(cmd)
-	if err != nil {
-		return err
-	}
-	return sameJSON(raw, again)
-}
-
 // sameJSON reports the fields that a Go type of this build has lost or changed of
-// raw, where again is what it says after it was read.
+// raw, where again is what it says after it was read: a field may have the same name and another
+// type, such as text that must be there for text that may be left out.
 func sameJSON(raw, again []byte) error {
 	was, err := decodeExact(raw)
 	if err != nil {
@@ -192,4 +236,20 @@ func sameJSON(raw, again []byte) error {
 		return fmt.Errorf("it has no field, or one of another type, for %q", differs)
 	}
 	return nil
+}
+
+// storedForLedger says that a stored command is one of a ledger, and loggedByLedger that an event is. No field of these can be @pii, so a text in
+// one that begins like a sealed one is what its author wrote. The name alone does not say it: a service that has moved
+// a balance to a ledger may have letters and events of that name from before, with sealed fields.
+func (r *Registry) storedForLedger(name string, raw []byte) bool {
+	if r.ledgerForCommand(name) == nil {
+		return false
+	}
+	_, err := r.readStoredLedger(name, raw)
+	return err == nil
+}
+
+func (r *Registry) loggedByLedger(event, aggregateType string) bool {
+	l := r.ledgerOfEvent(event)
+	return l != nil && l.Name == aggregateType
 }

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-apis/loom/internal/ledgerlaws"
+	"github.com/go-apis/loom/internal/replay"
 	"github.com/google/uuid"
 )
 
@@ -133,6 +135,10 @@ func TestLedgerStoredByAnotherBuild(t *testing.T) {
 		return &Client{reg: &Registry{Ledgers: []*LedgerDef{{Name: "L", Transfers: []LedgerTransferDef{{Command: "PostT", New: empty}}}}}}
 	}
 	from, to := build(func() Command { return &ledgerTestCommand{} }), build(func() Command { return &ledgerTestOlder{} })
+	// It has no version of its own to go by, so Migrate passes it (checkStoredCommands), and what it cannot say is refused as it is read.
+	if _, versioned := from.commandShape("PostT"); versioned || from.commandVersion("PostT") != 1 {
+		t.Errorf("a command of a ledger has a version: %t, stored as %d", versioned, from.commandVersion("PostT"))
+	}
 	for what, tc := range map[string]struct {
 		cmd     ledgerTestCommand
 		refused string // by the older build
@@ -154,6 +160,87 @@ func TestLedgerStoredByAnotherBuild(t *testing.T) {
 		if tc.refused == "" && err != nil || tc.refused != "" && (err == nil || !strings.Contains(err.Error(), tc.refused)) {
 			t.Errorf("%s: the older build says %v, want %q", what, err, tc.refused)
 		}
+	}
+}
+
+// TestLedgerTimerJSON: a timer's command says where it goes by the names that the store looks for, and is read back as it
+// was asked. Nothing else is taken for that.
+func TestLedgerTimerJSON(t *testing.T) {
+	reg := lawRegistry("", &ledgerlaws.Rules{})
+	c, id := &Client{reg: reg}, uuid.New()
+	for what, cmd := range map[string]Command{
+		"a post":              &lawGive[lawCash]{Namespace: "eu", TransferID: id, Maker: uuid.New(), Amount: math.MaxInt64, Note: "<x>", Memo: new("")},
+		"a settle":            &lawSettle[lawCoins]{Namespace: "eu", TransferID: id},
+		"nothing":             &lawFail[lawCash]{},
+		"no namespace":        &lawSettle[lawCash]{TransferID: id},
+		"no transfer":         &lawSettle[lawCash]{Namespace: "eu"},
+		"a timeout":           &transferTimeout{Ledger: "Cash", Namespace: "eu", TransferID: id},
+		"a timeout of nobody": &transferTimeout{Ledger: "Cash"},
+	} {
+		raw, err := reg.timerJSON(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var said map[string]any
+		if err := json.Unmarshal(raw, &said); err != nil {
+			t.Fatal(err)
+		}
+		namespace, target := cmd.CommandTarget()
+		if said["namespace"] != namespace || said["aggregate_id"] != target.String() {
+			t.Errorf("%s is stored as %s", what, raw)
+		}
+		if got, err := c.decodeStoredCommand(cmd.LoomCommand(), 1, raw); err != nil || !reflect.DeepEqual(got, cmd) {
+			t.Errorf("%s: %s is read back as %+v, %v", what, raw, got, err)
+		}
+		// A build that has the ledger no more still knows what holds amounts.
+		_, timeout := cmd.(*transferTimeout)
+		if is := (&Registry{}).isLedgerCommand(cmd.LoomCommand(), raw); is != (!timeout && namespace != "" && target != uuid.Nil) {
+			t.Errorf("%s: %s is taken for a command of a ledger: %t", what, raw, is)
+		}
+	}
+	for what, raw := range map[string]string{
+		"another aggregate_id":  `{"namespace":"eu","transfer_id":"` + id.String() + `","aggregate_id":"` + uuid.NewString() + `"}`,
+		"one that is no ID":     `{"namespace":"eu","transfer_id":"` + id.String() + `","aggregate_id":"x"}`,
+		"one without the other": `{"namespace":"eu","aggregate_id":"` + id.String() + `"}`,
+	} {
+		if got, err := c.decodeStoredCommand("SettleCash", 1, []byte(raw)); err == nil {
+			t.Errorf("%s: %s is read as %+v", what, raw, got)
+		}
+	}
+	if raw := `{"namespace":"eu","aggregate_id":"` + id.String() + `","transfer_id":"` + uuid.NewString() + `","amount":5}`; (&Registry{}).isLedgerCommand("Old", []byte(raw)) {
+		t.Errorf("the command of an aggregate is taken for one of a ledger: %s", raw)
+	}
+	if raw, err := reg.timerJSON(&lawFail[lawCash]{Reason: "\xff"}); err == nil {
+		t.Errorf("text that is no text is stored as %s", raw)
+	}
+}
+
+// TestLedgerCommandInAReplay: a replay notes a command of a ledger as Loom stores it, and one that Loom refuses to store as refused.
+func TestLedgerCommandInAReplay(t *testing.T) {
+	reg, id := lawRegistry("", &ledgerlaws.Rules{}), uuid.New()
+	settle := &lawSettle[lawCash]{Namespace: "eu", TransferID: id}
+	fail := &lawFail[lawCash]{Namespace: "eu", TransferID: id, Reason: "\xff"}
+	var notes []replay.Command
+	var failed error
+	for _, cmd := range []Command{settle, At(settle, time.Time{}), AsBatch(settle), fail} {
+		if failed != nil {
+			t.Fatal(failed)
+		}
+		var more []replay.Command
+		more, failed = reg.describeCommand(cmd, time.Time{}, "", func(sc *scheduledCommand) time.Time { return sc.at })
+		notes = append(notes, more...)
+	}
+	want := `{"namespace":"eu","transfer_id":"` + id.String() + `"}`
+	if len(notes) != 4 || failed == nil {
+		t.Fatalf("%d notes: %+v, %v", len(notes), notes, failed)
+	}
+	for _, n := range notes[:3] {
+		if string(n.Data) != want || n.Command != "SettleCash" || n.Target != id.String() {
+			t.Errorf("%s is noted as %+v with %s, want %s", n.How, n, n.Data, want)
+		}
+	}
+	if n := notes[3]; !strings.Contains(string(n.Data), "reason has text that is not UTF-8") {
+		t.Errorf("text that is no text is noted as %s", n.Data)
 	}
 }
 

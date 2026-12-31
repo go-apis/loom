@@ -137,7 +137,7 @@ func (c *Client) HTTPHandler() http.Handler {
 		}
 		if _, route := mux.Handler(r); !c.showsNoLedger(route) {
 			var asked bool
-			if w, asked = c.asksWhoReads(w, r); !asked {
+			if w, r, asked = c.asksWhoReads(w, r, route); !asked {
 				return
 			}
 		}

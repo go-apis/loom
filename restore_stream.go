@@ -121,6 +121,9 @@ func (c *Client) RestoreStream(ctx context.Context, aggregate, namespace string,
 	if !bytes.Equal(expected, actual.Sum(nil)) || !bytes.Equal(staged.Sum(nil), remote.Sum(nil)) {
 		return 0, errRestoreChanged
 	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}

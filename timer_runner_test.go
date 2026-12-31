@@ -669,6 +669,14 @@ func TestStartSaysThatOneTimerFiresAtATime(t *testing.T) {
 			{"a function", 0, 40, function, true},
 			{"a function on a small pool", 0, 3, function, true},
 			{"a timer in the store", 0, 40, func(c *Client) error { return c.Schedule(t.Context(), After(noteLease(), time.Hour)) }, true},
+			{"a transfer that may time out", 0, 40, func(c *Client) error {
+				c.reg.Ledgers = []*LedgerDef{{Name: "L", Transfers: []LedgerTransferDef{{Name: "Pay"}, {Name: "Lend", Timeout: time.Hour}}}}
+				return nil
+			}, true},
+			{"transfers that wait for ever", 0, 40, func(c *Client) error {
+				c.reg.Ledgers = []*LedgerDef{{Name: "L", Transfers: []LedgerTransferDef{{Name: "Pay"}}}}
+				return nil
+			}, false},
 			{"a setting of 1", 1, 40, function, false},
 			{"a setting of 2", 2, 40, function, false},
 		} {

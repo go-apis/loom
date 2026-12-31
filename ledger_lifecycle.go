@@ -34,7 +34,8 @@ const (
 	rebuildsItself  = "which no projection writes: use RebuildLedgers, or loom ledger rebuild"
 )
 
-// ErrResetBusy says that Reset found no moment in which nobody wrote to a store with a ledger, and changed nothing.
+// ErrResetBusy says that Reset found no moment in which nobody wrote to a store with a ledger, and changed nothing. Not each long wait of
+// Reset ends with it: see there.
 var ErrResetBusy = errors.New("loom: reset: the store of a ledger was in use all the time, and nothing was reset")
 
 // errResetAgain ends one attempt of Reset, which has to be made again.
@@ -44,13 +45,15 @@ var errResetAgain = errors.New("loom: reset: the store was in use")
 // for a deadlock (deadlock_timeout), so that of a reset and a dispatch that wait for each other the reset gives way.
 const resetWait = 300 * time.Millisecond
 
-// resetUntilFree makes attempts until one finds a moment in which nobody writes, for at most Config.LogLockWait.
+// resetUntilFree makes attempts until one finds a moment in which nobody writes. After Config.LogLockWait it begins no other one. That does not
+// end an attempt that waits for something before or after fenceLedgers: only ctx does.
 func (c *Client) resetUntilFree(ctx context.Context) ([]string, error) {
 	for start := time.Now(); ; {
 		tables, err := c.resetOnce(ctx)
 		if !errors.Is(err, errResetAgain) {
 			return tables, err
 		}
+		c.forgetsLook(ctx)
 		if time.Since(start) >= c.logLockWait {
 			return nil, fmt.Errorf("%w (for %s)", ErrResetBusy, c.logLockWait)
 		}
@@ -101,12 +104,45 @@ func resetGivesWay(ctx context.Context, err error) error {
 	return err
 }
 
-// emptyLogLast is the last DELETE of the reset of a PostgreSQL store that had no ledger when the reset looked. If a first
-// ledger was migrated since, transfers may have been posted and half of them emptied. If not, whatever is posted later is
-// later than every DELETE of the reset.
-func emptyLogLast(ctx context.Context, tx Tx) error {
+// ledgerTableCame is whether PostgreSQL has a table of a ledger that is not in the list $1. The first Migrate of a ledger, or of a total, makes
+// one table after the other, each in a transaction of its own, so a reset may have looked when only some of them were there. A transfer
+// is posted only when all that it writes to are there. So a statement that sees its event sees its tables too.
+const ledgerTableCame = `EXISTS (SELECT 1 FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'loom\_ledger%' AND tablename::text <> ALL($1::text[]))`
+
+// emptyTables are those of the tables that have no row. A ledger adds tables to a store, also for the services that have none, so a reset asks for
+// all of them in one statement and empties only the others. Nobody else writes meanwhile: fenceLedgers keeps them out, and SQLite has one writer.
+//
+// The locks are on the tables that the reset listed before it had one. So the same statement asks whether another one of a ledger came since,
+// which may have rows by now: then the reset is made again. One that comes later has rows only of what is posted after the reset.
+func (c *Client) emptyTables(ctx context.Context, tx Tx, tables, listed []string) (map[string]bool, error) {
 	var came bool
-	if err := tx.QueryRow(ctx, `WITH gone AS (DELETE FROM loom_events) SELECT to_regclass('loom_ledgers') IS NOT NULL`).Scan(&came); err != nil {
+	look, args := `false`, []any(nil)
+	if c.pool != nil {
+		look, args = ledgerTableCame, []any{listed}
+	}
+	looks, full, into := []string{look}, make([]bool, len(tables)), []any{&came}
+	for i, t := range tables {
+		looks, into = append(looks, `EXISTS (SELECT 1 FROM `+pgx.Identifier{t}.Sanitize()+`)`), append(into, &full[i])
+	}
+	if err := tx.QueryRow(ctx, `SELECT `+strings.Join(looks, ", "), args...).Scan(into...); err != nil {
+		return nil, err
+	}
+	if came {
+		return nil, errResetAgain
+	}
+	empty := map[string]bool{}
+	for i, t := range tables {
+		empty[t] = !full[i]
+	}
+	return empty, nil
+}
+
+// emptyLogLast is the last DELETE of the reset of a PostgreSQL store that had no ledger when the reset looked. If a table of
+// one came since, transfers may have been posted and half of them emptied. If not, whatever is posted later is
+// later than every DELETE of the reset.
+func emptyLogLast(ctx context.Context, tx Tx, listed []string) error {
+	var came bool
+	if err := tx.QueryRow(ctx, `WITH gone AS (DELETE FROM loom_events) SELECT `+ledgerTableCame, listed).Scan(&came); err != nil {
 		return err
 	}
 	if came {

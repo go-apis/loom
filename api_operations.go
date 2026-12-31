@@ -307,8 +307,12 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 	}
 	var deadLetters, timers, effectsRunning, effectsFailed int64
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_dead_letters WHERE service=$1`, c.reg.Service).Scan(&deadLetters)
-	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&timers)
-	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed') FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(&effectsRunning, &effectsFailed)
+	timers, _ = c.timersArmed(r.Context())
+	waiting, kept, err := c.ledgersPending(r.Context(), &effectsRunning, &effectsFailed)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	stats := map[string]any{
 		"service":            c.reg.Service,
 		"outbox_depth":       depth,
@@ -318,17 +322,7 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 		"effects_running":    effectsRunning,
 		"effects_failed":     effectsFailed,
 	}
-	kept, err := c.keepsLedgers(r.Context())
-	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	if kept {
-		var waiting int64
-		if err := c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_ledger_pending WHERE service=$1`, c.reg.Service).Scan(&waiting); err != nil {
-			apiError(w, http.StatusInternalServerError, noLedgerError("pending transfers", err).Error())
-			return
-		}
 		stats["ledger_pending"] = waiting
 	}
 	writeJSON(w, http.StatusOK, stats)

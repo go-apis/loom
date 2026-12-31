@@ -215,3 +215,103 @@ func TestAKnownFloorSendsNothing(t *testing.T) {
 		}
 	})
 }
+
+// floorsAsked runs a unit of work and answers how many statements it sent, and how many of them for a floor.
+func floorsAsked(counted *countedStorage, unit func()) (all, floors int) {
+	counted.take()
+	unit()
+	for _, sql := range counted.take() {
+		all++
+		if strings.Contains(sql, "INTO loom_event_floors") {
+			floors++
+		}
+	}
+	return all, floors
+}
+
+// TestAFloorOfAnotherIsKnownAtOnce: the floor of a type that another client has committed is known once a unit of work has met it, whatever
+// becomes of that unit. So the next one sends nothing for it, as with v0.225.1.
+func TestAFloorOfAnotherIsKnownAtOnce(t *testing.T) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
+		cfg := floorConfig(store)
+		if err := openCloseTest(t, cfg).Dispatch(t.Context(), noteLease()); err != nil {
+			t.Fatal(err)
+		}
+		c := openResourceTest(t, cfg)
+		counted := &countedStorage{Storage: c.db}
+		c.db = counted
+		if _, floors := floorsAsked(counted, func() {
+			if err := c.Dispatch(t.Context(), noteLease(), refusedLease()); !errors.Is(err, errIntentCommand) {
+				t.Fatalf("the dispatch ended with %v, want the refusal", err)
+			}
+		}); floors != 1 {
+			t.Errorf("the refused dispatch asked for the floor %d times, want once", floors)
+		}
+		if all, floors := floorsAsked(counted, func() {
+			if err := c.Dispatch(t.Context(), noteLease()); err != nil {
+				t.Fatal(err)
+			}
+		}); floors != 0 || all > knownFloorStatements["dispatch"] {
+			t.Errorf("the next dispatch sent %d statements, %d of them for the floor; v0.225.1 sends %d and none", all, floors, knownFloorStatements["dispatch"])
+		}
+		wantLeaseFloor(t, c, store)
+	})
+}
+
+// TestAFloorThatIsMetIsCommitted: on PostgreSQL the insert of a floor waits for a transaction that has written the same one and is still open.
+// So the row that it meets is committed, and if that transaction is undone the floor is its own, to be remembered only after its commit.
+func TestAFloorThatIsMetIsCommitted(t *testing.T) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		if !store.Postgres() {
+			return // it has one writer
+		}
+		for name, commits := range map[string]bool{"the other commits": true, "the other is undone": false} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				store := store.Own(t)
+				c := openCloseTest(t, floorConfig(store))
+				counted := &countedStorage{Storage: c.db}
+				c.db = counted
+				other, err := c.pool.Begin(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer other.Rollback(context.Background())
+				if _, err := other.Exec(t.Context(), `INSERT INTO loom_event_floors (service, event_type, release) VALUES ($1, 'LeaseNoted', 5)`, c.reg.Service); err != nil {
+					t.Fatal(err)
+				}
+				refused := make(chan error, 1)
+				go func() { refused <- c.Dispatch(t.Context(), noteLease(), refusedLease()) }()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				awaitBackground(t, ctx, "the dispatch to wait for the other's floor", func() bool {
+					var waits int
+					err := c.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%INTO loom_event_floors%' AND $1=ANY(pg_blocking_pids(pid))`,
+						other.Conn().PgConn().PID()).Scan(&waits)
+					return err == nil && waits == 1
+				})
+				if commits {
+					err = other.Commit(t.Context())
+				} else {
+					err = other.Rollback(t.Context())
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := <-refused; !errors.Is(err, errIntentCommand) {
+					t.Fatalf("the dispatch ended with %v, want the refusal", err)
+				}
+				want := map[bool]int{true: 0, false: 1}[commits]
+				if _, floors := floorsAsked(counted, func() {
+					if err := c.Dispatch(t.Context(), noteLease()); err != nil {
+						t.Fatal(err)
+					}
+				}); floors != want {
+					t.Errorf("the next dispatch asked for the floor %d times, want %d", floors, want)
+				}
+				wantLeaseFloor(t, c, store)
+			})
+		}
+	})
+}

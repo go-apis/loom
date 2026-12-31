@@ -224,23 +224,79 @@ func missingTable(err error) bool {
 // build may have posted there, as before a rollback or beside this one in the first rollout of a ledger. That there
 // is one is remembered, as no declaration is ever taken away. That there is none may change at any moment: whoever
 // needs to know of what they have read asks after they have read it.
-func (c *Client) keepsLedgers(ctx context.Context) (bool, error) {
+func (c *Client) keepsLedgers(ctx context.Context, q querier) (bool, error) {
 	if len(c.reg.Ledgers) > 0 || c.ledgerFound.Load() {
 		return true, nil
 	}
-	var found bool
-	// a statement that names a table which is not there would be an error in the log of PostgreSQL
-	err := c.db.QueryRow(ctx, `SELECT to_regclass('loom_ledger_accounts') IS NOT NULL`).Scan(&found)
-	if err == nil && found {
-		err = c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_ledger_accounts WHERE service=$1)`, c.reg.Service).Scan(&found)
+	look := `SELECT EXISTS (SELECT 1 FROM loom_ledger_accounts WHERE service=$1)`
+	if c.pool != nil && !c.knowsLedgerTables() {
+		look = maybeLedgerLook
 	}
-	if err != nil {
+	var found bool
+	if err := q.QueryRow(ctx, look, c.reg.Service).Scan(&found); err != nil {
+		if c.pool == nil && missingTable(err) {
+			return false, nil
+		}
 		return false, fmt.Errorf("loom: whether the store has a ledger: %w", err)
+	}
+	if c.pool == nil {
+		c.ledgerAccounts.Store(true)
 	}
 	if found {
 		c.ledgerFound.Store(true)
 	}
 	return found, nil
+}
+
+// maybeLedgerLook is one statement for a store that may not have the table. PostgreSQL would refuse one that names it, and write that to its
+// log for each request. So the name is in a text, which it only runs if the table is there, and which answers nothing if there is no row.
+const maybeLedgerLook = `SELECT CASE WHEN to_regclass('loom_ledger_accounts') IS NULL THEN false
+	ELSE query_to_xml(format('SELECT 1 FROM loom_ledger_accounts WHERE service=%L LIMIT 1', $1::text), false, true, '')::text <> '' END`
+
+// ledgerLook is the same as a condition within another statement, whose $1 is the service. SQLite refuses one that names a missing
+// table. So as long as this client has not seen the table there, one that is there now counts as a ledger.
+func (c *Client) ledgerLook() string {
+	switch {
+	case c.pool == nil && !c.ledgerAccounts.Load():
+		return `EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='loom_ledger_accounts')`
+	case c.pool != nil && !c.knowsLedgerTables():
+		return `(` + maybeLedgerLook + `)`
+	}
+	return `EXISTS (SELECT 1 FROM loom_ledger_accounts WHERE service=$1)`
+}
+
+// knowsLedgerTables says whether the store has the tables of ledgers as far as this client knows, for a ledger of any service. Nothing
+// takes them away.
+func (c *Client) knowsLedgerTables() bool { return len(c.reg.Ledgers) > 0 || c.ledgerTables.Load() }
+
+// ledgerTablesThere is whether it has them. A first Migrate makes one after the other.
+const ledgerTablesThere = `(to_regclass('loom_ledger_accounts') IS NOT NULL AND to_regclass('loom_ledger_pending') IS NOT NULL)`
+
+// timersArmed counts the timers of the service, and has the same statement say whether the store has the tables of ledgers, so that
+// ledgersPending may name them.
+func (c *Client) timersArmed(ctx context.Context) (n int64, err error) {
+	if c.knowsLedgerTables() {
+		err = c.db.QueryRow(ctx, `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&n)
+		return n, err
+	}
+	var there bool
+	err = c.db.QueryRow(ctx, `SELECT count(*), `+ledgerTablesThere+` FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&n, &there)
+	if err == nil && there {
+		c.ledgerTables.Store(true)
+	}
+	return n, err
+}
+
+// ledgersPending counts the transfers of the service that are pending. kept is false if the store has no ledger of it. It
+// is a part of the statement that counts the effects, so that a service without a ledger sends no more than that. Ask timersArmed first.
+func (c *Client) ledgersPending(ctx context.Context, effectsRunning, effectsFailed *int64) (waiting int64, kept bool, err error) {
+	ledgers := `false, 0`
+	if c.knowsLedgerTables() {
+		ledgers = `EXISTS (SELECT 1 FROM loom_ledger_accounts WHERE service=$1), (SELECT count(*) FROM loom_ledger_pending WHERE service=$1)`
+	}
+	err = c.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed'), `+ledgers+`
+		FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(effectsRunning, effectsFailed, &kept, &waiting)
+	return waiting, kept || len(c.reg.Ledgers) > 0, noLedgerError("pending transfers", err)
 }
 
 // keptLedger is a ledger's declaration as the store keeps it.

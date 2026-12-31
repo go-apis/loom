@@ -104,6 +104,13 @@ var waitingStatements = map[string]map[string]int{
 	"postgres": {"migrate": 7, "migrate again": 4, "first post": 1, "post": 1, "settle": 1, "fail": 1},
 }
 
+// releasedStatements is what the releases from v0.223.0 to v0.225.1 have added to Migrate, for a service without a ledger too. With an
+// empty registry the ledger's branch sent 71 and 39 before it had them, and 139 and 50 on PostgreSQL. v0.225.1 sends 79, 43, 145 and 51.
+var releasedStatements = map[string]map[string]int{
+	"sqlite":   {"migrate": 79 - 71, "migrate again": 43 - 39},
+	"postgres": {"migrate": 145 - 139, "migrate again": 51 - 50},
+}
+
 // TestLedgerTotals: a ledger without a total sends no more statements than before there were any.
 func TestLedgerTotals(t *testing.T) {
 	w05Stores(t, func(t *testing.T, store string) {
@@ -129,7 +136,7 @@ func TestLedgerTotals(t *testing.T) {
 			}
 			sent := counted.take()
 			want, ok := ledgerStatements[store][name]
-			if want += waitingStatements[store][name]; !ok || len(sent) > want {
+			if want += waitingStatements[store][name] + releasedStatements[store][name]; !ok || len(sent) > want {
 				t.Errorf("%s sent %d statements, and %d without what totals add:\n  %s", name, len(sent), want, strings.Join(sent, "\n  "))
 			}
 		}

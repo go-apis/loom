@@ -250,6 +250,9 @@ func (c *Client) Rebuild(ctx context.Context, projection string) error {
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, "projection:"+projection, 0); err != nil {
 		return err
 	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -337,6 +340,9 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		return 0, err
 	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, runner, failingSeq); err != nil {
+		return 0, err
+	}
+	if err := c.looksAgain(ctx, tx); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {

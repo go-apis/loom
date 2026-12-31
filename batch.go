@@ -96,6 +96,9 @@ func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Comm
 	if err := c.enqueueBatchTx(ctx, tx, id, namespace, cmds); err != nil {
 		return uuid.Nil, err
 	}
+	if err := c.looksAgain(ctx, tx); err != nil {
+		return uuid.Nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, err
 	}
@@ -174,28 +177,7 @@ func (c *Client) GetBatch(ctx context.Context, id uuid.UUID) (*Batch, error) {
 
 // BatchFailures lists a batch's failed items.
 func (c *Client) BatchFailures(ctx context.Context, id uuid.UUID) ([]BatchFailure, error) {
-	rows, err := c.db.Query(ctx, `
-		SELECT seq, command_type, command, error FROM loom_batch_items
-		WHERE service=$1 AND batch_id=$2 AND status='failed'
-		ORDER BY seq`,
-		c.reg.Service, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []BatchFailure
-	for rows.Next() {
-		var f BatchFailure
-		if err := rows.Scan(&f.Seq, &f.CommandType, &f.Command, &f.Error); err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	return out, c.batchRefusals(ctx, id, out)
+	return c.batchFailures(ctx, id)
 }
 
 func (c *Client) startBatchRunner(ctx context.Context, poll time.Duration) {
@@ -383,8 +365,12 @@ func (c *Client) markBatchItem(ctx context.Context, batchID uuid.UUID, seq int, 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	claimed := `NULL`
+	if refused != nil {
+		claimed = `claimed_at` // says that its refusal is kept, to a build without a ledger too (batchFailures). Nothing else reads it once an item has ended
+	}
 	marked, err := tx.Exec(ctx, `
-		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=NULL
+		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=`+claimed+`
 		WHERE service=$1 AND batch_id=$2 AND seq=$3 AND status='working'`,
 		c.reg.Service, batchID, seq, status, msg)
 	if err != nil || marked.RowsAffected() == 0 {

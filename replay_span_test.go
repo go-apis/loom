@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -316,8 +317,10 @@ func TestReplaySweepsAllThatIsDue(t *testing.T) {
 					cfg.OnDeadLetter = func(context.Context, DeadLetter) { t.Error("OnDeadLetter was called") }
 					cfg.OnEffectInDoubt = func(context.Context, EffectRecord) { t.Error("OnEffectInDoubt was called") }
 				}, replayedOrder.AggregateID, r.process(r.reaction(1, "Paid", "Closed")))
+				var failed atomic.Int64
 				interpose(c, func(sql string, _ []any) error {
-					if strings.Contains(sql, "SELECT id, redrives, redrive_at") {
+					if strings.Contains(sql, "redrives, redrive_at FROM loom_dead_letters") {
+						failed.Add(1)
 						return errors.New("the ladder is out of reach")
 					}
 					return nil
@@ -335,6 +338,9 @@ func TestReplaySweepsAllThatIsDue(t *testing.T) {
 				}
 				if refused != due {
 					t.Errorf("%d calls refused, want %d", refused, due)
+				}
+				if failed.Load() == 0 {
+					t.Error("the ladder never failed, so this shows nothing of a sweep whose ladder does")
 				}
 			})
 		}
@@ -550,7 +556,7 @@ func TestReplayRunsCommandsThatNameTheirTarget(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := live.parkTimer(ctx, live.db, fmt.Sprint("timer", i), cmd.LoomCommand(), 1, raw, live.workflowNow(), errors.New("x")); err != nil {
+					if err := live.parkTimer(ctx, live.db, fmt.Sprint("timer", i), cmd.LoomCommand(), 1, raw, live.workflowNow(), errors.New("x"), nil); err != nil {
 						t.Fatal(err)
 					}
 				}
