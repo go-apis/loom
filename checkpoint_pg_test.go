@@ -45,16 +45,38 @@ func (s *statementCounter) take() []string {
 	return out
 }
 
-// checkpointPG is a database of the test's own on LOOM_TEST_PG's server,
+// testPG is the address of the test server.
+func testPG() string {
+	if dsn := os.Getenv("LOOM_TEST_PG"); dsn != "" {
+		return dsn
+	}
+	return "postgres://postgres:mysecret@localhost:5432/postgres"
+}
+
+// needPG is for a test that shows nothing without PostgreSQL. A server that
+// LOOM_TEST_PG names must be there, or the test fails. Without LOOM_TEST_PG the
+// test skips if no server answers at the default address.
+func needPG(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, testPG())
+	if err != nil {
+		if os.Getenv("LOOM_TEST_PG") == "" {
+			t.Skipf("no postgres available: %v", err)
+		}
+		t.Fatalf("no PostgreSQL server at LOOM_TEST_PG: %v", err)
+	}
+	_ = conn.Close(ctx)
+}
+
+// checkpointPG is a database of the test's own on the server at testPG,
 // dropped when the test ends; tracer, when set, sees every statement.
 func checkpointPG(t testing.TB, tracer pgx.QueryTracer) *pgxpool.Pool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	admin := os.Getenv("LOOM_TEST_PG")
-	if admin == "" {
-		admin = "postgres://postgres:mysecret@localhost:5432/postgres"
-	}
+	admin := testPG()
 	adminPool, err := pgxpool.New(ctx, admin)
 	if err != nil {
 		t.Skipf("no postgres available: %v", err)

@@ -267,12 +267,13 @@ func (c *Client) followResources(ctx context.Context, driver string, w ResourceW
 		return errors.Join(errResourceWatch, err)
 	}
 	c.hintResource(driver, "")
-	c.clock.Idle(ctx)
 	for {
+		goesOn := c.clock.Waits(ctx)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case h, open := <-events:
+			goesOn() // to the next hint, or to the wait before another try
 			if !open {
 				return errResourceWatch
 			}
