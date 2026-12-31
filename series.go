@@ -192,6 +192,15 @@ const defaultSeriesPartitionAhead = 7
 // it hourly, so a row can outlive a shorter retention by that much; call it
 // more often if that matters. Migrate does the same work once.
 func (c *Client) MaintainSeries(ctx context.Context) error {
+	ctx, leave, err := c.enter(ctx, "maintain series")
+	if err != nil {
+		return err
+	}
+	defer leave()
+	return c.maintainSeries(ctx)
+}
+
+func (c *Client) maintainSeries(ctx context.Context) error {
 	if c.pool == nil {
 		return c.sqliteSeriesExpire(ctx) // no partitions: expiry is a DELETE
 	}
@@ -436,6 +445,11 @@ const seriesAppendChunk = 500
 // crawl) converges. Returns how many rows were actually new. To append with
 // the events of a Dispatch, pass it a SeriesAppend.
 func (c *Client) AppendSeries(ctx context.Context, namespace string, rows ...SeriesRow) (int64, error) {
+	ctx, leave, err := c.enter(ctx, "append series")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if namespace == "" {
 		return 0, fmt.Errorf("loom: AppendSeries needs a namespace")
 	}
@@ -566,6 +580,11 @@ func isMissingPartition(err error) bool {
 // rows actually went away, so retracting an already-absent row
 // converges silently — the same idempotence contract as append.
 func (c *Client) RetractSeries(ctx context.Context, namespace string, rows ...SeriesRow) (int64, error) {
+	ctx, leave, err := c.enter(ctx, "retract series")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if namespace == "" {
 		return 0, fmt.Errorf("loom: RetractSeries needs a namespace")
 	}

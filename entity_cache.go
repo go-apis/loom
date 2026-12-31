@@ -68,10 +68,19 @@ func selectCacheEntities(r *Registry, names []string, sqlite bool) (map[string]*
 
 // Install only on opt-in migration. Hooks live with the table so even an
 // older writer, a shadow swap, or a direct SQL update changes the revision.
+//
+// Each entity has a transaction of its own, so that no lock on one entity's
+// table is held while the next is waited for: a fold may write both.
 func (c *Client) migrateEntityReuse(ctx context.Context) error {
-	if len(c.cacheEntities) == 0 {
-		return nil
+	for _, name := range slices.Sorted(maps.Keys(c.cacheEntities)) {
+		if err := c.retryDeadlock(ctx, func() error { return c.installEntityReuse(ctx, c.cacheEntities[name]) }); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (c *Client) installEntityReuse(ctx context.Context, e *entityReuse) error {
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -80,11 +89,8 @@ func (c *Client) migrateEntityReuse(ctx context.Context) error {
 	if _, err = tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS loom_entity_revisions (model text PRIMARY KEY, revision text NOT NULL)`); err != nil {
 		return err
 	}
-	for _, name := range slices.Sorted(maps.Keys(c.cacheEntities)) {
-		e := c.cacheEntities[name]
-		if err := e.install(ctx, tx, c.pool == nil); err != nil {
-			return err
-		}
+	if err := e.install(ctx, tx, c.pool == nil); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -120,6 +126,12 @@ func (e *entityReuse) install(ctx context.Context, tx Tx, sqlite bool) error {
 func (e *entityReuse) installPostgres(ctx context.Context, tx Tx, prefix string) error {
 	var schema string
 	if err := tx.QueryRow(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+		return err
+	}
+	// The strongest lock first. CREATE TRIGGER takes a weaker one, and the next
+	// DROP TRIGGER would raise it, in a deadlock with a fold that has read the
+	// table and now waits to write it.
+	if _, err := tx.Exec(ctx, "LOCK TABLE "+e.table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 		return err
 	}
 	// Each slot has its own random primary key.

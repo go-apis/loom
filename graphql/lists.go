@@ -30,7 +30,11 @@ func listArgs() gql.FieldConfigArgument {
 // opaque to the caller, and only good for the list and order it came
 // from.
 func encodeCursor(c loom.Cursor) string {
-	raw, _ := json.Marshal([]any{c.Value, c.Null, c.ID})
+	parts := []any{c.Value, c.Null, c.ID}
+	if c.Namespace != "" {
+		parts = append(parts, c.Namespace)
+	}
+	raw, _ := json.Marshal(parts)
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
@@ -40,7 +44,8 @@ func decodeCursor(s string) (*loom.Cursor, error) {
 	if err == nil {
 		err = json.Unmarshal(raw, &parts)
 	}
-	if err != nil || len(parts) != 3 {
+	// one given out before the namespace was kept has three parts
+	if err != nil || len(parts) != 3 && len(parts) != 4 {
 		return nil, fmt.Errorf("after: not a cursor this gateway gave out — pass a row's `cursor` as it was returned")
 	}
 	value, _ := parts[0].(string)
@@ -49,7 +54,13 @@ func decodeCursor(s string) (*loom.Cursor, error) {
 	if id == "" {
 		return nil, fmt.Errorf("after: not a cursor this gateway gave out — pass a row's `cursor` as it was returned")
 	}
-	return &loom.Cursor{Value: value, Null: null, ID: id}, nil
+	var namespace string
+	if len(parts) == 4 {
+		if namespace, _ = parts[3].(string); namespace == "" {
+			return nil, fmt.Errorf("after: not a cursor this gateway gave out — pass a row's `cursor` as it was returned")
+		}
+	}
+	return &loom.Cursor{Value: value, Null: null, ID: id, Namespace: namespace}, nil
 }
 
 // pageQuery is a list's query: queryFromArgs, from its page boundary on.

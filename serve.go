@@ -137,7 +137,7 @@ func Serve(ctx context.Context, client *Client, handler http.Handler, opts Serve
 
 	requestLife, endRequests := context.WithCancel(life)
 	defer endRequests()
-	var requests workers
+	var requests inFlight
 	var hijacked hijackedConns
 	server := &http.Server{
 		Handler:           counted(handler, &requests),
@@ -225,7 +225,7 @@ func (c *Client) startUnless(stopping, life context.Context, poll time.Duration)
 // stopRunners closes the client, and returns when none of its work is left.
 func (c *Client) stopRunners(ctx context.Context, log *slog.Logger) error {
 	slow := time.AfterFunc(serveSlowStop, func() {
-		log.WarnContext(ctx, "waiting for background work that has not stopped", "workers", c.work.running())
+		log.WarnContext(ctx, "waiting for background work that has not stopped", "workers", c.work.busy())
 	})
 	defer slow.Stop()
 	return c.Close(ctx)
@@ -304,8 +304,56 @@ func (c *Client) owes(ctx context.Context, runner string, events []string, after
 	return owes, err
 }
 
+// inFlight counts requests in progress, so that Serve can wait for them.
+type inFlight struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n is next 0; nil while nobody waits
+}
+
+func (f *inFlight) add() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+}
+
+func (f *inFlight) leave() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.n--; f.n == 0 && f.idle != nil {
+		close(f.idle)
+		f.idle = nil
+	}
+}
+
+func (f *inFlight) running() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.n
+}
+
+// wait answers once no request is left, or with ctx's error.
+func (f *inFlight) wait(ctx context.Context) error {
+	f.mu.Lock()
+	if f.n == 0 {
+		f.mu.Unlock()
+		return nil
+	}
+	if f.idle == nil {
+		f.idle = make(chan struct{})
+	}
+	idle := f.idle
+	f.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // counted counts the requests in progress.
-func counted(h http.Handler, requests *workers) http.Handler {
+func counted(h http.Handler, requests *inFlight) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.add()
 		defer requests.leave()

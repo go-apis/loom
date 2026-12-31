@@ -30,28 +30,58 @@ type Validator interface {
 	Validate() error
 }
 
+// After Close it returns ErrClosed.
 func (c *Client) Dispatch(ctx context.Context, cmds ...Command) error {
+	ctx, err := c.fenceDispatch(ctx)
+	if err != nil {
+		return err
+	}
 	return c.dispatch(ctx, nil, nil, cmds...)
 }
 
 // A supervised turn can commit its handoff together with its commands.
 func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Context, Tx) error, cmds ...Command) (err error) {
+	// a handler or reaction a plan is running returns its commands; one
+	// that dispatched them itself would do what the plan only works out
+	if Planning(ctx) {
+		return errPlanningDispatch
+	}
+	ctx, leave, err := c.enter(ctx, "dispatch")
+	if err != nil {
+		return err
+	}
+	defer leave()
+	if c.isolated != nil {
+		tapped, done := c.tapCommands(ctx, cmds)
+		ctx = tapped
+		defer func() { done(err) }()
+	}
 	ctx, names, end, err := c.startDispatch(ctx, cmds)
 	if err != nil {
 		return err
 	}
 	defer func() { end(err) }()
 
-	for attempt := 0; attempt <= c.retries; attempt++ {
+	if err = c.keepVersionFloor(ctx); err != nil {
+		return err
+	}
+	stored := keyUseOf(ctx) != nil // the commands were opened, by a caller who can do it again
+	for attempt, replaced := 0, 0; attempt <= c.retries; attempt++ {
 		var deadlocked bool
 		deadlocked, err = c.dispatchOnce(ctx, cmds, prepare, settle)
+		// dispatchOnce answers this one as it is. An error of the service is not asked what it is: it can answer the caller only once.
+		if replaced++; err == errKeyReplaced && !stored && replaced < keyAttempts {
+			attempt--
+			continue
+		}
+		said := asked(err)
 		// the unit's transaction is rolled back and its connection
 		// returned: name the holder now, loudly
-		if c.nameLogLockHolder(ctx, err, names) {
+		if c.nameLogLockHolder(ctx, said, names) {
 			return err
 		}
 		var conflict *ConflictError
-		if !deadlocked && !errors.As(err, &conflict) {
+		if !deadlocked && !errors.As(said, &conflict) {
 			return err
 		}
 		c.tel.count(ctx, c.tel.conflicts, 1)
@@ -67,13 +97,14 @@ func (c *Client) dispatch(ctx context.Context, prepare, settle func(context.Cont
 	return err
 }
 
+// errPlanningDispatch is a Dispatch from a handler or reaction that a plan runs.
+var errPlanningDispatch = errors.New("loom: Dispatch while planning: a plan runs nothing — return the commands from the reaction")
+
 // startDispatch checks the commands of a dispatch and opens its span, which
 // end closes with the dispatch's outcome.
 func (c *Client) startDispatch(ctx context.Context, cmds []Command) (dctx context.Context, names []string, end func(error), err error) {
-	// a handler or reaction a plan is running returns its commands; one
-	// that dispatched them itself would do what the plan only works out
 	if Planning(ctx) {
-		return nil, nil, nil, errors.New("loom: Dispatch while planning: a plan runs nothing — return the commands from the reaction")
+		return nil, nil, nil, errPlanningDispatch
 	}
 	names = make([]string, len(cmds))
 	for i, cmd := range cmds {
@@ -111,9 +142,20 @@ func (c *Client) nameLogLockHolder(ctx context.Context, err error, names []strin
 // dispatchOnce makes one attempt. deadlocked reports that PostgreSQL aborted
 // its transaction to break a deadlock, so that nothing of it was committed.
 func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, settle func(context.Context, Tx) error) (deadlocked bool, err error) {
+	// What it opens and what it seals of a stream is under one key.
+	ctx, use := c.trackKeys(ctx)
+	defer func() {
+		if err != nil && use.lost() { // however the handler put it
+			err = errKeyReplaced
+		}
+	}()
 	meta := MetaFrom(ctx)
 	if meta.CorrelationID == "" {
 		meta.CorrelationID = uuid.NewString()
+	}
+	of := attemptDispatchOf(ctx)
+	if of != nil {
+		of.asked, of.began = false, c.workflowNow() // an earlier try was rolled back
 	}
 
 	tx, err := c.db.Begin(ctx)
@@ -121,6 +163,11 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	if of == nil { // a dispatch that the reaction makes itself is asked with its attempt
+		if err := c.ownsLetter(ctx, tx); err != nil {
+			return false, err
+		}
+	}
 	// handlers and policies read on this transaction: it holds the log
 	// lock from its first append, so a read that waited for a pooled
 	// connection would wait on the dispatches queued behind that lock
@@ -142,9 +189,24 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 
 	var published, batched bool
 	if run {
+		if of != nil && of.a.version > 0 {
+			if err := of.note(ctx, tx); err != nil {
+				return deadlockAborted(tx, err), err
+			}
+		}
 		published, batched, err = c.runUnit(ctx, tx, cmds, meta, nil)
 		if err != nil {
 			return deadlockAborted(tx, err), err
+		}
+		if of != nil && !of.asked {
+			if err := of.ask(ctx, tx, `''`); err != nil {
+				return deadlockAborted(tx, err), err
+			}
+		}
+		if of != nil {
+			if err := of.commits(ctx, tx); err != nil {
+				return deadlockAborted(tx, err), err
+			}
 		}
 	}
 	if settle != nil {
@@ -159,7 +221,10 @@ func (c *Client) dispatchOnce(ctx context.Context, cmds []Command, prepare, sett
 	// on the log lock. Other instances are told after commit, coalesced
 	// (notifyLog); a crash between commit and that notify leaves them to
 	// their poll, as for any lost wake.
-	if err := tx.Commit(ctx); err != nil {
+	commit, cancel := c.committing(ctx)
+	err = tx.Commit(commit)
+	cancel()
+	if err != nil {
 		return commitDeadlocked(err), err
 	}
 	c.announce(published, batched)
@@ -215,7 +280,7 @@ func commitDeadlocked(err error) bool {
 // to maxPolicyDepth. Dispatch commits what it wrote; a plan (plans.go)
 // passes the scope it records under and rolls it back.
 func (c *Client) runUnit(ctx context.Context, tx Tx, cmds []Command, meta Metadata, plan *planScope) (published, batched bool, err error) {
-	u := &unit{c: c, tx: tx, meta: meta, plan: plan}
+	u := &unit{c: c, tx: tx, meta: meta, plan: plan, tap: commandTapOf(ctx)}
 	if err := u.run(ctx, cmds); err != nil {
 		return false, false, err
 	}
@@ -228,6 +293,7 @@ type unit struct {
 	tx   Tx
 	meta Metadata
 	plan *planScope
+	tap  *commandTap // nil but in a replay
 	// grouped handles commands to different streams together
 	// (dispatch_group.go)
 	grouped bool
@@ -245,6 +311,7 @@ type queuedCommand struct {
 }
 
 func (u *unit) run(ctx context.Context, cmds []Command) error {
+	u.tap.begin()
 	for _, cmd := range cmds {
 		u.queue = append(u.queue, queuedCommand{cmd: cmd, cause: u.meta.CausationID})
 	}
@@ -285,6 +352,7 @@ func (u *unit) metaOf(q queuedCommand) Metadata {
 
 func (u *unit) handle(ctx context.Context, q queuedCommand) error {
 	c, tx := u.c, u.tx
+	u.tap.note(q.cmd, u.metaOf(q))
 	// timer and batch wrappers join the transaction instead of
 	// executing
 	switch w := q.cmd.(type) {
@@ -336,6 +404,9 @@ func (u *unit) react(ctx context.Context, q queuedCommand, evt *Event) error {
 		if !contains(p.Events, evt.Type) {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		followups, err := p.React(ctx, evt)
 		if err != nil {
 			return fmt.Errorf("policy %s on %s: %w", p.Name, evt.Type, err)
@@ -371,7 +442,8 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 		return nil, fmt.Errorf("loom: command %s has no namespace", cmdName)
 	}
 
-	state, version, err := c.loadState(ctx, tx, agg, namespace, id)
+	source := foldSource{protected: true} // so that no event is looked up for it
+	state, version, err := c.foldState(ctx, tx, agg, namespace, id, &source)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +463,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	// encryptFields call can mint or unwrap the stream's data key through
 	// KeyWrapper, a KMS round trip that must never run while that lock is
 	// held (see appendEvents, sealSnapshot).
-	needSnapshot := snapshotDue(agg, events)
+	needSnapshot := !source.old && snapshotDue(agg, events)
 	var sealedSnapshot []byte
 	if needSnapshot {
 		if sealedSnapshot, err = c.sealSnapshot(ctx, tx, agg, namespace, id, state); err != nil {
@@ -416,7 +488,7 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 	}
 
 	if needSnapshot {
-		if err := c.writeSnapshot(ctx, tx, agg, namespace, id, sealedSnapshot, version); err != nil {
+		if err := c.writeSnapshot(ctx, tx, agg, namespace, id, sealedSnapshot, version, snapshotShape(agg, state)); err != nil {
 			return nil, err
 		}
 	}
@@ -427,6 +499,9 @@ func (c *Client) handleCommand(ctx context.Context, tx Tx, cmd Command, meta Met
 // runAggregate handles cmd on state and folds what it emits into it.
 func (c *Client) runAggregate(ctx context.Context, agg *AggregateDef, def *CommandDef, cmd Command, meta Metadata, state AggregateState, version int) ([]*Event, error) {
 	if err := stalePlan(ctx, cmd, version); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil { // it may have ended while the state was read
 		return nil, err
 	}
 	payloads, err := def.Handle(ctx, state, cmd)
@@ -499,18 +574,19 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 	state := rec.NewState()
 	version := 0
 	var data []byte
+	var updated time.Time
 	err := tx.QueryRow(ctx, `
-		SELECT version, data FROM loom_records
+		SELECT version, data, updated_at FROM loom_records
 		WHERE service=$1 AND namespace=$2 AND record_type=$3 AND id=$4
 		FOR UPDATE`,
-		c.reg.Service, namespace, rec.Name, id).Scan(&version, &data)
+		c.reg.Service, namespace, rec.Name, id).Scan(&version, &data, &updated)
 	existed := true
 	if errors.Is(err, pgx.ErrNoRows) {
 		existed = false
 	} else if err != nil {
 		return nil, err
 	} else {
-		if data, err = c.decryptFields(ctx, tx, namespace, id, data, rec.StatePII); err != nil {
+		if data, err = c.decryptFields(ctx, tx, namespace, id, data, rec.StatePII, sealedWhen{at: updated}); err != nil {
 			return nil, fmt.Errorf("record %s/%s: %w", rec.Name, id, err)
 		}
 		if err := json.Unmarshal(data, state); err != nil {
@@ -571,6 +647,9 @@ func (c *Client) handleRecordCommand(ctx context.Context, tx Tx, rec *RecordDef,
 // runRecord handles cmd on a record's state, which the handler changes.
 func (c *Client) runRecord(ctx context.Context, rec *RecordDef, def *RecordCommandDef, cmd Command, meta Metadata, state any, version int) ([]*Event, error) {
 	if err := stalePlan(ctx, cmd, version); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil { // it may have ended while the state was read
 		return nil, err
 	}
 	payloads, err := def.Handle(ctx, state, cmd)

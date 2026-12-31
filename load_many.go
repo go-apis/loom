@@ -103,7 +103,7 @@ func (c *Client) recordRows(ctx context.Context, q querier, rec *RecordDef, refs
 			return nil, err
 		}
 		for i, d := range docs {
-			data, err := c.decryptFields(kctx, q, d.ref.namespace, d.ref.id, d.data, d.fields)
+			data, err := c.decryptFields(kctx, q, d.ref.namespace, d.ref.id, d.data, d.fields, sealedWhen{})
 			if err != nil {
 				return nil, fmt.Errorf("record %s/%s: %w", rec.Name, d.ref.id, err)
 			}
@@ -148,9 +148,12 @@ func (c *Client) foldStates(ctx context.Context, q querier, agg *AggregateDef, r
 		if err != nil {
 			return err
 		}
+		// only a snapshot of the state's shape counts (snapshotShape)
+		args = append(args, snapshotShape(agg, agg.NewState()))
 		rows, err := q.Query(ctx, `
 			SELECT namespace, aggregate_id, version, state FROM `+want+` CROSS JOIN loom_snapshots
-			WHERE service=$1 AND aggregate_type=$2 AND namespace=w_ns AND aggregate_id=w_id`, args...)
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=w_ns AND aggregate_id=w_id
+			  AND shape=$`+fmt.Sprint(len(args))+` AND shape_version=version`, args...)
 		if err := eachRow(rows, err, func(row ScanRow) error {
 			var ref streamRef
 			var version int
@@ -181,16 +184,17 @@ func (c *Client) foldStates(ctx context.Context, q querier, agg *AggregateDef, r
 	evts := map[streamRef][]streamEvent{}
 	var archives []archive
 	rows, err := q.Query(ctx, `
-		SELECT namespace, aggregate_id, global_seq, version, type, schema_version, `+eventPayloadSQL+`
+		SELECT namespace, aggregate_id, global_seq, version, type, schema_version, at, `+eventPayloadSQL+`
 		FROM `+want+` CROSS JOIN loom_events
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=w_ns AND aggregate_id=w_id AND version > w_after
 		ORDER BY namespace, aggregate_id, version`, args...)
 	if err := eachRow(rows, err, func(row ScanRow) error {
 		var a archive
 		var e streamEvent
-		if err := row.Scan(&a.ref.namespace, &a.ref.id, &a.seq, &e.v, &e.typ, &e.sv, &e.data, &a.packed); err != nil {
+		if err := row.Scan(&a.ref.namespace, &a.ref.id, &a.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &a.packed); err != nil {
 			return err
 		}
+		e.seq = a.seq
 		if e.data == nil {
 			a.index = len(evts[a.ref])
 			archives = append(archives, a)
@@ -223,7 +227,11 @@ func (c *Client) foldStates(ctx context.Context, q querier, agg *AggregateDef, r
 	for _, ref := range refs {
 		state := agg.NewState()
 		if from, ok := origins[ref]; ok {
-			data, err := c.decryptFields(ctx, q, ref.namespace, ref.id, from.data, agg.StatePII)
+			var when sealedWhen
+			if from.kind == "snapshot" {
+				when = c.snapshotSealed(agg.Name, ref.namespace, ref.id, after[ref])
+			}
+			data, err := c.decryptFields(ctx, q, ref.namespace, ref.id, from.data, agg.StatePII, when)
 			if err == nil {
 				err = json.Unmarshal(data, state)
 			}

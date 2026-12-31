@@ -253,7 +253,7 @@ func (b *builder) settingsFields() error {
 					opts = append(opts, loom.ExpectRevision(revision))
 				}
 				if reset {
-					_, err = cli.ResetSetting(p.Context, ns, d.Name, reason, opts...)
+					_, err = cli.ResetSettingRevision(p.Context, ns, d.Name, reason, opts...)
 				} else {
 					text, _ := p.Args["value"].(string)
 					var value any
@@ -266,7 +266,7 @@ func (b *builder) settingsFields() error {
 					if _, quoted := value.(string); !quoted && d.Type == "string" {
 						value = text
 					}
-					_, err = cli.SetSetting(p.Context, ns, d.Name, value, reason, opts...)
+					_, err = cli.SetSettingRevision(p.Context, ns, d.Name, value, reason, opts...)
 				}
 				if errors.Is(err, loom.ErrSettingConflict) {
 					return nil, &codedError{code: SettingConflict, msg: err.Error()}

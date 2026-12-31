@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/go-apis/loom/schema"
 )
 
 // Wiring by convention (loom.yml `wire:`, with `layout: folders`).
@@ -164,24 +162,25 @@ type wireEntry struct {
 
 func (g *generator) wireEntries() []wireEntry {
 	var out []wireEntry
+	add := func(dir, kind, name string) {
+		n := g.names()[declared{kind, name}]
+		out = append(out, wireEntry{n.file + "_" + kind + "_gen.go", dir, n.stub, "impl." + n.bind + "(h)"})
+	}
 	for _, a := range g.s.Aggregates {
-		out = append(out, wireEntry{strings.ToLower(a.Name) + "_aggregate_gen.go", kindAggregates, a.Name, "impl." + a.Name + "(h)"})
+		add(kindAggregates, "aggregate", a.Name)
 	}
 	for _, r := range g.s.Records {
-		out = append(out, wireEntry{strings.ToLower(r.Name) + "_record_gen.go", kindRecords, r.Name, "impl." + r.Name + "(h)"})
-	}
-	reactor := func(kind, suffix string, r *schema.Reactor) {
-		out = append(out, wireEntry{strings.ToLower(r.Name) + "_" + suffix + "_gen.go", kind, exported(r.Name), "impl." + g.implField(r.Name) + "(h)"})
+		add(kindRecords, "record", r.Name)
 	}
 	for _, r := range g.s.Policies {
-		reactor(kindPolicies, "policy", r)
+		add(kindPolicies, "policy", r.Name)
 	}
 	for _, r := range g.s.Processes {
-		reactor(kindProcesses, "process", r)
+		add(kindProcesses, "process", r.Name)
 	}
 	for _, p := range g.s.Projections {
 		if p.Fold {
-			out = append(out, wireEntry{strings.ToLower(p.Name) + "_projection_gen.go", kindProjections, exported(p.Name), "impl." + g.implField(p.Name) + "(h)"})
+			add(kindProjections, "projection", p.Name)
 		}
 	}
 	for _, r := range g.s.Reads {

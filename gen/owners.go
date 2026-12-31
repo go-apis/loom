@@ -180,6 +180,9 @@ var (
 	fmt.Fprintf(&b, "\treturn &loom.%s{\n\t\tName: %q,\n", defType, o.name)
 	if o.agg != nil {
 		fmt.Fprintf(&b, "\t\tSnapshotEvery: %d,\n", o.agg.Snapshot)
+		if o.agg.Snapshot > 0 {
+			fmt.Fprintf(&b, "\t\tStateShape: %q,\n", g.s.StateShape(o.agg))
+		}
 		if o.agg.ArchiveDays > 0 {
 			fmt.Fprintf(&b, "\t\tArchiveDays: %d,\n", o.agg.ArchiveDays)
 		}
@@ -215,8 +218,8 @@ var (
 			for i, v := range d.Values {
 				vals[i] = strconv.Quote(v)
 			}
-			fmt.Fprintf(&b, "\t\t\t{Name: %q, After: %d, Holds: func(s loom.AggregateState) bool { return loom.ValueIn(s.(*%s).%s, %s) }},\n",
-				d.Name, int64(after), o.name, exported(d.Field), strings.Join(vals, ", "))
+			fmt.Fprintf(&b, "\t\t\t{Name: %q, After: %d, Holds: func(s loom.AggregateState) bool { return loom.ValueIn(s.(*%s).%s, %s) }%s},\n",
+				d.Name, int64(after), o.name, exported(d.Field), strings.Join(vals, ", "), inVersions(d.In))
 		}
 		b.WriteString("\t\t},\n")
 	}
@@ -225,7 +228,7 @@ var (
 		b.WriteString("\t\tAgents: []loom.AgentDef{\n")
 		for _, a := range o.agg.Agents {
 			d, _ := a.Duration() // checked when the schema was read
-			fmt.Fprintf(&b, "\t\t\t{Name: %q, Kind: %q, Deadline: %d},\n", a.Name, a.Kind, int64(d))
+			fmt.Fprintf(&b, "\t\t\t{Name: %q, Kind: %q, Deadline: %d%s},\n", a.Name, a.Kind, int64(d), inVersions(a.In))
 		}
 		b.WriteString("\t\t},\n")
 	}
@@ -233,8 +236,8 @@ var (
 		b.WriteString("\t\tResources: []loom.ResourceDef{\n")
 		for _, r := range o.agg.Resources {
 			start, stop, _ := r.Timeouts() // checked by schema validation
-			fmt.Fprintf(&b, "\t\t\t{Name: %s, Driver: %q, StartTimeout: %d, StopTimeout: %d},\n",
-				resourceConstant(o.name, r.Name), r.Driver, start, stop)
+			fmt.Fprintf(&b, "\t\t\t{Name: %s, Driver: %q, StartTimeout: %d, StopTimeout: %d%s},\n",
+				resourceConstant(o.name, r.Name), r.Driver, start, stop, inVersions(r.In))
 		}
 		b.WriteString("\t\t},\n")
 	}
@@ -293,9 +296,10 @@ func (g *generator) ownerRegistration(b *strings.Builder, o owner) {
 	if o.rec != nil {
 		kind, field = "record", "Records"
 	}
-	bindMethod(b, o.name, fmt.Sprintf("the %s %s's handlers", kind, o.name), o.name+"Handlers", kind+":"+o.name)
+	bind := g.names()[declared{kind, o.name}].bind
+	bindMethod(b, bind, fmt.Sprintf("the %s %s's handlers", kind, o.name), o.name+"Handlers", kind+":"+o.name)
 	b.WriteString("func init() {\n")
-	fmt.Fprintf(b, "\tloomRegister(loomOwner{kind: %q, name: %q, bind: %q, register: func(impl Impl, h any, r *loom.Registry) {\n", kind, o.name, o.name)
+	fmt.Fprintf(b, "\tloomRegister(loomOwner{kind: %q, name: %q, bind: %q, register: func(impl Impl, h any, r *loom.Registry) {\n", kind, o.name, bind)
 	var cmdUps []string // a command's hops are methods of the service-wide CommandUpcasts
 	for i, c := range o.commands() {
 		if len(c.Upcasts) == 0 {
@@ -311,7 +315,8 @@ func (g *generator) ownerRegistration(b *strings.Builder, o owner) {
 		fmt.Fprintf(b, "\t\thandlers, _ := h.(%sHandlers) // nil under NewPartialRegistry when nothing is bound\n\t\tdef := %s(handlers)\n", o.name, o.defFunc())
 		if o.agg != nil && o.agg.Loop {
 			// the loop's look is one method of the service-wide Look
-			fmt.Fprintf(b, "\t\tdef.Look = impl.Look.%s\n", lookMethod(o.agg))
+			fmt.Fprintf(b, "\t\tdef.Look = impl.Look.%s\n", lookMethod(o.agg, o.agg.Version))
+			loopVersions(b, o.agg)
 		}
 		b.WriteString(strings.Join(cmdUps, ""))
 		fmt.Fprintf(b, "\t\tr.%s = append(r.%s, def)\n", field, field)

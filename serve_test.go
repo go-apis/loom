@@ -213,7 +213,7 @@ func TestProductGapG69(t *testing.T) {
 		}
 		stopped := func(t *testing.T, c *Client) {
 			t.Helper()
-			if n := c.work.running(); n != 0 {
+			if n := c.work.busy(); n != 0 {
 				t.Errorf("%d workers are left", n)
 			}
 			if err := c.Start(t.Context(), time.Second); !errors.Is(err, ErrClosed) {
@@ -299,7 +299,7 @@ func TestProductGapG69(t *testing.T) {
 				close(entered)
 				<-r.Context().Done()
 				time.Sleep(20 * time.Millisecond) // it still uses the client
-				ended <- c.work.running()
+				ended <- c.work.busy()
 			}), ServeOptions{DrainLimit: 200 * time.Millisecond})
 			answer := serveGet(r.url)
 			<-entered

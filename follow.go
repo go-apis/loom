@@ -120,6 +120,11 @@ type followCommit struct {
 // q's order, After and Limit have no meaning here. The first Follow of a type
 // installs its triggers (EnableFollowing).
 func (c *Client) Follow(ctx context.Context, name string, q Query, fields ...Where) (*Follower, error) {
+	ctx, leave, err := c.enter(ctx, "follow")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	rel, err := c.rows(name)
 	if err != nil {
 		return nil, err
@@ -224,6 +229,11 @@ func (f *Follower) lease(ctx context.Context, table string) error {
 
 // Close ends the follower's leases.
 func (f *Follower) Close(ctx context.Context) error {
+	ctx, leave, err := f.c.enter(ctx, "follow")
+	if err != nil {
+		return err // a closed client: the leases end by themselves
+	}
+	defer leave()
 	if _, err := f.c.db.Exec(ctx, `DELETE FROM loom_followers WHERE id=$1`, f.id); err != nil {
 		return err
 	}
@@ -235,6 +245,11 @@ func (f *Follower) Close(ctx context.Context) error {
 // list, as it was when Follow answered. A step that each fails on is not given
 // again. each may take its time: no transaction is open.
 func (f *Follower) Read(ctx context.Context, each func(FollowStep) error) error {
+	ctx, leave, err := f.c.enter(ctx, "follow")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	for taken := false; ; {
 		if time.Since(f.renewed) >= followRenew {
 			if err := f.renew(ctx); err != nil {
@@ -759,6 +774,11 @@ func (c *Client) followLog(table string) string {
 // read and write loom_followers, loom_follow_log and loom_follow_commits. On PostgreSQL the
 // installation waits for the writers of the table and holds up new ones.
 func (c *Client) EnableFollowing(ctx context.Context, name string) error {
+	ctx, leave, err := c.enter(ctx, "enable following")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	rel, err := c.rows(name)
 	if err != nil {
 		return err

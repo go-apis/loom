@@ -32,17 +32,18 @@ func (c *Client) recordVersion(ctx context.Context, q querier, record, namespace
 		}
 		var data []byte
 		var version int
+		var updated time.Time
 		err := q.QueryRow(ctx, `
-			SELECT version, data FROM loom_records
+			SELECT version, data, updated_at FROM loom_records
 			WHERE service=$1 AND namespace=$2 AND record_type=$3 AND id=$4`,
-			c.reg.Service, namespace, record, id).Scan(&version, &data)
+			c.reg.Service, namespace, record, id).Scan(&version, &data, &updated)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, 0, nil
 		}
 		if err != nil {
 			return nil, 0, err
 		}
-		if data, err = c.decryptFields(ctx, q, namespace, id, data, rec.StatePII); err != nil {
+		if data, err = c.decryptFields(ctx, q, namespace, id, data, rec.StatePII, sealedWhen{at: updated}); err != nil {
 			return nil, 0, err
 		}
 		state := rec.NewState()
@@ -121,13 +122,14 @@ func (c *Client) entity(ctx context.Context, q querier, entity, namespace string
 		return nil, err
 	}
 	var data []byte
+	var updated time.Time
 	if table := c.tables[entity]; table != nil {
 		err = q.QueryRow(ctx, table.selectDoc, c.reg.Service, namespace, id).Scan(&data)
 	} else {
 		err = q.QueryRow(ctx, `
-			SELECT data FROM loom_entities
+			SELECT data, updated_at FROM loom_entities
 			WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id=$4`,
-			c.reg.Service, namespace, entity, id).Scan(&data)
+			c.reg.Service, namespace, entity, id).Scan(&data, &updated)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -136,7 +138,7 @@ func (c *Client) entity(ctx context.Context, q querier, entity, namespace string
 		return nil, err
 	}
 	if c.tables[entity] == nil { // @table excludes @pii by validation
-		if data, err = c.decryptFields(ctx, q, namespace, id, data, proj.PII); err != nil {
+		if data, err = c.decryptFields(ctx, q, namespace, id, data, proj.PII, sealedWhen{at: updated}); err != nil {
 			return nil, err
 		}
 	}
@@ -192,7 +194,7 @@ func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace
 		if table != nil {
 			rows, err = c.db.Query(ctx, fmt.Sprintf(`SELECT id,%s FROM %s WHERE service=$1 AND namespace=$2 AND id IN (SELECT value FROM json_each($3))`, sqliteTableDoc(table.def), quoteIdent(table.def.Name)), c.reg.Service, namespace, string(data))
 		} else {
-			rows, err = c.db.Query(ctx, `SELECT id,data FROM loom_entities
+			rows, err = c.db.Query(ctx, `SELECT id,data,updated_at FROM loom_entities
  WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id IN (SELECT value FROM json_each($4))`, c.reg.Service, namespace, entity, string(data))
 		}
 	} else if table != nil {
@@ -202,7 +204,7 @@ func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace
 			c.reg.Service, namespace, ids)
 	} else {
 		rows, err = c.db.Query(ctx, `
-			SELECT id, data FROM loom_entities
+			SELECT id, data, updated_at FROM loom_entities
 			WHERE service=$1 AND namespace=$2 AND entity_type=$3 AND id = ANY($4)`,
 			c.reg.Service, namespace, entity, ids)
 	}
@@ -211,13 +213,18 @@ func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace
 	}
 	defer rows.Close()
 	type row struct {
-		id   uuid.UUID
-		data []byte
+		id      uuid.UUID
+		data    []byte
+		updated time.Time
 	}
 	var found []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.data); err != nil {
+		into := []any{&r.id, &r.data, &r.updated}
+		if table != nil { // no @pii, so nobody asks when
+			into = into[:2]
+		}
+		if err := rows.Scan(into...); err != nil {
 			return err
 		}
 		found = append(found, r)
@@ -232,7 +239,7 @@ func (c *Client) entityBatch(ctx context.Context, proj *ProjectionDef, namespace
 	for _, r := range found {
 		data := r.data
 		if c.tables[entity] == nil { // @table excludes @pii by validation
-			if data, err = c.decryptFields(ctx, c.db, namespace, r.id, data, proj.PII); err != nil {
+			if data, err = c.decryptFields(ctx, c.db, namespace, r.id, data, proj.PII, sealedWhen{at: r.updated}); err != nil {
 				return err
 			}
 		}

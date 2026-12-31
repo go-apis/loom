@@ -33,7 +33,7 @@ type Stepper struct {
 // OpenStepper migrates the store that cfg names and opens a stepper on it,
 // which the test's cleanup closes. For PostgreSQL the stepper has a pool of its
 // own, configured as Config.DB. Its clock starts at the present and then stands
-// still. Config.ProcessConcurrency is refused.
+// still.
 //
 //	s := loomtest.OpenStepper(t, loom.Config{SQLitePath: loomtest.SQLitePath(t), Registry: NewRegistry()})
 //	_ = s.Client.Dispatch(ctx, cmd)

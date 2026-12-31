@@ -198,6 +198,17 @@ and update the run snapshot and history.
 The limit and snapshot are scoped per operation. Deployments needing a
 shared provider quota should enforce it in the execution provider.
 
+**A child that waits for a person is a running child.** It uses one of the
+`MaxConcurrent` slots until the person's answer finishes it. With a limit of 4, four
+such children stop the plan. A child deadline is an absolute time, fixed when the plan
+is frozen. So "72 hours from when the step starts" is a limit for your product to keep, not
+a child deadline.
+
+**An attempt runs once only if the command handler just records it.** The handler of a
+start command runs in the look's transaction, which can roll back and run again. Do the step in
+the process reaction to its event, under `OnceReconciled`, with a key of parent, operation, child
+and attempt.
+
 Synthetic candidate A for tenant north with three independent checks and a
 limit of two:
 
@@ -557,9 +568,11 @@ return nil, &loom.WorkflowFailure{
   `RestartChild`. The operator deadline is a review target.
 - A reaction uses its declared `@retry` budget for classified retries.
   Without that policy or a retry time, it parks on the first failure.
-  Inspect the retry time and failure on `/timers` or the parked failure in
+  Inspect the retry time and last error with `Client.Retries` or on
+  `/retries`, the classified failure on `/timers`, or the parked failure in
   `DeadLetters`. Classified failures stop at the declared budget. After
-  remedying the cause, an operator can redrive the letter. An unresolved
+  remedying the cause, an operator can redrive the letter, or
+  [dismiss it](../../README.md#dismissing-a-dead-letter) if nobody will. An unresolved
   `OnceReconciled` effect still requires provider reconciliation or verified
   resolution after a delivery parks.
 - Read `AgentRecord.Failure()` for provider observations and use `Result`
@@ -1010,6 +1023,9 @@ to return an error.
   `StopWaiting` or the application ends the wait through `Client.EndWait`.
   A look that runs after the deadline can see both the event and the
   expiry. The application decides how to handle them.
+- `resolve_version` means that no look of the build fits the instance's version, or
+  that the build has no loop of it.
+  [It is held](#an-instance-that-no-handler-fits) until a build that has one is deployed.
 - `retry_handoff` means a handoff turn will retry after lock contention.
   `probe_handoff` means Loom will check the blocked row after the full-turn
   budget is exhausted. The recovery deadline appears under the action.
@@ -1025,7 +1041,18 @@ controls and audit history or submit an intervention.
 loom workflow status --service workflow --namespace north --sqlite workflow.db
 loom workflow inspect --service workflow --namespace north --aggregate Item \
   --id 40000000-0000-4000-8000-000000000007 --sqlite workflow.db
+loom workflow retries --service workflow --namespace north --sqlite workflow.db
+loom workflow versions --service workflow --sqlite workflow.db
 ```
+
+The store needs the migration of this Loom, also to be read. `Client.Migrate` adds what is missing.
+
+`retries` lists the process reactions that wait to run again, one per line, with
+what the last attempt answered. `inspect` ends with those of its instance, also
+if that is no loop (`loop=none`). Narrow the list with `--process`, `--aggregate`
+and `--id`. After a page of `--limit` reactions, pass the cursor it ends with as
+`--after`. The reason is the application's own text, unlike the rest of this
+output. The CLI has no list of dead letters: read those on `/dead_letters`.
 
 The first `inspect` shows a synthetic item parked while its integration report
 is unavailable. This example uses an unclassified failure with a limit of one.
@@ -1074,6 +1101,299 @@ never arrives. Expiry is **not** proof the provider never finished. Ordered feed
 reconciliation, recovery of historical orphan rows and a durable remote cancel
 receipt are separate work. Do not use retries as a substitute for reconciliation.
 
+## An instance that no handler fits
+
+[Upgrade, roll back and retire a workflow version](workflow-versions.md) is the guide to deploys. This and the
+next sections have the details of each hold and migration.
+
+A loop instance is looked at by the look of the version that it began with
+(`@v` in the schema). A build that has no such look **holds** the instance and runs no
+other. The same happens to the instances of a `@loop` that the build no longer
+has, with versions or without. On PostgreSQL that needs a generation. Without one they are
+rescheduled each minute, and logged, since a newer build may have the loop.
+
+`inspect` names the version, those that this build carries, and the remedy (on one line, wrapped here):
+
+```text
+next_action=resolve_version wait="loom.looks-failing" owner="operators" deadline=2026-12-24T11:23:13Z reason=dependency
+version=2 carries=[1] since=2026-12-23T11:23:13Z remedy="this build carries Item at [1]: deploy a build that carries version 2, or migrate the instance"
+```
+
+- **To resolve it, deploy a build that carries the version**, roll back to one, or
+  [migrate the instance](#migrating-an-instance-to-another-version). A build that carries it
+  releases the instance itself, within 30 seconds after it starts as the newest or becomes the newest again.
+  A batch of slow looks can add a minute. That includes what an older build was still holding
+  [when it was replaced](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#an-instance-in-progress).
+  Without a generation on PostgreSQL it looks when it starts, and once a minute only if it declares a
+  version. The failure count, retry time or park from before the hold are as they were.
+- **A rollback to `v0.223.0` or older releases nothing**, also for a loop without a version that the newer
+  build no longer had: that release sees a parked instance. Once the
+  last instance of the service's newer build has stopped, find those of the service and call `Client.EndWait` for each one there
+  ([the query](../../CHANGELOG.md#if-you-go-back-to-v02230)).
+- `Client.EndWait` answers `loom.ErrWorkflowHeld` for the parking wait. `RestartChild` leaves the
+  instance held, and its parent is told once that it is parked.
+- Events, messages, answers of people and agents, and finishes of operation children are
+  recorded, and the first look after the hold is told. The deadline action of an
+  approval waits for that look. No operation child is started.
+- Held resources stay up and are probed. An operator can release them, and an ending that
+  had begun completes.
+
+Before a build drops a version, count what is still open at it, over all namespaces:
+
+```console
+$ loom workflow versions --service workflow --sqlite workflow.db
+service="workflow" open=5 held=1
+loop name="Item" version=1 open=3 held=0
+loop name="Item" version=2 open=1 held=1
+operation name="Item" version=1 open=1
+```
+
+An `operation` is one that has not joined, also if its plan was frozen and no look has advanced it yet, or if its instance has ended. A loop version that is not listed
+has no open work. A `delivery` line counts the unfinished deliveries to a process, with those that are dead letters
+or wait for a retry. One from before versions, or of a process that declares no `@v`, counts at version 1 if it left
+a dead letter, a retry or an effect. `Client.WorkflowVersions` gives the same. Both read all recorded effects of the
+service: 2 to 3 seconds for a million, so do not poll them.
+
+## Migrating an instance to another version
+
+Declare the move in the schema, `migrate @from(1) @to(2)`, and write the generated function. It runs
+only when an operator asks, for one instance. It must name everything that is open:
+
+```go
+func (Handlers) MigrateItemV1ToV2(ctx context.Context) ([]loom.Command, error) {
+    loom.StopWaiting(ctx, "bill") // ends a wait; WaitFor replaces or adds one
+    if err := loom.Release(ctx, "egress"); err != nil { // version 2 has no such resource
+        return nil, err
+    }
+    return nil, loom.KeepOpen(ctx, loom.Keeping{
+        Waits: []string{"ship"}, Approvals: []string{"spend"}, Agents: []string{"reviewer"},
+        Resources: []string{"pod"}, Operations: []string{planID},
+    })
+}
+```
+
+The migration needs the application's code. Mount `workflow.Run` (`cli/workflow`) in its operator
+binary, and let only trusted operators run that. The `loom` binary only prints the usage.
+
+```console
+$ shop-ops workflow migrate --namespace ns --aggregate Item --id "$ID" --to 2 --actor ada --reason "version 1 is gone" --dry-run
+$ shop-ops workflow migrate --namespace ns --aggregate Item --id "$ID" --to 2 --actor ada --reason "version 1 is gone" --token "$TOKEN"
+```
+
+The dry run runs the function, prints the record with what is open before and after, and rolls all of it
+back. Its `token` stands for the instance as it was: after any later event it is refused. `loom workflow inspect --open` prints the token and the
+open work without the application. In Go these are `Client.MigrateWorkflow` and `Client.InspectWorkflow`.
+
+- **One transaction** has the commands, the changed waits, the releases, the new version, the end of a hold, and the
+  record. An operation that is kept goes on with the look of the new version. Its frozen plan stays. A plan that no look has
+  advanced yet is open too, with the revision 0, and has to be named.
+- **The function runs under the lease**, once for each call, a dry run too. So it only reads and
+  says. Events, messages, notes and expired waits are left for the first look at the new version, which is due at
+  once. It is told of an event also if a build without the loop had appended it, which notes none on the instance.
+- **Refused, and nothing changes but the record of the refusal** (`ErrWorkflowMigrationRefused`): no actor, reason or
+  token; a build without the migration or the target version; an instance that has changed (also
+  `ErrWorkflowChanged`), is being looked at, or is ending; open work that was left out, which the error names; an
+  error or panic of the function; a command that fails; a lost lease. A refused dry run leaves no record.
+- **What can only be kept**: approvals, agent requests and operations. An agent request that the new version does not declare
+  is refused, since no look would hear the answer. Wait for it to end. A resource that it does not declare must be
+  released, and a declared deadline that it does not have must be stopped.
+- Stored commands (timers, batches, planned commands) are not the instance's. The record lists them, and they stay as
+  they are, unless the function returns `loom.CancelTimer`. Children keep their own version.
+
+`Client.WorkflowRecords` reads the records of an instance, also after it has ended: holds, releases, migrations and
+refusals. Each has both versions, the actor, reason, time, release and generation.
+
+**Before a rollback, migrate down** (`migrate @from(2) @to(1)`) on the newer build, which has the function. The older
+build then finds instances at its own version.
+
+## An operation with a child that the build cannot run
+
+A frozen plan can outlive the build that froze it. Only your product can read its policy, so
+Loom asks. Set `OperationAdvance.Supports`:
+
+```go
+turn, err := loom.AdvanceOperation(ctx, planID, loom.OperationAdvance{
+    Dispatch: dispatch,
+    Supports: func(policy loom.OperationPolicy, child loom.OperationChild) error {
+        if kind := kindOf(policy, child.ID); !canRun(kind) {
+            return loom.UnsupportedChild(fmt.Sprintf("this build cannot run kind %q", kind))
+        }
+        return nil
+    },
+}, commandForAction)
+```
+
+Each look asks it about every unfinished child, before it computes a start, a stop or a
+deadline. So an unknown kind is found at the first look after a deploy, and not when the child's
+turn comes. The command builder may return `UnsupportedChild` too, and then nothing of that
+turn is kept. Any other error fails the look, as before.
+
+One unsupported child **holds the operation**. `turn.Held` says why, and `err` is nil. Nothing of
+the operation is started, stopped, retried, failed, skipped or joined, and a `Close` passed to
+that turn is not taken: pass it again. The instance's other operations go on.
+`OperationView` and `RebuildOperationView` have the hold, and so does `inspect` (on one
+line, wrapped here):
+
+```text
+hold=unsupported_child since=2026-12-26T10:04:00Z release=412 child="dns-7" reason="this build cannot run kind \"dns_record_v2\""
+owner="build-ops" by=2026-12-27T10:04:00Z next="deploy a build that supports it, or migrate the policy"
+```
+
+- **To resolve it, deploy a build that supports the child.** Every look asks again, so the first
+  that can clears the hold within a minute. Or [migrate the policy](#migrating-the-policy-of-an-operation)
+  to one that this build can run.
+- Finishes are accepted, so a person who answers during the hold is heard. Interventions are
+  too: cancel the child if nobody will support it.
+- **A hold does not stop the clock.** Deadlines are frozen in the plan. After the hold, a child past its
+  deadline fails as `child_deadline`, and only then is its attempt told to stop.
+- `by` is the earliest deadline of an unfinished child, or a day after the hold began if
+  that is sooner. Nothing happens then, but a parent is told once that the wait expired. The wait
+  `loom.operation:ID` has the same date, with the reason `unsupported_child`.
+- The hold is one history revision, and its end another. Give the same reason at each look:
+  a different one is a revision of its own.
+
+If no look of the build fits the whole [instance](#an-instance-that-no-handler-fits), each of its
+open operations shows a hold too, with the code `no_workflow_handler` and the owner
+`operators`. It ends when the instance is released.
+
+## Migrating the policy of an operation
+
+A frozen plan never changes, but the policy that an open operation runs under can. Register the
+move, and have the looks read the policy in use:
+
+```go
+cfg.OperationMigrations = []loom.OperationMigration{
+    {Aggregate: "Item", From: "1", To: "2", Migrate: policyV1ToV2},
+}
+
+policy, found, err := loom.LoadOperationPolicy(ctx, planID) // not plan.Policy
+turn, err := loom.AdvanceOperation(ctx, planID, loom.OperationAdvance{
+    Dispatch: dispatch, Supports: supports,
+    PolicyRevisions: []string{"2"}, // what this build reads besides the frozen revision
+}, commandFor(policy))
+```
+
+`policyV1ToV2` gets the frozen plan and the policy in use, and returns the new policy. It only
+computes. It cannot change children, order, deadlines, requirements or budgets: freeze a new
+operation for that. Nothing runs it until somebody asks:
+
+```go
+run, _, err := client.OperationRunControl(ctx, parentRef, planID) // what the operator reviews
+ctx = loom.WithMeta(ctx, loom.Metadata{Actor: actorID})
+request := loom.OperationMigrationRequest{
+    From: "1", To: "2", Reason: "script format 2", ExpectedVersion: run.Version,
+    DryRun: true, Supports: supports,
+}
+preview, err := client.MigrateOperation(ctx, parentRef, planID, request)
+request.DryRun = false
+result, err := client.MigrateOperation(ctx, parentRef, planID, request)
+```
+
+A dry run makes the same checks, answers the new policy and the children that `Supports` refuses under
+it (`Unsupported`), and writes nothing. To see what the new policy would have changed in an operation that has
+finished, [compare the two revisions](instance-replay.md#compare-two-policy-revisions).
+
+- **The record** has the actor, reason, time, both revisions, a digest of both policies, the new policy, the
+  run's version and the build's release. It commits with the change and a wake.
+  `Client.OperationMigrations` reads the records, also after the join.
+- **A running attempt goes on under the revision that it began with.** Later starts, retries too, use the
+  new one. `OperationChildRun.PolicyRevision` says which, and is empty for that of the plan. Look
+  at it when you build a stop command.
+- A look that races the migration is dropped and decides again.
+- **Refused, and nothing changes** (`ErrOperationMigrationRefused`): no actor, no reason, another run version (also
+  `ErrOperationVersionConflict`), another revision in use than `From`, a run that is closing or has joined,
+  or no registered function. Authenticate the actor and authorize the parent in your product.
+
+**After a rollback**, a build that does not list the revision in use holds the operation with the
+code `policy_revision`. Finishes are still accepted. Either deploy the newer build again, and the
+hold ends by itself, or return to the frozen revision: `MigrateOperation` with `To` set to it. That
+needs no function, so the older build can do it. It is refused while an attempt that began
+under another revision can still finish: wait for it, or cancel the child. What has finished stays finished.
+
+**A Loom from before policy migrations ignores one**, and would start children under the frozen policy. So the
+first migration to another revision writes a [release floor](../adr/0013-an-event-type-has-a-release-floor.md) named
+`operation policy migrations` in its transaction, also in a service that declares no `@v`. Such a Loom
+then refuses to start if it states an older release (`Config.Release` or `LOOM_RELEASE`), and names the release to start instead.
+A Loom that knows policy migrations is not refused, whatever its release: it holds the operation, as above.
+A build that states no release is not protected. It writes no floor when it migrates, and is not refused.
+
+**To roll back that far, return to the frozen revision, then lift the floor.** The return does not lift it.
+Return each open operation to its frozen revision, or let it join. This lists those that are left, here for the service `workflow`:
+
+```sql
+SELECT aggregate_type, namespace, aggregate_id, operation_id, policy_revision
+FROM loom_operation_runs WHERE service='workflow' AND NOT joined AND policy_revision IS NOT NULL;
+```
+
+When it lists none, and nobody migrates any more, remove the floor of that service. The next migration writes it again:
+
+```sql
+DELETE FROM loom_event_floors
+WHERE service='workflow' AND event_type='operation policy migrations';
+```
+
+Leave the other rows of that table. A newer event type or a declared `@v` still keeps the older build from starting, for its own reason.
+
+## A delivery that no handler fits
+
+A process that declares `@v` records the version of each delivery before the reaction. A
+retry, a crash, a dead letter and a redrive go on with the reaction of that version, and
+so with the names of its effects. A build that has no such reaction runs no other: the
+delivery becomes a **dead letter** of its process, with the class `dependency`, the code
+`no_workflow_handler` and the owner `operators`. This is so too if the build no longer
+subscribes to the event, or no longer has the process. (If it has no such process, and neither a row, an effect nor the letter itself says at which version the delivery began, as without `@v`, nothing is held: a redrive answers
+`dead letter belongs to unknown process ...`, and the letter [keeps its turns](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) on the redrive ladder.) And it is so for an event of the service's own log that
+the build now has as another service's, if a new leader or a fork comes to it: there the failure says to redrive the letter, which that build can do. A retry
+that still waits for such an event is not held, and runs the reaction ([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+
+- **To resolve it, deploy a build that carries the version, then redrive the letter.** Nothing
+  redrives it by itself, and the redrive ladder leaves it alone, also if it had turns left there before a redrive put it on hold. (An instance of `v0.223.0` that still runs beside this release knows no hold, and can redrive a letter whose turn it read before. Finish the deploy first.) Another letter of the same
+  delivery keeps its own turns until a redrive puts that one on hold too. On a build without the version a
+  redrive is refused with the same failure. If the build has the version, and only the subscription is gone, the
+  failure says so: deploy a build that subscribes again, or go on with one of the next two. This also goes for a process without `@v`.
+- **Or redrive it as another version** that reacts to the event: `Client.RedriveDeadLetterAs`, or
+  `workflow redrive --letter 7 --to 2 --actor ada --reason "version 1 is gone"` in the application's
+  operator binary. It is a migration of the delivery, with a record. It is refused while an effect is in
+  doubt: the new version may have another name for it, and would make the call again. Settle that with
+  `ResolveEffect` first. **An effect that is done under a name that the new version does not use is
+  not known to it either**: the record lists all of them (`Before.Effects`), so look before you do it.
+  If the reaction then fails, the letter stays and the delivery is at the new version.
+- **Or dismiss it.** Then no later build runs it, also if its process was gone and had not passed the event yet. Another letter or a retry of an event
+  from the bus still runs if it, or the letter that you dismiss, says no time or no aggregate ID, as a letter of `v0.223.0` can: dismiss or cancel each of them.
+  If a dismissed letter of `v0.223.0` says no time or no aggregate ID, or is of a retry that could not be read, the event also runs if the bus brings it again.
+  The letter of a retry that could not be read ends no delivery at all: an attempt that is running goes on, and the answer names no effect in doubt.
+- An effect in doubt stays as it was. `ResolveEffect` works meanwhile.
+- A delivery can finish while it has a dead letter, since a bus may deliver an event again. A redrive
+  of that letter runs nothing and removes it, and redriving it as another version is refused. The same holds for one
+  that a redrive or a retry finished before the process had passed the event: no later step or leader runs it again.
+  **For an event from the bus there are two exceptions, in which a redrive of the letter runs the reaction once more**, as in `v0.223.0`: the letter says no time or no
+  aggregate ID, as one of `v0.223.0` can and one of a publisher that is no Loom, or no receipt says that it is of this event, as none of `v0.223.0` does. So does a redrive of a letter
+  whose event has gone from the service's own log since, as with `DeleteStream`. If you know that the event was handled, dismiss the letter instead ([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+- **Another attempt may be under way when you move or redrive a delivery**: from the log, the bus, a retry or
+  another letter. **If it has made a call or a dispatch, the move is refused until it has ended**: wait for it. If its process
+  has died, that counts for a minute after the last that it did, or until you resolve its only call with the call's result. For a minute after a process without
+  versions has parked one of the service's own events, or an instance that had taken over less than a minute before, a move is refused too, and the error says when to try again. An attempt that has
+  done nothing yet makes no call and no dispatch after a move. It gets
+  `loom.ErrDeliveryLost`, which says why, and leaves no dead letter of its own
+  ([rules](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)).
+  **Before you move a delivery back to a version that it was at, restart the instances that may still have an attempt from before the first move**: one
+  that only stalled would go on ([known limits](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+  An older letter or a retry of the delivery goes on at the version that you chose, also on a build without `@v`, which is
+  version 1 and holds what is at another.
+- [A fork](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md) runs the reaction to a copied event at the
+  version of the effects that it copied, and is held in the same way.
+- A delivery that waits for a retry becomes a dead letter when its time comes. One from another
+  service does when the bus delivers it again: only the bus has the event. Until then
+  `loom workflow versions` counts it.
+- Without a generation on PostgreSQL, a process that the build does not have may be a newer
+  build's. Its deliveries are logged and left, except for a retry whose time has come.
+
+**Deliveries from before versions** have none recorded. One that left an effect, a retry or a dead
+letter is version 1. One that left nothing begins at the current version, also if a crash
+cut it off. So declare `@v(1)` one deploy before `@v(2)`. After that, do not set the checkpoint of a
+process back by hand: a delivery with an effect would run again at the version of that effect. Use
+`Client.ReplayProcess`, which is a new pass at the current version.
+
 ## Example recovery timeline
 
 The synthetic Runsheet fixture pins findings and finalization to an item,
@@ -1109,3 +1429,100 @@ tenant role checks through the existing gateway.
 against both stores. [Candidate rework](../../workflow_nft_test.go) exercises a
 synthetic product policy. These use a fake provider, not a live Mesh node or
 production verification service.
+
+## Workflow scale baseline
+
+Run the T03 benchmarks from the module root against file-backed SQLite or
+a disposable PostgreSQL test server.
+The two-worker case uses independent PostgreSQL clients and pools.
+SQLite measures one claimant in its supported single-process configuration.
+There is no application migration or runtime behavior change.
+[The results](../measurements/workflow-scale.md) are kept with their raw output.
+
+```sh
+LOOM_TEST_STORE=sqlite go test . -run '^TestWorkflowT03' -count=1 -v
+LOOM_TEST_STORE=sqlite go test . -run '^$' -bench '^BenchmarkWorkflowT03' -benchmem -benchtime=1x -count=1 -timeout=30m
+go test . -run '^TestWorkflowT03/^postgres$' -count=1 -v
+go test . -run '^$' -bench '^BenchmarkWorkflowT03/^postgres$' -benchmem -benchtime=1x -count=1 -timeout=30m -v
+```
+
+For the last two commands, unset `LOOM_TEST_STORE` and set `LOOM_TEST_PG`
+to the disposable server's DSN.
+Check for skips and the final `PASS`. Expect eleven SQLite results and twelve
+PostgreSQL results, including four status reads per store and the additional
+two-worker restart drain on PostgreSQL. Keep `-benchtime=1x` for the full run.
+Restart drain runs a second full drain to count writes outside the timed
+sample, so wall time can exceed twice the reported iteration time.
+For more wake samples from smaller workloads, select
+`^BenchmarkWorkflowT03(SingleTurn|DuplicateBurst|Grouped)$` and use
+`-benchtime=20x` or more. Compare cases on the same machine, engine and store
+settings. For each engine, use its `SingleTurn` line as the reference for
+transition rate, wake latency and writes per transition. Compare status
+reads separately in `reads/s` because they do not settle turns.
+
+| Synthetic workload | Before | After |
+| --- | --- | --- |
+| Single turn | One active loop waiting for a wake | One wake, one settlement and an empty backlog |
+| Grouped operations | Build and Quality have 5, 20 or 100 required children between them | Every child succeeds once. One parent join is recorded and grouped status remains readable after the loop closes. |
+| Duplicate delivery | One report and 999 copies share a delivery ID | One durable wake makes one inbox receipt available. In the failure test, the first turn records a failure and leaves the receipt pending. A reopened claimant handles it at the durable retry time. |
+| Restart drain | 10,000 loops are due. The first claimant settles one batch of 50 and closes. | Reopened claimants settle all 9,950 remaining loops exactly once. Status reports zero instances and no oldest due row. |
+| Competing PostgreSQL workers | The focused test seeds 151 due loops. Each worker holds a disjoint 50-loop batch while 51 loops remain ready. | Releasing both workers settles all 151 loops once and leaves an empty backlog. |
+| Plan of 300 children | 6 groups, chains of up to 10, 4 slots. 30 children fail once. | 330 attempts, 300 accepted successes and one join. No child starts before its dependencies finish and never more than 4 run. |
+| Status reads | 10,000 due loops or a joined group | Reads return the same backlog or grouped revision without advancing either. |
+
+`SingleTurn` is the storage-backed comparison point. It includes a public
+`WakeLoop` and closes the loop. The existing `BenchmarkWorkflowStore`
+single-look case re-arms and reschedules a reusable row. A transition is a
+settled loop in the single-turn, duplicate and restart cases. For a grouped
+operation the measured transitions are the dispatch revision, one revision
+per accepted finish, and the join revision. Compare `transitions/s` and
+`row_writes/transition` with that definition in mind. `children/s`,
+`deliveries/s` and `reads/s` use the workload's own units. The Go benchmark
+reports bytes and allocations per iteration, which is one full workload
+at the named size or one read.
+
+Wake p50, p95 and p99 measure from the persisted due timestamp to the
+start of its look, using store time. Grouped and duplicate wakes coalesce
+at the first due timestamp, so these samples include the time spent
+submitting the remaining results or copies. Restart samples include the age
+already accumulated before reopening. The backlog fixture seeds rows one
+second overdue and restarts between settled batches. `oldest_due_us`
+reports the maximum oldest due age observed before the measured polls or
+drains, or the age at the end of the backlog status benchmark.
+An observation earlier than the persisted due timestamp fails the workload.
+A zero due age means the observed store timestamp equals the due timestamp.
+At one iteration, the single-turn, duplicate and grouped percentiles
+describe one wake each. The restart iteration contains 9,950 wake samples.
+
+Fixture seeding, migrations, restart setup and the grouped loop's cleanup
+look are outside timed regions. The single-turn, duplicate and grouped
+benchmarks each run and verify an untimed warm-up. The grouped warm-up
+also records the fixture's first-use event floors.
+The timed wake workloads include inspection reads used to sample the
+durable schedule. A separate untimed pass counts committed row inserts,
+updates and deletes on the affected Loom tables. The count describes
+logical row mutations, independent of SQL batching, index writes and disk I/O.
+Except for the plan of 300 children, the benchmarks poll the embedded runtime
+directly, so the numbers exclude background poll intervals, provider calls and network delivery to the service.
+
+### A plan of 300 children
+
+`BenchmarkWorkflowT03RiggerPlan` runs on a started client, so its times include the
+runner's poll interval. It has no `SingleTurn` reference.
+
+```sh
+go test . -run '^$' -bench '^BenchmarkWorkflowT03RiggerPlan$' -benchtime=1x -count=1 -timeout=30m -v
+```
+
+| Metric | Meaning |
+| --- | --- |
+| `start_p50_us`, `p95`, `p99` | From a child's last dependency finishing to its start, for children that the next dispatching turn started: a slot was free. |
+| `slot_wait_p50_us`, `p95`, `p99` | The same interval for children that such a turn passed over, because others took every free slot. |
+| `row_writes/transition` | Rows written for each revision of the run. The log has them by table. |
+| `rows_left`, `row_bytes_left`, `disk_bytes_left`, `compacted_bytes_left` | What one finished plan adds to the store. The log has them by table, and needs `-v` to show all of them. |
+
+It checks the final counts first, and it does not fail on a slow time. Compare p95 with
+the 1 s target yourself. `TestWorkflowT03RiggerPlan` runs the same plan on an injected
+clock and replaces the process twice: by a clean close and reopen between turns, and by a
+simulated kill, which takes the store from the client in the middle of a turn and leaves
+its lease behind. Neither is a `SIGKILL` of a real process.

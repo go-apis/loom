@@ -56,7 +56,7 @@ Each successful inspection writes one JSON object to stdout. All reports have `s
 | `pending` | The report found missing tables, additive columns or indexes. It lists them even when a prerequisite table is also missing. |
 | `review` | At least one difference needs operator review. Other pending objects are still listed. |
 
-For example, on an existing typed table, a newly declared nullable field produces `add_column loom_t_orders_order_summary.reason`. A missing core column from the original CREATE TABLE produces `review` because rerunning CREATE TABLE cannot add it. A matching explicit ADD COLUMN migration, such as the archive-state upgrade, produces `add_column loom_events.archive_state`. PostgreSQL and SQLite have different core upgrade paths.
+For example, on an existing typed table, a newly declared nullable field produces `add_column loom_t_orders_order_summary.reason`. A missing core column from the original CREATE TABLE produces `review` because rerunning CREATE TABLE cannot add it. A matching explicit ADD COLUMN migration, such as the archive-state upgrade, produces `add_column loom_events.archive_state`. After a rollback, or while other services on the database are on a newer release, the older release reports each column that the newer one added to a core table as `review`, with `extra column; Migrate does not remove it`, so its `verify` exits 1 and its `apply` refuses. The columns stay. The changelog has [the list for `v0.223.0`, and what to do](../../CHANGELOG.md#if-you-go-back-to-v02230). PostgreSQL and SQLite have different core upgrade paths.
 
 ## Bind apply to the deployment build
 
@@ -115,6 +115,14 @@ For wired projects pass the deployment dependencies to the generated registry co
 An unconfirmed apply exits nonzero before inspection. A confirmed apply first inspects the target. Review findings produce the full plan and a nonzero exit before any migration. A pending or current catalog runs `Client.Migrate(ctx)` exactly once, including its stored-data compatibility checks. Success triggers a fresh catalog inspection on the same target. Apply prints that plan and succeeds only if it is current. A migration or post-apply inspection error exits nonzero. Earlier steps may already have committed. Reinspect before retrying.
 
 The CLI executes no SQL from manifests or plans and performs no drift repair. Apply runs configured backfills and provisions partitions. For this call it skips immediate series expiry and index removal, preserving existing rows and old partitions. The application’s scheduled maintenance and TimescaleDB retention policies still enforce configured retention. Direct calls to `Client.Migrate(ctx)` keep their existing maintenance behavior. Keep this command separate from service startup.
+
+## Beside a running service
+
+On PostgreSQL, Migrate may run while services dispatch. Each statement of Loom's own schema is a transaction of its own that locks one table, and a column or index that is there already takes no lock. A missing column needs a short exclusive lock on its table, so it waits for the transactions that use the table, and later ones wait behind it. A missing index of Loom's own schema is built with a plain `CREATE INDEX`: **writes to its table wait until the build is done**, those of all services on the database, and reads go on. How long that takes depends on the size of the table, so rehearse it on a copy of production size. The indexes that your schema declares for a `@table` are built concurrently, and hold up no writes.
+
+**Do not repeat Migrate by hand after a deadlock (SQLSTATE 40P01).** It tries the step again itself, up to 10 times, with a growing wait of at most 2 seconds, and keeps the migration lock meanwhile. The wait ends when the context does. If all tries fail, the error gives their number and unwraps to the `*pgconn.PgError`: look for what else locks the tables, such as another tool's DDL. Any other error returns at once.
+
+Loom does not repeat a dispatch that ends in a deadlock, since the caller decides that. None did in the [measurements](../measurements/migrate-deadlocks.md). SQLite has no such error.
 
 ## Catalog coverage
 

@@ -23,8 +23,28 @@ import (
 // belongs to the code: the same number every time one build is
 // deployed, and a larger one for every later build.
 
+// workflowVersionFloor stands in loom_event_floors, where an event type does,
+// for the first release that declared a workflow version (@v on a loop or a
+// process, ADR 0022). An older Loom does not read the version of an instance
+// or a plan, and would run all of them with its one handler; the floor keeps
+// it from starting, since every Loom that has floors checks all rows of its
+// service. No event has this name: an event's is an identifier.
+const workflowVersionFloor = "workflow versions (@v)"
+
+// policyMigrationFloor is another such name, for the release that first moved the
+// policy of an operation (Client.MigrateOperation). A Loom from before that
+// starts the children that are left under the frozen policy, so it must not
+// start. One that knows this name holds the operation instead, also in a build
+// that cannot read the new policy (UnreadPolicyRevision). So checkFloor passes
+// the row by, and a rollback between two such builds is not refused.
+const policyMigrationFloor = "operation policy migrations"
+
 // EventFloor is the release that first wrote an event type to the store.
 type EventFloor struct {
+	// EventType is "workflow versions (@v)" for the first release that
+	// declared a version of a loop or a process, and "operation policy
+	// migrations" for the first that migrated one. The second refuses only a
+	// Loom from before such migrations.
 	EventType string `json:"event_type"`
 	// Release is the first writer's Config.Release. Zero is a type first
 	// written by a build that stated none, or before floors were kept:
@@ -51,8 +71,12 @@ func (e *FloorError) Error() string {
 	if e.Others > 0 {
 		more = fmt.Sprintf(" (and %d more event types)", e.Others)
 	}
-	return fmt.Sprintf("loom: %s release %d cannot start: the store holds %s, first written by release %d%s — a build older than release %d does not know every event stored. Start release %d or newer",
-		e.Service, e.Release, e.EventType, e.Floor, more, e.Floor, e.Floor)
+	why := "does not know every event stored"
+	if e.EventType == workflowVersionFloor {
+		why = "may run work of every version with one handler"
+	}
+	return fmt.Sprintf("loom: %s release %d cannot start: the store holds %s, first written by release %d%s — a build older than release %d %s. Start release %d or newer",
+		e.Service, e.Release, e.EventType, e.Floor, more, e.Floor, why, e.Floor)
 }
 
 // releaseFrom is Config.Release, or LOOM_RELEASE when it is not set.
@@ -132,20 +156,81 @@ func (c *Client) recordFloors(ctx context.Context, tx Tx, evts []*Event) error {
 		// unit may still roll back — so the next append asks once more.
 		// In a caller's transaction the row may be one of its own.
 		if tag.RowsAffected() == 0 && !inTransaction(ctx) {
-			c.floors.mu.Lock()
-			if c.floors.seen == nil {
-				c.floors.seen = map[string]bool{}
-			}
-			c.floors.seen[typ] = true
-			c.floors.mu.Unlock()
+			c.floors.saw(typ)
 		}
 	}
 	return nil
 }
 
+// keepVersionFloor writes the floor of workflow versions, if this build
+// declares any and states a release. Call it before a transaction that can
+// create versioned work, never inside one: it commits by itself, so the floor
+// is there before the first such work, whatever becomes of that. The first
+// write wins. It sends nothing for a service without versions, and one
+// statement in the life of a client that has them.
+//
+// A build that states no release writes no row, where recordFloors writes a
+// zero: a zero would stay, and a later build that does state one could then
+// never protect the service.
+func (c *Client) keepVersionFloor(ctx context.Context) error {
+	if c.release == 0 || !c.reg.declaresVersions() {
+		return nil
+	}
+	c.floors.mu.Lock()
+	seen := c.floors.seen[workflowVersionFloor]
+	c.floors.mu.Unlock()
+	if seen {
+		return nil
+	}
+	kept, err := c.floorsKept(ctx, c.db)
+	if err != nil || !kept {
+		return err
+	}
+	if _, err := c.db.Exec(ctx, `
+		INSERT INTO loom_event_floors (service, event_type, release)
+		VALUES ($1,$2,$3)
+		ON CONFLICT DO NOTHING`, c.reg.Service, workflowVersionFloor, c.release); err != nil {
+		return fmt.Errorf("loom: recording the release that first declared a workflow version: %w", err)
+	}
+	c.floors.saw(workflowVersionFloor)
+	return nil
+}
+
+// keepPolicyFloor writes the floor of policy migrations on the transaction of
+// one, so the floor is there if and only if the first migration is. It asks the
+// store each time, and remembers nothing: migrations are rare, and an operator
+// may have lifted the floor meanwhile. As for keepVersionFloor, a build that
+// states no release writes none.
+func (c *Client) keepPolicyFloor(ctx context.Context, tx Tx) error {
+	if c.release == 0 {
+		return nil
+	}
+	kept, err := c.floorsKept(ctx, tx)
+	if err != nil || !kept {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO loom_event_floors (service, event_type, release)
+		VALUES ($1,$2,$3)
+		ON CONFLICT DO NOTHING`, c.reg.Service, policyMigrationFloor, c.release); err != nil {
+		return fmt.Errorf("loom: recording the release that first migrated a policy: %w", err)
+	}
+	return nil
+}
+
+func (f *floors) saw(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.seen == nil {
+		f.seen = map[string]bool{}
+	}
+	f.seen[name] = true
+}
+
 // checkFloor refuses a build older than the store's floor: a *FloorError
 // naming the newest release that first wrote a type this build predates.
-// A build that states no release is not checked.
+// A build that states no release is not checked. The floor of policy migrations
+// is for a Loom that does not know them, which this one does.
 func (c *Client) checkFloor(ctx context.Context) error {
 	if c.release == 0 {
 		return nil
@@ -159,10 +244,10 @@ func (c *Client) checkFloor(ctx context.Context) error {
 	err = c.db.QueryRow(ctx, `
 		SELECT event_type, release, count(*) OVER ()
 		FROM loom_event_floors
-		WHERE service=$1 AND release > $2
+		WHERE service=$1 AND release > $2 AND event_type <> $3
 		ORDER BY release DESC, event_type
 		LIMIT 1`,
-		c.reg.Service, c.release).Scan(&fe.EventType, &fe.Floor, &ahead)
+		c.reg.Service, c.release, policyMigrationFloor).Scan(&fe.EventType, &fe.Floor, &ahead)
 	if errors.Is(err, ErrNoRows) {
 		return nil
 	}
@@ -197,14 +282,16 @@ func (c *Client) EventFloors(ctx context.Context) ([]EventFloor, error) {
 // seedFloors gives every event type already in the log a floor of zero,
 // once: the first Migrate after floors arrive. What wrote those types
 // first is not known, so they hold no build back; every type written
-// from then on gets its floor with its first event.
+// from then on gets its floor with its first event. The floors of workflow
+// versions and of policy migrations say nothing of the event types, so they do
+// not count.
 func (c *Client) seedFloors(ctx context.Context) error {
 	_, err := c.db.Exec(ctx, `
 		INSERT INTO loom_event_floors (service, event_type, release)
 		SELECT $1, t.type, 0
 		FROM (SELECT DISTINCT type FROM loom_events WHERE service=$1) t
-		WHERE NOT EXISTS (SELECT 1 FROM loom_event_floors WHERE service=$1)
-		ON CONFLICT DO NOTHING`, c.reg.Service)
+		WHERE NOT EXISTS (SELECT 1 FROM loom_event_floors WHERE service=$1 AND event_type NOT IN ($2,$3))
+		ON CONFLICT DO NOTHING`, c.reg.Service, workflowVersionFloor, policyMigrationFloor)
 	if err != nil {
 		return err
 	}

@@ -130,6 +130,19 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 	PRIMARY KEY (service, key)
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
+CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, key);
+-- SQLite cannot read each text that Go stores, and no row with one could be written if an index failed on it (timerSQL)
+CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE CASE WHEN json_valid(meta) THEN meta->>'claimed_until' END IS NOT NULL;
+-- the rows of each lane (timer_lane.go), claimed ones first: a claim asks whether any goes before its own
+CREATE INDEX IF NOT EXISTS loom_timers_lane ON loom_timers (service, (CAST(CASE WHEN json_valid(command) THEN COALESCE(command->>'aggregate_id', command->'event'->>'aggregate_id', '') ELSE '' END AS TEXT)), (CAST(CASE WHEN json_valid(command) THEN COALESCE(command->>'namespace', command->'event'->>'namespace', namespace) ELSE namespace END AS TEXT)), (COALESCE(CASE WHEN json_valid(meta) THEN meta->>'claimed_until' END, 'waits')), fire_at, key);
+
+-- What tells the files of the timer claims from others (timer_files.go): one
+-- row, with id 1, written with the first claim. PostgreSQL has no such files.
+CREATE TABLE IF NOT EXISTS loom_timer_files (
+	id     int NOT NULL,
+	secret blob NOT NULL,
+	PRIMARY KEY (id)
+);
 
 CREATE TABLE IF NOT EXISTS loom_idempotency (
 	service text NOT NULL,
@@ -285,6 +298,81 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
 
+-- the version of a delivery, by process and event (the event_key of
+-- loom_dedup), for processes that declare @v and for retries and redrives.
+-- Below 0 it was settled at that version, and 0 is not one: the delivery was
+-- dismissed. Such a row goes once its process has passed the event and no dead
+-- letter or retry names it
+CREATE TABLE IF NOT EXISTS loom_delivery_versions (
+	service   text NOT NULL,
+	process   text NOT NULL,
+	event_key text NOT NULL,
+	version   int NOT NULL,
+	began_at  timestamp NOT NULL,
+	PRIMARY KEY (service, process, event_key)
+);
+
+-- the attempts at a delivery that have dispatched, or that go on for a while after a
+-- call, and have not ended. With loom_effects.ended it says that nobody may move the
+-- delivery. Each attempt writes, renews and deletes its own row. One that a process left
+-- which died counts until alive_until, and anybody may delete it then. The attempt
+-- 'unlisted' is a marker for all those without versions that may have dispatched without a
+-- row. It lapses, and each new one deletes a few that have
+CREATE TABLE IF NOT EXISTS loom_delivery_attempts (
+	service     text NOT NULL,
+	process     text NOT NULL,
+	event_key   text NOT NULL,
+	attempt     text NOT NULL,
+	alive_until timestamp NOT NULL,
+	PRIMARY KEY (service, process, event_key, attempt)
+);
+
+-- one record for each migration of an operation's policy. revision is the
+-- run's after it, and policy the one in use from then on
+CREATE TABLE IF NOT EXISTS loom_operation_migrations (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	from_revision  text NOT NULL,
+	to_revision    text NOT NULL,
+	from_digest    text NOT NULL,
+	to_digest      text NOT NULL,
+	policy         blob NOT NULL,
+	actor          text NOT NULL,
+	reason         text NOT NULL,
+	release        bigint NOT NULL,
+	at             timestamp NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
+);
+
+-- append-only: holds, releases, migrations and refused migrations. A row about
+-- a delivery names its process and event_key, and the event's instance
+CREATE TABLE IF NOT EXISTS loom_workflow_audit (
+	id             integer PRIMARY KEY AUTOINCREMENT,
+	service        text NOT NULL,
+	action         text NOT NULL,
+	outcome        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   text NOT NULL,
+	process        text NOT NULL DEFAULT '',
+	event_key      text NOT NULL DEFAULT '',
+	from_version   int NOT NULL,
+	to_version     int,
+	actor          text NOT NULL DEFAULT '',
+	reason         text NOT NULL DEFAULT '',
+	error          text NOT NULL DEFAULT '',
+	release        bigint NOT NULL,
+	generation     bigint NOT NULL,
+	open_before    text,
+	open_after     text,
+	at             timestamp NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loom_workflow_audit_instance ON loom_workflow_audit (service, aggregate_type, namespace, aggregate_id, id);
+
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
 	aggregate_type text NOT NULL,
@@ -359,6 +447,8 @@ CREATE TABLE IF NOT EXISTS loom_batches (
 	PRIMARY KEY (service, id)
 );
 
+CREATE INDEX IF NOT EXISTS loom_batches_running ON loom_batches (service) WHERE status='running';
+
 CREATE TABLE IF NOT EXISTS loom_batch_items (
 	service         text NOT NULL,
 	batch_id        text NOT NULL,
@@ -420,6 +510,26 @@ CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	notified_at timestamp
 );
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS loom_dismissed_letters (
+	seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+	service          text NOT NULL,
+	id               bigint NOT NULL,
+	runner           text NOT NULL,
+	envelope         text NOT NULL,
+	error            text NOT NULL,
+	attempts         int NOT NULL,
+	redrives         int NOT NULL,
+	parked_at        timestamp NOT NULL,
+	workflow_failure text,
+	retry_key        text NOT NULL,
+	handled          boolean NOT NULL,
+	actor            text NOT NULL,
+	reason           text NOT NULL,
+	dismissed_at     timestamp NOT NULL DEFAULT (now())
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_dismissed_letters_id ON loom_dismissed_letters (service, id);
+CREATE INDEX IF NOT EXISTS loom_dismissed_letters_seq ON loom_dismissed_letters (service, seq);
 
 CREATE TABLE IF NOT EXISTS loom_resource_bindings (
 	service      text NOT NULL,
@@ -590,6 +700,13 @@ CREATE INDEX IF NOT EXISTS loom_entities_newest ON loom_entities(service,namespa
 CREATE INDEX IF NOT EXISTS loom_records_newest ON loom_records(service,namespace,record_type,updated_at DESC,id DESC);
 `
 
+// See the PostgreSQL schema: the shape holds only while shape_version = version.
+const SnapshotShapeColumnDDL = `ALTER TABLE loom_snapshots ADD COLUMN shape text;`
+const SnapshotShapeVersionColumnDDL = `ALTER TABLE loom_snapshots ADD COLUMN shape_version int;`
+
+// See the PostgreSQL schema.
+const KeyMintedAfterColumnDDL = `ALTER TABLE loom_keys ADD COLUMN minted_after bigint;`
+
 const LoopWakeColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN wake_version integer NOT NULL DEFAULT 0;`
 const LoopEventColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN event_version integer;`
 const LoopOutsideColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN outside_version integer;`
@@ -606,6 +723,15 @@ const LoopFailureColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN workflow_fail
 const LoopRetryAtColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN workflow_retry_at timestamp;`
 const LoopContentionColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN handoff_contention text;`
 const DeadLetterFailureColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN workflow_failure text;`
+const DeadLetterClaimColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redrive_claim text;`
+const DeadLetterRedrivingColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN redriving_until timestamp;`
+
+// DedupEventColumnDDL is for which event with that number the receipt is of. NULL is from an older Loom, which does not say.
+const DedupEventColumnDDL = `ALTER TABLE loom_dedup ADD COLUMN event text;`
+
+// DedupDismissedColumnDDL marks the receipt that a dismissal left.
+const DedupDismissedColumnDDL = `ALTER TABLE loom_dedup ADD COLUMN dismissed boolean NOT NULL DEFAULT false;`
+const DeadLetterRetryKeyColumnDDL = `ALTER TABLE loom_dead_letters ADD COLUMN retry_key text;`
 const AgentOfferAttemptsColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_attempts integer NOT NULL DEFAULT 0;`
 const AgentOfferUncertainColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_uncertain INTEGER NOT NULL DEFAULT 0;`
 const AgentOfferFailureColumnDDL = `ALTER TABLE loom_agents ADD COLUMN offer_failure text;`
@@ -615,7 +741,6 @@ const LoopWorkerColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker t
 const LoopWorkerUntilColumnDDL = `ALTER TABLE loom_loop_due ADD COLUMN lease_worker_until timestamp;`
 const ResourceErrorDetailColumnDDL = `ALTER TABLE loom_resources ADD COLUMN error_detail text NOT NULL DEFAULT '';`
 const ResourceArchiveErrorDetailColumnDDL = `ALTER TABLE loom_resource_archive ADD COLUMN error_detail text NOT NULL DEFAULT '';`
-const CheckpointAheadColumnDDL = `ALTER TABLE loom_checkpoints ADD COLUMN ahead text NOT NULL DEFAULT '';`
 
 // ResourceTrustedDriversColumnDDL adds which drivers' inventories were
 // accounted for.
@@ -654,4 +779,18 @@ const (
 	CheckpointStepSeqDDL   = `ALTER TABLE loom_checkpoints ADD COLUMN step_seq bigint NOT NULL DEFAULT 0;`
 	EffectTraceDDL         = `ALTER TABLE loom_effects ADD COLUMN trace text;`
 	DeadLetterTraceDDL     = `ALTER TABLE loom_dead_letters ADD COLUMN trace text;`
+)
+
+// See the PostgreSQL schema: NULL means version 1, or what the plan says.
+// The index needs its column, so it is made after the columns are added.
+const (
+	LoopVersionColumnDDL    = `ALTER TABLE loom_loop_due ADD COLUMN definition_version int;`
+	LoopHoldColumnDDL       = `ALTER TABLE loom_loop_due ADD COLUMN version_hold text;`
+	LoopHeldIndexDDL        = `CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;`
+	PlanVersionColumnDDL    = `ALTER TABLE loom_operation_plans ADD COLUMN definition_version int;`
+	PlanAdvancedByColumnDDL = `ALTER TABLE loom_operation_plans ADD COLUMN advanced_by int;`
+	RunAdvancedByColumnDDL  = `ALTER TABLE loom_operation_runs ADD COLUMN advanced_by int;`
+	RunPolicyColumnDDL      = `ALTER TABLE loom_operation_runs ADD COLUMN policy_revision text;`
+	EffectVersionColumnDDL  = `ALTER TABLE loom_effects ADD COLUMN definition_version int;`
+	EffectEndedColumnDDL    = `ALTER TABLE loom_effects ADD COLUMN ended int;`
 )

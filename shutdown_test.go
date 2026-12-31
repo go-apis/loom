@@ -35,7 +35,7 @@ func TestProductGapG14(t *testing.T) {
 		// closed checks what every completed Close leaves.
 		closed := func(t *testing.T, c *Client) {
 			t.Helper()
-			if n := c.work.running(); n != 0 {
+			if n := c.work.busy(); n != 0 {
 				t.Errorf("%d workers are left", n)
 			}
 			_, err := c.db.Exec(t.Context(), `SELECT 1`)

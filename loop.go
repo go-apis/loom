@@ -106,6 +106,9 @@ type Wait struct {
 	Owner string `json:"owner"`
 	// Deadline is when the wait has run out.
 	Deadline time.Time `json:"deadline"`
+	// Reason is why it is awaited, if there is more to say. The wait of a
+	// held operation has the code of its OperationHold.
+	Reason string `json:"reason,omitempty"`
 }
 
 // Expired reports whether the wait's deadline has passed at at.
@@ -166,7 +169,7 @@ func (s LoopState) AfterLook(at time.Time, err error) LoopState {
 	s.Looked = at
 	if err != nil {
 		s.Failures++
-		s.LastError = err.Error()
+		s.LastError = keptText(err)
 		s.Failure = classifiedWorkflowFailure(err)
 		s.RetryAt = nil
 	} else {
@@ -349,8 +352,10 @@ func LookingAt(ctx context.Context) Looking {
 
 // lookSaid is what a look says beside the commands it returns.
 type lookSaid struct {
-	done  bool
-	again time.Duration
+	// version is the instance's, which its look has: see dueLook.version
+	version *int
+	done    bool
+	again   time.Duration
 	// sent is how many commands the look answered with, and sentAs what
 	// stands for them (LookTurn.Sent)
 	sent   int
@@ -381,7 +386,13 @@ type lookSaid struct {
 	plan              *operationPlanDraft
 	operations        []operationRunDraft
 	operationCommands []Command
-	repairs           []operationRepairDraft
+	// policies is the revision and digest of each policy that the look read
+	// (LoadOperationPolicy), by operation
+	policies map[string][2]string
+	repairs  []operationRepairDraft
+	// migrating is set for a migration to another version, which is no look
+	// (workflow_migration.go)
+	migrating *workflowMigrating
 }
 
 type lookSaidKey struct{}
@@ -424,6 +435,8 @@ type DeadlineDef struct {
 	Name  string
 	After time.Duration
 	Holds func(AggregateState) bool
+	// Versions (@in) are the loop's versions that it belongs to; nil is all.
+	Versions []int
 }
 
 // DeadlineWait is the name of the wait a declared deadline keeps.

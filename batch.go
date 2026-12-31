@@ -23,9 +23,6 @@ import (
 const (
 	batchChunk        = 50
 	batchStaleReclaim = 2 * time.Minute
-	// batchRecordTimeout is what an item's outcome may take to write once the
-	// client is shutting down and its context no longer bounds it.
-	batchRecordTimeout = 5 * time.Second
 )
 
 type asBatch struct {
@@ -78,6 +75,11 @@ type BatchFailure struct {
 // EnqueueBatch persists a batch outside any unit of work (API-layer use)
 // and returns its id. The batch runner works it asynchronously.
 func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Command) (uuid.UUID, error) {
+	ctx, leave, err := c.enter(ctx, "enqueue batch")
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer leave()
 	if len(cmds) == 0 {
 		return uuid.Nil, fmt.Errorf("loom: empty batch")
 	}
@@ -99,7 +101,8 @@ func (c *Client) EnqueueBatch(ctx context.Context, namespace string, cmds []Comm
 
 func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namespace string, cmds []Command) error {
 	// keyed batches converge: a redelivered reaction re-enqueueing the same
-	// id is a no-op rather than a duplicate fan-out
+	// id is a no-op rather than a duplicate fan-out. So this comes first: a
+	// duplicate seals nothing, and needs no key.
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO loom_batches (service, namespace, id, status, total)
 		VALUES ($1,$2,$3,'running',$4)
@@ -121,6 +124,19 @@ func (c *Client) enqueueBatchTx(ctx context.Context, tx Tx, id uuid.UUID, namesp
 			return fmt.Errorf("batch item %d (%s): %w", i, cmd.LoomCommand(), err)
 		}
 		rows = append(rows, []any{c.reg.Service, id, i, cmd.LoomCommand(), raw, c.commandVersion(cmd.LoomCommand())})
+	}
+	if c.pool == nil && c.keys != nil {
+		// The time of the batch tells whether its commands are older than a key
+		// (pii_replaced.go), and they can be what the key was made for. On PostgreSQL
+		// both have the time of the transaction. On SQLite each has its own, and so has
+		// each now() of a statement.
+		sealed, err := sqliteNow(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE loom_batches SET created_at=$3, updated_at=$3 WHERE service=$1 AND id=$2`, c.reg.Service, id, sealed); err != nil {
+			return err
+		}
 	}
 	_, err = tx.CopyFrom(ctx,
 		pgx.Identifier{"loom_batch_items"},
@@ -175,14 +191,12 @@ func (c *Client) BatchFailures(ctx context.Context, id uuid.UUID) ([]BatchFailur
 }
 
 func (c *Client) startBatchRunner(ctx context.Context, poll time.Duration) {
-	c.goWorker(func() {
+	c.goWork(ctx, "batches", func(ctx context.Context) {
 		t := time.NewTicker(poll)
 		defer t.Stop()
 		for {
-			// batch items hold commands, as timers do: the newest build
-			// alive runs them (instances.go)
-			for c.newest() {
-				n, err := c.batchStep(ctx)
+			for {
+				n, err := c.batchTurn(ctx)
 				if err != nil {
 					if ctx.Err() != nil {
 						return
@@ -204,9 +218,48 @@ func (c *Client) startBatchRunner(ctx context.Context, poll time.Duration) {
 	})
 }
 
+// batchTurn completes the batches that an older build left, and works one chunk.
+func (c *Client) batchTurn(ctx context.Context) (int, error) {
+	// Before each chunk, so that a long backlog does not delay it. It runs no
+	// command, so any build may do it.
+	if err := c.completeSettledBatches(ctx); err != nil {
+		return 0, err
+	}
+	// batch items hold commands, as timers do: the newest build alive runs
+	// them (instances.go)
+	if !c.newest() {
+		return 0, nil
+	}
+	return c.batchStep(ctx)
+}
+
+// completeSettledBatches completes the batches that are running with every item
+// settled. This build leaves none (markBatchItem), but v0.223.0 and older
+// completed a batch only at the end of a chunk, and so not if they were stopped
+// before. One can still run beside this build and be stopped at any time, so
+// this is looked for all the time and not only at the start. The index
+// loom_batches_running keeps that cheap. An older build that does get to the end
+// of its chunk finds the batch completed and changes nothing.
+func (c *Client) completeSettledBatches(ctx context.Context) error {
+	tag, err := c.db.Exec(ctx, `
+		UPDATE loom_batches SET status='completed', updated_at=now()
+		WHERE service=$1 AND status='running' AND id IN (
+			SELECT id FROM loom_batches
+			WHERE service=$1 AND status='running' AND done + failed >= total
+			FOR UPDATE SKIP LOCKED
+		)`, c.reg.Service)
+	if err != nil {
+		return fmt.Errorf("complete settled batches: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		c.broadcastLog()
+	}
+	return nil
+}
+
 // batchStep claims one chunk of pending items and works it: dispatch each
-// command in its own unit of work, record done/failed per item, advance the
-// counters. Items claimed by a crashed instance reclaim after a timeout.
+// command in its own unit of work, and record how it ended. Items claimed by a
+// crashed instance reclaim after a timeout.
 func (c *Client) batchStep(ctx context.Context) (int, error) {
 	type item struct {
 		batchID uuid.UUID
@@ -225,7 +278,7 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 	// reclaim stale claims first (crashed workers)
 	if _, err := tx.Exec(ctx, `
 		UPDATE loom_batch_items SET status='pending', claimed_at=NULL, claimed_by=NULL, claimed_by_at=NULL
-		WHERE service=$1 AND status='working' AND claimed_at < now() - make_interval(secs => $2)`,
+		WHERE service=$1 AND status='working' AND claimed_at < now() - make_interval(secs => $2::float8)`,
 		c.reg.Service, batchStaleReclaim.Seconds()); err != nil {
 		return 0, err
 	}
@@ -265,82 +318,77 @@ func (c *Client) batchStep(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	// What was done is recorded even while the client shuts down.
-	record := func(write func(context.Context) error) error {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchRecordTimeout)
-		defer cancel()
-		return write(ctx)
-	}
-	touched := map[uuid.UUID]bool{}
 	for _, it := range chunk {
-		touched[it.batchID] = true
+		if err := ctx.Err(); err != nil { // no command starts after a stop
+			return 0, err
+		}
 		var dispatchErr error
-		raw, err := c.openCommand(ctx, c.db, it.cmdType, it.raw)
-		var cmd Command
-		if err == nil {
-			cmd, err = c.decodeStoredCommand(it.cmdType, it.version, raw)
+		for range keyAttempts { // more than one only if the stream is shredded meanwhile
+			ctx, _ := c.trackKeys(ctx)
+			var raw []byte
+			err := func() (err error) {
+				defer c.caught(ctx, "the command of a batch", &err)
+				if raw, err = c.openCommand(ctx, c.db, it.cmdType, it.raw, c.batchSealed(it.batchID)); err != nil {
+					return err
+				}
+				cmd, err := c.decodeStoredCommand(it.cmdType, it.version, raw)
+				if err != nil {
+					return err
+				}
+				return c.Dispatch(ctx, cmd)
+			}()
+			dispatchErr = asked(c.hideCommand(it.cmdType, raw, err))
+			if !errors.Is(dispatchErr, errKeyReplaced) {
+				break
+			}
 		}
-		if err != nil {
-			dispatchErr = err
-		} else {
-			dispatchErr = c.Dispatch(ctx, cmd)
-		}
-		if dispatchErr != nil && ctx.Err() != nil {
-			// The shutdown failed it, not the command. This item and the
-			// rest stay claimed: Close hands them back, or they go stale.
-			break
+		if cutOff(ctx, dispatchErr) {
+			return 0, ctx.Err()
 		}
 		status, msg := "done", ""
+		counter := "done"
 		if dispatchErr != nil {
-			status, msg = "failed", dispatchErr.Error()
+			status, msg, counter = "failed", keptText(dispatchErr), "failed"
 		}
 		c.tel.count(ctx, c.tel.batchItems, 1, attribute.String("loom.status", status))
-		if err := record(func(ctx context.Context) error {
-			return c.settleBatchItem(ctx, it.batchID, it.seq, status, msg)
-		}); err != nil {
+		if err := c.batchItemEnded(ctx, it.batchID, it.seq, status, msg, counter); err != nil {
 			return 0, err
 		}
 	}
 
-	// completion check for every batch this chunk touched
-	for id := range touched {
-		if err := record(func(ctx context.Context) error {
-			_, err := c.db.Exec(ctx, `
-				UPDATE loom_batches SET status='completed', updated_at=now()
-				WHERE service=$1 AND id=$2 AND status='running' AND done + failed >= total`,
-				c.reg.Service, id)
-			return err
-		}); err != nil {
-			return 0, err
-		}
-	}
 	c.broadcastLog() // progress watchers wake like everything else
-	return len(chunk), ctx.Err()
+	return len(chunk), nil
 }
 
-// settleBatchItem records how a claimed item ended and counts it, once.
-// status is done or failed, which is also the name of its counter.
-func (c *Client) settleBatchItem(ctx context.Context, batch uuid.UUID, seq int, status, msg string) error {
-	const mark = `
-		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=NULL, claimed_by=NULL, claimed_by_at=NULL
-		WHERE service=$1 AND batch_id=$2 AND seq=$3 AND status='working'`
-	if c.pool == nil {
-		// SQLite has no UPDATE in a WITH
-		return c.inTx(ctx, func(tx Tx) error {
-			tag, err := tx.Exec(ctx, mark, c.reg.Service, batch, seq, status, msg)
-			if err != nil || tag.RowsAffected() == 0 {
-				return err
-			}
-			_, err = tx.Exec(ctx, fmt.Sprintf(`
-				UPDATE loom_batches SET %s = %s + 1, updated_at=now()
-				WHERE service=$1 AND id=$2`, status, status), c.reg.Service, batch)
-			return err
-		})
+// batchItemEnded is markBatchItem for an item whose command has ended, also if the runner
+// stops now: it would run again otherwise.
+func (c *Client) batchItemEnded(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string) error {
+	return c.markBatchItem(recording(ctx), batchID, seq, status, msg, counter)
+}
+
+// markBatchItem records how a claimed item ended and counts it, once. The last
+// item completes its batch in the same transaction, so nothing can stop between
+// the two. Instances that settle items of one batch at the same time take turns
+// at its row, and the later one counts from what the earlier one committed.
+func (c *Client) markBatchItem(ctx context.Context, batchID uuid.UUID, seq int, status, msg, counter string) error {
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		return err
 	}
-	_, err := c.db.Exec(ctx, fmt.Sprintf(`
-		WITH marked AS (`+mark+` RETURNING 1)
-		UPDATE loom_batches SET %s = %s + (SELECT count(*) FROM marked), updated_at=now()
-		WHERE service=$1 AND id=$2`, status, status),
-		c.reg.Service, batch, seq, status, msg)
-	return err
+	defer tx.Rollback(ctx)
+	marked, err := tx.Exec(ctx, `
+		UPDATE loom_batch_items SET status=$4, error=$5, claimed_at=NULL, claimed_by=NULL, claimed_by_at=NULL
+		WHERE service=$1 AND batch_id=$2 AND seq=$3 AND status='working'`,
+		c.reg.Service, batchID, seq, status, msg)
+	if err != nil || marked.RowsAffected() == 0 {
+		return err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`
+		UPDATE loom_batches SET %s = %s + 1, updated_at=now(),
+			status = CASE WHEN done + failed + 1 >= total THEN 'completed' ELSE status END
+		WHERE service=$1 AND id=$2`, counter, counter),
+		c.reg.Service, batchID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

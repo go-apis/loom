@@ -79,21 +79,13 @@ func (c *Client) notifyLog() {
 		return // nor has a stepper
 	}
 	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
 	if c.notifying {
 		c.notifyPending = true
-		c.notifyMu.Unlock()
 		return
 	}
 	c.notifying = true
-	c.notifyMu.Unlock()
-	if !c.work.join() {
-		c.runNotifier() // the client has closed: no goroutine may outlive its caller
-		return
-	}
-	go func() {
-		defer c.work.leave()
-		c.runNotifier()
-	}()
+	c.goWork(context.Background(), "log notifier", func(context.Context) { c.runNotifier() })
 }
 
 func (c *Client) runNotifier() {
@@ -437,7 +429,7 @@ func (c *Client) docStream(w http.ResponseWriter, r *http.Request, load func(ns 
 func (c *Client) clearKeyCache() {
 	c.dekMu.Lock()
 	c.dekEpoch++
-	c.deks = map[string][]byte{}
+	c.deks = map[string]*dataKey{}
 	c.keyHomes = map[string]string{}
 	c.dekMu.Unlock()
 }

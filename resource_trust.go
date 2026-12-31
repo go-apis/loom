@@ -272,7 +272,12 @@ func (c *Client) ResourceBinding(ctx context.Context) (binding ResourceBinding, 
 // This and the other binding operations authorize nobody. Expose them only
 // to trusted operators.
 func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
-	auth, err := c.checkResourceAuthority(auth, true)
+	ctx, leave, err := c.enter(ctx, "bind resources")
+	if err != nil {
+		return ResourceBinding{}, err
+	}
+	defer leave()
+	auth, err = c.checkResourceAuthority(auth, true)
 	if err != nil {
 		return ResourceBinding{}, err
 	}
@@ -316,7 +321,12 @@ func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (Res
 // was made, and nothing in the store shows that. Before TrustResources repeat
 // them from a record kept elsewhere: ReleaseResource and SettleResourceGrant.
 func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
-	auth, err := c.checkResourceAuthority(auth, false)
+	ctx, leave, err := c.enter(ctx, "reset resource trust")
+	if err != nil {
+		return ResourceBinding{}, err
+	}
+	defer leave()
+	auth, err = c.checkResourceAuthority(auth, false)
 	if err != nil {
 		return ResourceBinding{}, err
 	}
@@ -360,8 +370,13 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 // driver registered later is not trusted yet, and neither is any driver of a
 // store that only a build from before trust went by driver has trusted.
 func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evidence ...ResourceOwnership) (ResourceReconciliation, error) {
+	ctx, leave, err := c.enter(ctx, "trust resources")
+	if err != nil {
+		return ResourceReconciliation{}, err
+	}
+	defer leave()
 	var report ResourceReconciliation
-	auth, err := c.checkResourceAuthority(auth, true)
+	auth, err = c.checkResourceAuthority(auth, true)
 	if err != nil {
 		return report, err
 	}
@@ -650,7 +665,7 @@ func (c *Client) resourceInventories(ctx context.Context, drivers []string) map[
 	done := make(chan struct{})
 	resume := c.clock.Park(ctx)
 	for i, name := range drivers {
-		c.owned(ctx, func(owned context.Context) {
+		c.asOwned(ctx, func(owned context.Context) {
 			c.clock.Go(owned, func(owned context.Context) {
 				c.unowned(owned, ctx, func(ctx context.Context) { answers[i] = c.resourceInventory(ctx, name) })
 				if left.Add(-1) == 0 {

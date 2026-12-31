@@ -32,14 +32,18 @@ func (c *Client) runCheckpointFlusher(ctx context.Context) {
 	}
 }
 
+// storedCheckpoint is a runner's row as the flusher reads it back.
+type storedCheckpoint struct {
+	seq     int64
+	touched int64 // of a process: see Client.touchCheckpoint
+}
+
 // flushCheckpoints writes the position of every runner not in a step
 // that has passed events its row does not hold yet, and reads every
 // runner's row back, in one statement. Each write moves the row only
 // from where the runner last left it; a row that holds something else
 // (moved under the runner, here or on another instance) has the runner
-// read it again on its next step. Nor does it move a row that a concurrent
-// process keeps something in (flightAhead): an instance that led before could
-// void that from here.
+// read it again on its next step.
 func (c *Client) flushCheckpoints(ctx context.Context) error {
 	c.posMu.Lock()
 	all := slices.Clone(c.positions)
@@ -83,7 +87,7 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 	// flush. The outer select reads the rows as they stood before the
 	// update, so a written row reads its new value from the update's own
 	// answer
-	var stored map[string]int64
+	var stored map[string]storedCheckpoint
 	if c.pool == nil {
 		var err error
 		if stored, err = c.flushCheckpointsSQLite(ctx, runners, froms, tos); err != nil {
@@ -95,28 +99,28 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 				SELECT * FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS v(runner, from_seq, to_seq)
 			), l AS (
 				SELECT c.runner FROM loom_checkpoints c JOIN v ON v.runner = c.runner AND c.global_seq = v.from_seq
-				WHERE c.service = $1 AND c.ahead = ''
+				WHERE c.service = $1
 				ORDER BY c.runner
 				FOR UPDATE OF c SKIP LOCKED
 			), u AS (
 				UPDATE loom_checkpoints c SET global_seq = v.to_seq, updated_at = now(),
-					failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
+					failing_seq = CASE WHEN c.runner LIKE 'process:%' THEN `+keepsTouch("c.", "v.to_seq")+` ELSE 0 END, attempts = 0, last_error = '', stalled_since = NULL
 				FROM v, l
-				WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq AND c.ahead = ''
-				RETURNING c.runner, c.global_seq
+				WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq
+				RETURNING c.runner, c.global_seq, c.failing_seq
 			)
-			SELECT c.runner, coalesce(u.global_seq, c.global_seq)
+			SELECT c.runner, coalesce(u.global_seq, c.global_seq), coalesce(u.failing_seq, c.failing_seq)
 			FROM loom_checkpoints c LEFT JOIN u ON u.runner = c.runner
 			WHERE c.service = $1`,
 			c.reg.Service, runners, froms, tos)
 		if err != nil {
 			return err
 		}
-		stored = map[string]int64{}
+		stored = map[string]storedCheckpoint{}
 		for rows.Next() {
 			var runner string
-			var seq int64
-			if err := rows.Scan(&runner, &seq); err != nil {
+			var seq storedCheckpoint
+			if err := rows.Scan(&runner, &seq.seq, &seq.touched); err != nil {
 				rows.Close()
 				return err
 			}
@@ -128,7 +132,9 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 		}
 	}
 	for _, p := range held {
-		seq, exists := stored[p.runner]
+		row, exists := stored[p.runner]
+		seq := row.seq
+		p.touched = row.touched
 		switch {
 		case exists && seq == p.seq:
 			// written now, or already where the runner is
@@ -150,26 +156,26 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 // alias mixing have no equivalent: a single process has nothing to
 // race a checkpoint write against, so a plain per-runner UPDATE
 // followed by one reread is the same outcome without either.
-func (c *Client) flushCheckpointsSQLite(ctx context.Context, runners []string, froms, tos []int64) (map[string]int64, error) {
+func (c *Client) flushCheckpointsSQLite(ctx context.Context, runners []string, froms, tos []int64) (map[string]storedCheckpoint, error) {
 	for i, r := range runners {
 		if _, err := c.db.Exec(ctx, `
 			UPDATE loom_checkpoints SET global_seq = $4, updated_at = now(),
-				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
-			WHERE service = $1 AND runner = $2 AND global_seq = $3 AND ahead = ''`,
+				failing_seq = CASE WHEN runner LIKE 'process:%' THEN `+keepsTouch("", "$4")+` ELSE 0 END, attempts = 0, last_error = '', stalled_since = NULL
+			WHERE service = $1 AND runner = $2 AND global_seq = $3`,
 			c.reg.Service, r, froms[i], tos[i]); err != nil {
 			return nil, err
 		}
 	}
-	rows, err := c.db.Query(ctx, `SELECT runner, global_seq FROM loom_checkpoints WHERE service = $1`, c.reg.Service)
+	rows, err := c.db.Query(ctx, `SELECT runner, global_seq, failing_seq FROM loom_checkpoints WHERE service = $1`, c.reg.Service)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	stored := map[string]int64{}
+	stored := map[string]storedCheckpoint{}
 	for rows.Next() {
 		var runner string
-		var seq int64
-		if err := rows.Scan(&runner, &seq); err != nil {
+		var seq storedCheckpoint
+		if err := rows.Scan(&runner, &seq.seq, &seq.touched); err != nil {
 			return nil, err
 		}
 		stored[runner] = seq

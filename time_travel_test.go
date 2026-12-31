@@ -25,7 +25,8 @@ func TestRoadmapTimeBoundaries(t *testing.T) {
 		at := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 		pagingExec(t, c.db, "UPDATE loom_events SET at=$1", at)
 		pagingExec(t, c.db, "UPDATE loom_events SET at=$1 WHERE global_seq=$2", at.Add(time.Second), last)
-		pagingExec(t, c.db, `INSERT INTO loom_snapshots(service,namespace,aggregate_type,aggregate_id,version,state) VALUES($1,'default','Note',$2,3,'{"email":"third","count":3}')`, c.reg.Service, id)
+		pagingExec(t, c.db, `INSERT INTO loom_snapshots(service,namespace,aggregate_type,aggregate_id,version,state,shape,shape_version) VALUES($1,'default','Note',$2,3,'{"email":"third","count":3}',$3,3)`,
+			c.reg.Service, id, snapshotShape(c.reg.Aggregates[0], &onlineNoteState{}))
 		// Seed a lagging live view. Neither the earlier nor later inspection
 		// may rewind or advance its durable position.
 		pagingExec(t, c.db, putPagingDoc, c.reg.Service, "default", id, `{"email":"second","count":2}`)

@@ -153,7 +153,7 @@ func (c *Client) baseline(ctx context.Context, q querier, agg *AggregateDef, nam
 	if err != nil {
 		return nil, err
 	}
-	if b.state, err = c.decryptFields(ctx, q, namespace, id, b.state, agg.StatePII); err != nil {
+	if b.state, err = c.decryptFields(ctx, q, namespace, id, b.state, agg.StatePII, sealedWhen{}); err != nil {
 		return nil, fmt.Errorf("baseline %s/%s: %w", agg.Name, id, err)
 	}
 	return b, nil
@@ -181,6 +181,11 @@ type formerRow struct {
 // build wrote after its baseline was taken is reported as an error when all
 // others are done, and the aggregate's state stays.
 func (c *Client) MigrateRecords(ctx context.Context, aggregate string) (int, error) {
+	ctx, leave, err := c.enter(ctx, "migrate records")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	agg := c.reg.aggregateDef(aggregate)
 	if agg == nil || agg.FormerRecord == nil {
 		return 0, fmt.Errorf("loom: %s declares no FormerRecord: there are no records to migrate", aggregate)
@@ -282,7 +287,7 @@ func (c *Client) migrateRecord(ctx context.Context, agg *AggregateDef, row forme
 	if foreign {
 		return 0, fmt.Errorf("the stream has events at or below version %d from after the record was last written: they are not the record's, and its baseline would hide them", version)
 	}
-	if data, err = c.decryptFields(ctx, tx, row.namespace, row.id, data, agg.FormerRecord.StatePII); err != nil {
+	if data, err = c.decryptFields(ctx, tx, row.namespace, row.id, data, agg.FormerRecord.StatePII, sealedWhen{at: recordedAt}); err != nil {
 		return 0, err
 	}
 	state, err := agg.FormerRecord.Map(data)

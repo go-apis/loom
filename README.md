@@ -117,6 +117,15 @@ earlier commands wrote (a projection's entity still lags). Reads are
 the only injected capability: dispatching from inside a handler would nest
 units of work, so reactions return commands instead.
 
+**A known limit**, as in `v0.223.0`: your code gets the state and the event that
+Loom goes on with, not a copy. Code that changes one, rather than recording an
+event, changes what Loom goes on with and may save: a snapshot, a `@table` row,
+the event for the next policy or attempt. The same holds for what else Loom hands
+your code, such as a command, the bytes that an upcast gets (a timer whose upcast
+writes to them fires again and again), the answer of `LookingAt` or the handle of
+a resource. Only read these. What a migration of an operation and a policy
+comparison give your functions are copies, and so is what `Migrating` answers.
+
 Aggregate and record handlers return `(loom.Events, error)`. Return one or
 more event payloads in order with `loom.Emit`:
 
@@ -357,10 +366,21 @@ writes it for a new service ([ADR 0007](docs/adr/0007-loom-writes-its-agent-skil
 
 Name a process or policy for what it does — `shipOnPayment`,
 `productManifests` — not for the aggregate it serves. If a reactor does
-export to an aggregate's or record's name, its `Impl` field takes its
-kind (`FleetStallProcess`, `…Policy`, `…Projection`) so the package
-compiles; its interface, stub and runner keep the declared name
+export to a name that is taken — by an aggregate, a record, a
+projection beside a process, or a field of `Impl` (`Look`, `Upcasts`) — the method that
+binds it takes its kind (`FleetStallProcess`, `…Policy`,
+`…Projection`) so the package compiles; its runner keeps the declared
+name
 ([ADR 0006](docs/adr/0006-a-reactor-named-after-an-aggregate.md)).
+`loom generate` refuses two processes or policies, or two `@fold` projections, whose names are too
+alike (`shipOrder` and `ship_order`): once one of them is removed, its code
+could run as the other ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).
+
+The check of the schema does not prove that Go accepts every name and type in it.
+Two processes of one name, or a type that holds itself, pass the check, and `go build`
+refuses the generated Go. Do not start the name of a declaration with an underscore: Go
+ignores its files, and the service can build and run without it. ADR 0006
+[describes this limit](docs/adr/0006-a-reactor-named-after-an-aggregate.md#names-and-types-that-go-refuses).
 
 ## Execution semantics (there are exactly three)
 
@@ -410,6 +430,20 @@ that states none is never refused, and the floors it writes are zero,
 which hold no build back. `Client.EventFloors` lists them. See
 [ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md).
 
+The first release that declares a [workflow version](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
+(`@v` on a loop or a process) leaves a floor too, under the name `workflow
+versions (@v)`, when it starts or first creates work. An older Loom does not
+read versions, and would run all work with its one handler. **A build with no
+release is not protected**: if the build that declares the version states
+none, no floor is written, and if the older build states none, it starts.
+Such a service must finish its work, or migrate it, before it goes back past
+its first `@v`. So state a release in the deploy before that one, at the latest.
+
+The first `Client.MigrateOperation` to another policy revision leaves one as well, under `operation
+policy migrations`, also in a service without `@v`. It refuses only a Loom from before such
+migrations, which would go on under the frozen policy. [An operator can lift
+it](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation).
+
 **On Cloud Run:** background runners need instance-based CPU allocation
 and a live instance; Pub/Sub push alone does not wake local timers or an
 unpublished outbox. See [the deployment and watch checklist](docs/cloud-run.md)
@@ -423,9 +457,10 @@ everything else — `Dispatch`, `Load`, the readers, the relay — queues
 behind what is left. `pgxpool` defaults to `max(NumCPU, 4)` connections,
 so two services sharing one pool on a four-core host park all four and
 deadlock. Size `MaxConns` for the services on the pool, not for the host.
-`Start` refuses a pool that is smaller than what its own client may keep (one
-to three connections) plus one for background and one for foreground work, and
-names the least `MaxConns` it accepts. It does not know of other clients on the pool.
+`Start` refuses a pool without room for the connections this client may keep (up
+to three), one for each timer it fires at once and one more, and names the
+smallest that works ([the count](docs/cloud-run.md#postgres-connections)). It
+knows of one client only.
 
 A process reacts to what happens after it is deployed. On `Start`, a
 process with no checkpoint row is checkpointed at the log's head before
@@ -458,7 +493,8 @@ process captureOnPaid @retry(20, 5s..5m) {   // 20 more attempts, 5s..5m apart
 Once the in-process attempts run out, the reaction becomes a `loom:retry`
 row in `loom_timers` — keyed by process and event, so a redelivery joins
 it rather than doubling it — and re-fires after an exponential, jittered
-backoff between the bounds. It shows on `GET /timers` while it waits. Only
+backoff between the bounds. `GET /retries` shows it with its last error
+[while it waits](#seeing-why-a-reaction-waits). Only
 when the 20th durable attempt fails does the event park, exactly as it
 would have without `@retry`. Journaled effects make the repeats safe: a
 `done` capture replays, a failed one re-runs.
@@ -776,9 +812,61 @@ loom.After(&CancelOrder{...}, 5*time.Second)   // schedule (keyed, idempotent)
 loom.CancelTimer(&CancelOrder{...})            // delete the pending timer
 ```
 
-A runner fires due timers; a firing that keeps failing parks to dead
+A runner fires due timers; a firing that keeps failing, or panics, parks to dead
 letters. Three-year W-8 expiries and 200ms test timers use the same
 mechanism.
+
+**Do not wait, inside an open transaction, for something that a timer or a process has to do first.** This holds for a handler, a
+reaction and any other code, and for every setting, also for one timer at a time. The store cannot see such a wait, and it can last
+for ever. Two examples: the transaction holds the row of a timer that another timer cancels too, and that one then takes the only
+slot; or it cancels more than 500 earlier timers of one instance and waits for a later one. `v0.223.0` got through both, so
+look for such code before you upgrade. Commit first, then wait
+([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)).
+
+**One client fires one timer at a time**: due commands, schedules, `Client.Every` functions and `@retry` reactions
+together, on every pool and on both stores, unless `Config.TimerConcurrency` is set. So a slow one delays all the
+rest, and one that hangs holds them up: give every outside call a deadline. The reactions of processes run beside it.
+
+Set `TimerConcurrency` above 1 to fire that many side by side. One that hangs then takes one of those and delays none of the
+others, until as many hang as there are. Functions and reactions that run at once must guard what they share. On PostgreSQL
+a pool that has no room for that many fires fewer, and `Start` warns
+([the rule](docs/cloud-run.md#postgres-connections)).
+What waits for a free slot is not claimed, so it spends none of its 5-minute
+lease and another instance may take it.
+
+Commands to the same aggregate instance keep their due order and never
+overlap, across instances of the service too, and so do the events of one
+aggregate instance that one process retries. (Another instance can tell only
+while all run this release, and on PostgreSQL only for the 5 minutes of the
+lease. It cannot if a timer's key is armed again or cancelled after the timer was claimed: the earlier command still
+runs, and may do so beside the next one.) A key never overlaps itself in a process. On PostgreSQL a timer whose row
+another transaction holds locked, such as one that cancels it and is not done, cannot fire until that ends. Later commands to
+the same instance wait for it for 30 seconds at most. Then the next poll fires them before it, and one warning names its key
+([known limits](docs/adr/0002-no-transaction-across-a-dispatch.md)).
+
+Instances take turns, so one with a large backlog delays no other for long. However many
+timers are due, the runner reads them 500 at a time, remembers a bounded number, and
+goes on firing while it reads. An instance whose first timer is due behind n others
+is found after n/500 of those reads, among others. Only a timer that is written late, due
+behind more than 500 that cannot start, may wait until the runner has saved up for going through all of them again.
+
+If a process dies, what it was firing is fired again: at least once, so what a
+timer does has to bear repeating. The same goes for a timer that has run and whose row the store then
+fails to delete, as when SQLite stays locked for more than 5 seconds. On PostgreSQL what a dead process was firing, and later commands to the
+same aggregate instance, wait for the lease to end, since another instance may
+hold the row. On SQLite the next poll of any client on the file fires them, in
+their old order. Loom can tell because every timer that fires there has a locked
+file in `<database>-timers`, beside the database, and the kernel lets go of it
+when the process ends. A timer that a living client fires is never taken, however
+long it runs. Do not delete the files of a running service: without its file, only
+the 5 minutes protect a timer. So it is too for a client that has no right to read the
+file, as one that another user runs may not; it logs that. A client that cannot write that directory or lock
+a file in it fires no timer, and one that cannot read it takes none. Both log
+the error and try again at each poll.
+
+Everything else may run at the same time, so functions and reactions
+that share memory have to guard it. On SQLite, which has one writer, commands
+take turns with each other, but not with functions or reactions.
 
 Commands declare what they emit (`-> OrderPlaced`) and reactions declare
 what they dispatch — both are runtime-enforced contracts, so the schema can
@@ -900,6 +988,111 @@ that answers `NotYet` is parked at once, saying so. Make the look
 itself directly rather than through `loom.Once`: `Once` remembers a
 result, and a remembered "not ready" would be the answer every time.
 
+### Seeing why a reaction waits
+
+`Client.Retries` lists the reactions that wait to run again, after `NotYet`,
+after an error under `@retry`, or for an effect's submission lease:
+
+```go
+page, err := cli.Retries(ctx, loom.RetryFilter{Namespace: ns, Aggregate: "Deploy", ID: id})
+for _, r := range page.Items {
+    // r.Process, r.Event, r.Position; r.Attempts of r.MaxAttempts;
+    // r.Reason and r.NotYet; r.Running, else r.NextAt
+}
+```
+
+Every field of the filter is optional, `Process` too. A page holds 100 unless
+`Limit` says otherwise, at most 1000; `After: page.Next` reads the next one. A
+reaction that is being run shows as `Running` and has no next time. One that
+succeeds, is parked or is canceled is gone from the list. The console's Issues
+tab shows the list, and so do `GET /retries` and `loom workflow retries`.
+
+**A reason is shown to operators, as an error is, so do not write personal data into either.**
+Loom replaces the values of the event's `@pii` fields that it recognises in a text by `[protected]` before it
+stores the text. It looks for the usual forms. A search cannot recognise every form, so a text can still hold a
+value, also after a `Shred`, as every text in `v0.223.0` can. Say what the reaction waits for, and name nobody.
+This is about texts only: the reason of a retry, the error of a dead letter, of a failed batch item and of a halted projection,
+and the texts of the `WorkflowFailure` of a reaction, but [not of a look](docs/notes/shredded-streams.md#what-a-shred-does-not-reach). What is stored as data is not affected: the `@pii` fields of the event are
+sealed, and `Shred` makes them unreadable, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach).
+The list never holds the event's payload.
+
+[The forms that Loom looks for](docs/notes/shredded-streams.md#which-forms-loom-looks-for), also in a list and as the key of a map, are:
+as the event's JSON has it, as `fmt` prints the Go value by default (a `[]byte` as text too), and each of these as it is
+within the quotes of `%q` or of `json.Marshal`, in upper or lower case as `strings.ToUpper` and `ToLower` make it. One of fewer than four characters is looked for only as a word of its own. If
+one of the values is a boolean, the words `true` and `false` are both looked for. A reason that `v0.223.0`
+stored is withheld until the next attempt, unless this build knows the event to have no `@pii` fields. Loom
+does not look for any other form that your code makes, nor for a value that comes from elsewhere.
+The log, traces and the error that a call returns are not filtered
+([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
+
+Whoever reaches `/dead_letters` reaches `/retries`: Loom authorizes neither, so
+put both behind your operators' access control.
+
+### Dismissing a dead letter
+
+A dead letter that nobody will redrive can be dismissed, with a reason and in
+somebody's name:
+
+```go
+ctx = loom.WithMeta(ctx, loom.Metadata{Actor: "ada"})
+out, err := cli.DismissDeadLetter(ctx, letter.ID, "refunded by hand")
+```
+
+It leaves `DeadLetters`, `loom.dead_letters.depth`, the redrive ladder and
+`OnDeadLetter`, and cannot be redriven afterwards. `Client.DismissedDeadLetters`
+lists the record, the last one first and paged: the letter, who dismissed it,
+when and why. The API serves both as `POST /dead_letters/{id}/dismiss` (body
+`{"reason": "..."}`) and `GET /dead_letters/dismissed`, and the console's Issues
+tab has them. The actor is the `Metadata.Actor` that your middleware put in the
+request's context, or else the `X-Actor` header; the console asks for a name only
+if there is neither. Access is as for a redrive: whoever reaches one reaches the
+other, Loom authorizes neither, and the GraphQL gateway serves neither.
+
+- **A redrive that runs is never dismissed.** It has the letter to itself: a
+  dismissal or another redrive is refused with `ErrDeadLetterRedriving` (HTTP 409).
+  If its process dies, that lasts for up to 2 minutes more. A redrive that cannot
+  renew its claim in the store for that long has its context canceled. If it goes on
+  all the same, it cannot make a call or a dispatch, settle the delivery or change the
+  letter once that was dismissed or is another redrive's, and it answers an error.
+- **Nothing starts the reaction again**: not the process, whichever instance leads, not
+  a retry that waits, not another letter of the delivery, and not the bus. The exception
+  is an event from the bus with a letter or a retry that says no time or no aggregate ID, as
+  letters of `v0.223.0` can, also of an event that a Loom published, and those of a
+  publisher that is no Loom. Such a one still runs, and dismissing it ends no other: dismiss or cancel each of them.
+  If a dismissed letter of `v0.223.0` says no time or no aggregate ID, the bus also starts the reaction if it brings the event again
+  ([why](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+- **A reaction that is running already is not stopped, and cannot finish the delivery.**
+  The bus may have brought an event twice, and one of the two parked it. From then on
+  each `loom.Once`, `loom.OnceReconciled` and `Dispatch` of the other gets
+  `loom.ErrDeliveryLost`, and the commands that it returns do not run. A call that it is
+  making is one of the `EffectsInDoubt` of the answer. What it does without Loom is not
+  known to Loom. The [few exceptions](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)
+  are listed.
+- Dismissing a letter again answers the first record, with `AlreadyDismissed`.
+  An unknown ID, or one that was redriven with success, is `ErrNoDeadLetter` (404),
+  and redriving a dismissed letter is `ErrDeadLetterDismissed` (409).
+- **A delivery from another service is marked as handled**, so the process does not
+  run if the bus delivers it again. `Handled` says so. Another event that has its number still runs, if nothing with the number was handled.
+  The exception is a letter of `v0.223.0` that says no time or no aggregate ID, or a letter of a retry that could not be read: the event
+  runs if the bus delivers it again, since nothing tells it from another one. The letter of such a retry ends no delivery at all. One that cannot be decoded can get
+  a dead letter again ([when](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#where-a-delivery-from-the-bus-ends)). `Handled` is false for an event of
+  the service's own. Its process is past that already, or passes it by: if it was held
+  because the process is gone, a later build that has the process does not run it.
+- **An effect in doubt stays in doubt.** The answer names it in `EffectsInDoubt`,
+  with a `Note`. Settle it with `ResolveEffect`, as before.
+- **The records are kept until `Reset` empties the store.** They do not expire, and
+  neither archiving nor `DeleteStreams` removes them.
+- `Shred` makes the sealed `@pii` data of dismissed letters unreadable, as of every other
+  sealed copy: the record keeps those fields sealed, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach). It cannot reach a text. The values that Loom recognises are replaced in the error that the
+  record keeps, [as in the reason of a retry](#seeing-why-a-reaction-waits) and with
+  the same limits, so the error can still hold one. The same goes for the `Class`, `Code`, `Owner` and `Remedy` of its failure. If they can no longer be read, as after a `Shred`, or the event never could be,
+  all of these texts are withheld, but for a class that is one of Loom's. If a `Shred` comes while the letter is being dismissed, the same
+  holds for its record. The reason you give is kept as it is: name nobody in it.
+
+A release from before this claims nothing when it redrives, and knows nothing of a
+dismissal: it runs a retry that still waits, and an event that its process has not passed.
+During a deploy, wait until the last of its instances has gone before you dismiss a letter.
+
 ### Reacting again to what is already behind
 
 A process reacts to an event once, as it passes. `ReplayProcess` hands
@@ -968,10 +1161,7 @@ operator settles it (`POST /effects/resolve` with what actually happened)
 and redrives (`POST /dead_letters/{id}/redrive`) — or both at once, with
 `"redrive": true` on the resolve. A redrive that fails keeps the letter,
 which then shows the latest error and classification. At-most-once, with loud ambiguity instead
-of silent duplicates. The dead letter commits together with the process's
-progress past the event, so a crash leaves both or neither and one delivery is
-parked once. That holds for foreign events too: a parked one counts as
-processed, so redrive it; the bus delivering it again does nothing. Undeclared effect keys are runtime errors — a typo
+of silent duplicates. Undeclared effect keys are runtime errors — a typo
 must not mint a fresh journal identity.
 
 `Client.QueryDeadLetters` lists parked deliveries by ascending ID.
@@ -1147,6 +1337,25 @@ service's log holds any type the registry doesn't declare, so a dropped
 declaration is caught at deploy time rather than by whichever runner
 happens to read that row.
 
+### Snapshots and a changed state
+
+A snapshot (`@snapshot(100)`) is loaded only if it was saved with the state's
+present fields and types. After you add, remove, rename or retype a state field,
+or put `@pii` on it, each stream folds from its events again, so the new field is
+filled from its whole history, until its next due snapshot. Snapshots saved by
+v0.223.0 or earlier are not loaded either, but for [one case](docs/notes/snapshot-shape.md#snapshots-from-before-this-change).
+
+**A fold that changes while the fields stay the same is not detected**, such as a
+corrected upcast. The [guide](docs/notes/snapshot-shape.md) says which
+changes these are, and what a fold of a long stream costs.
+
+`snapshots.Run` (`cli/snapshots`) and `Client.BackfillSnapshots` save the snapshots
+that are missing, too old or of another shape, such as after `@snapshot` was added
+to an aggregate with long streams. They only print the plan unless told to apply
+it. With `Rebuild` they replace current ones too, for a changed fold. They run beside
+dispatches and can be interrupted and repeated
+([guide](docs/notes/snapshot-backfill.md)).
+
 ### Commands at rest
 
 A command loom keeps to run later — a timer from `loom.After`, a batch
@@ -1192,9 +1401,15 @@ cli, _ := loom.New(loom.Config{DB: db, Registry: reg, Keys: keys})
 `@pii` fields are sealed with a per-stream data key everywhere they rest —
 log, snapshots, read models, records, dead letters — and open on folds and
 typed reads. `cli.Shred(ctx, ns, id)` (or `POST /shred`) deletes the key:
-every copy of that stream's PII is permanently unreadable, reads and
+what was sealed with it is permanently unreadable, reads and
 rebuilds continue with the fields redacted to zero values. That's erasure
-for an append-only store. Published events can't carry `@pii` (the schema
+for an append-only store, [within these limits](docs/notes/shredded-streams.md#what-a-shred-does-not-reach):
+a copy that was never sealed can still be read. The stream can go on: new `@pii` data gets a new
+key and opens, and the older data stays erased
+([shredded streams](docs/notes/shredded-streams.md)). That is so for data, which is sealed. In
+a text, such as a reason or an error, Loom replaces the values that it recognises, and one that it does not
+recognise stays there after a `Shred`: do not write personal data into a text
+([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)). Published events can't carry `@pii` (the schema
 rejects it) — keep PII on private events and publish a scrubbed pair.
 Filters can't match sealed fields; keep a plain derived field
 (`tin_last4`) for lookups.
@@ -1225,14 +1440,99 @@ Data keys are wrapped by `Config.Keys`: `loom.LocalKeys` (32-byte master
 key from your secret manager) for dev and self-hosting, or
 [`gkms`](providers/gkms/gkms.go) for Cloud KMS envelope wrapping — the master key
 never leaves KMS, key use is IAM-gated and audit-logged, and loom's DEK
-cache keeps it to ~one Decrypt per stream per process. Switch wrappers (or
-rotate a master key) with `loom rewrap`: DEKs are re-wrapped in place,
-sealed data untouched.
+cache keeps it to ~one Decrypt per stream per process on PostgreSQL (on SQLite there is no such cache).
 
-```sh
-loom rewrap --db "$DSN" --from-local $OLD_HEX \
-  --to-kms projects/P/locations/L/keyRings/R/cryptoKeys/K
+### Move to another master
+
+To switch wrappers or rotate a master key, the data keys are wrapped again in place, with `loom rewrap`, and sealed data stays
+untouched. **A rewrap alone is not safe while services run**: an instance that has only the old master cannot open a data key that was moved. Either stop
+all that uses the database for it, or go in this order. No instance then meets a data key that it cannot open:
+
+1. **Make the new key**, and give the service the right to encrypt and decrypt with it.
+2. **Deploy with the old key first and the new one second.** New data keys still go under the old one, and every instance can now open both:
+
+   ```go
+   keys := loom.MultiKeys(oldKeys, newKeys) // wraps with the first, opens keys of both
+   ```
+
+3. When no instance of before step 2 is left: **deploy with the new key first and the old one second**, `loom.MultiKeys(newKeys, oldKeys)`.
+4. When no instance of before step 3 is left, of any service in this database: **`loom rewrap`**, with `--dry-run` first. Then `--dry-run` once
+   more: it must find nothing under the old key. If it does, or if one ends with an error, do this step again.
+
+   ```sh
+   loom rewrap --db "$DSN" --from-local $OLD_HEX \
+     --to-kms projects/P/locations/L/keyRings/R/cryptoKeys/K --dry-run
+   # or --sqlite FILE for --db; without --dry-run it moves them
+   ```
+
+5. **Deploy with the new key alone.** It is safe to retire the old master now: since that last dry run no data key in this database needs it.
+   After some time disable the old key, and do not destroy it yet: the data keys in a backup from before step 4 need it.
+
+Step 2 is needed. If the new key went first at once, an instance that still has the old one alone could not open what its neighbour just
+wrote, nor could any after a rollback.
+
+**To go back**, deploy what the step before had, one step at a time, and wait until no instance of the later one is left:
+
+- From step 1: nothing uses the new key yet.
+- From step 2: deploy with the old key alone, if no instance of step 3 has run.
+- From step 3: deploy with the old key first and the new one second, and not with the old key alone.
+- From step 4: there is nothing to undo, since every instance opens both. If you go on to the deploy of step 2, do steps 3 and 4 again later.
+- From step 5: enable the old key, and deploy with both keys again, the new one first.
+
+After step 3, the old key alone is safe again only once a rewrap the other way has moved the data keys back.
+
+**What it costs in calls to KMS**: step 4 with its two dry runs takes 5 for each data key that it moves and 6 for each that is on the new key already, 2 of them for the rewrap itself, and
+1 more for a run that moves any. From step 3 until a data key is moved, each instance that opens it
+makes 2 calls instead of 1. The [runbook](docs/notes/key-move.md) has the details of each step, of the way back and of the cost.
+
+### What a rewrap does
+
+`loom rewrap` is `loom.RewrapKeys`. It goes once over the data keys of all services in the store, in pages, so its memory does not
+grow with their number. It reports how many it has **rewrapped**, how many were **already on the new key**, how many were **gone
+meanwhile** (the stream was shredded, or another key or wrapping has replaced the one that it read) and whether one **failed**. With `--dry-run` it changes nothing, and
+counts those under the old key.
+
+- **It can run again.** A key that the new master opens is passed over and not written, so a second run changes only what came since.
+- **A key that is made behind the page during the run is found by the next run**, as is one that replaces a key there. So a run
+  without an error does not say that nothing needs the old master. The last dry run of [step 4](#move-to-another-master) does.
+- **It stops at the first failure**, names the service, the namespace and the ID of the stream, and keeps what is done. If a key service cannot answer, that is a
+  failure too, and never taken for the wrong key.
+- **It never prints a key.** The text of an error of a `KeyWrapper` can have one, and Loom cannot recognise it, so the error of a run leaves that text out. Nor does it have the text of the database driver, which can repeat the connection string. It says the step
+  that failed, whether the failure passes, and the code of the store or why it cannot be reached. The command adds the status of Cloud KMS, such as `PermissionDenied`. In a program `errors.Is` and `errors.As` find the
+  original error: look at its text before you print it. The error of `loom.Rewrap` still has that text, as in earlier releases.
+- **It writes only over the key that it read.** A stream that was shredded meanwhile stays shredded, and a newer key is not overwritten.
+- **Give it wrappers that open the keys of one master each**, `LocalKeys` or `gkms.Keys`, and not the `MultiKeys` of the service. A key that both open
+  counts as under the old one. With a `MultiKeys` as `From` each run would wrap every key again, and no dry run would get to 0. As `To`
+  it does no harm: what only an older key of it opens is not on the target. With `To` as a wrapper of your own that opens keys of several masters, those that `From` refuses count as moved.
+- **Calls for each data key**: a rewrap makes 2, one to the old key and then one to the new. A dry run makes 1 for one under the old key, and 2 for one that is on the new key already.
+  A rewrap that wraps any makes 1 more: before it stores the first one, it checks that the new key opens what it has wrapped.
+
+`loom.Rewrap` is for PostgreSQL only and has no dry run. It wraps every key again each time and remembers each until it ends, so its memory grows with their number. For
+that it goes over the keys until it has wrapped every one of them itself, also if streams are shredded and written again meanwhile. If it ends without an error when
+no instance of before step 3 is left, that stands for the last dry run of step 4. It needs the same steps around it. It ends with an error, and has to run again, if each of 30 looks finds another key, or if another `Rewrap` runs and it
+has waited a minute for its turn, or for a connection to begin with. A `KeyWrapper` that starts a `Rewrap` inside a `Rewrap` gets that error too.
+
+### More than one master
+
+`loom.MultiKeys(primary, older...)` takes wrappers of any kind, such as `LocalKeys` and `gkms.Keys` together. It wraps
+with the primary. It opens with the primary, then with each older one in order, and the first success counts.
+For Cloud KMS keys alone, `gkms.NewMulti` takes their names, for example from a list in the settings. It refuses a name that is
+empty or given twice, and `Close` closes the clients of all:
+
+```go
+keys, err := gkms.NewMulti(ctx, names[0], names[1:]...)
 ```
+
+- **A refusal goes on to the next wrapper**: the key is another one, disabled or gone, or there is no right to use it. If all
+  refuse, the error has what each said.
+- **A failure that passes does not**: the key service is unavailable or too slow, a quota is used up, the context has ended. It is
+  returned as it is, so `errors.Is(err, loom.ErrKeysUnavailable)`, or the error of the context, says that a later try can
+  succeed. While one KMS is down, a data key of a wrapper after it does not open either, unless it is cached.
+- **An error that panics when it is asked what it is** is no refusal either. The next wrapper is asked, and if none opens the data key the error is
+  `loom.ErrKeysUnavailable`, so that nothing is taken for erased.
+- **A `KeyWrapper` of your own** tells the two apart by adding `loom.ErrKeysUnavailable` to an error that passes:
+  `fmt.Errorf("mykms: %w: %w", loom.ErrKeysUnavailable, err)`. One that does not still works, but its outage reads like a refusal.
+- Each data key of an older master costs a refused call to every wrapper before it, once per stream and process.
 
 ## Batches
 
@@ -1241,7 +1541,9 @@ triggering event), `cli.EnqueueBatch`, or `POST /batches` fan out thousands
 of commands durably: chunked SKIP LOCKED claims, per-item outcomes, live
 progress on the batch row (`GET /batches/{id}`, streamable). Delivery is
 at-least-once per item — deterministic aggregate ids make redeliveries
-converge.
+converge. The batch becomes `completed` together with the outcome of its last
+item. If a service stops in the middle, another instance takes over what it had
+claimed after 2 minutes.
 
 ## The service is the API
 
@@ -1269,6 +1571,9 @@ GET  /effects?status=running                   the effect journal
 POST /effects/resolve                          settle an in-doubt effect ("redrive": true re-runs its dead letter too)
 GET  /dead_letters?runner=&after_id=&limit=    parked deliveries by id, one runner's or all; after_id is the last page's last id
 POST /dead_letters/{id}/redrive                re-run one parked delivery
+POST /dead_letters/{id}/dismiss                take one off the list for good, and keep the record (body: reason; X-Actor)
+GET  /dead_letters/dismissed                   what was dismissed, by whom, when and why (limit, after)
+GET  /retries?namespace=&process=&aggregate=&id=   reactions that wait to run again, and why (limit, after)
 POST /uploads                                  open a resumable file-upload session
 GET  /files?key=...                            stream a stored file back
 POST /shred                                    delete a stream's PII key and files (irreversible)
@@ -1583,7 +1888,9 @@ findings to that repair and use `StageOperationReplacement` when a changed
 input is ready. [Candidate repair](docs/notes/workflow-recovery.md#repairing-a-rejected-input)
 
 Inspect stalled workflows with `loom workflow status` and `loom workflow inspect`
-for an exact namespace. See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
+for an exact namespace, and the reactions that wait there with `loom workflow retries`. `loom workflow versions`
+counts the open work at each version of the service's loops and processes
+([rolling out, rolling back and dropping a version](docs/notes/workflow-versions.md)). See [workflow recovery](docs/notes/workflow-recovery.md#diagnosing-a-stall)
 for database flags, lease and retry fields, migration, and authorized resume.
 The default inspect view shows the managed wait, including a repair's own wait
 or recovery hold. Read a repair's findings and replacement link with
@@ -1664,6 +1971,22 @@ _, _ = s.PollTimers(ctx, 10) // the retry: effects that completed are read from 
 The store, checkpoints and effect journal are the real ones. Projections,
 loops, batches and events of other services do not run. The test's cleanup
 closes the stepper, and waits for every goroutine it started.
+## Testing: replay a captured instance (a trial)
+
+**This is a trial. It may change, and it does not do everything yet.** `Client.CaptureFixture` takes one workflow instance out of a
+store, and `loomtest.OpenReplay` runs a build on it with no live call that goes through Loom. Use it for debugging, in a store
+of its own, never in one that holds real data. A fixture can hold customer data.
+
+What does not hold yet:
+
+- After the newest events of the store were deleted, a process can pass over new events in silence.
+- Instances that share a data key, such as a stream and its fork, do not load together.
+- A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+- On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+- The release of a resource that never started can stay undone, and then its replacement does not start.
+- Items of a batch can stay pending if the store fails twice in a row.
+
+The [guide](docs/notes/instance-replay.md#what-does-not-hold-yet) says for each what you see and what to do instead.
 
 ## Testing: the access contract
 
@@ -2908,8 +3231,10 @@ verified: 1204 events of orders (namespace acme), ending at 88213, exported 2026
 fails on an event that was changed, dropped, added or moved, naming the
 first one that does not check, and on a file cut short or signed by
 another key. `Signer` is an interface: a product signs with the key its
-identity service issued it. Events are exported as stored, so a `@pii`
-field leaves sealed.
+identity service issued it. Events are exported as stored: a `@pii`
+field that is sealed in the log leaves sealed, and one that
+[rests there in plain text](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)
+leaves in plain text.
 
 ## Settings
 
@@ -2930,9 +3255,9 @@ namespace)`), and the client reads and changes them:
 
 ```go
 cap, _ := loomgen.SettingBuildCap(ctx, cli, "acme")           // 2
-rev, err := cli.SetSetting(ctx, "acme", "build_cap", 4, "two more runners arrived")
-_, err = cli.SetSetting(ctx, loom.EveryNamespace, "build_cap", 3, "the new default for all")
-rev, err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
+err := cli.SetSetting(ctx, "acme", "build_cap", 4, "two more runners arrived")
+err = cli.SetSetting(ctx, loom.EveryNamespace, "build_cap", 3, "the new default for all")
+err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
 ```
 
 - **A change says why.** An empty reason is `loom.ErrNoReason`, and
@@ -2948,12 +3273,13 @@ rev, err = cli.ResetSetting(ctx, "acme", "build_cap", "back with everyone else")
   stream in the log: its value before and after, and the reason. The value,
   the history and the event commit together, and wake watchers.
 
-To change only what you have read, pass the revision you read it at. A
-change returns the new one, and `SettingValue` and `SettingHistory` show it:
+To change only what you have read, pass the revision you read it at to
+`SetSettingRevision` or `ResetSettingRevision`. They return the new one, and
+`SettingValue` and `SettingHistory` show it:
 
 ```go
 v, err := cli.SettingValue(ctx, "acme", "build_cap")
-rev, err := cli.SetSetting(ctx, "acme", "build_cap", 4, "two more runners arrived",
+rev, err := cli.SetSettingRevision(ctx, "acme", "build_cap", 4, "two more runners arrived",
 	loom.ExpectRevision(v.Revision))
 if errors.Is(err, loom.ErrSettingConflict) { /* someone changed it: read it again */ }
 ```
@@ -3033,7 +3359,9 @@ by id), **Events** (log browser: filter by type/aggregate/correlation,
 inspect payloads), **Resources** (held attempts, their next action and
 deadline, read only), **Issues** (runner lag against the log head, a stalled
 projection's failing event and error with skip, in-doubt
-effects with resolve, dead letters with redrive, overdue timers). One
+effects with resolve, dead letters with redrive and dismiss, the
+dismissed ones, waiting reactions with their
+reason, overdue timers). One
 embedded self-contained page over the JSON endpoints — no build step, no
 external assets (the topology layout is ~80 lines of hand-rolled layered
 SVG), auth is whatever wraps the mount.
@@ -3180,6 +3508,32 @@ One shared topic, a durable subscription per consumer group, ordering keys
 per aggregate, nack-for-redelivery (loom's dedup and parking absorb
 at-least-once). Runs against the Pub/Sub emulator with ordering disabled —
 the emulator's ordered backlog is broken.
+
+If a codec of your own reads another system's messages, fill in `Service` and `GlobalSeq` of the `Envelope`: **together they
+name the event**, and one with a name that a process has handled counts as delivered again. If every message has the
+number 0, a process handles only the first one of each service. Without data an event is parked as a dead
+letter, since it cannot be decoded, and a redrive leaves it there. (A JSON `null` is data, and is read as an empty event. So is
+the missing data in a letter that `v0.223.0` parked: dismiss that one.) Any other field may be missing, and the reaction gets it empty. Without
+`SchemaVersion` it counts as version 1, and its data is upcast from there.
+
+An event that waits for a `@retry`, or lies in the dead letters after its reaction failed, is stored with its data as upcast and the version of that, so no upcast runs on
+it twice. A known limit: `v0.223.0` stored the old version beside such data, for events of the service's own too, and nothing tells those rows
+apart. What it left there is upcast once more when it is retried or redriven. That matters only to an upcast that changes its own result.
+
+The dead letter of an event that cannot be decoded has all that its envelope said but for `Trace`, so a redrive decodes it as it came. The trace
+is not kept, as in `v0.223.0`: the redrive starts a trace of its own, or is part of that of the request that asks for it, and does not join that of the event's sender. What else the letter
+cannot hold is named in its field `unkept`, and **a redrive of it is refused with that reason**: an `AggregateID` that is no UUID, an `At` that is no
+time, data that is not JSON, or on PostgreSQL a text with a zero byte (`\u0000`). Send such an event again with a number of its own, and dismiss the letter.
+`unkept` names what is missing, the Go type of the data and PostgreSQL's error code, and never the text of an error, which can quote a value.
+
+A letter without data has `data: null` and `no_data: true`. This release goes by the second. After a rollback `v0.223.0` knows only the first, and reads
+an empty event, or gives an upcast the `null`, as with the letters that it writes itself.
+
+**Projections need more of an event than processes do**, and their inbox parks nothing. A known limit, as in `v0.223.0`:
+
+- An event without `Service`, or from another service than the schema declares, is acknowledged and not folded, without a word in the log.
+- One that lacks `GlobalSeq`, `AggregateID`, `AggregateType`, `Version` or `At`, or that cannot be decoded, is answered with an error. The bus delivers it
+  again and again, until it is mended or dropped there. With ordering keys it can hold up those behind it.
 
 `Config.SQLitePath` runs the same Storage interface against a single
 SQLite file instead — no server, no pool, pure Go (modernc.org/sqlite, no

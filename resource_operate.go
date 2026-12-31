@@ -100,6 +100,11 @@ func (c *Client) ResourceBarrier(ctx context.Context, owner ResourceOwner) (Reso
 // be set again all the same. It does not revoke credentials the instance
 // already has.
 func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, actor, reason string) (generation uint64, err error) {
+	ctx, leave, err := c.enter(ctx, "release resource")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	auth := ResourceAuthority{Actor: actor, Reason: reason}
 	auth, err = c.checkResourceOperation(auth, target.ResourceOwner)
 	if err != nil {
@@ -158,6 +163,11 @@ func (c *Client) ReleaseResource(ctx context.Context, target ResourceTarget, act
 // It starts nothing. The loop may hold the resource again from its next look;
 // a hold decided before the clear stays refused.
 func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, generation uint64, grant ResourceAuthority) (cleared uint64, err error) {
+	ctx, leave, err := c.enter(ctx, "reauthorize resource")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	grant, err = c.checkResourceOperation(grant, owner)
 	if err != nil {
 		return 0, err
@@ -212,7 +222,12 @@ func (c *Client) ReauthorizeResource(ctx context.Context, owner ResourceOwner, g
 // backup. It needs no trusted store and may be repeated: it only withholds. It
 // neither clears nor sets a barrier.
 func (c *Client) SettleResourceGrant(ctx context.Context, owner ResourceOwner, grant ResourceAuthority) error {
-	grant, err := c.checkResourceOperation(grant, owner)
+	ctx, leave, err := c.enter(ctx, "settle resource grant")
+	if err != nil {
+		return err
+	}
+	defer leave()
+	grant, err = c.checkResourceOperation(grant, owner)
 	if err != nil {
 		return err
 	}
@@ -265,7 +280,12 @@ func (c *Client) resourceGrantUsed(ctx context.Context, tx Tx, evidence string) 
 // it finds none. If the backend is lost for good, register a driver that can
 // say so. A stopped instance is confirmed by its driver, never by this.
 func (c *Client) ResolveResource(ctx context.Context, r ResourceResolution, auth ResourceAuthority) error {
-	auth, err := c.checkResourceOperation(auth, r.ResourceOwner)
+	ctx, leave, err := c.enter(ctx, "resolve resource")
+	if err != nil {
+		return err
+	}
+	defer leave()
+	auth, err = c.checkResourceOperation(auth, r.ResourceOwner)
 	if err != nil {
 		return err
 	}

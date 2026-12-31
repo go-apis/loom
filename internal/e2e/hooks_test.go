@@ -225,8 +225,34 @@ func TestOnRunnerLag(t *testing.T) {
 		return on
 	}
 
-	hold.Store(true)
+	caughtUp := func(runner string) {
+		t.Helper()
+		waitFor(t, ctx, runner+" to have read all", func() bool {
+			var has bool
+			if err := pool.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM loom_checkpoints c WHERE c.service='billing' AND c.runner=$1
+					AND c.global_seq >= (SELECT max(global_seq) FROM loom_events WHERE service='billing' AND type='InvoicePaid'))`, runner).Scan(&has); err != nil {
+				t.Fatal(err)
+			}
+			return has
+		})
+	}
+	// A runner that has no checkpoint yet is behind on nothing.
 	payInvoice(t, ctx, clients[0], uuid.New())
+	caughtUp("process:captureOnPaid")
+
+	// The event is put an hour back, so that a clock which steps by less than that
+	// cannot make the runner look as if it had caught up. The projection has read it
+	// by then, and is not behind.
+	payLate := func() {
+		payInvoice(t, ctx, clients[0], uuid.New())
+		caughtUp("projection:invoiceSummary")
+		if _, err := pool.Exec(ctx, `UPDATE loom_events SET at = at - interval '1 hour' WHERE service='billing'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold.Store(true)
+	payLate()
 	waitFor(t, ctx, "lag reported", func() bool { return callsN() == 1 })
 	time.Sleep(900 * time.Millisecond) // still behind: no second call
 	if n := callsN(); n != 1 {
@@ -246,7 +272,7 @@ func TestOnRunnerLag(t *testing.T) {
 	}
 
 	hold.Store(true)
-	payInvoice(t, ctx, clients[0], uuid.New())
+	payLate()
 	waitFor(t, ctx, "second lag reported", func() bool { return callsN() == 2 })
 	hold.Store(false)
 	mu.Lock()

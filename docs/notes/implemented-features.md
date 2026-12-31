@@ -53,7 +53,10 @@ n, err := client.CompactDedup(ctx, "shipOnPayment", "billing", through)
 This packs positive `billing:<seq>` receipts for one service/process into
 63-bit blocks in transactions of at most 512 receipts. Only observed bits
 are set. Holes remain eligible even below `through`; legacy negative ordinals
-and nonstandard keys remain individual. The count returned is receipts moved,
+and nonstandard keys remain individual, and so does a receipt whose number a
+dead letter or a waiting retry of the process still has, and the receipt of a
+dismissed dead letter while nothing else with its number was handled, or of a retried,
+redriven or dismissed event that names the receiving service as its source. The count returned is receipts moved,
 not events skipped. Cancelling or restarting is safe. Blocks retain replay
 protection indefinitely, so sparse streams may still grow substantially.
 This does not replace idempotent effects for simultaneous process deliveries.

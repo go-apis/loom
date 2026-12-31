@@ -203,14 +203,14 @@ func (c *Client) observeResources(ctx context.Context, watchers *sync.WaitGroup)
 		c.resourceHints.add(name, "")
 		if w, ok := driver.(ResourceWatcher); ok {
 			watchers.Add(1)
-			c.goClockWorker(ctx, func(ctx context.Context) {
+			c.goClocked(ctx, "resource watcher", func(ctx context.Context) {
 				defer watchers.Done()
 				c.watchResources(ctx, name, w)
 			})
 		}
 	}
 	watchers.Add(1)
-	c.goClockWorker(ctx, func(ctx context.Context) {
+	c.goClocked(ctx, "resource sweep", func(ctx context.Context) {
 		defer watchers.Done()
 		c.sweepResources(ctx)
 	})
@@ -267,12 +267,13 @@ func (c *Client) followResources(ctx context.Context, driver string, w ResourceW
 		return errors.Join(errResourceWatch, err)
 	}
 	c.hintResource(driver, "")
-	c.clock.Idle(ctx)
 	for {
+		goesOn := c.clock.Waits(ctx)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case h, open := <-events:
+			goesOn() // to the next hint, or to the wait before another try
 			if !open {
 				return errResourceWatch
 			}
@@ -332,7 +333,7 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 		}
 		probes.Add(1)
 		c.resourceRefreshes.Add(1)
-		c.goClockWorker(ctx, func(ctx context.Context) {
+		c.goClocked(ctx, "resource probe", func(ctx context.Context) {
 			defer c.resourceRefreshes.Done()
 			defer probes.Done()
 			defer release()
@@ -343,7 +344,7 @@ func (c *Client) refreshLookResources(ctx context.Context, in loopInstance) erro
 		})
 	}
 	settled := make(chan struct{})
-	c.goWorker(func() { probes.Wait(); close(settled) })
+	c.goWork(ctx, "resource probes", func(context.Context) { probes.Wait(); close(settled) })
 	select {
 	case <-settled:
 	case <-wait.Done():

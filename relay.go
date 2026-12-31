@@ -62,7 +62,8 @@ func (c *Client) nudgeRelay() {
 	}
 }
 
-// StartRelay runs the outbox drain loop until ctx ends or the client closes. Safe to run on
+// StartRelay runs the outbox drain loop until ctx ends or the client is closed,
+// and does nothing on a closed one. Safe to run on
 // every instance: the advisory lock elects one active relay per service.
 func (c *Client) StartRelay(ctx context.Context, poll time.Duration) {
 	if c.stepped {
@@ -72,12 +73,13 @@ func (c *Client) StartRelay(ctx context.Context, poll time.Duration) {
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}
-	if !c.work.enter() {
+	ctx, leave, err := c.enter(ctx, "relay")
+	if err != nil {
 		return
 	}
-	ctx, cancel := c.work.bind(ctx)
+	ctx, cancel := c.untilClose(ctx)
 	go func() {
-		defer c.work.leave()
+		defer leave()
 		defer cancel()
 		t := time.NewTicker(poll)
 		defer t.Stop()

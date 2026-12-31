@@ -53,8 +53,8 @@ Sampling orders streams by their first retained global sequence. Each round capt
 | Status | Observation |
 | --- | --- |
 | `verified` | The two replays agreed and matched the active saved snapshot at its version. |
-| `replay_only` | Both replays agreed. Snapshotting was disabled or no snapshot row existed. |
-| `drift` | The replays agreed with each other and disagreed with the decoded stored snapshot. |
+| `replay_only` | Both replays agreed. Snapshotting was disabled, no snapshot row existed, or no load takes the one there is because it has [another shape](snapshot-shape.md). |
+| `drift` | The replays agreed with each other and disagreed with the decoded stored snapshot. A [rebuild](snapshot-backfill.md#rebuild-after-a-changed-fold) replaces it. |
 | `nondeterminism` | The independent replays produced different documents at one of the comparison points. |
 | `changed_head` | The sampled stream disappeared or its latest sequence changed before the final read. Retry on a later round. |
 | `incomplete_history` | The stream's retained versions did not start at one and remain consecutive, or its snapshot referred to a later version than the last event. For an aggregate that [was a record](migrations.md#turning-a-record-into-an-aggregate), the versions after its baseline are checked, and a record that is not migrated yet is reported here. |

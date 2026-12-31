@@ -28,6 +28,11 @@ import (
 // to take of a run that charged a card or sent a message, and what makes
 // one a regression test of new code against a real recorded run.
 //
+// A copied effect keeps the version of its delivery (ADR 0022), and the
+// reaction to the copied event runs at that version, whichever is current:
+// another one may have another name for the call, and would make it. If the
+// build has no reaction of that version, the copy is held as a dead letter.
+//
 // @pii fields are copied sealed, as they rest, and the fork reads and
 // writes them under its source's data key rather than a key of its own
 // (a loom_key_aliases row; pii.go keyHome). One person's data has one
@@ -39,6 +44,9 @@ import (
 //
 // A fork is refused for an @table aggregate (its typed row is written by
 // command handling, which a fork does not run).
+
+// forkCause begins the cause of a fork's copy of an event.
+const forkCause = "fork:"
 
 // ForkOptions names the stream to fork and where to.
 type ForkOptions struct {
@@ -71,6 +79,11 @@ type ForkResult struct {
 // correlation; its cause is fork:<namespace>/<id>@<seq> of the event it
 // copies.
 func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult, error) {
+	ctx, leave, err := c.enter(ctx, "fork stream")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	agg := c.reg.aggregateDef(opts.Aggregate)
 	switch {
 	case agg == nil:
@@ -83,6 +96,9 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		return nil, errors.New("loom: fork: UpTo is a version, 0 for the whole stream")
 	}
 
+	if err := c.keepVersionFloor(ctx); err != nil {
+		return nil, err
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -151,7 +167,7 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 		}
 		e.Service, e.Namespace, e.AggregateType, e.AggregateID = c.reg.Service, opts.ToNamespace, agg.Name, opts.ID
 		e.At = at.UTC()
-		e.Meta.CausationID = "fork:" + opts.Namespace + "/" + opts.ID.String() + "@" + strconv.FormatInt(seq, 10)
+		e.Meta.CausationID = forkCause + opts.Namespace + "/" + opts.ID.String() + "@" + strconv.FormatInt(seq, 10)
 		e.Data = json.RawMessage(data)
 		evts = append(evts, &e)
 		from = append(from, seq)
@@ -200,19 +216,40 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 
 	// a reaction to a copied event replays what the source's reaction
 	// recorded: process:<name>/<service>:<seq> becomes :<copy's seq>
+	var open []delivery
 	for old, seq := range res.Seqs {
-		suffix := "/" + c.reg.Service + ":" + strconv.FormatInt(old, 10)
+		suffix, copied := "/"+c.reg.Service+":"+strconv.FormatInt(old, 10), "/"+c.reg.Service+":"+strconv.FormatInt(seq, 10)
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO loom_effects (service, scope, key, status, result, error, attempts, started_at, settled_at)
-			SELECT service, substr(scope, 1, length(scope) - length($2)) || $3, key, status, result, error, attempts, started_at, settled_at
+			INSERT INTO loom_effects (service, scope, key, status, result, error, attempts, started_at, settled_at, definition_version, ended)
+			SELECT service, substr(scope, 1, length(scope) - length($2)) || $3, key, status, result, error, attempts, started_at, settled_at, definition_version, attempts
 			FROM loom_effects
 			WHERE service=$1 AND status='done' AND scope LIKE 'process:%' AND length(scope) >= length($2) AND substr(scope, length(scope) - length($2) + 1) = $2
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, suffix, "/"+c.reg.Service+":"+strconv.FormatInt(seq, 10))
+			c.reg.Service, suffix, copied)
 		if err != nil {
 			return nil, err
 		}
 		res.Effects += int(tag.RowsAffected())
+		if tag.RowsAffected() == 0 {
+			continue
+		}
+		// effects without a version are left to the leader, which has a use for
+		// one only if it declares any (adoptDeliveries)
+		rows, err := tx.Query(ctx, `
+			INSERT INTO loom_delivery_versions (service, process, event_key, version, began_at)
+			SELECT service, substr(scope, 9, length(scope) - 8 - length($2)), substr($2, 2), max(definition_version), $3::timestamptz
+			FROM loom_effects
+			WHERE service=$1 AND definition_version IS NOT NULL AND scope LIKE 'process:%' AND substr(scope, length(scope) - length($2) + 1) = $2
+			GROUP BY service, scope
+			RETURNING process, event_key`, c.reg.Service, copied, c.workflowNow())
+		if err != nil {
+			return nil, err
+		}
+		began, err := collectRows(rows, scanDelivery)
+		if err != nil {
+			return nil, err
+		}
+		open = append(open, began...)
 	}
 
 	// told after commit, never inside it (stream.go notifyLog): the log's
@@ -225,6 +262,9 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 	c.broadcastLog()
 	c.notifyLog()
 	_, _ = c.db.Exec(ctx, `SELECT pg_notify($1, $2)`, "loom_"+c.reg.Service, "keys:"+opts.ToNamespace+":"+opts.ID.String())
+	if err := c.holdForked(ctx, open); err != nil {
+		c.log.WarnContext(ctx, "a fork's deliveries without a handler are not held yet; the next leader holds them", "error", err)
+	}
 	return res, nil
 }
 
@@ -232,7 +272,7 @@ func (c *Client) ForkStream(ctx context.Context, opts ForkOptions) (*ForkResult,
 // of the event a copy was made from. ok is false for an event that is
 // not a fork's copy.
 func ForkedFrom(e *Event) (namespace string, id uuid.UUID, seq int64, ok bool) {
-	rest, found := strings.CutPrefix(e.Meta.CausationID, "fork:")
+	rest, found := strings.CutPrefix(e.Meta.CausationID, forkCause)
 	if !found {
 		return "", uuid.Nil, 0, false
 	}

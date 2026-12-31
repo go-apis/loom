@@ -86,5 +86,19 @@ func workflowFailureJSON(failure *WorkflowFailure) ([]byte, error) {
 	if failure == nil {
 		return nil, nil
 	}
-	return json.Marshal(failure)
+	kept := *failure
+	for _, text := range []*string{(*string)(&kept.Class), &kept.Code, &kept.Remedy, &kept.Owner} {
+		*text = storableText(*text)
+	}
+	raw, err := json.Marshal(kept)
+	if err != nil {
+		// JSON has no time after the year 9999, nor a zone of 24 hours.
+		if kept.RetryAt = kept.RetryAt.UTC(); kept.RetryAt.Year() > 9999 {
+			kept.RetryAt = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		} else if kept.RetryAt.Year() < 0 {
+			kept.RetryAt = time.Time{}
+		}
+		return json.Marshal(kept)
+	}
+	return raw, nil
 }

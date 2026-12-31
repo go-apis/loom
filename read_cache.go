@@ -69,6 +69,8 @@ type foldSource struct {
 	// each, when set, folds the stream from its baseline or first event,
 	// whatever its snapshot, and sees the state at every version on the way.
 	each func(state AggregateState, version int) error
+	old  bool  // folded from a snapshot of v0.223.0 (foldState); protected then too
+	shut error // what Loom's own decryption answered if that failed, as it is and not wrapped (foldStateOnce)
 }
 
 // Every public read checks the authoritative stream head. global_seq is a

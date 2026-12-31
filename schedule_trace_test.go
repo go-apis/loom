@@ -400,45 +400,28 @@ func TestProductGapG19(t *testing.T) {
 			startWorkflow(t, t.Context(), c, "ns", hourAgo())
 			return p, got
 		}
-		for _, concurrent := range []bool{false, true} {
-			name := "process at work"
-			if concurrent {
-				name = "concurrent " + name
-			}
-			t.Run(name, func(t *testing.T) {
-				c, spans, _ := open(t)
-				entered, leave := make(chan struct{}), make(chan struct{})
-				p, got := behind(t, c, func(context.Context, *Event) ([]Command, error) {
-					close(entered)
-					<-leave
-					return nil, nil
-				})
-				ended := make(chan error, 1)
-				if concurrent {
-					evts, err := c.readLog(t.Context(), c.db, 0, 1)
-					must(t, err)
-					f := &processFlight{c: c, p: p, local: p.Events, pos: newRunnerPos("process:"+p.Name, nil)}
-					_, epoch := c.fan.readPosition()
-					go func() {
-						_, err := f.deliver(t.Context(), instanceKey{}, &flightItem{seq: evts[0].GlobalSeq, evt: evts[0], epoch: epoch})
-						ended <- err
-					}()
-				} else {
-					step := w05Step(c, p)
-					go func() { _, err := step(t.Context()); ended <- err }()
-				}
-				<-entered
-				err := c.checkLag(t.Context())
-				close(leave)
-				must(t, <-ended)
-				must(t, err)
-				told(t, *got, one(t, spans, "loom.process.step").SpanContext())
-				c.atWork.Range(func(at, _ any) bool {
-					t.Errorf("%v is still noted once handled", at)
-					return true
-				})
+		t.Run("process at work", func(t *testing.T) {
+			c, spans, _ := open(t)
+			entered, leave := make(chan struct{}), make(chan struct{})
+			p, got := behind(t, c, func(context.Context, *Event) ([]Command, error) {
+				close(entered)
+				<-leave
+				return nil, nil
 			})
-		}
+			ended := make(chan error, 1)
+			step := w05Step(c, p)
+			go func() { _, err := step(t.Context()); ended <- err }()
+			<-entered
+			err := c.checkLag(t.Context())
+			close(leave)
+			must(t, <-ended)
+			must(t, err)
+			told(t, *got, one(t, spans, "loom.process.step").SpanContext())
+			c.atWork.Range(func(at, _ any) bool {
+				t.Errorf("%v is still noted once handled", at)
+				return true
+			})
+		})
 
 		t.Run("process nobody runs", func(t *testing.T) {
 			c, spans, logs := open(t)

@@ -32,7 +32,10 @@ had no comparison and no served surface.
   process reaction to a copied event is copied, re-keyed from scope
   `process:<name>/<service>:<old seq>` to the copy's seq, so `loom.Once`
   in the fork's reaction returns the recorded result. Only steps past
-  the fork point reach the outside world.
+  the fork point reach the outside world. Since
+  [ADR 0022](0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#corrections-found-in-review)
+  that reaction runs at the version that the effects were recorded at,
+  not at the current one, which may have another name for the call.
 - **@pii: the fork shares its source's data key.** A
   `loom_key_aliases` row `(service, namespace, stream_id) ->
   of_namespace` says where a stream's key lives; `dek` resolves it

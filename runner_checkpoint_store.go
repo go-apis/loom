@@ -59,7 +59,7 @@ func saveCheckpoint(ctx context.Context, q executor, service, runner string, seq
 		INSERT INTO loom_checkpoints (service, runner, global_seq, updated_at)
 		VALUES ($1,$2,$3, now())
 		ON CONFLICT (service, runner) DO UPDATE SET global_seq = EXCLUDED.global_seq, updated_at = now(),
-			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = '',
+			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL,
 			step_trace = NULL, step_seq = 0`,
 		service, runner, seq)
 	return err
@@ -114,7 +114,8 @@ func (c *Client) probeCheckpoint(ctx context.Context, q querier, pos *runnerPos,
 		return false, 0, false, false, err
 	}
 	if row != nil {
-		seq, exists = *row, true
+		// one at 0 only says that a leader has come to the first event (touchCheckpoint)
+		seq, exists = *row, *row > 0
 	}
 	return locked, seq, exists, more, nil
 }

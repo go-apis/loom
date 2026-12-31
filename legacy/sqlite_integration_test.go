@@ -89,6 +89,11 @@ func TestSQLiteForeignConsumerDedupsRepeatedLegacyDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { // it writes until then, also into the folder that the test removes
+		if err := cli.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := cli.Migrate(ctx); err != nil {

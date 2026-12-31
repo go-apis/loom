@@ -65,7 +65,9 @@ whose handler always refuses, kept only for its emit list.
   `KindFailureWindow`.
 - A snapshot taken while a fold was missing holds the state without that
   event's fields. A load that starts from that snapshot does not fold the
-  earlier rows again. Replaying the stream from version 0 does.
+  earlier rows again. Replaying the stream from version 0 does. The
+  [shape saved with a snapshot](../notes/snapshot-shape.md#a-changed-fold-is-not-detected)
+  does not tell them apart, since the state's fields stay the same.
 - If an event is declared in one aggregate's block but emitted by
   another aggregate's command, both aggregates fold it. Its rows are only
   on the emitter's streams, so the declaring aggregate's case never runs.

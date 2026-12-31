@@ -15,7 +15,7 @@ func (p *pgPool) Query(ctx context.Context, sql string, args ...any) (Rows, erro
 }
 
 func (p *pgPool) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	return p.pool.QueryRow(ctx, sql, args...)
+	return pgQueryRow(ctx, p.pool, sql, args)
 }
 
 func (p *pgPool) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
@@ -36,6 +36,50 @@ func (p *pgPool) Acquire(ctx context.Context) (Conn, error) {
 		return nil, err
 	}
 	return &pgConn{conn: conn}, nil
+}
+
+// pgBefore is a statement that PostgreSQL runs before the one of a QueryRow, in the same
+// transaction and the same round trip. That one sees what was committed when this one
+// had ended. So this is where it waits for a lock.
+type pgBefore struct {
+	sql  string
+	args []any
+}
+
+type pgBeforeKey struct{}
+
+// withPGBefore is for one QueryRow. It is said by the context, as the Storage may be wrapped.
+func withPGBefore(ctx context.Context, sql string, args ...any) context.Context {
+	return context.WithValue(ctx, pgBeforeKey{}, pgBefore{sql, args})
+}
+
+func pgQueryRow(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
+}, sql string, args []any) ScanRow {
+	before, ok := ctx.Value(pgBeforeKey{}).(pgBefore)
+	if !ok {
+		return q.QueryRow(ctx, sql, args...)
+	}
+	var both pgx.Batch
+	both.Queue(before.sql, before.args...)
+	both.Queue(sql, args...)
+	return pgSecondRow{q.SendBatch(ctx, &both)}
+}
+
+// pgSecondRow is the row of the second of two statements.
+type pgSecondRow struct{ both pgx.BatchResults }
+
+func (r pgSecondRow) Scan(dest ...any) error {
+	_, err := r.both.Exec()
+	if err == nil {
+		err = r.both.QueryRow().Scan(dest...)
+	}
+	// They commit together, at the end.
+	if end := r.both.Close(); end != nil && (err == nil || err == pgx.ErrNoRows) {
+		return end
+	}
+	return err
 }
 
 // pgTx adapts pgx.Tx to Tx.
@@ -61,7 +105,7 @@ func (t *pgTx) Query(ctx context.Context, sql string, args ...any) (Rows, error)
 }
 
 func (t *pgTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
-	return t.tx.QueryRow(ctx, sql, args...)
+	return pgQueryRow(ctx, t.tx, sql, args)
 }
 
 func (t *pgTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {

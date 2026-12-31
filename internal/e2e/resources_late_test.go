@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,7 +330,7 @@ func TestASmallPoolIsRefused(t *testing.T) {
 			{"a runner that also leads processes", true, reacts, runs, 5},
 			{"a runner that also has a hook", true, nil, watches, 5},
 			{"a runner alone", true, nil, runs, 4},
-			{"a runner with a local driver takes no resource lease", true, nil, local, 4},
+			{"a runner with a local driver takes no lease", true, nil, local, 4},
 			{"a runner that may find resources later", true, declaresNothing, watches, 5},
 			{"a replica without the runner", false, nil, watches, 4},
 			{"a service without resources", true, declaresNothing, func(cfg *loom.Config) { watches(cfg); withoutDrivers(cfg) }, 4},
@@ -373,7 +374,7 @@ func TestASmallPoolIsRefused(t *testing.T) {
 			})
 		}
 
-		// Two connections are left for all the work there is.
+		// One connection is left for a timer, and one for all other work.
 		for name, gen := range map[string]int64{"the smallest pool works under load": -1, "also with a generation": genEarlier} {
 			t.Run(name, func(t *testing.T) {
 				h := newRealTimeLease(t, apart(t, store), time.Minute, false)
@@ -452,7 +453,21 @@ type partial struct {
 	stop   context.CancelFunc
 	logs   *lockedBuffer
 	probes map[string]*probed
+	// lookless is set while it is to make no look.
+	lookless atomic.Bool
 }
+
+// TraceQueryStart refuses the claim of due looks (lookDue) while lookless is set.
+func (r *partial) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if r.lookless.Load() && strings.Contains(q.SQL, "UPDATE loom_loop_due d SET leased_until") {
+		ended, end := context.WithCancel(ctx)
+		end()
+		return ended
+	}
+	return ctx
+}
+
+func (*partial) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // probed is a driver that remembers when its instances were probed.
 type probed struct {
@@ -522,6 +537,9 @@ func (h *twoDrivers) runner(t *testing.T, drivers ...string) *partial {
 			lease.Resources = append(lease.Resources, proxy)
 		}
 		lease.Look = func(ctx context.Context) ([]loom.Command, error) {
+			if r.lookless.Load() {
+				t.Error("a runner looks that is to make no look")
+			}
 			h.mu.Lock()
 			holds := h.holds
 			h.mu.Unlock()
@@ -536,7 +554,7 @@ func (h *twoDrivers) runner(t *testing.T, drivers ...string) *partial {
 		}
 	}
 	h.config = func(cfg *loom.Config) {
-		cfg.DB, cfg.ResourceDrivers = h.ownPool(t, replicaConns, nil), registered
+		cfg.DB, cfg.ResourceDrivers = h.ownPool(t, replicaConns, r), registered
 	}
 	r.Client = h.client(t, true)
 	if h.replicas++; h.replicas == 1 {
@@ -599,6 +617,7 @@ func TestARunnerWithoutADriverYields(t *testing.T) {
 		}
 		t.Run("to one that has it", func(t *testing.T) {
 			h := newTwoDrivers(t, store)
+			began := h.clock.Now() // the older build looks for missing drivers every LoopEvery from here
 			old := h.runner(t, "fake")
 			h.until(t, "the old build to lead", old.leads)
 			next := h.runner(t, "fake", "other")
@@ -611,11 +630,24 @@ func TestARunnerWithoutADriverYields(t *testing.T) {
 				t.Fatalf("the lead moved without a reason:\n%s", old.logs)
 			}
 
+			// Only a look of the newer build holds the proxy. Which of the two makes the next look is chance,
+			// and if the older one made each until its turn, that turn would find nothing to yield for and
+			// the next would come LoopEvery later. So the older one makes none until the proxy is held.
+			old.lookless.Store(true)
 			h.hold(true)
 			since := h.clock.Now()
+			h.until(t, "the proxy to be held", func() bool { _, held := h.attempt(t, next.Client, "proxy", 1); return held })
+			old.lookless.Store(false)
 			h.until(t, "the proxy to run", func() bool { return h.running(t, next.Client, "proxy") })
 			if took := h.clock.Now().Sub(since); took > 2*loom.LoopEvery {
 				t.Fatalf("started after %s", took)
+			}
+			// And it yields in its first turn with the proxy there, wherever in the two minutes that falls.
+			// Then the lead is given up, taken and used, each at a poll of a second.
+			proxy, _ := h.attempt(t, next.Client, "proxy", 1)
+			turn := began.Add(proxy.OpenedAt.Sub(began).Truncate(loom.LoopEvery) + loom.LoopEvery)
+			if late := proxy.StartedAt.Sub(turn); late < 0 || late > 10*time.Second {
+				t.Fatalf("started %s after the first turn that could yield", late)
 			}
 			// It stays there: that one can do all of the work.
 			from := h.clock.Now()

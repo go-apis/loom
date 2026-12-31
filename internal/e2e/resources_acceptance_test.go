@@ -44,7 +44,7 @@ var resourceAcceptance = map[string][]string{
 	"TestResourceReleaseDuringStart":           {".", "internal/e2e"},
 	"TestResourceRestartStates":                {"."},
 	"TestResourceObservationLoss":              {".", "internal/e2e"},
-	"TestResourceEndingRecovery":               {".", "internal/e2e"}, // and the fault schedules, resource_faults_test.go
+	"TestResourceEndingRecovery":               {".", "internal/e2e"}, // and TestResourceFaultSchedules, resource_faults_test.go
 	"TestResourceSweepQuarantine":              {"."},
 	"TestResourceParkedRelease":                {".", "internal/e2e"},
 	"TestResourceOperator":                     {".", "internal/e2e"},

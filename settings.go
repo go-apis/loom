@@ -421,7 +421,7 @@ func newSettingCommand(name string) Command {
 	return nil
 }
 
-// SettingOption is a condition on SetSetting or ResetSetting.
+// SettingOption is a condition on SetSettingRevision or ResetSettingRevision.
 type SettingOption func(*settingOptions)
 
 type settingOptions struct{ expected *int64 }
@@ -448,22 +448,48 @@ func expectedRevision(opts []SettingOption) *int64 {
 // reason is ErrNoReason; a value of the wrong type is refused. It is a
 // Dispatch of a SettingUpdate, so not for use inside a handler.
 //
-// revision is the setting's in the namespace after the change. With
-// ExpectRevision the change is made only if nobody changed it before.
+// A repeat under an idempotency key (WithIdempotencyKey) changes nothing.
+// SetSettingRevision does the same and also returns the revision.
+func (c *Client) SetSetting(ctx context.Context, namespace, name string, value any, reason string) error {
+	_, err := c.SetSettingRevision(ctx, namespace, name, value, reason)
+	return err
+}
+
+// SetSettingRevision is SetSetting that answers the setting's revision in the
+// namespace after the change. With ExpectRevision the change is made only if
+// nobody changed it before.
 //
 // A repeat under an idempotency key (WithIdempotencyKey) changes nothing and
 // returns NoSettingHistory: the setting may have changed since the first, so
 // read it (SettingValue) before you change it again.
-func (c *Client) SetSetting(ctx context.Context, namespace, name string, value any, reason string, opts ...SettingOption) (revision int64, err error) {
+func (c *Client) SetSettingRevision(ctx context.Context, namespace, name string, value any, reason string, opts ...SettingOption) (revision int64, err error) {
+	ctx, leave, err := c.enter(ctx, "change setting")
+	if err != nil {
+		return NoSettingHistory, err
+	}
+	defer leave()
 	return c.dispatchSetting(ctx, name, &SettingUpdate{Namespace: namespace, Name: name, Value: value, Reason: reason, ExpectedRevision: expectedRevision(opts)})
 }
 
 // ResetSetting takes a namespace's own value away, so it reads as set
 // for every namespace or by default again. The reset is kept as a
 // change, and needs a reason like any other. It is a Dispatch of a
-// SettingReset. It returns a revision and takes ExpectRevision as SetSetting
-// does; with no value to take away, the revision stays as it was.
-func (c *Client) ResetSetting(ctx context.Context, namespace, name, reason string, opts ...SettingOption) (revision int64, err error) {
+// SettingReset. ResetSettingRevision does the same and also returns the
+// revision.
+func (c *Client) ResetSetting(ctx context.Context, namespace, name, reason string) error {
+	_, err := c.ResetSettingRevision(ctx, namespace, name, reason)
+	return err
+}
+
+// ResetSettingRevision is ResetSetting that returns a revision and takes
+// ExpectRevision as SetSettingRevision does; with no value to take away, the
+// revision stays as it was.
+func (c *Client) ResetSettingRevision(ctx context.Context, namespace, name, reason string, opts ...SettingOption) (revision int64, err error) {
+	ctx, leave, err := c.enter(ctx, "change setting")
+	if err != nil {
+		return NoSettingHistory, err
+	}
+	defer leave()
 	return c.dispatchSetting(ctx, name, &SettingReset{Namespace: namespace, Name: name, Reason: reason, ExpectedRevision: expectedRevision(opts)})
 }
 

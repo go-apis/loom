@@ -413,7 +413,7 @@ func pageAfter(ctx context.Context, query loom.ListRead, q loom.Query, rows []lo
 			return nil, err
 		}
 		// a whole document without the order field sorts as a null
-		after = loom.Cursor{ID: last.ID, Null: true}
+		after = loom.Cursor{ID: last.ID, Namespace: last.Namespace, Null: true}
 	}
 	q.After = &after
 	return query(ctx, q)

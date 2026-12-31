@@ -28,6 +28,9 @@ import (
 //	POST /effects/resolve               settle an in-doubt effect (body: scope, key, result?)
 //	GET  /dead_letters                  parked deliveries, by id (runner, after_id, limit)
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery
+//	POST /dead_letters/{id}/dismiss     take one off the list for good (body: reason; X-Actor), keeping the record
+//	GET  /dead_letters/dismissed        what was dismissed, by whom, when and why (limit, after)
+//	GET  /retries                       reactions that wait to run again, and why (namespace, process, aggregate, id, limit, after)
 //	POST /shred                         delete a stream's @pii data key and files (body: namespace, id) — irreversible
 //	GET /dedup                           receipt and replay-guard counts
 //	GET /retention                       preview event archival (read only)
@@ -55,7 +58,7 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	c.serviceRoutes(mux)
 	c.operatorRoutes(mux)
-	return mux
+	return c.refusingWritesOnceClosed(mux)
 }
 
 // OperatorHandler mounts what operates the service, and none of HTTPHandler's
@@ -71,7 +74,22 @@ func (c *Client) HTTPHandler() http.Handler {
 func (c *Client) OperatorHandler() http.Handler {
 	mux := http.NewServeMux()
 	c.operatorRoutes(mux)
-	return mux
+	return c.refusingWritesOnceClosed(mux)
+}
+
+// refusingWritesOnceClosed serves mux, and refuses what writes once the client
+// is closed.
+func (c *Client) refusingWritesOnceClosed(mux http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Whatever writes is a POST. Another instance can take it.
+		if r.Method == http.MethodPost {
+			if err := c.refused(r.Context()); err != nil {
+				apiError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (c *Client) serviceRoutes(mux *http.ServeMux) {
@@ -111,6 +129,9 @@ func (c *Client) operatorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /effects/resolve", c.apiResolveEffect)
 	mux.HandleFunc("GET /dead_letters", c.apiDeadLetters)
 	mux.HandleFunc("POST /dead_letters/{id}/redrive", c.apiRedrive)
+	mux.HandleFunc("GET /dead_letters/dismissed", c.apiDismissedDeadLetters)
+	mux.HandleFunc("POST /dead_letters/{id}/dismiss", c.apiDismiss)
+	mux.HandleFunc("GET /retries", c.apiRetries)
 	mux.HandleFunc("POST /shred", c.apiShred)
 	mux.HandleFunc("POST /projections/{name}/rebuild", c.apiRebuild)
 	mux.HandleFunc("POST /runners/{name}/skip", c.apiSkip)

@@ -31,7 +31,7 @@ import (
 // unless a case is about racing. So a schedule replays exactly, and its name
 // is all it takes:
 //
-//	go test . -run 'TestResourceEndingRecovery/sqlite/fault_schedules/schedules/replay_safe=false/crash_at_12$' -v
+//	go test . -run 'TestResourceFaultSchedules$/sqlite/crash_at_12$' -v
 //
 // A failure logs the trace: logical times, controllers, points and attempt
 // names, and no identity, spec, handle or error text.
@@ -41,7 +41,11 @@ const (
 	faultBudget = 3 * time.Minute // start_timeout, longer than an abandoned claim
 )
 
-var errKilled = errors.New("the controller was killed")
+// errKilled is every answer that a killed controller gets. A live one tries to
+// record what a call established for resourceClaimMargin, in real time, and
+// errResourceAnswer ends that: a dead one tries nothing. Those tries are the
+// subject of TestAProvenRefusalSurvivesALostCommit.
+var errKilled = fmt.Errorf("the controller was killed: %w", errResourceAnswer)
 
 // childDoneCommand has the parent record that it was told its child is done.
 type childDoneCommand struct{ CommandBase }
@@ -657,22 +661,26 @@ func startResourceTest(t testing.TB, ctx context.Context, c *Client, every time.
 	return err
 }
 
-func testResourceFaults(t *testing.T, store e2e.ResourceStore) {
-	t.Run("schedules", func(t *testing.T) {
+// The schedules are two tests, so that shards of this package can share them.
+func TestResourceFaultSchedules(t *testing.T) { testResourceFaults(t, false) }
+
+// The same life with a driver whose starts are safe to replay.
+func TestResourceFaultSchedulesReplaySafe(t *testing.T) { testResourceFaults(t, true) }
+
+func testResourceFaults(t *testing.T, replay bool) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		// So many schedules run at once, each on a database that no other
 		// uses meanwhile. More do not make SQLite faster, and take the
 		// processor from tests that measure time.
 		workers := 6
-		if store.DB != nil {
+		if store.Postgres() {
 			workers = 8
 		}
 		stores := make(chan e2e.ResourceStore, workers)
 		for range workers {
 			stores <- store.Another(t)
 		}
-		for _, replay := range []bool{false, true} {
-			t.Run(fmt.Sprintf("replay safe=%v", replay), func(t *testing.T) { testFaultSchedules(t, stores, replay) })
-		}
+		testFaultSchedules(t, stores, replay)
 	})
 }
 

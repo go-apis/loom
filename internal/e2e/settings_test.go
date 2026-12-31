@@ -58,7 +58,7 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 
 	// no reason: refused, and nothing changed or recorded
 	for _, reason := range []string{"", "   "} {
-		if _, err := cli.SetSetting(smith, "forge", "strike_cap", 5, reason); !errors.Is(err, loom.ErrNoReason) {
+		if _, err := cli.SetSettingRevision(smith, "forge", "strike_cap", 5, reason); !errors.Is(err, loom.ErrNoReason) {
 			t.Errorf("a change with reason %q: %v, want ErrNoReason", reason, err)
 		}
 	}
@@ -71,10 +71,10 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 
 	// with a reason: stored with who, when, why and the old value
 	began := time.Now().Add(-time.Second)
-	if _, err := cli.SetSetting(smith, "forge", "strike_cap", 5, "the new anvil takes more"); err != nil {
+	if _, err := cli.SetSettingRevision(smith, "forge", "strike_cap", 5, "the new anvil takes more"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cli.SetSetting(jones, "forge", "strike_cap", 8, "rush order"); err != nil {
+	if _, err := cli.SetSettingRevision(jones, "forge", "strike_cap", 8, "rush order"); err != nil {
 		t.Fatal(err)
 	}
 	value, err := cli.SettingValue(ctx, "forge", "strike_cap")
@@ -99,10 +99,10 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 	}
 
 	// every namespace, then one namespace's own, then a reset
-	if _, err := cli.SetSetting(smith, loom.EveryNamespace, "heat", "hot", "winter"); err != nil {
+	if _, err := cli.SetSettingRevision(smith, loom.EveryNamespace, "heat", "hot", "winter"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cli.SetSetting(smith, "foundry", "heat", "cold", "the foundry is resting"); err != nil {
+	if _, err := cli.SetSettingRevision(smith, "foundry", "heat", "cold", "the foundry is resting"); err != nil {
 		t.Fatal(err)
 	}
 	for ns, want := range map[string]struct {
@@ -115,10 +115,10 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 			t.Errorf("heat in %s: %q from %s (%v), want %q from %s", ns, heat, v.From, err, want.heat, want.from)
 		}
 	}
-	if _, err := cli.ResetSetting(smith, "foundry", "heat", ""); !errors.Is(err, loom.ErrNoReason) {
+	if _, err := cli.ResetSettingRevision(smith, "foundry", "heat", ""); !errors.Is(err, loom.ErrNoReason) {
 		t.Errorf("a reset with no reason: %v", err)
 	}
-	if _, err := cli.ResetSetting(jones, "foundry", "heat", "work is back"); err != nil {
+	if _, err := cli.ResetSettingRevision(jones, "foundry", "heat", "work is back"); err != nil {
 		t.Fatal(err)
 	}
 	if heat, _ := clockgen.SettingHeat(ctx, cli, "foundry"); heat != clockgen.HeatHot {
@@ -140,12 +140,12 @@ func TestSettingChangeNeedsAReason(t *testing.T) {
 		"an int for a bool":        {"forge_open", 1, "is a bool"},
 		"a setting never declared": {"anvil_colour", "black", "declares no setting"},
 	} {
-		if _, err := cli.SetSetting(smith, "forge", c.setting, c.value, "trying"); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := cli.SetSettingRevision(smith, "forge", c.setting, c.value, "trying"); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want an error saying %q", name, err, c.want)
 		}
 	}
 	// a whole number given as a float is an int; the list reads them all
-	if _, err := cli.SetSetting(smith, "forge", "strike_cap", float64(4), "from JSON"); err != nil {
+	if _, err := cli.SetSettingRevision(smith, "forge", "strike_cap", float64(4), "from JSON"); err != nil {
 		t.Errorf("a whole float for an int: %v", err)
 	}
 	all, err := cli.Settings(ctx, "forge")

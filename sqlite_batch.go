@@ -18,7 +18,7 @@ func sqliteFoldKeys(ctx context.Context, tx Tx, service, entity string, nss []st
 	if err != nil {
 		return nil, err
 	}
-	return tx.Query(ctx, `SELECT e.namespace,e.id,e.data
+	return tx.Query(ctx, `SELECT e.namespace,e.id,e.data,e.updated_at
  FROM json_each($3) k CROSS JOIN loom_entities e
  WHERE e.service=$1 AND e.entity_type=$2 AND e.namespace=k.value->>0 AND e.id=k.value->>1`, service, entity, string(data))
 }

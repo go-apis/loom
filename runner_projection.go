@@ -102,6 +102,12 @@ func (c *Client) projectionStep(p *ProjectionDef, pos *runnerPos) func(ctx conte
 			// start clean and commit only the events before the failure
 			tx.Rollback(ctx)
 			pos.forget()
+			if err == errKeyReplaced {
+				// not the event's fault: read it again with the key there is
+				c.clearKeyCache()
+				c.fan.flush()
+				return 1, nil
+			}
 			return 0, c.haltProjection(ctx, p, from, pos.persisted, events[:i], events[i], err)
 		}
 
@@ -244,7 +250,7 @@ func (c *Client) haltProjection(ctx context.Context, p *ProjectionDef, from, per
 			step_seq      = EXCLUDED.step_seq,
 			updated_at    = now()
 		RETURNING attempts`,
-		c.reg.Service, runner, seq, failing.GlobalSeq, cause.Error(), storedTrace(ctx)).Scan(&attempts)
+		c.reg.Service, runner, seq, failing.GlobalSeq, keptText(c.hideEvent(failing, cause)), storedTrace(ctx)).Scan(&attempts)
 	if err != nil {
 		return errors.Join(cause, err)
 	}
@@ -261,6 +267,11 @@ func (c *Client) haltProjection(ctx context.Context, p *ProjectionDef, from, per
 // (TableDef.Indexes), built CONCURRENTLY by Migrate — survive the rebuild,
 // and other services sharing the table keep their rows.
 func (c *Client) Rebuild(ctx context.Context, projection string) error {
+	ctx, leave, err := c.enter(ctx, "rebuild")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	var def *ProjectionDef
 	for _, p := range c.reg.Projections {
 		if p.Name == projection {
@@ -313,6 +324,11 @@ var ErrNotStalled = errors.New("loom: projection is not stalled")
 // runner is the projection's name, with or without the "projection:"
 // prefix. Returns the skipped event's global_seq.
 func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) {
+	ctx, leave, err := c.enter(ctx, "skip stalled")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	name := strings.TrimPrefix(runner, "projection:")
 	var def *ProjectionDef
 	for _, p := range c.reg.Projections {
@@ -349,20 +365,25 @@ func (c *Client) SkipStalled(ctx context.Context, runner string) (int64, error) 
 		return 0, err
 	}
 
-	evts, err := c.readLog(ctx, tx, failingSeq-1, 1)
+	evts, err := c.readLogFor(ctx, tx, failingSeq-1, 1)
 	if err != nil {
 		return 0, err
 	}
 	if len(evts) == 0 || evts[0].GlobalSeq != failingSeq {
 		return 0, fmt.Errorf("loom: %s stalled at seq %d, which is not in the log", runner, failingSeq)
 	}
-	evt, err := c.decodeEvent(evts[0])
+	evt, err := c.decodeEvent(ctx, evts[0])
 	if err != nil { // undecodable is one way to stall: park the raw payload
 		raw := *evts[0]
 		raw.Data = json.RawMessage(raw.raw)
 		evt = &raw
 	}
-	if err := c.parkOn(withStoredTrace(ctx, stall), tx, runner, evt, errors.New(lastError), attempts); err != nil {
+	known, _, _, err := c.loggedValues(ctx, tx, failingSeq, evt.Type, evt.AggregateID)
+	if err != nil {
+		return 0, err
+	}
+	lastError, _ = storedTexts(lastError, nil, known != nil, known)
+	if err := c.parkOn(withStoredTrace(ctx, stall), tx, runner, evt, errors.New(lastError), attempts, 0); err != nil {
 		return 0, err
 	}
 	if err := saveCheckpoint(ctx, tx, c.reg.Service, runner, failingSeq); err != nil {

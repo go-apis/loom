@@ -13,9 +13,9 @@ import (
 	"github.com/google/uuid"
 )
 
-// newCommand is an empty command of the type named, nil for one the service
+// apiCommand is an empty command of the type named, nil for one the service
 // does not declare.
-func (c *Client) newCommand(name string) Command {
+func (c *Client) apiCommand(name string) Command {
 	if _, def := c.reg.aggregateForCommand(name); def != nil {
 		return def.New()
 	}
@@ -30,7 +30,7 @@ func (c *Client) newCommand(name string) Command {
 
 func (c *Client) apiDispatch(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	cmd := c.newCommand(name)
+	cmd := c.apiCommand(name)
 	if cmd == nil {
 		apiError(w, http.StatusNotFound, fmt.Sprintf("unknown command %s", name))
 		return

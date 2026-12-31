@@ -51,21 +51,22 @@ type Change struct {
 // the client closes. To resume after that, read on from the last GlobalSeq
 // with QueryLog.
 func (c *Client) WatchChanges(ctx context.Context, filter ChangeFilter) (changes <-chan Change, err error) {
-	c.owned(ctx, func(ctx context.Context) { changes, err = c.watchChanges(ctx, filter) })
+	c.asOwned(ctx, func(ctx context.Context) { changes, err = c.watchChanges(ctx, filter) })
 	return changes, err
 }
 
 func (c *Client) watchChanges(ctx context.Context, filter ChangeFilter) (<-chan Change, error) {
-	if !c.work.enter() {
-		return nil, ErrClosed
+	ctx, leave, err := c.enter(ctx, "watch changes")
+	if err != nil {
+		return nil, err
 	}
-	ctx, end := c.work.bind(ctx)
+	ctx, end := c.untilClose(ctx)
 	// Registered before the head is read: a commit in between leaves a wake.
 	wake, unwatch := c.watchLog()
 	stop := func() {
 		unwatch()
 		end()
-		c.work.leave()
+		leave()
 	}
 	cursor, err := c.maxLogSeq(ctx)
 	if err != nil {

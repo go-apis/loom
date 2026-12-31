@@ -788,7 +788,7 @@ func runbookParked(t *testing.T, steps []*runbookStep) {
 }
 
 func runbookStaleClaim(t *testing.T, steps []*runbookStep) {
-	p := newProcedure(t, steps, startWithin(15*time.Second)).bound()
+	p := newProcedure(t, steps).bound()
 	reached, resume := make(chan struct{}, 1), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
@@ -804,7 +804,17 @@ func runbookStaleClaim(t *testing.T, steps []*runbookStep) {
 	}
 	p.open()
 	p.start()
+	from := time.Now()
+	time.Sleep(3 * loom.LoopSoon) // the new controller has had its turns
+	if r, _ := p.attempt(1); r.Status != "starting" || r.ClaimEpoch != before.ClaimEpoch {
+		t.Fatalf("%+v was taken over while its claim is live", r)
+	}
+	const longest = 65 * time.Second // of any claim: a minute and 5s
+	if !p.passed(1, "lease_until", longest, true) {
+		t.Fatal("the dead controller's claim is gone")
+	}
 	p.becomes(1, loom.ResourceRunning)
+	p.inTime("the takeover", from, longest)
 	after, _ := p.attempt(1)
 	if after.ClaimEpoch <= before.ClaimEpoch || after.Outside != before.Outside {
 		t.Fatalf("%+v after %+v", after, before)
@@ -916,15 +926,12 @@ func runbookAfterResolution(t *testing.T, steps []*runbookStep) {
 }
 
 func runbookResolution(t *testing.T, steps []*runbookStep) {
-	p := newProcedure(t, steps, startWithin(15*time.Second)).bound()
+	p := newProcedure(t, steps).bound()
 	p.driver.lost.Store(true)
 	p.start()
 	p.take()
-	p.until("the start to need an operator", func() bool {
-		r, _ := p.attempt(1)
-		p.name(r)
-		return r.NextAction == loom.ResourceActionResolve && r.Status == "unknown"
-	})
+	p.overdue(1)
+	p.becomes(1, "unknown")
 	p.holds.Store(false)
 	p.do(1, `status="unknown" next="resolve"`)
 	p.vars["EVIDENCE"] = "case-1"

@@ -34,15 +34,23 @@ var ErrStarted = errors.New("loom: client start in progress or already started")
 // Start launches the relay and every runner after initialization succeeds.
 // Safe on every instance: advisory locks elect active workers per service.
 // Call once per client with an application-lifetime context, not a request
-// context. Cancel that context to stop work, and call Close to wait until it
-// has stopped; use a new client to restart.
+// context. Close stops the work and says when it has ended. Canceling that
+// context stops it as well, without a word. Use a new client to restart. A
+// Start that is under way when Close is called returns ErrClosed.
 // On PostgreSQL it refuses a pool whose MaxConns is too small for what this
 // client keeps and works with, and names the least that is enough.
 func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
-	if !c.work.enter() {
-		return ErrClosed
+	// Counted, so a Close meanwhile waits for what this launches.
+	ctx, _, err = c.enter(ctx, "start")
+	if err != nil {
+		return err
 	}
-	defer c.work.leave()
+	// Last of all: if Close overtook a Start that launched everything, that
+	// work and the controller lock are Close's to end, as after any Start.
+	defer func() { err = c.work.leaveStart(err) }()
+	if c.isolated != nil {
+		return errors.New("loom: a replay client is not started: its replay runs it")
+	}
 	if c.stepped {
 		return errors.New("loom: a loomtest stepper's client is polled by its caller: do not start it")
 	}
@@ -54,17 +62,17 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 			c.started.Store(false)
 		}
 	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	// Subscriptions may partially register before a later one fails. Cancel
 	// their lifetime on failure, even when the caller's context stays alive.
-	ctx, cancel := c.work.bind(ctx)
+	ctx, cancel := c.untilClose(ctx)
 	defer func() {
 		if err != nil {
 			cancel()
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// SQLite is single-process and must reject deploy generations before
 	// any initialization or worker can run.
 	if err := c.refuseMultiInstanceSQLite(); err != nil {
@@ -93,16 +101,24 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	if err := c.checkStoredResourceBinding(ctx); err != nil {
 		return err
 	}
+	openLocal, openForeign, err := c.findOpenDeliveries(ctx)
+	if err != nil {
+		return err
+	}
 	// the watchdog runs on the lease holder: a service watched for its
-	// dead letters or lag stands for the lease even with no local process
-	stands := c.watching() || slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
+	// dead letters or lag stands for the lease even with no local process,
+	// and so does one with deliveries that a build before it began
+	steps := slices.ContainsFunc(c.reg.Processes, func(p *ReactorDef) bool {
 		local, _ := c.splitSubscriptions(p)
 		return len(local) > 0
 	})
+	stands := c.watching() || openLocal || steps
 	c.resourcesBarred = c.resourceRunner && !c.usesResources() && c.registersLocalDriver()
-	if err := c.refuseSmallPool(stands); err != nil {
+	plan, err := c.planPool(ctx, stands)
+	if err != nil {
 		return err
 	}
+	c.shares = plan.open()
 	if err := c.refuseUnregisteredDrivers(ctx, held); err != nil {
 		return err
 	}
@@ -112,6 +128,9 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// a build older than an event type the store holds starts nothing: it
 	// could not decode what its runners would read (floor.go)
 	if err := c.checkFloor(ctx); err != nil {
+		return err
+	}
+	if err := c.keepVersionFloor(ctx); err != nil {
 		return err
 	}
 
@@ -132,8 +151,16 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 				return err
 			}
 		}
-		if len(foreign) > 0 {
+		if len(foreign) > 0 || contains(openForeign, p.Name) {
 			if err := c.subscribeForeignWhenReady(ctx, p, foreign, initialized); err != nil {
+				return err
+			}
+		}
+	}
+	for _, name := range openForeign {
+		// a process that is gone: what the bus still owes it is held
+		if c.process(name) == nil && c.holdsRemovedLoops() {
+			if err := c.subscribeForeignWhenReady(ctx, &ReactorDef{Name: name}, nil, initialized); err != nil {
 				return err
 			}
 		}
@@ -152,8 +179,8 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 	// them starts: a relay started first read a nil beaten as "no beat
 	// to wait for", and raced with its write.
 	c.StartRelay(ctx, poll)
-	c.goWorker(func() { c.runInstances(ctx, poll, c.beatReady()) })
-	c.startTimerRunner(ctx, poll)
+	c.goWork(ctx, "instance beat", func(ctx context.Context) { c.runInstances(ctx, poll, c.beatReady()) })
+	c.startTimerRunner(ctx, poll, plan.timers)
 	c.startBatchRunner(ctx, poll)
 	loopDone := c.startLoopRunner(ctx)
 	var resourcesDone <-chan struct{}
@@ -165,35 +192,26 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 		c.startResourcesOnce(ctx, poll, stands)
 	}
 	if resourceLock != nil {
-		c.goWorker(func() {
-			<-ctx.Done()
-			if loopDone != nil {
-				<-loopDone
-			}
-			if resourcesDone != nil {
-				<-resourcesDone
-			}
-			_ = resourceLock.Close()
-		})
+		c.work.keepLock(ctx, resourceLock, loopDone, resourcesDone)
 	}
 	if c.pool != nil {
-		c.goWorker(func() { c.listenLoop(ctx) })
+		c.goWork(ctx, "listener", c.listenLoop)
 	}
 
 	c.fan.setHead(head)
-	c.goWorker(func() { c.runReader(ctx, poll) })
+	c.goWork(ctx, "log reader", func(ctx context.Context) { c.runReader(ctx, poll) })
 	if c.hasRetainedSeries() {
-		c.goWorker(func() { c.runSeriesMaintenance(ctx, time.Hour) })
+		c.goWork(ctx, "series maintenance", func(ctx context.Context) { c.runSeriesMaintenance(ctx, time.Hour) })
 	}
 	if c.hasRetention() {
-		c.goWorker(func() { c.runRetention(ctx, retentionSweepEvery) })
+		c.goWork(ctx, "retention", func(ctx context.Context) { c.runRetention(ctx, retentionSweepEvery) })
 	}
 
 	for _, p := range c.reg.Projections {
 		runner := "projection:" + p.Name
 		rw := c.fan.register(runner, p.Events)
 		pos := c.track(newRunnerPos(runner, rw))
-		c.goWorker(func() { c.runLogLoop(ctx, runner, poll, rw, c.projectionStep(p, pos)) })
+		c.goWork(ctx, runner, func(ctx context.Context) { c.runLogLoop(ctx, runner, poll, rw, c.projectionStep(p, pos)) })
 	}
 	for _, p := range c.reg.Processes {
 		local, _ := c.splitSubscriptions(p)
@@ -201,17 +219,20 @@ func (c *Client) Start(ctx context.Context, poll time.Duration) (err error) {
 			runner := "process:" + p.Name
 			rw := c.fan.register(runner, local)
 			pos := c.track(newRunnerPos(runner, rw))
-			c.goWorker(func() { c.runLogLoop(ctx, runner, poll, rw, c.processStep(p, local, pos)) })
+			c.goWork(ctx, runner, func(ctx context.Context) { c.runLogLoop(ctx, runner, poll, rw, c.processStep(p, local, pos)) })
 		}
 	}
 	// the positions runners reach by passing events they do not
 	// subscribe to are written for all of them at once (runner_checkpoint_flush.go)
-	c.goClockWorker(ctx, c.runCheckpointFlusher)
+	c.goClocked(ctx, "checkpoints", c.runCheckpointFlusher)
 	if stands {
-		c.goClockWorker(ctx, func(ctx context.Context) { c.runElection(ctx, c.processLead(), poll) })
+		if !steps {
+			c.goWork(ctx, "open deliveries", func(ctx context.Context) { c.runOpenDeliveries(ctx, poll) })
+		}
+		c.goClocked(ctx, "process lease", func(ctx context.Context) { c.runElection(ctx, c.processLead(), poll) })
 	}
 	if c.watching() {
-		c.goWorker(func() { c.runWatchdog(ctx, poll) })
+		c.goWork(ctx, "watchdog", func(ctx context.Context) { c.runWatchdog(ctx, poll) })
 	}
 	return nil
 }
@@ -235,7 +256,7 @@ func (c *Client) runSeriesMaintenance(ctx context.Context, every time.Duration) 
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		if err := c.MaintainSeries(ctx); err != nil && ctx.Err() == nil {
+		if err := c.maintainSeries(ctx); err != nil && ctx.Err() == nil {
 			c.log.ErrorContext(ctx, "series maintenance failed", "error", err)
 		}
 		select {

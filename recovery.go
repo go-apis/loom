@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -25,7 +26,8 @@ type RecoveryManifest struct {
 }
 
 // RecoveryStream records the expected version, canonical state digest and known
-// key erasure of one stream at the cut.
+// key erasure of one stream at the cut. A stream that got new personal data after
+// its erasure has a new key: what is older than the key counts as erased.
 type RecoveryStream struct {
 	ID          uuid.UUID `json:"id"`
 	Version     int       `json:"version"`
@@ -92,7 +94,7 @@ func checkRecovery(ctx context.Context, cfg Config, isolatedRestore string, m Re
 		return "invalid_request"
 	}
 	report.Watermark = m.Watermark
-	c := &Client{reg: cfg.Registry, pool: cfg.DB, keys: cfg.Keys, archiveStore: cfg.ArchiveStore, keyHomes: map[string]string{}}
+	c := &Client{reg: cfg.Registry, pool: cfg.DB, keys: cfg.Keys, archiveStore: cfg.ArchiveStore, deks: map[string]*dataKey{}, keyHomes: map[string]string{}}
 	if c.pool == nil {
 		if !filepath.IsAbs(isolatedRestore) || isolatedRestore != cfg.SQLitePath {
 			return "target_mismatch"
@@ -152,18 +154,17 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 	if err != nil {
 		return "read_failed"
 	}
-	var wrapped []byte
-	err = q.QueryRow(ctx, "SELECT wrapped_dek FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3", m.Service, home, s.ID).Scan(&wrapped)
+	key := recoveryKey{data: dataKey{namespace: home}}
+	err = q.QueryRow(ctx, "SELECT wrapped_dek,created_at,COALESCE(minted_after,-1) FROM loom_keys WHERE service=$1 AND namespace=$2 AND stream_id=$3", m.Service, home, s.ID).
+		Scan(&key.wrapped, &key.data.created, &key.data.mintedAfter)
 	if err != nil && !errors.Is(err, ErrNoRows) {
 		return "read_failed"
 	}
-	if s.Erased && err == nil {
-		return "erasure_failed"
-	}
+
 	a := c.reg.aggregateDef(m.Aggregate)
 	states := [2]AggregateState{a.NewState(), a.NewState()}
-	key := recoveryKey{wrapped: wrapped}
-	version, from := 0, 0
+	var cold verifyBlock
+	version, after, from := 0, int64(0), 0
 	erasedBefore := report.FieldsErased
 	if a.FormerRecord != nil {
 		var state []byte
@@ -174,7 +175,7 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 		case err != nil:
 			return "read_failed"
 		default:
-			state, reason := key.openFields(ctx, c, m.Namespace, s, state, a.StatePII, report)
+			state, reason := key.openFields(ctx, c, q, m.Namespace, s, state, a.StatePII, sealedWhen{}, report)
 			if reason != "" {
 				return reason
 			}
@@ -186,76 +187,70 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 			version = from
 		}
 	}
-
-	rows, err := q.Query(ctx, `SELECT e.global_seq,e.version,e.type,e.schema_version,e.archive_state,CASE WHEN e.archive_state<>1 THEN e.data END,
- a.packed,coalesce(a.raw_bytes,0),a.seq IS NULL FROM loom_events e LEFT JOIN loom_event_archive a ON a.seq=e.global_seq WHERE `+replayStream+` AND e.global_seq<=$5 ORDER BY e.global_seq`, m.Service, m.Namespace, m.Aggregate, s.ID, m.Watermark)
-	if err != nil {
-		return "read_failed"
-	}
-	defer rows.Close()
-	var cold verifyBlock
-	for rows.Next() {
-		var row verifyRow
-		var v, sv, location int
-		var kind string
-		var data []byte
-		if rows.Scan(&row.seq, &v, &kind, &sv, &location, &data, &row.payload, &row.rawSize, &row.missing) != nil {
+	for more := true; more; {
+		page, err := recoveryPage(ctx, q, m, s, after)
+		if err != nil {
 			return "read_failed"
 		}
-		// a former record's own events are in the baseline; their
-		// archives are still checked
-		if v > from {
-			version++
-			if version != v || v > s.Version {
-				return "incomplete_history"
+		more = len(page) == replayBatch
+		for _, row := range page {
+			after = row.seq
+			// a former record's own events are in the baseline; their
+			// archives are still checked
+			if row.version > from {
+				version++
+				if version != row.version || row.version > s.Version {
+					return "incomplete_history"
+				}
 			}
-		}
-		switch location {
-		case 1:
-			var reason string
-			remote := len(row.payload) > 0 && row.payload[0] == remoteVersion
-			data, reason = c.verifyArchiveRow(ctx, row, remote, &cold, &ArchiveVerification{})
+			data := row.data
+			switch row.location {
+			case 1:
+				var reason string
+				remote := len(row.payload) > 0 && row.payload[0] == remoteVersion
+				data, reason = c.verifyArchiveRow(ctx, row.verifyRow, remote, &cold, &ArchiveVerification{})
+				if reason != "" {
+					return reason
+				}
+				report.ArchivesVerified++
+				if remote {
+					report.OffloadedVerified++
+				}
+			case 0, 2:
+				if !row.missing {
+					return "unexpected_archive"
+				}
+			default:
+				return "invalid_archive_state"
+			}
+			if row.version <= from {
+				report.EventsRead++
+				continue
+			}
+			def := c.reg.eventDef(row.kind)
+			if def == nil {
+				return "unknown_event"
+			}
+			data, reason := key.openFields(ctx, c, q, m.Namespace, s, data, def.PII, sealedWhen{seq: row.seq, at: row.at}, report)
 			if reason != "" {
 				return reason
 			}
-			report.ArchivesVerified++
-			if remote {
-				report.OffloadedVerified++
+			for _, state := range states {
+				payload, e := c.decode(ctx, row.kind, row.schema, bytes.Clone(data))
+				if e != nil || state.Fold(row.kind, payload) != nil {
+					return "replay_failed"
+				}
 			}
-		case 0, 2:
-			if !row.missing {
-				return "unexpected_archive"
-			}
-		default:
-			return "invalid_archive_state"
-		}
-		if v <= from {
 			report.EventsRead++
-			continue
 		}
-		def := c.reg.eventDef(kind)
-		if def == nil {
-			return "unknown_event"
-		}
-		data, reason := key.openFields(ctx, c, m.Namespace, s, data, def.PII, report)
-		if reason != "" {
-			return reason
-		}
-		for _, state := range states {
-			payload, e := c.decode(kind, sv, bytes.Clone(data))
-			if e != nil || state.Fold(kind, payload) != nil {
-				return "replay_failed"
-			}
-		}
-		report.EventsRead++
-	}
-	if rows.Err() != nil {
-		return "read_failed"
 	}
 	if version != s.Version {
 		return "incomplete_history"
 	}
 	if s.Erased && erasedBefore == report.FieldsErased {
+		if key.wrapped != nil { // it opens what should be erased, or nothing
+			return "erasure_failed"
+		}
 		return "erasure_unexercised"
 	}
 	first, err := replayDocument(states[0])
@@ -275,11 +270,34 @@ func (c *Client) recoveryStream(ctx context.Context, q querier, m RecoveryManife
 	return ""
 }
 
-type recoveryKey struct {
-	wrapped, dek []byte
+type recoveryRow struct {
+	verifyRow
+	version, schema, location int
+	kind                      string
+	at                        time.Time
+	data                      []byte
 }
 
-func (k *recoveryKey) openFields(ctx context.Context, c *Client, namespace string, stream RecoveryStream, data []byte, fields []string, report *RecoveryReport) ([]byte, string) {
+// recoveryPage reads the next events of a stream. The rows are closed before
+// they are used, since an erased field can take another query.
+func recoveryPage(ctx context.Context, q querier, m RecoveryManifest, s RecoveryStream, after int64) ([]recoveryRow, error) {
+	rows, err := q.Query(ctx, `SELECT e.global_seq,e.version,e.type,e.schema_version,e.at,e.archive_state,CASE WHEN e.archive_state<>1 THEN e.data END,
+ a.packed,coalesce(a.raw_bytes,0),a.seq IS NULL FROM loom_events e LEFT JOIN loom_event_archive a ON a.seq=e.global_seq WHERE `+replayStream+` AND e.global_seq<=$5 AND e.global_seq>$6 ORDER BY e.global_seq LIMIT $7`,
+		m.Service, m.Namespace, m.Aggregate, s.ID, m.Watermark, after, replayBatch)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(from ScanRow) (r recoveryRow, err error) {
+		return r, from.Scan(&r.seq, &r.version, &r.kind, &r.schema, &r.at, &r.location, &r.data, &r.payload, &r.rawSize, &r.missing)
+	})
+}
+
+type recoveryKey struct {
+	wrapped []byte // nil if the stream has no key
+	data    dataKey
+}
+
+func (k *recoveryKey) openFields(ctx context.Context, c *Client, q querier, namespace string, stream RecoveryStream, data []byte, fields []string, when sealedWhen, report *RecoveryReport) ([]byte, string) {
 	if len(fields) == 0 {
 		return data, ""
 	}
@@ -301,24 +319,29 @@ func (k *recoveryKey) openFields(ctx context.Context, c *Client, namespace strin
 	if sealed == 0 {
 		return data, ""
 	}
-	if !stream.Erased && k.dek == nil {
-		if k.wrapped == nil || c.keys == nil {
-			return nil, "key_unavailable"
+	var key *dataKey // none if the stream is erased, and has got no new data
+	if k.wrapped != nil || !stream.Erased {
+		if k.data.dek == nil {
+			if k.wrapped == nil || c.keys == nil {
+				return nil, "key_unavailable"
+			}
+			dek, err := c.keys.Unwrap(ctx, k.wrapped)
+			if err != nil || len(dek) != 32 {
+				return nil, "key_unavailable"
+			}
+			k.data.dek = dek
 		}
-		key, err := c.keys.Unwrap(ctx, k.wrapped)
-		if err != nil || len(key) != 32 {
-			return nil, "key_unavailable"
-		}
-		k.dek = key
+		key = &k.data
 	}
-	plain, err := openPIIFields(ctx, namespace, stream.ID, doc, fields, k.dek)
+	erased, err := c.openPIIFields(ctx, q, namespace, stream.ID, doc, fields, key, when)
 	if err != nil {
 		return nil, "decryption_failed"
 	}
-	if stream.Erased {
-		report.FieldsErased += sealed
-	} else {
-		report.FieldsDecrypted += sealed
+	report.FieldsErased += erased
+	report.FieldsDecrypted += sealed - erased
+	plain, err := json.Marshal(doc)
+	if err != nil {
+		return nil, "decryption_failed"
 	}
 	return plain, ""
 }

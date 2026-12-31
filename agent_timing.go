@@ -233,6 +233,11 @@ type AgentObservation struct {
 // A deadline change requires a matching agent wait. If the wait is gone,
 // ObserveAgent returns ErrWorkflowInactive.
 func (c *Client) ObserveAgent(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, observation AgentObservation) (bool, error) {
+	ctx, leave, err := c.enter(ctx, "observe agent")
+	if err != nil {
+		return false, err
+	}
+	defer leave()
 	if observation.Attempt < 1 || observation.JobID == "" {
 		return false, errors.New("loom: an agent observation requires an attempt and job ID")
 	}

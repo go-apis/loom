@@ -1,0 +1,6 @@
+round 1, load 6.30
+round 2, load 5.88
+round 3, load 9.66
+round 4, load 7.93
+round 5, load 9.84
+round 6, load 7.74

@@ -41,7 +41,9 @@ import "errors"
 
 // NotYet is the error a reaction returns when what it waits for has not
 // happened yet. reason says what it is waiting for; it is what the dead
-// letter reads if the wait runs out.
+// letter reads if the wait runs out. Until then Client.Retries, the API and
+// the console show it to operators, as they do an error: put no secret and no
+// personal data in it.
 func NotYet(reason string) error { return &notYetError{reason: reason} }
 
 // IsNotYet reports whether err is, or wraps, a NotYet.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"slices"
 
 	"github.com/google/uuid"
@@ -62,7 +61,7 @@ func (c *Client) keysFor(ctx context.Context, q querier, docs []piiDoc, seal boo
 	if len(refs) == 0 {
 		return ctx, nil
 	}
-	ring := make(map[streamRef][]byte, len(refs))
+	ring := make(map[streamRef]*dataKey, len(refs))
 	for batch := range slices.Chunk(refs, streamBatch) {
 		homes, err := c.keyHomesOf(ctx, q, batch)
 		if err != nil {
@@ -138,8 +137,8 @@ func (c *Client) keyHomesOf(ctx context.Context, q querier, refs []streamRef) ([
 
 // deksOf is the data key at each of homes, which may repeat. One that has
 // none is absent, unless create mints it.
-func (c *Client) deksOf(ctx context.Context, q querier, homes []streamRef, create bool) (map[streamRef][]byte, error) {
-	keys := make(map[streamRef][]byte, len(homes))
+func (c *Client) deksOf(ctx context.Context, q querier, homes []streamRef, create bool) (map[streamRef]*dataKey, error) {
+	keys := make(map[streamRef]*dataKey, len(homes))
 	var ask []streamRef
 	c.dekMu.Lock()
 	epoch := c.dekEpoch
@@ -165,20 +164,22 @@ func (c *Client) deksOf(ctx context.Context, q querier, homes []streamRef, creat
 		if _, err := rand.Read(dek); err != nil {
 			return nil, err
 		}
-		w, err := c.keys.Wrap(ctx, dek)
+		w, err := shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Wrap(ctx, dek) })
 		if err != nil {
 			return nil, err
 		}
 		minted[home] = dek
-		fresh = append(fresh, []any{c.reg.Service, home.namespace, home.id, w})
+		fresh = append(fresh, []any{c.reg.Service, home.namespace, home.id, w, c.reg.Service})
 	}
 	// not cached: they commit with what they seal
 	if err := insertKeys.query(ctx, q, fresh, func(row ScanRow) error {
 		var home streamRef
-		if err := row.Scan(&home.namespace, &home.id); err != nil {
+		key := &dataKey{}
+		if err := row.Scan(&home.namespace, &home.id, &key.mintedAfter); err != nil {
 			return err
 		}
-		keys[home] = minted[home]
+		key.dek, key.namespace = minted[home], home.namespace
+		keys[home] = key
 		return nil
 	}); err != nil {
 		return nil, err
@@ -188,14 +189,16 @@ func (c *Client) deksOf(ctx context.Context, q querier, homes []streamRef, creat
 	return keys, c.readDEKs(ctx, q, lost, keys, epoch)
 }
 
+// Appends commit in the order of global_seq (lockLog), so whatever has at
+// most minted_after was sealed before the key was there to seal it (dek).
 var insertKeys = rowInsert{
-	into: `INSERT INTO loom_keys (service, namespace, stream_id, wrapped_dek)`,
-	row:  `(?, ?, ?, ?)`,
-	tail: `ON CONFLICT DO NOTHING RETURNING namespace, stream_id`,
+	into: `INSERT INTO loom_keys (service, namespace, stream_id, wrapped_dek, minted_after)`,
+	row:  `(?, ?, ?, ?, (SELECT COALESCE(max(global_seq), 0) FROM loom_events WHERE service=?))`,
+	tail: `ON CONFLICT DO NOTHING RETURNING namespace, stream_id, minted_after`,
 }
 
 // readDEKs adds the stored keys of homes to keys.
-func (c *Client) readDEKs(ctx context.Context, q querier, homes []streamRef, keys map[streamRef][]byte, epoch uint64) error {
+func (c *Client) readDEKs(ctx context.Context, q querier, homes []streamRef, keys map[streamRef]*dataKey, epoch uint64) error {
 	if len(homes) == 0 {
 		return nil
 	}
@@ -206,16 +209,17 @@ func (c *Client) readDEKs(ctx context.Context, q querier, homes []streamRef, key
 	type stored struct {
 		home        streamRef
 		wrapped     []byte
+		key         dataKey
 		uncommitted bool
 	}
 	var found []stored
 	rows, err := q.Query(ctx, `
-		SELECT namespace, stream_id, wrapped_dek, `+c.keyUncommittedSQL("loom_keys")+`
+		SELECT namespace, stream_id, wrapped_dek, created_at, COALESCE(minted_after, -1), `+c.keyUncommittedSQL("loom_keys")+`
 		FROM `+want+` CROSS JOIN loom_keys
 		WHERE service=$1 AND namespace=w_ns AND stream_id=w_id`, args...)
 	if err := eachRow(rows, err, func(row ScanRow) error {
 		var s stored
-		if err := row.Scan(&s.home.namespace, &s.home.id, &s.wrapped, &s.uncommitted); err != nil {
+		if err := row.Scan(&s.home.namespace, &s.home.id, &s.wrapped, &s.key.created, &s.key.mintedAfter, &s.uncommitted); err != nil {
 			return err
 		}
 		found = append(found, s)
@@ -223,14 +227,19 @@ func (c *Client) readDEKs(ctx context.Context, q querier, homes []streamRef, key
 	}); err != nil {
 		return err
 	}
+	if refused, _ := ctx.Value(keyRefused{}).(*unwrapError); refused != nil && len(found) > 0 {
+		return refused
+	}
 	for _, s := range found {
-		dek, err := c.keys.Unwrap(ctx, s.wrapped)
+		dek, err := shielded(ctx, c.log, "the KeyWrapper", func() ([]byte, error) { return c.keys.Unwrap(ctx, s.wrapped) })
 		if err != nil {
-			return fmt.Errorf("loom: unwrap data key for %s/%s: %w", s.home.namespace, s.home.id, err)
+			return &unwrapError{wrapf("loom: unwrap data key for %s/%s: %w", s.home.namespace, s.home.id, err)}
 		}
-		keys[s.home] = dek
+		key := s.key
+		key.dek, key.namespace = dek, s.home.namespace
+		keys[s.home] = &key
 		if !s.uncommitted && !inTransaction(ctx) {
-			c.cacheDEK(s.home.cacheKey(), dek, epoch)
+			c.cacheDEK(s.home.cacheKey(), &key, epoch)
 		}
 	}
 	return nil

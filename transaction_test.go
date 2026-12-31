@@ -144,56 +144,56 @@ func writeNote(ns string, id uuid.UUID, text string) *txnWriteNote {
 	return &txnWriteNote{CommandBase: CommandBase{Namespace: ns, AggregateID: id}, Text: text}
 }
 
-// countedStorage counts the statements it is given, a savepoint as one.
-type countedStorage struct {
+// txnCountedStorage counts the statements it is given, a savepoint as one.
+type txnCountedStorage struct {
 	Storage
 	n atomic.Int64
 }
 
-func (s *countedStorage) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+func (s *txnCountedStorage) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
 	s.n.Add(1)
 	return s.Storage.Query(ctx, sql, args...)
 }
 
-func (s *countedStorage) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+func (s *txnCountedStorage) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
 	s.n.Add(1)
 	return s.Storage.QueryRow(ctx, sql, args...)
 }
 
-func (s *countedStorage) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+func (s *txnCountedStorage) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
 	s.n.Add(1)
 	return s.Storage.Exec(ctx, sql, args...)
 }
 
-func (s *countedStorage) Begin(ctx context.Context) (Tx, error) {
+func (s *txnCountedStorage) Begin(ctx context.Context) (Tx, error) {
 	tx, err := s.Storage.Begin(ctx)
-	return &countedTx{tx, &s.n}, err
+	return &txnCountedTx{tx, &s.n}, err
 }
 
-type countedTx struct {
+type txnCountedTx struct {
 	Tx
 	n *atomic.Int64
 }
 
-func (t *countedTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+func (t *txnCountedTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
 	t.n.Add(1)
 	return t.Tx.Query(ctx, sql, args...)
 }
 
-func (t *countedTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
+func (t *txnCountedTx) QueryRow(ctx context.Context, sql string, args ...any) ScanRow {
 	t.n.Add(1)
 	return t.Tx.QueryRow(ctx, sql, args...)
 }
 
-func (t *countedTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
+func (t *txnCountedTx) Exec(ctx context.Context, sql string, args ...any) (CommandTag, error) {
 	t.n.Add(1)
 	return t.Tx.Exec(ctx, sql, args...)
 }
 
-func (t *countedTx) Begin(ctx context.Context) (Tx, error) {
+func (t *txnCountedTx) Begin(ctx context.Context) (Tx, error) {
 	t.n.Add(1)
 	tx, err := t.Tx.Begin(ctx)
-	return &countedTx{tx, t.n}, err
+	return &txnCountedTx{tx, t.n}, err
 }
 
 type txnFixture struct {
@@ -402,7 +402,7 @@ func (f *txnFixture) rollback(t *testing.T) {
 func (f *txnFixture) statements(t *testing.T) {
 	ctx := t.Context()
 	c := f.open(t)
-	counted := &countedStorage{Storage: c.db}
+	counted := &txnCountedStorage{Storage: c.db}
 	c.db = counted
 	count := func(run func()) int64 {
 		counted.n.Store(0)

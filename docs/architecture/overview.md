@@ -18,6 +18,30 @@ the symbol alongside its path when moving code.
 | `@allow` and `scope` syntax | [rules](../../sdl/rules.go) | `allowRule` |
 | What a rule may compare | [schema](../../schema/rules.go) | `checkConditions` |
 | Resource declarations | [schema](../../schema/resource.go) | `Resource` |
+| Loop and process versions | [schema](../../schema/version.go) | `Migration` |
+| Generated names that carry a version | [versions](../../gen/versions.go) | `lookMethods` |
+| Version of a delivery, and the reaction it runs with | [pin](../../workflow_attempt.go) | `beginDelivery` |
+| Refusal of an attempt whose delivery was moved or settled | [fence](../../workflow_attempt.go) | `fence` |
+| Which attempts at a delivery are under way | [attempts](../../workflow_attempt.go) | `renew` |
+| Who may delete a delivery's row | [drop](../../workflow_attempt.go) | `dropDelivery` |
+| What a statement reads of a stored letter, whatever its shape | [letters](../../stored_json.go) | `letterKey` |
+| What says that a delivery is settled, until its event is passed | [settle](../../workflow_attempt.go) | `closeDelivery` |
+| Deliveries under way when a leader takes the lease | [resume](../../workflow_delivery.go) | `resumeDeliveries` |
+| Dead letter of a delivery that no reaction fits | [hold](../../workflow_delivery.go) | `holdDelivery` |
+| Loop handler of an instance's version | [choice](../../workflow_version.go) | `ForVersion` |
+| Hold of an instance that no handler fits | [hold](../../workflow_hold.go) | `holdLook` |
+| No hold by a build that a newer one has replaced | [refusal](../../workflow_hold.go) | `newerAlive` |
+| Release by a build that has the handler | [release](../../workflow_hold.go) | `checkVersionHolds` |
+| Hold of an operation with a child that the build cannot run | [hold](../../operation_hold.go) | `askSupports` |
+| Migration of an operation's policy | [migration](../../operation_migration.go) | `MigrateOperation` |
+| Migration of an instance to another version | [migration](../../workflow_migration.go) | `MigrateWorkflow` |
+| Open work, token and records of an instance | [inspection](../../workflow_open.go) | `InspectWorkflow` |
+| Redrive of a dead letter as another version | [redrive](../../workflow_redrive.go) | `RedriveDeadLetterAs` |
+| Open work at each version | [counts](../../workflow_hold.go) | `WorkflowVersions` |
+| Deliveries without a recorded version that are still open | [traces](../../workflow_delivery.go) | `unrecordedDeliveriesSQL` |
+| Version of a new loop instance | [pin](../../workflow_version.go) | `newLoopVersion` |
+| Floor against a Loom that does not read versions | [floor](../../floor.go) | `keepVersionFloor` |
+| Floor against a Loom that does not read migrated policies | [floor](../../floor.go) | `keepPolicyFloor` |
 | Resource constants and their collisions | [resources](../../gen/resources.go) | `addResourceConstants` |
 | Merge preflight and staging | [repair](../../cmd/loom/merge.go) | `runMerge` |
 | Verify against fresh inputs before staging | [repair](../../cmd/loom/merge.go) | `verifyRepair` |
@@ -43,6 +67,8 @@ limits separate from normal project loading. For schema branches see
 | Series rows in a unit | [series dispatch](../../series_dispatch.go) | `handleSeriesAppend` |
 | Importing a setting's earlier values | [setting seed](../../setting_seed.go) | `SeedSetting` |
 | Aggregate state | [fold](../../db_fold.go) | `loadState` |
+| Snapshot backfill and rebuild | [backfill](../../snapshot_backfill.go) | `BackfillSnapshots` |
+| Operator snapshot command | [command](../../cli/snapshots/run.go) | `Run` |
 | Append order and batching | [append](../../db_append.go) | `appendEvents` |
 | Aggregate reads | [reads](../../client_read.go) | `Load` |
 | Reads inside a handler or reaction | [handler reads](../../reader.go) | `QueryRecords` |
@@ -82,6 +108,10 @@ limits separate from normal project loading. For schema branches see
 
 Trace a write from Dispatch through the transaction and the command handler.
 Aggregate commands reconstruct state, produce events and may write snapshots.
+A snapshot is loaded only with the shape of this build's state
+([schema](../../schema/shape.go) `StateShape`, [runtime](../../snapshot_shape.go)
+`snapshotShape`, [why](../notes/snapshot-shape.md)). Those that no dispatch saved are
+saved by a [backfill](../notes/snapshot-backfill.md).
 Keep the append lock and published outbox writes on the transaction; waking
 readers is not a substitute for commit. Planning rolls back and skips the
 normal log lock. Aggregate reads reconstruct state; entity reads observe a
@@ -94,25 +124,59 @@ projection that can lag the log.
 | Startup | [runners](../../runner.go) | `Start` |
 | A service's whole run: serve, drain, stop | [serve](../../serve.go) | `Serve` |
 | Stop signals, shared with `cmd/loom` | [signals](../../internal/stopsignal/stopsignal.go) | `Context` |
-| Shutdown, and the workers it waits for | [shutdown](../../shutdown.go) | `Close` |
+| Background work and its end | [close](../../close.go) | `Close` |
 | Claims, their owners and their release | [claims](../../claims.go) | `releaseClaims` |
-| The least pool that `Start` accepts | [pool](../../pool.go) | `refuseSmallPool` |
+| Due timers side by side, and their order | [timers](../../timer_runner.go) | `timerRunner` |
+| Which rows keep an order, and the claim that keeps it | [lanes](../../timer_lane.go) | `claimTimer` |
+| How long a locked row holds up what is behind it | [locked rows](../../timer_locked.go) | `lockedTimers` |
+| Which due timer is next, whatever the backlog | [backlog](../../timer_backlog.go) | `timerBacklog` |
+| How many timers and process steps a pool lets run, and the least one | [shares](../../pool_shares.go) | `planPool` |
 | Polling | [loop](../../runner_poll.go) | `runLogLoop` |
 | Projection execution | [projection](../../runner_projection.go) | `projectionStep` |
 | Batched folds | [fold](../../runner_fold.go) | `foldEventsBatched` |
+| Capture and load an instance (a trial, see `docs/notes/instance-replay.md`) | [fixture](../../instance_fixture.go) | `CaptureFixture` |
+| Refuse live calls in a replay | [isolation](../../replay_isolation.go) | `isolatedConfig` |
+| Replay work in a fixed order | [replay](../../replay_run.go) | `replayRun` |
+| Compare the records of replays | [record](../../internal/replay/replay.go) | `Record` |
+| Dismiss a dead letter | [dismissal](../../dismiss.go) | `DismissDeadLetter` |
+| Ask an error of the service for the record of a failure | [service errors](../../service_error.go) | `asked` |
+| What code of the service panicked with | [panics](../../internal/panics/text.go) | `Text` |
+| Redrive a dead letter, and its claim | [dead letters](../../runner_deadletter.go) | `RedriveDeadLetter` |
 | Durable retry jitter | [delays](../../internal/retry/backoff.go) | `Jitter` |
 | Stalled projection delay | [delays](../../internal/retry/backoff.go) | `StallBackoff` |
 | Append rate from observed heads | [telemetry](../../internal/telemetry/rate.go) | `Rate` |
 | Process reactions | [process](../../runner_process.go) | `processStep` |
-| Reactions of independent instances at once | [flight](../../process_flight.go) | `processFlight` |
 | In-memory position | [position](../../runner_checkpoint.go) | `runnerPos` |
 | Durable checkpoint | [store](../../runner_checkpoint_store.go) | `saveCheckpoint` |
 | Flush | [flush](../../runner_checkpoint_flush.go) | `flushCheckpoints` |
+
+Start a goroutine that outlives its caller with `goWork`, or `goClocked` if its
+time is on the client's clock, and name it: `Close` waits for what is counted there
+and for nothing else. Work that callers or a transport bring in goes through `enter`,
+which refuses it once the client is closed. Every exported call that writes begins with
+it: add a new one to `closeWrites` in [its test](../../close_work_test.go) and to the
+[list](../notes/shutdown.md#what-a-closed-client-refuses). The order for a server's shutdown and for
+a backup is in [shutdown and backup](../notes/shutdown.md).
 
 Distinguish committed projection writes from a runner advancing past unrelated
 events. An in-memory position can lead its durable checkpoint. Check restart,
 idle and competing-runner behavior before changing when a position is saved.
 Do not carry a database transaction across a process reaction's dispatch.
+
+A due timer is claimed by the goroutine that fires it, never before it has a slot.
+On SQLite it holds a locked file meanwhile ([timer holds](../../timer_hold.go)), which
+is how others tell a claim of a dead process from that of a living client. Others may have
+files in the same folder: only [`timerFiles`](../../timer_files.go) knows
+Loom's own, so open, make and remove none without it.
+Rows that must keep an order share a lane (`timerLane`). The statement that claims a row
+checks that order (`firstOf`), for all instances of the service. Sizes of pages are fields (`timerSizes`) so that a test can have small ones. What a runner knows of the lanes
+only tells it what to try, and only its own goroutine touches that. Pages are read beside it, and what happened meanwhile (`timerRead`) is
+weighed when one is taken in. A command on PostgreSQL may go on with the next of its lane, or of any if there is one slot (`fireOn`),
+but a schedule's tick may not, since its row stays. Anything new that a client
+keeps a connection for as long as it runs belongs in `keptConnections`, which `Start`
+counts against the pool. Anything new that may keep one while it waits for another, many
+at a time, takes a share first (`poolShares`), and holds no connection while it waits for it. A timer and a reaction never
+wait for a share of each other: one may be waiting for what the other does.
 
 ## Storage
 
@@ -166,6 +230,10 @@ runbook commands are run by `TestResourceRunbook` on SQLite, so change the two
 together. The local drivers are
 [process groups](../../providers/proc/README.md) and
 [Podman](../../providers/podman/README.md); the runtime imports neither.
+
+Pass `newLoopVersion` by `newLoopVersionSQL` in every insert that can create a row of `loom_loop_due`, never
+in the update of an existing one, and call `keepVersionFloor` before the transaction.
+The plan and the version in a plan's row are never updated. Only a migration sets its `advanced_by`, before the first run.
 
 Resource storage and look settlement call no driver. Pass
 `trustedResourceBinding` for the driver, in the same transaction, before opening or
@@ -263,7 +331,7 @@ For cloud adapters under `providers/`, see the [import migration](../migrations/
 ## Validation
 
 `internal/architecture` checks the runtime dependency tree for the active
-Go build configuration, excluding test imports. The retry, telemetry and
+Go build configuration, excluding test imports. The retry, telemetry, panics and
 storage dialect packages use only the standard library. Keep source rows in
 this map in the three-column format above, with one relative Go file link
 and a declaration name. Tests check local links and parse the named files.

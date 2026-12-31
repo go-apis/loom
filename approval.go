@@ -228,6 +228,11 @@ func (l Looking) Approval(name string) (ApprovalRecord, bool) {
 // AskApproval asks for an approval for an instance of a @loop
 // aggregate, from outside a look.
 func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, a Approval) error {
+	ctx, leave, err := c.enter(ctx, "ask approval")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if err := a.check(); err != nil {
 		return err
 	}
@@ -238,6 +243,9 @@ func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, i
 		return err
 	}
 	a.Deadline = a.Deadline.UTC()
+	if err := c.keepVersionFloor(ctx); err != nil {
+		return err
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -343,6 +351,11 @@ func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string
 // (WithIdempotencyKey) a repeat of an answer that was committed runs nothing
 // and returns the approval as that answer left it.
 func (c *Client) AnswerApprovalWith(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer, cmds ...Command) (*ApprovalRecord, error) {
+	ctx, leave, err := c.enter(ctx, "answer approval")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	settle := c.answering(ctx, aggregate, namespace, id, answer)
 	var (
 		rec      *ApprovalRecord
@@ -350,7 +363,7 @@ func (c *Client) AnswerApprovalWith(ctx context.Context, aggregate, namespace st
 	)
 	// The approval's row is locked before the log and the loop's row after
 	// it, as a look's settlement and every dispatch do.
-	err := c.dispatch(ctx, func(ctx context.Context, tx Tx) (err error) {
+	err = c.dispatch(ctx, func(ctx context.Context, tx Tx) (err error) {
 		key, _ := ctx.Value(idempotencyKey{}).(*idempotency)
 		if replayed = key != nil && key.replayed && len(cmds) > 0; replayed {
 			rec, err = c.answeredBefore(ctx, tx, aggregate, namespace, id, name, answer)
@@ -442,6 +455,11 @@ type settleApprovalFunc func(ctx context.Context, tx Tx, rec ApprovalRecord, at 
 // settleApproval settles an open approval from outside a look, as settle
 // says, under its row's lock, and tells its loop.
 func (c *Client) settleApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, settle settleApprovalFunc) (*ApprovalRecord, error) {
+	ctx, leave, err := c.enter(ctx, "answer approval")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err

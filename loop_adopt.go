@@ -28,6 +28,11 @@ const loopNeverLooked = `loom_loop_due.event_at IS NULL AND loom_loop_due.event_
 // Loops that ended before loom recorded that (loom_loop_ended) cannot be told
 // from idle streams, and are looked at once more.
 func (c *Client) AdoptLoop(ctx context.Context, aggregate string) (int, error) {
+	ctx, leave, err := c.enter(ctx, "adopt loop")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if c.looping(aggregate) == nil {
 		return 0, fmt.Errorf("loom: %s declares no @loop: there are no looks to give it", aggregate)
 	}

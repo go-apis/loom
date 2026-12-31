@@ -276,7 +276,7 @@ that knew at `Start` does.
 | `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one. It warns of one no resource names, which only serves [what is still held](#change-the-schema-a-driver-or-the-build) | required with resources |
 | `ResourceInstallationID` | A UUID that is this installation's alone and never changes. `New` refuses `ResourceRunner` with a driver and without it, also if the schema declares no resource | required with resources, and with `ResourceRunner` and a driver |
 | `ResourceRunner` | Lets this client call the drivers. At least one running client needs it ([which replicas](#which-replicas-need-resourcerunner)). Without any, intents are only recorded, and a loop that holds a started resource cannot end | off |
-| `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock | required with a local driver |
+| `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock, held until [`Client.Close`](shutdown.md) returns `nil` | required with a local driver |
 | `ResourceHostID` | This host's name, stable and unique | required with a local driver on PostgreSQL |
 | `ResourceSecretRefs` | Aliases that specs may name | none |
 | `ResourceFreshness` | How old an observation may be at a look before it is refreshed | `LoopSoon` (1s) |
@@ -390,17 +390,17 @@ On PostgreSQL a client keeps these connections of its pool, and works with the r
 | Kept | When |
 | --- | --- |
 | One to `LISTEN` | always |
-| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt` |
+| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `RedriveLadder`, `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt`, or if an earlier build left an unfinished delivery of such an event |
 | One for the resource lease | while it leads the resource work. It can with `ResourceRunner` and no local driver in use |
 
-If a pool has no more than that, everything in the client waits for ever. So `Start`
-of every client counts what that client may keep, adds one connection for background
-work and one for foreground work, refuses a smaller pool and names the smallest
-`MaxConns` it accepts: **5** for a client that can hold both leases, **4** for one that
-can hold one of them, **3** for one that can hold none. A runner whose service has no
-resources yet is counted as if it had. This is the least that works, not a good size,
-because all work then takes turns on two connections. The check knows of one client: if
-several share a pool, add up what each needs.
+If a pool has no more than that, everything in the client waits for ever. Each timer
+that fires and each process that reacts may hold one too. So `Start` refuses a pool without
+room for these, the timers and process steps that are set, and one more, and names the smallest
+`MaxConns` that works. With the default settings that is **5** for a runner that can hold both leases, and **4** for one that can hold
+one of them ([the count](../cloud-run.md#postgres-connections)). A runner whose service
+has no resources yet is counted as if it had. This is the least that works, not a good
+size, because all other work then takes turns on one connection. The check knows of one
+client: if several share a pool, add up what each needs.
 
 **If no runner is there,** a client without `ResourceRunner` logs
 `resource work is due and no client does it` as a warning, one to two minutes
@@ -964,7 +964,8 @@ refused: reset it all the same. Have the
 [audit export](#audit-export) at hand. If the old store can still be read, export
 it once more before you replace it.
 
-1. Stop every controller of the service. Set `ResourceSweepCleanup` to false.
+1. Stop every controller of the service ([`Client.Close`](shutdown.md) says when one
+   has stopped). Set `ResourceSweepCleanup` to false.
    Wait until no start that they sent can still take effect. One that lands after
    `--trust` runs beside the attempt that its loop then opens, and is only
    reported as a suspected orphan.

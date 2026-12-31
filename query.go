@@ -85,14 +85,19 @@ type Row struct {
 
 // Cursor marks a page boundary for keyset pagination: the OrderBy
 // column's value (as text — bound the same untyped way a Filter's value
-// is, so the column's own type drives the comparison) and the id
-// tie-breaker, both of the boundary row. Build one with Row.Cursor.
+// is, so the column's own type drives the comparison), and the namespace
+// and id tie-breakers, all of the boundary row. Build one with Row.Cursor.
 type Cursor struct {
 	Value string
 	// Null marks that the OrderBy column's value was itself NULL on the
 	// boundary row; Value is meaningless when Null is true.
 	Null bool
 	ID   string
+	// Namespace is the boundary row's. A read of every namespace
+	// (Query.AllNamespaces) orders by value, namespace and id, since one id
+	// can be in more than one namespace. A cursor without it, as one made
+	// before it was kept, goes by value and id alone.
+	Namespace string
 }
 
 // Cursor builds the keyset-pagination boundary for paging past r on a
@@ -104,7 +109,7 @@ type Cursor struct {
 func (r Row) Cursor(orderBy string) (Cursor, error) {
 	field := strings.TrimPrefix(orderBy, "-")
 	if field == "" || field == "updated_at" {
-		return Cursor{ID: r.ID, Value: r.UpdatedAt.UTC().Format(time.RFC3339Nano)}, nil
+		return Cursor{ID: r.ID, Namespace: r.Namespace, Value: r.UpdatedAt.UTC().Format(time.RFC3339Nano)}, nil
 	}
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(r.Data, &doc); err != nil {
@@ -115,55 +120,86 @@ func (r Row) Cursor(orderBy string) (Cursor, error) {
 		return Cursor{}, fmt.Errorf("loom: cursor: field %q not in row (Fields narrowed it out?)", field)
 	}
 	if string(raw) == "null" {
-		return Cursor{ID: r.ID, Null: true}, nil
+		return Cursor{ID: r.ID, Namespace: r.Namespace, Null: true}, nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return Cursor{ID: r.ID, Value: s}, nil
+		return Cursor{ID: r.ID, Namespace: r.Namespace, Value: s}, nil
 	}
-	return Cursor{ID: r.ID, Value: string(raw)}, nil
+	return Cursor{ID: r.ID, Namespace: r.Namespace, Value: string(raw)}, nil
 }
 
 // keysetFilter appends the WHERE predicate that continues a list read
 // past Cursor c on a column read as orderExpr (descending when desc),
-// tie-broken by idExpr: a row matches exactly when it sorts strictly
-// after c in that order — the same order the paired ORDER BY clause
-// produces — so paging with this predicate between calls visits every
-// row once even when orderExpr ties.
+// tie-broken by nsExpr and idExpr: a row matches exactly when it sorts
+// strictly after c in that order — the same order the paired ORDER BY
+// clause (keysetOrder) produces — so paging with this predicate between
+// calls visits every row once even when orderExpr ties.
+//
+// nsExpr is the namespace column of a read that spans namespaces, and ""
+// for one of a single namespace, where it is the same on every row. It is
+// not used for a cursor that has no namespace.
 //
 // notNull declares orderExpr never holds NULL (the caller's default
 // order, or a custom field with Query.OrderNotNull set): the predicate
-// is then the plain row-value comparison (orderExpr, idExpr) <op>
-// (value, id), which a matching multicolumn index can serve as an
-// Index Cond. Otherwise the predicate is the NULLS-last-safe OR form,
-// unchanged from before, with NULLS always last.
-func keysetFilter(b *strings.Builder, args *[]any, orderExpr, idExpr string, desc, notNull bool, c Cursor) {
-	keysetFilterValue(b, args, orderExpr, idExpr, desc, notNull, c, c.Value)
+// is then the plain row-value comparison (orderExpr, nsExpr, idExpr) <op>
+// (value, namespace, id), which a matching multicolumn index can serve as
+// an Index Cond. Otherwise the predicate is the NULLS-last-safe OR form,
+// with NULLS always last.
+func keysetFilter(b *strings.Builder, args *[]any, orderExpr, nsExpr, idExpr string, desc, notNull bool, c Cursor) {
+	keysetFilterValue(b, args, orderExpr, nsExpr, idExpr, desc, notNull, c, c.Value)
 }
 
 // keysetFilterValue lets a store bind a typed cursor without changing the
 // public string cursor or the predicate/index shape used by PostgreSQL.
-func keysetFilterValue(b *strings.Builder, args *[]any, orderExpr, idExpr string, desc, notNull bool, c Cursor, value any) {
+func keysetFilterValue(b *strings.Builder, args *[]any, orderExpr, nsExpr, idExpr string, desc, notNull bool, c Cursor, value any) {
 	cmp := ">"
 	if desc {
 		cmp = "<"
 	}
+	// tie is what breaks a tie of orderExpr, and its arguments.
+	tie, tieArgs := idExpr, []any{c.ID}
+	if nsExpr != "" && c.Namespace != "" {
+		tie, tieArgs = nsExpr+", "+idExpr, []any{c.Namespace, c.ID}
+	}
+	bind := func(vals ...any) string {
+		marks := make([]string, len(vals))
+		for i, v := range vals {
+			*args = append(*args, v)
+			marks[i] = fmt.Sprintf("$%d", len(*args))
+		}
+		return strings.Join(marks, ", ")
+	}
 	if notNull {
-		*args = append(*args, value, c.ID)
-		valArg, idArg := len(*args)-1, len(*args)
-		fmt.Fprintf(b, " AND (%s, %s) %s ($%d, $%d)", orderExpr, idExpr, cmp, valArg, idArg)
+		fmt.Fprintf(b, " AND (%s, %s) %s (%s)", orderExpr, tie, cmp, bind(append([]any{value}, tieArgs...)...))
 		return
 	}
-	*args = append(*args, c.ID)
-	idArg := len(*args)
+	tieCmp := fmt.Sprintf("(%s) %s (%s)", tie, cmp, bind(tieArgs...))
 	if c.Null {
-		fmt.Fprintf(b, " AND %s IS NULL AND %s %s $%d", orderExpr, idExpr, cmp, idArg)
+		fmt.Fprintf(b, " AND %s IS NULL AND %s", orderExpr, tieCmp)
 		return
 	}
-	*args = append(*args, value)
-	valArg := len(*args)
-	fmt.Fprintf(b, " AND (%s IS NULL OR %s %s $%d OR (%s = $%d AND %s %s $%d))",
-		orderExpr, orderExpr, cmp, valArg, orderExpr, valArg, idExpr, cmp, idArg)
+	valArg := bind(value)
+	fmt.Fprintf(b, " AND (%s IS NULL OR %s %s %s OR (%s = %s AND %s))",
+		orderExpr, orderExpr, cmp, valArg, orderExpr, valArg, tieCmp)
+}
+
+// keysetOrder is the ORDER BY of a keyset-paged read, and nsExpr is as
+// keysetFilter has it: value, then namespace, then id.
+func keysetOrder(orderExpr, dir, nsExpr, idDir string) string {
+	if nsExpr != "" {
+		return fmt.Sprintf("ORDER BY %s %s, %s %s, id %s", orderExpr, dir, nsExpr, idDir, idDir)
+	}
+	return fmt.Sprintf("ORDER BY %s %s, id %s", orderExpr, dir, idDir)
+}
+
+// keysetNamespace is the namespace column a keyset-paged read of q goes by,
+// or "" when q reads one namespace.
+func keysetNamespace(q Query) string {
+	if q.AllNamespaces {
+		return "namespace"
+	}
+	return ""
 }
 
 var fieldRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
@@ -297,7 +333,7 @@ func docsListSQLForStore(table, typeCol, typeName, service string, q Query, sqli
 			// exactly like the stored timestamp, not RFC3339 TEXT.
 			value = at
 		}
-		keysetFilterValue(&b, &args, orderCol, "id", desc, notNull, *q.After, value)
+		keysetFilterValue(&b, &args, orderCol, keysetNamespace(q), "id", desc, notNull, *q.After, value)
 	}
 
 	dir, idDir := "ASC", "ASC"
@@ -316,11 +352,12 @@ func docsListSQLForStore(table, typeCol, typeName, service string, q Query, sqli
 			dir = "DESC NULLS LAST"
 		}
 	}
-	fmt.Fprintf(&b, " ORDER BY %s %s, id %s LIMIT %d", orderCol, dir, idDir, q.Limit)
+	order := keysetOrder(orderCol, dir, keysetNamespace(q), idDir)
+	fmt.Fprintf(&b, " %s LIMIT %d", order, q.Limit)
 	if sqlite && len(q.Fields) > 0 {
 		// Repeat ORDER BY outside the CTE: materialization does not promise
 		// row order. Filters/order fields need not be among selected fields.
-		return fmt.Sprintf("WITH loom_page AS MATERIALIZED (%s) SELECT id, namespace, updated_at, %s FROM loom_page ORDER BY %s %s, id %s", b.String(), doc, orderCol, dir, idDir), args, nil
+		return fmt.Sprintf("WITH loom_page AS MATERIALIZED (%s) SELECT id, namespace, updated_at, %s FROM loom_page %s", b.String(), doc, order), args, nil
 	}
 	return b.String(), args, nil
 }

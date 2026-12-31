@@ -157,6 +157,7 @@ func aggregateDefOrder(h OrderHandlers) *loom.AggregateDef {
 	return &loom.AggregateDef{
 		Name:          "Order",
 		SnapshotEvery: 5,
+		StateShape:    "1:791f990355da6bb28022e4e8b7e449e0",
 		Doc:           "A customer's order, from placed to shipped or cancelled.",
 		FieldDocs: map[string]string{
 			"total_cents": "The sum of every item's price times its quantity.",

@@ -186,7 +186,7 @@ func TestProductGapG60(t *testing.T) {
 		t.Run("a timer", func(t *testing.T) {
 			c := workflowClient(t, store)
 			c.ladder = []time.Duration{time.Hour}
-			must(t, c.parkTimer(t.Context(), c.db, "later", "Gone", 1, []byte(`{}`), hold))
+			must(t, c.parkTimer(t.Context(), c.db, "later", "Gone", 1, []byte(`{}`), time.Time{}, hold))
 			was, _ := letter(t, c)
 			err := c.RedriveDeadLetter(t.Context(), was.ID)
 			if got, due := letter(t, c); err == nil || got.Error != err.Error() || got.Error == was.Error || due == nil {
@@ -229,17 +229,6 @@ func TestProductGapG60(t *testing.T) {
 				return nil, ctx.Err()
 			}
 			unchanged(t, c.RedriveDeadLetter(ctx, was.ID), "context canceled")
-
-			slots := &processSlots{taken: make(chan struct{}, 1)}
-			c.processSlots = map[string]*processSlots{"submitWork": slots}
-			must(t, slots.take(t.Context()))
-			ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer cancel()
-			err := c.RedriveDeadLetter(ctx, was.ID)
-			unchanged(t, err, "ProcessConcurrency")
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("redrive = %v, want the deadline's error", err)
-			}
 
 			for runner, says := range map[string]string{"projection:board": "no redrive", "process:submitWork (replay)": "unknown process"} {
 				w05Exec(t, c, `UPDATE loom_dead_letters SET runner=$1`, runner)

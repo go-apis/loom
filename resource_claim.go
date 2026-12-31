@@ -34,7 +34,9 @@ var resourceLease = time.Minute
 // written before lies up to the size of the step too far ahead, and would
 // hold up a retry, a probe or a claim's successor for that long. The runner
 // that leads calls it, once any driver is trusted, when it takes the lead and then
-// every LoopEvery, so nothing waits longer than that and its proper time.
+// every LoopEvery, so nothing waits longer than that and its proper time. If it
+// answers skipped, it left a row alone that was locked, and is to be called again
+// on the next turn.
 //
 //   - No retry is ever put off by more than LoopEvery. One further ahead is due
 //     now. That only has the attempt claimed, which anybody may do.
@@ -51,15 +53,18 @@ var resourceLease = time.Minute
 //     much again from now.
 //   - An ending keeps its window, counted from now.
 //   - What happened in the future happened now.
-func (c *Client) boundResourceTimes(ctx context.Context) error {
+func (c *Client) boundResourceTimes(ctx context.Context) (skipped bool, err error) {
 	if b, err := c.readResourceBinding(ctx, c.db, ""); err != nil || b == nil || !b.trustsAny() {
-		return err
+		return false, err
 	}
 	const (
 		now   = `clock_timestamp()`
 		late  = now + ` + $3 * interval '1 microsecond'`
 		lease = now + ` + $4 * interval '1 microsecond'`
+		wrong = `installation=$1 AND service=$2 AND status<>'released' AND (retry_at > ` + late + ` OR lease_until > ` + lease + `
+			OR first_start_at > ` + now + ` OR first_stop_at > ` + now + ` OR observed_at > ` + now + `)`
 	)
+	args := []any{c.resourceInstallation(), c.reg.Service, LoopEvery.Microseconds(), longestResourceLease().Microseconds()}
 	past := func(column string) string {
 		return column + `=CASE WHEN ` + column + ` > ` + now + ` THEN ` + now + ` ELSE ` + column + ` END`
 	}
@@ -70,16 +75,16 @@ func (c *Client) boundResourceTimes(ctx context.Context) error {
 			lease_until=CASE WHEN lease_until > `+lease+` THEN `+lease+` ELSE lease_until END,
 			`+past("first_start_at")+`, `+past("first_stop_at")+`, `+past("observed_at")+`
 		WHERE installation=$1 AND service=$2 AND outside IN (SELECT outside FROM loom_resources
-			WHERE installation=$1 AND service=$2 AND status<>'released' AND (retry_at > `+late+` OR lease_until > `+lease+`
-				OR first_start_at > `+now+` OR first_stop_at > `+now+` OR observed_at > `+now+`)
-			FOR UPDATE SKIP LOCKED)`,
-		c.resourceInstallation(), c.reg.Service, LoopEvery.Microseconds(), longestResourceLease().Microseconds()); err != nil {
-		return err
+			WHERE `+wrong+` FOR UPDATE SKIP LOCKED)`, args...); err != nil {
+		return false, err
+	}
+	if err := c.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_resources WHERE `+wrong+`)`, args...).Scan(&skipped); err != nil {
+		return false, err
 	}
 	if err := c.boundResourceEndings(ctx); err != nil {
-		return err
+		return false, err
 	}
-	return c.inTx(ctx, func(tx Tx) error { return c.boundSweepClaims(ctx, tx) })
+	return skipped, c.inTx(ctx, func(tx Tx) error { return c.boundSweepClaims(ctx, tx) })
 }
 
 // longestResourceLease is the most that a claim on an attempt asks for.
@@ -621,7 +626,7 @@ func (c *Client) renewResourceClaim(work context.Context, cancel context.CancelF
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
-	c.owned(work, func(work context.Context) {
+	c.asOwned(work, func(work context.Context) {
 		c.clock.Go(work, func(work context.Context) {
 			defer wg.Done()
 			t := c.clock.NewTicker(work, (resourceLease+resourceClaimMargin)/3)

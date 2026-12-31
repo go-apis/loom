@@ -129,10 +129,6 @@ for CLI examples, drift handling and limits of catalog inspection.
   `@from(origin)`.
 - A failing reaction retries three times in-process, then parks to dead
   letters; `@retry(n, min..max)` keeps trying durably first.
-- A process reacts to one event at a time. If its reactions are slow, name
-  it in `Config.ProcessConcurrency` to react to several instances at once;
-  each instance keeps its order, also across a durable retry, and the
-  reaction must be safe for concurrent use.
 - A process that re-arms itself on a timer does it from the reaction
   that handles the tick (`loom.After`), never synchronously inside the
   timer's dispatch.

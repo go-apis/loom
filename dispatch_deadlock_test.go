@@ -149,11 +149,6 @@ func (b *deadlockBench) abort(n int, deferred bool) {
 	w05Exec(b.t, b.c, trigger)
 }
 
-func isDeadlock(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
-}
-
 // lostReplies commits and then loses the reply, once lost is set.
 type lostReplies struct {
 	Storage

@@ -30,7 +30,11 @@ upload      := "upload" IDENT "{" (("on" ("started"|"uploaded") "->" IDENT)
 consume     := "consume" IDENT "." IDENT fields?
 upcast      := "upcast" eventRef "@from" "(" NUM ("," NUM)* ")"   // an unqualified name may be a command
 policy      := "policy" IDENT "{" on* "}"
-process     := "process" IDENT directives? "{" (on | effect)* "}"
+process     := "process" IDENT directives? "{" (on | effect | react)* "}"
+react       := "react" "@v" "(" NUM ")" "{" (on | effect)* "}"   // another version's reaction
+look        := "look" "@v" "(" NUM ")"                 // @loop aggregate: another version it carries
+migrate     := "migrate" "@from" "(" NUM ")" "@to" "(" NUM ")"   // @loop aggregate
+in          := "@in" "(" NUM ("," NUM)* ")"            // after a loop's deadline, agent or resource
 effect      := "effect" IDENT "@idempotent"?
 projection  := "projection" IDENT "->" IDENT "@fold"? "{" projOn* "}"
 projOn      := "on" eventRef ("key" "(" IDENT ")")?
@@ -87,6 +91,51 @@ Rules enforced at parse/validate time:
   generated `ReactorDef.Retry` (`loom.RetryPolicy`, bounds emitted as
   nanoseconds). Without it a process keeps the fixed in-process attempts,
   then parks — opt-in, not a default change
+- `@v(n)` on a `@loop` aggregate or a process is the version that new work
+  begins at ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+  Without it the version is 1, and the generated names have no version.
+  `look @v(n)` and `react @v(n) { ... }` carry another version, which may be
+  higher. `migrate @from(a) @to(b)` registers a move of an instance to a
+  carried version. A deadline, agent or resource with `@in(n)` belongs to those
+  versions only, and without it to all. Its name stays unique in the loop, since
+  waits, requests and resources are kept by name. Any of these makes the
+  loop or process versioned: every method generated for it then names its
+  version (`LookItemV2`, `OnPaidV1`, `MigrateItemV1ToV2`), and none is without.
+  They land on `AggregateDef.Version`, `.Looks` and `.Migrations`, and on
+  `ReactorDef.Version` and `.Carried`. The insert that creates a loop's row
+  pins the current version (`loom_loop_due.definition_version`,
+  `newLoopVersion`), or that of a plan that the instance left open as it ended
+  (`newLoopVersionSQL`). A plan takes that of the look that froze it
+  (`loom_operation_plans.definition_version`), and no look of another advances it. Only a migration changes the first, and
+  none changes the second. Null means version 1. `Client.MigrateWorkflow`
+  (`workflow_migration.go`) runs the registered function under the row's lease, with the
+  lock on the row only where a look settles, and compares there what it read before. It is refused after an event that its inspection
+  did not have, and tells the next look of one that is not on the row. An operation goes on at
+  `loom_operation_runs.advanced_by`, or before its first run at that of its plan. `loom_workflow_audit` has the record. `runLook` takes the look, deadlines, agents and resources of that version
+  (`AggregateDef.ForVersion`). If the build has none, it holds the row
+  (`workflow_hold.go`): a classified park whose `version_hold` keeps what the row
+  said before, for the build that releases it. Election does not look at versions.
+  A plan's policy is opaque, so `OperationAdvance.Supports` says which children the build can
+  run. One that it cannot holds the operation and not the loop (`operation_hold.go`): the
+  hold is in the run and in each history revision while it stands, so a revision by an
+  older Loom ends it. `Client.MigrateOperation` moves the policy to another revision
+  (`operation_migration.go`). The plan's row stays as it is: `loom_operation_runs.policy_revision`
+  names the revision in use, and the last row of `loom_operation_migrations` to that revision has
+  the policy. Null means that of the plan, also after a return to it. The run's revision
+  fences a look that raced it, and an attempt keeps the revision that it began with.
+  A process that declares a version writes that of a delivery to
+  `loom_delivery_versions` before the reaction (`workflow_delivery.go`). Whoever settles the
+  delivery says so in the row, which stays until the checkpoint has passed the event and no dead
+  letter or retry names it. The claim of an effect and a dispatch hold only while the row is at the
+  attempt's version, so an attempt whose delivery was moved or settled gets `ErrDeliveryLost`,
+  and a move is refused while an attempt that has acted has not ended
+  (`workflow_attempt.go`). Retries and redrives take the reaction and
+  effects of that version (`ReactorDef.reactionTo`). If the build has none, or it does not subscribe to the event, or an event of the log is another service's there (`reactsToLogged`), the delivery
+  is a dead letter with the code `no_workflow_handler`. `Client.RedriveDeadLetterAs`
+  (`workflow_redrive.go`) changes the version of a delivery, unless an effect of it is in doubt.
+  A dismissal before the checkpoint has passed the event leaves version 0 there, and a later
+  build passes the event by (`endDismissed`). The effects have the version too
+  (`loom_effects.definition_version`), and a fork's copy of the event runs at it (`resumeForks`)
 - effects are declared on processes only (a policy runs in the producing
   transaction and must not touch the outside world); `loom.Once` refuses
   undeclared keys — a typo'd key would be a fresh journal identity and a
@@ -326,6 +375,22 @@ generated switches, folds from generated assignments.
   subscribed policies in the same
   transaction (depth-capped), write outbox rows for published events,
   snapshot every N.
+- **Snapshot shape**: a snapshot is stored with `AggregateDef.StateShape`, a
+  generated hash of the state's fields, and with the version that was written
+  for. Both reads load it only if the shape is this build's and that version is
+  the row's, which an older build's upsert breaks. Any other snapshot, and one
+  from before shapes, is ignored until the next due write replaces it. If a
+  sealed value of the stream or its key does not open, one from before shapes is loaded
+  after all, as v0.223.0 does, and no snapshot is saved from that state
+  ([docs/notes/snapshot-shape.md](docs/notes/snapshot-shape.md)). Where
+  generated code has no `StateShape`, the Go type of the state is hashed by
+  reflection. A changed fold with the same fields is not detected.
+- **Snapshot backfill** (`BackfillSnapshots`): folds streams without a usable
+  snapshot from their first event in a read-only transaction, and saves in a
+  second, short one. Neither takes the log lock. The save locks the last event
+  against `DeleteStream`, compares the service's shred epoch with the fold's, and
+  replaces a row only if its version is not later
+  ([docs/notes/snapshot-backfill.md](docs/notes/snapshot-backfill.md)).
 - **Lazy decode**: the local log read (`readLog`) decrypts every row but
   decodes none: the payload rides `Event.raw` and each runner decodes only
   the types its own subscription check already let through, into a copy
@@ -376,50 +441,11 @@ generated switches, folds from generated assignments.
   log lock, so nothing subscribed can appear behind what it answered
   (the same argument `readLog` rests on). A crash redelivers at most the
   one event whose reaction finished without its write, as it always
-  did. A reaction that failed for good leaves no such gap: the dead letter
-  commits in one transaction with the checkpoint that passes the event
-  (`settle`, `runner_process.go`), so a restart finds both or neither. If the
-  checkpoint was moved meanwhile neither is written, and the step reads
-  again. A durable retry is armed before the checkpoint is written: a restart
-  in between finds its row, which owns the event whether or not the process
-  still declares `@retry` (`retryPending`). The write that passes a run moves the checkpoint only from where
+  did. The write that passes a run moves the checkpoint only from where
   the step left it (`passCheckpoint`): a step that has lost its place —
   an operator's reset, a second leader after a forced hand-over — passes
   nothing and reads again. Since ADR 0019 the write after a handled
   event is guarded too.
-- **Independent instances can react at once**
-  (`Config.ProcessConcurrency`, `process_flight.go`). It is off unless a
-  process is named, because its `React` must then be safe for concurrent
-  use.
-  - The step reads and queues; each reaction runs on its own goroutine,
-    one per namespace, aggregate and ID, up to the bound. A reaction holds
-    no step slot, and a leader that yields the lease drains it like a step.
-  - The row keeps its rule: it stays just short of the oldest unfinished
-    event. What finished past it is kept in `loom_checkpoints.ahead`, with
-    where each unfinished instance goes on, in the same guarded write. A
-    restart delivers what is open and not the rest. The record names the sequence it was
-    written at and is void at any other, so a rewind redelivers everything.
-    A process that is no longer named honours it too: it takes the log in
-    order, passes over what is finished, and carries the record along until it
-    is past it (`persistProcess`). So the setting can change at any restart.
-  - An event is finished once it was reacted to or parked. Its dead letter
-    commits in one transaction with that write of the row. One that waits
-    for a durable retry (`@retry`, or an effect's submission lease) holds up
-    its instance, and the checkpoint, but takes no slot. The process fires
-    those retries itself, in their turn; the timer runner leaves the rows
-    alone. A process that is not named moves on past such an event.
-  - An event that can be neither handled nor parked is retried with a
-    backoff and holds up its own instance.
-  - However much piles up behind a blocked instance, the log is read on for
-    the others. At most 16 events of an instance are held; the rest is read
-    from its stream when it gets there. `ahead` names an instance with
-    unfinished events once, by the first of them. Reading stops only while
-    4096 instances have unfinished events, which bounds memory and `ahead`.
-  - The bound is one of slots (`processSlots`) that every reaction of the
-    process on that client takes: from the log, a durable retry, a foreign
-    event, a redrive or a replay. The timer runner and the redrive ladder
-    do not wait for one: they come back later. The bus still decides the
-    order of foreign events.
 - **A runner writes its checkpoint only when it matters** (ADR 0019,
   `runner_checkpoint.go`). Within a step, a run of ignored events was one
   write. With events arriving a few at a time, each runner still wrote
@@ -713,7 +739,14 @@ generated switches, folds from generated assignments.
   build; a generation is the deploy's, and a rollback gets a new one. A
   build that states no release writes floors of zero and is never
   refused; so are the types a log held before floors were kept, seeded
-  at zero by the first `Migrate` (`floor.go`, ADR 0013).
+  at zero by the first `Migrate` (`floor.go`, ADR 0013). The first release
+  that declares a workflow version writes a floor named `workflow versions
+  (@v)`, on its own and before any work that has a version
+  (`keepVersionFloor`, ADR 0022). A build with no release writes none, not a
+  zero, which a later release could not replace. The first migration of an
+  operation's policy writes one named `operation policy migrations` in its
+  transaction (`keepPolicyFloor`). `checkFloor` passes that one by, since a
+  Loom that knows the name holds the operation instead.
 - **The log can be exported, signed.** `Client.ExportEvents` writes a
   service's events in log order as lines of JSON — a header, one line an
   event, a footer — each event line carrying a SHA-256 chain over the
@@ -760,7 +793,13 @@ generated switches, folds from generated assignments.
   `loom.Load`/`GetRecord`/`GetEntity`/`QueryRecords`/`QueryEntities`
   runs on the dispatch's own transaction for the same reason: that
   transaction holds the log lock, the dispatches queued on the lock hold
-  the pool, and a policy read on the pool hung mesh-api on 2026-10-30.
+  the pool, and a policy read on the pool hung mesh-api on 2026-10-30. A service's own handler can still
+  read through a client that it holds, and an `Every` function can open a
+  transaction. So one timer fires at a time, unless `Config.TimerConcurrency` asks for more, and beside it as many processes
+  react as in v0.223.0. Neither ever waits for the other's place. More timers fire at once only on a pool with room for all
+  that they and the reactions may hold (`pool_shares.go`, [the rule](docs/cloud-run.md#postgres-connections)). That is not
+  the default on any pool: two timers may also wait for each other through what their own code waits for, and
+  no count of connections can rule that out.
 - **The log lock is waited for with a deadline** (`Config.LogLockWait`,
   default 15s). A unit holds it for milliseconds; one that holds it for
   longer is stuck on something outside its transaction, and unbounded,
@@ -823,17 +862,6 @@ generated switches, folds from generated assignments.
 - **Processes**: local events from the log; foreign events from the bus
   with consumer-side dedup (`loom_dedup`). Retries with backoff, then loud
   parking to `loom_dead_letters`. Silent drops are structurally impossible.
-  A dead letter commits with what ends the delivery: the checkpoint, a
-  foreign event's receipt, or the retry row. So one delivery leaves one
-  letter, however often it is interrupted or repeated, and a parked foreign
-  event comes back by a redrive, not by the bus. One that this build cannot
-  decode is no exception: its letter keeps the payload's bytes (`undecoded`,
-  base64, sealed whole under `Config.Keys` because the build does not know
-  what in it is `@pii`), and a build that can decode it redrives it. So does
-  the letter of a durable retry whose event the build cannot open. An event
-  without a sequence has a hash of its content for a receipt too
-  (`receiptKeys`); if it was undecodable, a process with effects cannot
-  redrive it, having nothing to journal them by.
 - **Durable retries** (`@retry(max, min..max)`, `retry.go`): the fixed
   in-process attempts (three, 100/200ms between attempts) cover a blip, not an outage
   of minutes. A process declaring `@retry` does not park when they run
@@ -852,22 +880,19 @@ generated switches, folds from generated assignments.
   `loom_dedup`); failure re-arms it with the next backoff; the `max`-th
   failure parks the event to `loom_dead_letters` in park's shape
   (actual immediate and durable attempts, runner `process:<name>`) and
-  deletes the row in the same transaction, which writes no letter if the row
-  is no longer the version claimed. Keying by (process, event) makes it converge: arming
-  inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
+  deletes the row in the same transaction. Keying by (process, event) makes it converge: arming
+  inserts `ON CONFLICT DO NOTHING` (if an ordinary timer has that key by `WithKey`, it
+  stays and the event parks), and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
-  like timers, not only the process leader — the lease is the election.
-  A local event's waits until the process's checkpoint is past the event
-  (`retryEarly`), which it soon is unless the process stopped in between, a
-  concurrent run left the retry behind or the checkpoint was rewound: until then the row is what keeps the process
-  from reacting to the event when it gets there.
-  The exception is a process named in `Config.ProcessConcurrency`: its
-  leader fires the retries of local events, because they hold up their
-  instance. **Visible while it waits**: between the immediate attempts
-  and the eventual park the reaction is a `loom:retry` row on
-  `GET /timers` (its `fire_at` is the next attempt; overdue flags a stuck
-  runner) and counts in `/stats`' `timers_pending` and the timers gauge;
+  like timers, not only the process leader — the lease is the election. **Visible while it waits**: between the immediate attempts
+  and the eventual park the reaction is listed by `Client.Retries`
+  (`retries.go`, `GET /retries`) with its reason, attempts and next time, or
+  as running while a claim on it is live. The statement cuts the event's
+  payload out of the row, and the values of its @pii fields are taken out of
+  the reason when it is recorded. It is also a `loom:retry` row on
+  `GET /timers` (its `fire_at` is the next attempt, or the lease's end while
+  it runs; overdue flags a stuck runner) and counts in `/stats`' `timers_pending` and the timers gauge;
   each failed attempt logs `durable retry failed; re-arming` at WARN with
   the attempt and max, and each fire is a `loom.retry.fire` span. No
   schema change: the rows reuse `loom_timers`' columns.
@@ -903,7 +928,8 @@ generated switches, folds from generated assignments.
   span of its own (`loom.runner.lag`).
   - **Redrive ladder** (`Config.RedriveLadder []time.Duration`): a
     process or timer letter parks with `redrive_at = now + ladder[0]`;
-    the watchdog redrives due letters (`RedriveDeadLetter`), and each
+    the watchdog redrives due letters (`RedriveDeadLetter`), looks just before each
+    reaction whether it still has the lease it began the sweep with, and leaves the rest to the next leader if not. Each
     failure bumps `redrives` and sets the next step, or `NULL` when the
     ladder is spent (or the error is Persistent). A live submission lease
     moves `redrive_at` to lease expiry without spending the step. A letter
@@ -915,6 +941,26 @@ generated switches, folds from generated assignments.
     current step when it was clear and the ladder is not spent. A redrive
     that ran no reaction (no slot, no such process) or that its caller
     cancelled changes nothing.
+    disables automatic redrive.
+  - **Dismissal** (`dismiss.go`, `Client.DismissDeadLetter`): an operator
+    gives a letter up, with a reason and an actor. One transaction moves it to
+    `loom_dismissed_letters`, so whatever reads `loom_dead_letters` is done
+    with it, and marks a foreign delivery in `loom_dedup`. A redrive claims
+    its letter first (`redrive_claim`, `redriving_until`), renews the claim
+    while it runs and is canceled if it cannot, and deletes the letter only
+    under that claim; a dismissal refuses a claimed letter. Both take the row,
+    so there is one outcome. The effects and dispatches of a redrive ask for the
+    claim in their own statement or transaction (`attempt.fence`, `ownsLetter`),
+    so one that went on after its lease changes nothing. All lock the letter
+    first, then the delivery's row, then write its receipt. Effects are left alone and named in the answer.
+    @pii values are sealed in the record's envelope, with the key that was read and
+    never a new one. Those that are recognised in its error are replaced
+    before it is written, since a Shred cannot reach a text; a search cannot recognise every
+    form, so a text can still hold one. Whatever stores an
+    error of work on @pii values does the same (`hiddenError`), and whatever copies a
+    stored text into another record looks through it again, or withholds it if the
+    values cannot be read (`storedTexts`). The records are
+    kept until `Reset`.
   - **OnDeadLetter(ctx, DeadLetter)**: called once for each letter with
     `redrive_at IS NULL` (ladder spent, Persistent, no ladder, or a runner
     with no redrive such as a skipped projection event), marking
@@ -997,7 +1043,8 @@ generated switches, folds from generated assignments.
   uses, so before each create `Migrate` looks the name up in `pg_index`:
   valid is a no-op (a second `Migrate` changes nothing), invalid is dropped
   `CONCURRENTLY` and created again, up to 3 attempts, then an error naming
-  the index and table. An index is matched by name only — a changed
+  the index and table. A build that ends in a deadlock goes through the retry
+  that every step of `Migrate` has (`retryDeadlock`, `db_migrate_steps.go`). An index is matched by name only — a changed
   column list gets a new default name, and the old index is left for the
   operator to drop, like an extra column. `Rebuild` and `Reset` empty
   tables with `DELETE`, never truncate or drop, so declared indexes (slow
@@ -1034,24 +1081,39 @@ generated switches, folds from generated assignments.
 - **Timers** (`loom_timers`): durable scheduled commands, written in the
   scheduling unit's transaction. Keyed idempotently (default: command type
   + target) so redelivered reactions overwrite; `loom.CancelTimer` deletes
-  by the same key. The runner goes **claim -> commit -> fire**, and no
-  transaction is open while it dispatches (ADR 0002). The claim is one
-  autocommitted statement that leases a batch of due rows: `UPDATE …
-  SET fire_at = now() + 5m WHERE (service, key) IN (SELECT … FOR UPDATE
-  SKIP LOCKED LIMIT n) RETURNING …`. SKIP LOCKED separates concurrent
-  pollers only while that statement runs; after it, the pushed-out
-  `fire_at` keeps them apart. Each claimed timer then fires in its own
-  unit of work (three in-process attempts). A fire that still fails is
-  parked (runner `timer`). Either way the row is deleted afterwards,
+  by the same key. The runner (`timer_runner.go`) goes **claim -> commit ->
+  fire**, and no transaction is open while it dispatches (ADR 0002). It fires
+  one row at a time, or up to `Config.TimerConcurrency` side by side if that is
+  set, and then one whose call hangs holds only its own slot. A row is claimed by the goroutine that fires it,
+  once it has a slot (`pool_shares.go`): one
+  autocommitted statement moves its `fire_at` 5 minutes on, if the row is
+  still as it was read and the first of its lane (`FOR UPDATE SKIP LOCKED` on Postgres). SKIP LOCKED
+  separates concurrent pollers only while that statement runs; after it, the
+  pushed-out `fire_at` keeps them apart. What waits for a slot is unclaimed
+  and spends no lease. Rows of one aggregate instance share a **lane**, which
+  fires one at a time in due order, also across processes; lanes take turns.
+  The claim is what keeps that order (`timer_lane.go`): a row's lane is that of
+  the command it has now, also after its key was armed again for another one.
+  On Postgres a row that another transaction holds locked holds up its lane for 30 seconds, and is
+  passed over then (`timer_locked.go`).
+  All timers of an aggregate share one lane if one of its commands is written by hand with
+  a `CommandTarget` or JSON methods of its own.
+  What is due is read a page at a time and a bounded part is remembered, so
+  the cost of a fire does not grow with the backlog (`timer_backlog.go`, which
+  also says what a row that is written late may wait for). Each claimed timer
+  fires in its own unit of work (three in-process attempts). A fire that still
+  fails is parked (runner `timer`). Either way the row is deleted afterwards,
   conditionally: `WHERE fire_at = <leased> AND command = <claimed>`. A
   reaction to the fired command that re-armed the same key has changed
   that row (`writeTimer`'s upsert) and has made the next firing, so the
   delete leaves it alone. Delivery is at-least-once. A process that dies
   between the claim and the delete leaves a leased row that comes due
   again when the lease expires. A fire that outlasts the lease may be
-  repeated by another poller. A runner stopping mid-batch hands its unfired
-  claims back at their original due time. Before this change the claim's
-  FOR UPDATE was held across the fires. A same-key re-arm then waited on
+  repeated by another poller. On SQLite neither holds: a claim is a locked
+  file as well (`timer_hold.go`), so it is given back as soon as its
+  process has gone, and not before. A fire that a stopping runner cuts off
+  hands its claim back at the original due time. In the first design the
+  claim's FOR UPDATE was held across the fires. A same-key re-arm then waited on
   that lock while holding the namespace append lock, and the poller waited
   on the dispatch, which is a cycle Postgres cannot detect (runsheet,
   2026-09-25). A leased row shows on `GET /timers` with its lease expiry
@@ -1112,6 +1174,12 @@ generated switches, folds from generated assignments.
 - **PII encryption** (`loom_keys`): `@pii` fields are sealed with
   AES-256-GCM under a per-stream data key wrapped by a `KeyWrapper`
   (`LocalKeys` master key today; a KMS wrapper is the same interface).
+  `MultiKeys` opens the keys of several, to move from one to another: a
+  refusal goes on to the next wrapper, and a failure that passes
+  (`ErrKeysUnavailable`, the end of a context) is returned at once, or an
+  outage of the right one would read like damaged data (`multi_keys.go`).
+  A rewrap of the stored keys is safe beside running services only as one
+  step of a sequence ([runbook](docs/notes/key-move.md)).
   Sealing happens at every rest boundary — log, snapshots, read models,
   records, parked dead letters — and opening happens on folds and typed
   reads (`Load`/`Entity`/`Record` and their GET endpoints). Raw list
@@ -1120,7 +1188,13 @@ generated switches, folds from generated assignments.
   `tin_last4` for that). `Shred(ns, id)` deletes the key: every copy of
   that stream's PII becomes permanently unreadable and decodes as zero
   values, so replays and rebuilds keep working, redacted — erasure for an
-  append-only store. Cached keys are evicted cluster-wide via the LISTEN
+  append-only store. New PII for the stream mints a new key. What does not
+  open under it is redacted only if it is known to be older than the key:
+  `loom_keys.minted_after` is the log's head when the key was made
+  (`pii_replaced.go`, [note](docs/notes/shredded-streams.md)). A unit of work
+  opens and seals a stream under one key, and is done again if a shred
+  replaced it meanwhile (`pii_unit.go`).
+  Cached keys are evicted cluster-wide via the LISTEN
   channel. A fork's stream has no key of its own: a `loom_key_aliases`
   row points it at its source's namespace, so one person's stream has
   one key however many forks copied it, and shredding the source
@@ -1136,6 +1210,7 @@ generated switches, folds from generated assignments.
   `appendEvents`, with the settled `loom_effects` of reactions to them
   re-keyed to the copies, so the service re-runs the instance from that
   step on today's code and `loom.Once` replays what the source recorded.
+  A reaction with copied effects runs at their version (ADR 0022).
   Copies are caused `fork:<ns>/<id>@<seq>` and are not put on the bus.
   `CompareFork` lines the two runs up by position after the fork point
   and lists the steps whose command (`loom_events.command`), event or

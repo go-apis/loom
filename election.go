@@ -23,11 +23,12 @@ import (
 // must not hold a pool connection through the reaction, and one lease
 // per instance costs one connection, only while leading.
 //
-// Across a leadership change the outgoing leader may still be finishing
-// the event it was on when the incoming one starts: at-least-once, the
-// guarantee processes carry anyway (effects are journaled, commands
-// converge, redeliveries dedup). In steady state exactly one instance
-// reacts.
+// A leader that stops keeps the lease until the event that it was on is
+// finished and its checkpoint is written (drain), so the next one starts behind that
+// event. Both may react to it only if the leader's process or its session dies before that, or
+// if it takes longer than handoverDrain. That is at-least-once, the guarantee processes carry anyway (effects are
+// journaled, commands converge, redeliveries dedup). In steady state exactly one
+// instance reacts.
 //
 // # A newer generation takes the lease (ADR 0010)
 //
@@ -118,6 +119,13 @@ func (c *Client) Leading() bool { return c.leader.Load() }
 
 func (c *Client) leading() bool { return c.Leading() }
 
+// leadsSince reports whether this instance is of the newest build, and still leads in the term of the lease
+// that it began with. If the lease was lost and taken again, another instance may have reacted
+// meanwhile. newest comes first, since it may wait for the log to be written. After it nothing waits.
+func (c *Client) leadsSince(term int64) bool {
+	return c.newest() && c.leading() && c.leader.term.Load() == term
+}
+
 // leaseChannel carries "<service> <generation>" from a newer follower to
 // the leader it asks to yield. The dot keeps it apart from the per-service
 // "loom_<service>" log channels.
@@ -126,11 +134,11 @@ const leaseChannel = "loom.process_lease"
 // resourceLeaseChannel is the same for the lead of resource work.
 const resourceLeaseChannel = "loom.resource_lease"
 
-// handoverDrain bounds how long a yielding leader waits for the reaction
+// handoverDrain bounds how long a leader that yields or stops waits for the reaction
 // in flight before it releases the lease anyway, and so how long a newer
 // follower waits on a leader that said it is yielding before it ends the
-// leader's session.
-var handoverDrain = 30 * time.Second
+// leader's session. Only a test has another (Client.leaseDrain).
+const handoverDrain = 30 * time.Second
 
 // leaseName is the application_name of a leader's lease session:
 // "loom lease g<generation> <revision>". Postgres keeps 63 bytes of it;
@@ -372,10 +380,11 @@ func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, y
 			cancel()
 			switch {
 			case ctx.Err() != nil:
+				c.drain(ctx, l, conn)
 				return true, false, nil
 			case err == nil:
 				if newer, ok := c.newerAsking(n.Payload); ok {
-					c.yield(ctx, l, conn.Conn(), newer)
+					c.yield(ctx, l, conn, newer)
 					return true, true, nil
 				}
 				continue
@@ -385,6 +394,7 @@ func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, y
 		} else {
 			select {
 			case <-ctx.Done():
+				c.drain(ctx, l, conn)
 				return true, false, nil
 			case <-t.C():
 			}
@@ -395,8 +405,12 @@ func (c *Client) lead(ctx context.Context, l lease, poll time.Duration) (held, y
 			l.flag.Store(false)
 			return true, true, nil
 		}
-		// Check that the session still answers before continuing to lead.
-		if _, err := conn.Exec(ctx, `SELECT 1`); err != nil {
+		// Check that the session still answers before continuing to lead. A statement that
+		// the stop cuts off would end the session, and the lease with it.
+		past, cancel := pastStop(ctx, c.stopGrace)
+		_, err := conn.Exec(past, `SELECT 1`)
+		cancel()
+		if err != nil {
 			return true, false, err
 		}
 	}
@@ -422,22 +436,33 @@ func (c *Client) newerAsking(payload string) (int64, bool) {
 	return gen, true
 }
 
-// yield stops this instance's process runners taking another event and
-// waits for the reaction in flight (each checkpoints per event) before
-// the caller releases the lease: the newer generation starts where this
-// one stopped, without the two reacting at once.
-func (c *Client) yield(ctx context.Context, l lease, conn *pgx.Conn, newer int64) {
+// yield gives the lease to a newer generation, which starts where this one
+// stopped, without the two reacting at once.
+func (c *Client) yield(ctx context.Context, l lease, conn Conn, newer int64) {
 	c.log.InfoContext(ctx, l.name+" lease yielding to a newer generation", append(c.genAttrs(), "newer", newer)...)
-	// tell the follower it is heard, so it waits for the drain rather
-	// than ending this session
-	_, _ = conn.Exec(ctx, `SELECT set_config('application_name', $1, false)`, leaseName(c.gen, true))
+	c.drain(ctx, l, conn)
+}
+
+// drain stops this instance's process runners taking another event and
+// waits for the reaction in flight (each checkpoints per event) before
+// the caller releases the lease, also if ctx has ended or ends meanwhile: a stop does not keep
+// what has run from being recorded (recording), and whoever leads next is to find that. A
+// reaction that never returns keeps the lease for no longer than handoverDrain, stop or not.
+func (c *Client) drain(ctx context.Context, l lease, conn Conn) {
+	if c.gen.n > 0 {
+		// tell a newer follower that it is heard, so it waits for the drain rather
+		// than ending this session
+		past, cancel := pastStop(ctx, c.stopGrace)
+		_, _ = conn.Exec(past, `SELECT set_config('application_name', $1, false)`, leaseName(c.gen, true))
+		cancel()
+	}
 	l.flag.Store(false)
-	deadline := time.Now().Add(handoverDrain)
-	for l.draining() > 0 && time.Now().Before(deadline) && ctx.Err() == nil {
+	deadline := time.Now().Add(c.leaseDrain)
+	for l.draining() > 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if n := l.draining(); n > 0 {
-		c.log.WarnContext(ctx, l.name+" lease yielded with reactions in flight", "steps", n, "drain", handoverDrain.String())
+		c.log.WarnContext(ctx, l.name+" lease given up with reactions in flight", "steps", n, "drain", c.leaseDrain.String())
 	}
 }
 
@@ -501,7 +526,7 @@ func (c *Client) takeOver(ctx context.Context, l lease, to *takeover, poll time.
 	}
 	patience := 2 * poll
 	if yielding {
-		patience += handoverDrain
+		patience += c.leaseDrain
 	}
 	if now.Sub(to.since) < patience {
 		return true, nil

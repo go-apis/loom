@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -26,7 +27,7 @@ import (
 // runner was behind — fires once when it can and then every interval
 // from there. Missed ticks are not made up. So one whose interval is
 // shorter than the runner's poll ticks about as often as the runner polls
-// (drainTimers), not as fast as it can.
+// (timer_runner.go), not as fast as it can.
 //
 // A schedule that names a time of day (ScheduleDef.Daily) is the other
 // kind: daily.go.
@@ -51,12 +52,25 @@ const tickType = "loom:tick"
 // retry. Each call runs in a loom.schedule.tick span, which ctx carries: what
 // fn dispatches with ctx, and the log of its error, share its trace.
 //
+// If fn opens a transaction, it must not wait in it for something that another
+// timer or a process has to do first, also with one timer at a time: the store
+// cannot see such a wait, and it can last for ever (At). Commit first, then wait.
+//
 // It is for work the service does once, wherever it runs. A cache each
 // instance keeps in its own memory is not that: every instance must
 // refresh its own, and a plain ticker in the instance is the right tool.
 //
 // TickTime(ctx) is when the call was due. For a call at a set time of day,
 // whenever the service was deployed, use Daily.
+//
+// Functions, schedules, due commands and @retry reactions run one after
+// the other, unless Config.TimerConcurrency is set above 1. Then fn may run at
+// the same time as others of them, but never as itself. One that hangs keeps
+// its slot, the only one by default, so give what it calls a deadline.
+//
+// ctx ends when the client is closed. No call begins after that, and one that then
+// returns nil counts as made. One that returns an error counts as cut off, and
+// is made again as soon as a client runs.
 //
 // Call Every before Start. name is the schedule's, unique among the
 // service's schedules and the schema's; it is how the work is told
@@ -96,13 +110,15 @@ func (c *Client) scheduleDef(key string) *ScheduleDef {
 
 // ensureSchedules makes the timer table hold exactly the registry's
 // schedules. A new one gets a row due now: its first tick is the
-// deploy's. One whose command changed gets the new command. One whose
+// deploy's. One whose command changed gets the new command, and what
+// was claimed was the old one (timerClaimed). One whose
 // interval shrank is pulled in to no later than one interval from now
 // (plus the claim's lease, so a row being fired is left alone). A daily
 // one is due at its time of day, not now (ensureDaily). One the
 // schema no longer declares loses its row. Only the newest generation
 // alive does this: an older build's registry is not the schedule.
-func (c *Client) ensureSchedules(ctx context.Context) error {
+func (c *Client) ensureSchedules(ctx context.Context) (err error) {
+	defer c.caught(ctx, "a schedule's command", &err)
 	keys := make([]string, 0, len(c.reg.Schedules)+len(c.every))
 	for _, s := range c.allSchedules() {
 		// a function's row holds nothing to dispatch: the function is in
@@ -134,6 +150,7 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 				command_type = EXCLUDED.command_type,
 				command = EXCLUDED.command,
 				command_version = EXCLUDED.command_version,
+				meta = CASE WHEN loom_timers.command = EXCLUDED.command THEN loom_timers.meta ELSE EXCLUDED.meta END,
 				fire_at = LEAST(loom_timers.fire_at, now() + make_interval(secs => $6))`,
 			c.reg.Service, ns, key, cmdType, raw, (s.Every + timerLease).Seconds(), version)
 		if err != nil {
@@ -143,7 +160,7 @@ func (c *Client) ensureSchedules(ctx context.Context) error {
 	if c.pool == nil {
 		return c.pruneSchedulesSQLite(ctx, keys)
 	}
-	_, err := c.db.Exec(ctx, `
+	_, err = c.db.Exec(ctx, `
 		DELETE FROM loom_timers
 		WHERE service=$1 AND key LIKE $2 AND NOT (key = ANY($3))`,
 		c.reg.Service, scheduleKeyPrefix+"%", keys)
@@ -206,7 +223,7 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 		tickErr, err = c.fireDaily(ctx, def, d)
 		return err
 	}
-	if tickErr = c.tick(ctx, def, d); tickErr != nil && ctx.Err() != nil {
+	if tickErr = c.tick(ctx, def, d); cutOff(ctx, tickErr) {
 		return ctx.Err()
 	}
 	// a store's time is in whole microseconds: a shorter interval would
@@ -214,7 +231,7 @@ func (c *Client) fireSchedule(ctx context.Context, d dueTimer) error {
 	every := max(def.Every, time.Microsecond)
 	// only if it is still the row the claim leased: ensureSchedules may
 	// have pulled it in meanwhile, and that time stands
-	_, err := c.db.Exec(ctx, `
+	_, err := c.db.Exec(recording(ctx), `
 		UPDATE loom_timers SET fire_at = now() + make_interval(secs => $4),
 			claimed_by = NULL, claimed_until = NULL, claimed_due = NULL
 		WHERE service=$1 AND key=$2 AND fire_at=$3`,
@@ -230,7 +247,7 @@ func (c *Client) tick(ctx context.Context, def *ScheduleDef, d dueTimer) (err er
 		err = c.runTick(WithMeta(work, Metadata{Actor: "schedule:" + def.Name}), def)
 	} else {
 		meta, _ := json.Marshal(Metadata{Actor: "schedule:" + def.Name})
-		err = c.fireTimer(work, d.key, d.cmdType, d.cmdVersion, d.cmd, meta)
+		err = c.fireTimer(work, d.key, d.cmdType, d.cmdVersion, d.cmd, meta, sealedWhen{at: d.storedAt})
 	}
 	if err != nil && ctx.Err() == nil {
 		c.log.ErrorContext(ctx, "scheduled work failed; the next tick tries again",
@@ -255,9 +272,12 @@ func TickTime(ctx context.Context) (at time.Time, ok bool) {
 func (c *Client) runTick(ctx context.Context, def *ScheduleDef) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic: %v", r)
+			err = fmt.Errorf("panic: %s", panics.Text(r))
 		}
 	}()
+	if err := ctx.Err(); err != nil { // it may have ended since the timer was claimed
+		return err
+	}
 	return def.Run(ctx)
 }
 

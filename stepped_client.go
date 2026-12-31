@@ -36,9 +36,6 @@ type steppedClient struct {
 }
 
 func newSteppedClient(ctx context.Context, cfg Config, clock *faultschedule.Clock, last *faultschedule.Stepper) (*Client, *faultschedule.Stepper, error) {
-	if len(cfg.ProcessConcurrency) > 0 {
-		return nil, nil, errors.New("loomtest: a stepper reacts to one event at a time: leave Config.ProcessConcurrency unset")
-	}
 	owner := storeOwner(uuid.NewString())
 	s := &steppedClient{polls: map[uuid.UUID]context.CancelFunc{}}
 	var head int64
@@ -108,8 +105,12 @@ func (s *steppedClient) open(ctx context.Context, last *faultschedule.Stepper) (
 func (s *steppedClient) enter(ctx context.Context) (context.Context, func(), error) {
 	s.pollMu.Lock()
 	defer s.pollMu.Unlock()
-	if s.closing || !s.work.enter() {
+	if s.closing {
 		return nil, nil, ErrClosed
+	}
+	ctx, leave, err := s.Client.enter(ctx, "poll")
+	if err != nil {
+		return nil, nil, err
 	}
 	id := uuid.New()
 	var cancel context.CancelFunc
@@ -122,7 +123,7 @@ func (s *steppedClient) enter(ctx context.Context) (context.Context, func(), err
 		s.pollMu.Lock()
 		delete(s.polls, id)
 		s.pollMu.Unlock()
-		s.work.leave()
+		leave()
 	}, nil
 }
 
@@ -195,7 +196,7 @@ func (s *steppedClient) close() error {
 		s.endPolls()
 		err = s.Client.Close(ctx)
 	})
-	if s.work.running() > 0 {
+	if s.work.busy() > 0 {
 		return err // a poll has not ended: it still needs the store
 	}
 	if s.pool != nil {

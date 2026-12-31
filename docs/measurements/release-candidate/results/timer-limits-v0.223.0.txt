@@ -1,0 +1,165 @@
+What v0.223.0 does where docs/adr/0002 lists a limit of the timers' order, and in two cases that are no limit of this release.
+Run on 29 December 2026 on `git archive v0.223.0`, with the test below as a file of its root package:
+go test -count=1 -v -run TestZZLimits .
+
+postgres/a_locked_row
+     while locked, 5 polls: ran [behind/ns]
+     after: ran [behind/ns held/ns]
+postgres/before_the_year_1
+     ran [ancient/ns]
+postgres/armed_again_between_claim_and_command
+     ran [second/ns first/ns], 1 left
+postgres/another_spelling,_1_clients
+     ran [first/ns second/ns]
+postgres/another_spelling,_2_clients
+     ran [second/ns first/ns]
+sqlite/a_locked_row
+sqlite/before_the_year_1
+     ran [ancient/ns]
+sqlite/armed_again_between_claim_and_command
+     ran [second/ns first/ns], 1 left
+sqlite/another_spelling,_1_clients
+     ran [first/ns second/ns]
+sqlite/another_spelling,_2_clients
+     ran [second/ns first/ns]
+ok  	github.com/go-apis/loom	0.426s
+
+- a locked row: passed over at each poll until the lock ends, and what is behind it fires first. A limit.
+- armed again between claim and command: the claimed command still runs, here after the second one, which another client has fired
+  meanwhile. A limit.
+- another spelling: one client keeps the order, two do not. This release keeps it with both (TestAnOldSpellingKeepsTheOrder), unless
+  v0.223.0 stores such a command after the client has started.
+- before the year 1: it fires. So it does in this release (TestADeadlineBeforeTheYearOneIsDue).
+
+The test:
+
+package loom
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-apis/loom/internal/e2e"
+	"github.com/google/uuid"
+)
+
+type probeNote struct {
+	CommandBase
+	Name string
+}
+
+func (*probeNote) LoomCommand() string { return "ProbeNote" }
+
+type probe struct {
+	mu  sync.Mutex
+	ran []string
+}
+
+func (p *probe) open(t *testing.T, store e2e.ResourceStore) *Client {
+	c, err := New(Config{DB: store.DB, SQLitePath: store.SQLitePath, Generation: -1, Bus: NewMemoryBus(), Logger: slog.New(slog.DiscardHandler),
+		Registry: &Registry{Service: "Lease", Aggregates: []*AggregateDef{{Name: "Lease", NewState: func() AggregateState { return &intentState{} },
+			Commands: []*CommandDef{{Name: "ProbeNote", New: func() Command { return &probeNote{} }, Emits: []string{"LeaseNoted"},
+				Handle: func(_ context.Context, _ AggregateState, cmd Command) ([]any, error) {
+					p.mu.Lock()
+					defer p.mu.Unlock()
+					n := cmd.(*probeNote)
+					p.ran = append(p.ran, n.Name+"/"+n.Namespace)
+					return []any{&intentEvent{}}, nil
+				}}}}},
+			Events: []*EventDef{{Name: "LeaseNoted", SchemaVersion: 1, New: func() any { return &intentEvent{} }}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (p *probe) fire(t *testing.T, c *Client) {
+	if _, err := c.fireDueTimers(t.Context(), 50); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestZZLimits(t *testing.T) {
+	id, past := uuid.New(), time.Now().Add(-time.Hour)
+	arm := func(t *testing.T, c *Client, name string, at time.Time) {
+		if err := c.Dispatch(t.Context(), WithKey(At(&probeNote{CommandBase{id, "ns"}, name}, at), name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		t.Run("a locked row", func(t *testing.T) {
+			if !store.Postgres() {
+				t.Skip()
+			}
+			p := &probe{}
+			c := p.open(t, store.Another(t))
+			arm(t, c, "held", past)
+			arm(t, c, "behind", past.Add(time.Second))
+			tx, _ := c.db.Begin(t.Context())
+			tx.Exec(t.Context(), `SELECT 1 FROM loom_timers WHERE key='held' FOR UPDATE`)
+			for range 5 {
+				p.fire(t, c)
+			}
+			t.Logf("RESULT while locked, 5 polls: ran %v", p.ran)
+			tx.Rollback(t.Context())
+			p.fire(t, c)
+			t.Logf("RESULT after: ran %v", p.ran)
+		})
+		t.Run("before the year 1", func(t *testing.T) {
+			p := &probe{}
+			c := p.open(t, store.Another(t))
+			arm(t, c, "ancient", time.Time{}.Add(-time.Second))
+			p.fire(t, c)
+			t.Logf("RESULT ran %v", p.ran)
+		})
+		t.Run("armed again between claim and command", func(t *testing.T) {
+			p := &probe{}
+			s := store.Another(t)
+			a, b := p.open(t, s), p.open(t, s)
+			arm(t, a, "first", past)
+			arm(t, a, "second", past.Add(time.Second))
+			batch, err := a.claimDueTimers(t.Context(), 1)
+			if err != nil || len(batch) != 1 {
+				t.Fatal(batch, err)
+			}
+			arm(t, b, "first", time.Now().Add(time.Hour))
+			p.fire(t, b)
+			if err := a.fireClaimed(t.Context(), batch[0]); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("RESULT ran %v, %d left", p.ran, countResource(t, a, `SELECT count(*) FROM loom_timers`))
+		})
+		for _, clients := range []int{1, 2} {
+			t.Run(fmt.Sprintf("another spelling, %d clients", clients), func(t *testing.T) {
+				p := &probe{}
+				s := store.Another(t)
+				a, b := p.open(t, s), p.open(t, s)
+				arm(t, a, "first", past)
+				arm(t, a, "second", past.Add(time.Second))
+				raw, _ := json.Marshal(map[string]any{"aggregate_id": id, "Namespace": "ns", "Name": "first"})
+				execResource(t, a, `UPDATE loom_timers SET namespace='old', command=$1 WHERE key='first'`, raw)
+				if clients == 1 {
+					p.fire(t, a)
+				} else {
+					batch, err := a.claimDueTimers(t.Context(), 1)
+					if err != nil || len(batch) != 1 {
+						t.Fatal(batch, err)
+					}
+					p.fire(t, b)
+					if err := a.fireClaimed(t.Context(), batch[0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Logf("RESULT ran %v", p.ran)
+			})
+		}
+	})
+}

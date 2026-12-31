@@ -39,7 +39,9 @@ How it works (`rebuild_online.go`):
   holding a shared lock (SQLite already has the writer). `Shred` changes
   that epoch in the transaction deleting the keys. A change restarts the
   build even when no notification arrives. `MaxRestarts` (default 3) caps
-  retries, then `ErrRebuildAborted` is returned.
+  retries, then `ErrRebuildAborted` is returned. A rebuild makes no key for a
+  shredded stream. If the stream has a new one, the values from after the shred
+  are kept ([shredded streams](shredded-streams.md)).
 - **Crash.** A crashed build's shadow is dropped by the next
   `RebuildOnline` of that projection once its heartbeat is more than
   10 minutes old.

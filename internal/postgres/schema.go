@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS loom_snapshots (
 	state          jsonb NOT NULL,
 	PRIMARY KEY (service, namespace, aggregate_type, aggregate_id)
 );
+-- the shape of the state (AggregateDef.StateShape) and the version it was
+-- written for: a build from before these columns updates version and leaves
+-- both, so a snapshot has a known shape only while shape_version = version
+ALTER TABLE loom_snapshots ADD COLUMN IF NOT EXISTS shape text;
+ALTER TABLE loom_snapshots ADD COLUMN IF NOT EXISTS shape_version int;
 
 -- the state an aggregate's stream takes over from the record it was
 -- (AggregateDef.FormerRecord), at the version the record's row had. Folds
@@ -113,8 +118,6 @@ ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS lag_notified_at timestampt
 -- the trace context of the last projection step known to stand at the event step_seq (hooks.go)
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS step_trace text;
 ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS step_seq bigint NOT NULL DEFAULT 0;
--- what a concurrent process has finished past global_seq (process_flight.go)
-ALTER TABLE loom_checkpoints ADD COLUMN IF NOT EXISTS ahead text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS loom_dedup (
 	service   text NOT NULL,
@@ -123,6 +126,11 @@ CREATE TABLE IF NOT EXISTS loom_dedup (
 	at        timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (service, process, event_key)
 );
+-- event says which event with that number the receipt is of (letterEvent.id). NULL is from an
+-- older Loom, or of a letter that does not say it
+ALTER TABLE loom_dedup ADD COLUMN IF NOT EXISTS event text;
+-- dismissed: a dismissal left it, and nothing with that number was settled
+ALTER TABLE loom_dedup ADD COLUMN IF NOT EXISTS dismissed boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS loom_records (
 	service     text NOT NULL,
@@ -147,6 +155,16 @@ CREATE TABLE IF NOT EXISTS loom_timers (
 	PRIMARY KEY (service, key)
 );
 CREATE INDEX IF NOT EXISTS loom_timers_due ON loom_timers (service, fire_at);
+-- the due order, so that a page of a large backlog is read from its place,
+-- also where many rows are due at the same time; and the rows that fire.
+-- An entry has room for about 2,700 bytes, so this one has only the beginning of a
+-- key, and a hash of it, and no row of a service with a very long name (timerOrdered):
+-- then it takes what the primary key takes
+CREATE INDEX IF NOT EXISTS loom_timers_order ON loom_timers (service, fire_at, (left(key, 100)), (hashtextextended(key, 0))) WHERE octet_length(service) < 1000;
+CREATE INDEX IF NOT EXISTS loom_timers_claimed ON loom_timers (service, fire_at) WHERE meta->>'claimed_until' IS NOT NULL;
+-- the rows of each lane (timer_lane.go), claimed ones first: a claim asks whether any goes before its own.
+-- The hash stands for the service, the instance and its namespace, of any length
+CREATE INDEX IF NOT EXISTS loom_timers_lane ON loom_timers ((hashtextextended(service || ' ' || COALESCE(command->>'aggregate_id', command->'event'->>'aggregate_id', '') || ' ' || COALESCE(command->>'namespace', command->'event'->>'namespace', namespace), 0)), (COALESCE(meta->>'claimed_until', 'waits')), fire_at, (left(key, 100)), (hashtextextended(key, 0)));
 
 CREATE TABLE IF NOT EXISTS loom_idempotency (
 	service text NOT NULL,
@@ -243,6 +261,13 @@ CREATE TABLE IF NOT EXISTS loom_loop_ended (
 	version        int NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id)
 );
+-- versions of loops, deliveries and plans (ADR 0022). NULL means version 1,
+-- in every column: rows from before, and those that an older release writes.
+-- definition_version is written by the insert that creates the row, and
+-- version_hold holds a hold together with the failure state from before it
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS definition_version int;
+ALTER TABLE loom_loop_due ADD COLUMN IF NOT EXISTS version_hold jsonb;
+CREATE INDEX IF NOT EXISTS loom_loop_due_held ON loom_loop_due (service, aggregate_type) WHERE version_hold IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS loom_workflow_inbox (
 	service        text NOT NULL,
@@ -270,6 +295,12 @@ CREATE TABLE IF NOT EXISTS loom_operation_plans (
 	plan           bytea NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
+-- the version of the look that froze the plan. Not part of plan, whose bytes
+-- an exact replay compares. Neither is ever updated
+ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS definition_version int;
+-- the version that a migration of the instance moved the plan to before its first
+-- run. NULL means none did. Once it has a run, that one's advanced_by comes first
+ALTER TABLE loom_operation_plans ADD COLUMN IF NOT EXISTS advanced_by int;
 
 CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	service        text NOT NULL,
@@ -282,6 +313,10 @@ CREATE TABLE IF NOT EXISTS loom_operation_runs (
 	state          bytea NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id)
 );
+-- the look's version and the policy revision in use, once a migration has
+-- changed them. NULL means those of the plan
+ALTER TABLE loom_operation_runs ADD COLUMN IF NOT EXISTS advanced_by int;
+ALTER TABLE loom_operation_runs ADD COLUMN IF NOT EXISTS policy_revision text;
 
 CREATE TABLE IF NOT EXISTS loom_operation_repairs (
 	service            text NOT NULL,
@@ -318,6 +353,81 @@ CREATE TABLE IF NOT EXISTS loom_operation_history (
 	delta          bytea NOT NULL,
 	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
 );
+
+-- the version of a delivery, by process and event (the event_key of
+-- loom_dedup), for processes that declare @v and for retries and redrives.
+-- Below 0 it was settled at that version, and 0 is not one: the delivery was
+-- dismissed. Such a row goes once its process has passed the event and no dead
+-- letter or retry names it
+CREATE TABLE IF NOT EXISTS loom_delivery_versions (
+	service   text NOT NULL,
+	process   text NOT NULL,
+	event_key text NOT NULL,
+	version   int NOT NULL,
+	began_at  timestamptz NOT NULL,
+	PRIMARY KEY (service, process, event_key)
+);
+
+-- the attempts at a delivery that have dispatched, or that go on for a while after a
+-- call, and have not ended. With loom_effects.ended it says that nobody may move the
+-- delivery. Each attempt writes, renews and deletes its own row. One that a process left
+-- which died counts until alive_until, and anybody may delete it then. The attempt
+-- 'unlisted' is a marker for all those without versions that may have dispatched without a
+-- row. It lapses, and each new one deletes a few that have
+CREATE TABLE IF NOT EXISTS loom_delivery_attempts (
+	service     text NOT NULL,
+	process     text NOT NULL,
+	event_key   text NOT NULL,
+	attempt     text NOT NULL,
+	alive_until timestamptz NOT NULL,
+	PRIMARY KEY (service, process, event_key, attempt)
+);
+
+-- one record for each migration of an operation's policy. revision is the
+-- run's after it, and policy the one in use from then on
+CREATE TABLE IF NOT EXISTS loom_operation_migrations (
+	service        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	operation_id   text NOT NULL,
+	revision       bigint NOT NULL,
+	from_revision  text NOT NULL,
+	to_revision    text NOT NULL,
+	from_digest    text NOT NULL,
+	to_digest      text NOT NULL,
+	policy         bytea NOT NULL,
+	actor          text NOT NULL,
+	reason         text NOT NULL,
+	release        bigint NOT NULL,
+	at             timestamptz NOT NULL,
+	PRIMARY KEY (service, aggregate_type, namespace, aggregate_id, operation_id, revision)
+);
+
+-- append-only: holds, releases, migrations and refused migrations. A row about
+-- a delivery names its process and event_key, and the event's instance
+CREATE TABLE IF NOT EXISTS loom_workflow_audit (
+	id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service        text NOT NULL,
+	action         text NOT NULL,
+	outcome        text NOT NULL,
+	aggregate_type text NOT NULL,
+	namespace      text NOT NULL,
+	aggregate_id   uuid NOT NULL,
+	process        text NOT NULL DEFAULT '',
+	event_key      text NOT NULL DEFAULT '',
+	from_version   int NOT NULL,
+	to_version     int,
+	actor          text NOT NULL DEFAULT '',
+	reason         text NOT NULL DEFAULT '',
+	error          text NOT NULL DEFAULT '',
+	release        bigint NOT NULL,
+	generation     bigint NOT NULL,
+	open_before    jsonb,
+	open_after     jsonb,
+	at             timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loom_workflow_audit_instance ON loom_workflow_audit (service, aggregate_type, namespace, aggregate_id, id);
 
 CREATE TABLE IF NOT EXISTS loom_approvals (
 	service        text NOT NULL,
@@ -404,6 +514,9 @@ CREATE TABLE IF NOT EXISTS loom_batches (
 	PRIMARY KEY (service, id)
 );
 
+-- the batches that are not over: few, however many a service has had
+CREATE INDEX IF NOT EXISTS loom_batches_running ON loom_batches (service) WHERE status='running';
+
 CREATE TABLE IF NOT EXISTS loom_batch_items (
 	service      text NOT NULL,
 	batch_id     uuid NOT NULL,
@@ -440,6 +553,10 @@ CREATE TABLE IF NOT EXISTS loom_keys (
 	created_at  timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (service, namespace, stream_id)
 );
+-- the last event of the service that was committed when the key was made: a
+-- sealed field up to it had another key, which was shredded (pii_replaced.go).
+-- NULL for a key that a build from before this column made
+ALTER TABLE loom_keys ADD COLUMN IF NOT EXISTS minted_after bigint;
 
 -- a fork's stream seals under its source's data key (pii.go keyHome):
 -- of_namespace is where that key lives
@@ -476,6 +593,12 @@ ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_worker text;
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS submit_worker_until timestamptz;
 -- the trace context of the call that claimed the slot
 ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS trace text;
+-- the version of the delivery that the effect is of, which a fork's copy of
+-- the delivery goes on at. NULL means version 1, as in loom_loop_due
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS definition_version int;
+-- ended is how many of the attempts belong to an attempt at the delivery that has
+-- ended. NULL is from an older Loom, which does not say
+ALTER TABLE loom_effects ADD COLUMN IF NOT EXISTS ended int;
 
 CREATE TABLE IF NOT EXISTS loom_dead_letters (
 	id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -495,6 +618,33 @@ ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS workflow_failure jsonb;
 -- the trace context of the work that parked it
 ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS trace text;
 CREATE INDEX IF NOT EXISTS loom_dead_letters_redrive ON loom_dead_letters (service, redrive_at) WHERE redrive_at IS NOT NULL;
+-- the redrive that runs now, which nothing may dismiss the letter under, and
+-- the key of the durable retry that a letter of runner 'retry' was
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redrive_claim text;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS redriving_until timestamptz;
+ALTER TABLE loom_dead_letters ADD COLUMN IF NOT EXISTS retry_key text;
+
+-- letters an operator dismissed (dismiss.go): moved here, so that everything
+-- that reads loom_dead_letters is done with them. Only Reset deletes them
+CREATE TABLE IF NOT EXISTS loom_dismissed_letters (
+	seq              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	service          text NOT NULL,
+	id               bigint NOT NULL,
+	runner           text NOT NULL,
+	envelope         jsonb NOT NULL,
+	error            text NOT NULL,
+	attempts         int NOT NULL,
+	redrives         int NOT NULL,
+	parked_at        timestamptz NOT NULL,
+	workflow_failure jsonb,
+	retry_key        text NOT NULL,
+	handled          boolean NOT NULL,
+	actor            text NOT NULL,
+	reason           text NOT NULL,
+	dismissed_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS loom_dismissed_letters_id ON loom_dismissed_letters (service, id);
+CREATE INDEX IF NOT EXISTS loom_dismissed_letters_seq ON loom_dismissed_letters (service, seq);
 
 -- A loop's held resources (specs/loom-held-resources.md, section 6.1).
 -- One binding row per service names the installation that owns the

@@ -375,7 +375,7 @@ func sqliteTableListSQL(def *TableDef, service string, q Query) (string, []any, 
 		} else if notNull {
 			return "", nil, fmt.Errorf("loom: cursor: %s cannot be null", orderCol)
 		}
-		keysetFilterValue(&b, &args, orderCol, "id", desc, notNull, *q.After, value)
+		keysetFilterValue(&b, &args, orderCol, keysetNamespace(q), "id", desc, notNull, *q.After, value)
 	}
 
 	dir, idDir := "ASC", "ASC"
@@ -388,7 +388,7 @@ func sqliteTableListSQL(def *TableDef, service string, q Query) (string, []any, 
 			dir = "DESC NULLS LAST"
 		}
 	}
-	order := fmt.Sprintf("ORDER BY %s %s, id %s", orderCol, dir, idDir)
+	order := keysetOrder(orderCol, dir, keysetNamespace(q), idDir)
 	fmt.Fprintf(&b, " %s LIMIT %d", order, q.Limit)
 	// materialize the bounded page first, so the document is built for
 	// its rows only, not for every row the top-N sort visits

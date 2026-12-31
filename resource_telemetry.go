@@ -176,6 +176,11 @@ func (c *Client) registerResourceGauge() {
 		if !c.usesResources() {
 			return nil
 		}
+		ctx, leave, err := c.enter(ctx, "metrics")
+		if err != nil {
+			return nil
+		}
+		defer leave()
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		counts, err := c.heldResourceCounts(ctx)

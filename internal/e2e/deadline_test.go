@@ -1,7 +1,6 @@
 package e2e_test
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -18,9 +17,8 @@ import (
 // its look is told once that it expired, and no new wait starts while it
 // stays heating; rested and heated again, the deadline starts afresh.
 func TestALoopKeepsItsDeclaredDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	cli, _ := loopClock(t, ctx, true)
+	ctx := t.Context()
+	cli, _, at := simulatedLoopClock(t, loom.Config{})
 	oven := loom.CommandBase{Namespace: "bakery", AggregateID: uuid.New()}
 	wait := loom.DeadlineWait("overheat")
 
@@ -54,30 +52,39 @@ func TestALoopKeepsItsDeclaredDeadline(t *testing.T) {
 
 	// heated: the wait starts, owned by loom, 2s out
 	dispatch(&clockgen.HeatOven{CommandBase: oven})
-	waitFor(t, ctx, "the overheat wait to start", func() bool { _, ok := held(); return ok })
-	w, _ := held()
-	due, _, _ := cli.LoopDue(ctx, "Oven", oven.Namespace, oven.AggregateID)
-	if w.Owner != loom.DeadlineOwner || w.Deadline.Sub(due.Looked) != 2*time.Second {
-		t.Errorf("the wait is %+v (looked %s), want loom's, 2s after the look", w, due.Looked)
+	at.waitFor(t, "the overheat wait to start", func() bool { _, ok := held(); return ok })
+	starts := func() loom.Wait {
+		t.Helper()
+		w, _ := held()
+		due, _, _ := cli.LoopDue(ctx, "Oven", oven.Namespace, oven.AggregateID)
+		if w.Owner != loom.DeadlineOwner || w.Deadline.Sub(due.Looked) != 2*time.Second {
+			t.Fatalf("the wait is %+v (looked %s), want loom's, 2s after the look", w, due.Looked)
+		}
+		return w
 	}
+	starts()
 
 	// rested before 2s: the wait ends
 	dispatch(&clockgen.RestOven{CommandBase: oven})
-	waitFor(t, ctx, "the overheat wait to end", func() bool { _, ok := held(); return !ok })
+	at.waitFor(t, "the overheat wait to end", func() bool { _, ok := held(); return !ok })
 
 	// heated again: a new wait; left heating: told once that it expired
 	dispatch(&clockgen.HeatOven{CommandBase: oven})
-	waitFor(t, ctx, "a new overheat wait", func() bool { _, ok := held(); return ok })
-	waitFor(t, ctx, "the look to be told the deadline expired", func() bool { return expiredTold() == 1 })
+	at.waitFor(t, "a new overheat wait", func() bool { _, ok := held(); return ok })
+	at.passUntilJustBefore(t, starts().Deadline, 2*time.Second)
+	if _, ok := held(); !ok || expiredTold() != 0 {
+		t.Fatalf("before its deadline the wait is held: %v, and the look was told %d times that it expired", ok, expiredTold())
+	}
+	at.waitWithin(t, loom.LoopSoon, "the look to be told the deadline expired", func() bool { return expiredTold() == 1 })
 	// The look records what it was told before its bookkeeping transaction
 	// commits. Seeing the callback is not evidence that the wait row has
 	// been updated yet (especially under a loaded/race-enabled test run).
-	waitFor(t, ctx, "the expired wait to be committed as ended", func() bool { _, ok := held(); return !ok })
+	at.waitFor(t, "the expired wait to be committed as ended", func() bool { _, ok := held(); return !ok })
 	// still heating, and looked at again for an event: no new wait, not told again
 	dispatch(&clockgen.HeatOven{CommandBase: oven})
 	looks := len(clock.OvenToldOf(oven.AggregateID.String()))
-	waitFor(t, ctx, "a look for the event", func() bool { return len(clock.OvenToldOf(oven.AggregateID.String())) > looks })
-	waitFor(t, ctx, "the event's look to be noted", func() bool {
+	at.waitFor(t, "a look for the event", func() bool { return len(clock.OvenToldOf(oven.AggregateID.String())) > looks })
+	at.waitFor(t, "the event's look to be noted", func() bool {
 		due, ok, err := cli.LoopDue(ctx, "Oven", oven.Namespace, oven.AggregateID)
 		return err == nil && ok && !due.Event.After(due.Looked)
 	})
@@ -93,12 +100,16 @@ func TestALoopKeepsItsDeclaredDeadline(t *testing.T) {
 
 	// rested, then heated: the deadline starts afresh
 	dispatch(&clockgen.RestOven{CommandBase: oven})
-	waitFor(t, ctx, "a look after resting", func() bool {
+	at.waitFor(t, "a look after resting", func() bool {
 		told := clock.OvenToldOf(oven.AggregateID.String())
 		return len(told) > looks+1
 	})
-	time.Sleep(1500 * time.Millisecond)
+	at.pass(t, 1500*time.Millisecond)
 	dispatch(&clockgen.HeatOven{CommandBase: oven})
-	waitFor(t, ctx, "the deadline to start afresh", func() bool { _, ok := held(); return ok })
-	waitFor(t, ctx, "the second expiry", func() bool { return expiredTold() == 2 })
+	at.waitFor(t, "the deadline to start afresh", func() bool { _, ok := held(); return ok })
+	at.passUntilJustBefore(t, starts().Deadline, 2*time.Second)
+	if _, ok := held(); !ok || expiredTold() != 1 {
+		t.Fatalf("before its second deadline the wait is held: %v, and the look was told %d times that it expired", ok, expiredTold())
+	}
+	at.waitWithin(t, loom.LoopSoon, "the second expiry", func() bool { return expiredTold() == 2 })
 }

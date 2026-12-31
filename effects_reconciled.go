@@ -110,6 +110,11 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		return out, fmt.Errorf("loom: effect %s %s requires submit and lookup callbacks", es.scope, key)
 	}
 
+	ctx, leave, err := es.c.enter(ctx, "effect")
+	if err != nil {
+		return out, err
+	}
+	defer leave()
 	ctx, finish := es.startEffect(ctx, key)
 	var outcome string
 	defer func() { finish(outcome, err) }()
@@ -120,15 +125,19 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		return out, err
 	}
 
+	// A replay goes the same way, writes nothing to the journal but that a submission under way is in
+	// doubt, and is refused where either callback would be called.
+	replaying := es.c.isolated != nil
 	switch row.status {
 	case "done":
+		es.c.replayedEffect(es.scope, key)
 		if err := json.Unmarshal(row.result, &out); err != nil {
 			return out, fmt.Errorf("loom: effect %s %s: journaled result does not decode: %w", es.scope, key, err)
 		}
 		outcome = "replayed"
 		return out, nil
 	case "running":
-		if row.submitUntil != nil {
+		if row.submitUntil != nil && (row.active || !replaying) {
 			outcome = "in_doubt"
 			if err := e.markUnsettledSubmission(ctx); err != nil {
 				return out, err
@@ -136,6 +145,9 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		}
 		if row.active {
 			return out, &effectSubmissionPending{doubt: &EffectInDoubtError{Scope: es.scope, Key: key}, until: *row.submitUntil}
+		}
+		if replaying {
+			return out, es.refuseEffect(liveLookup, key, e.intent.ProviderKey)
 		}
 		// The adapter must see the stored bytes. Keep them intact if the
 		// lookup uses its copy as scratch space and then permits submission.
@@ -160,8 +172,10 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		}
 		fallthrough
 	case "failed", "superseded":
-		if err := e.reclaim(ctx, row.status); err != nil {
-			return out, err
+		if !replaying {
+			if err := e.reclaim(ctx, row.status); err != nil {
+				return out, err
+			}
 		}
 	case "new":
 		// The insert already claimed the submission slot.
@@ -169,6 +183,9 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 		return out, fmt.Errorf("loom: effect %s %s has unexpected status %q", es.scope, key, row.status)
 	}
 
+	if replaying {
+		return out, es.refuseEffect(liveSubmit, key, e.intent.ProviderKey)
+	}
 	submitCtx, cancel := context.WithTimeout(ctx, effectSubmitLease)
 	defer cancel()
 	receipt, submitErr := submit(submitCtx, e.intent)
@@ -182,7 +199,7 @@ func OnceReconciled[T any](ctx context.Context, key string, payload json.RawMess
 	var declined *effectNotExecutedError
 	if errors.As(submitErr, &declined) {
 		outcome = "failed"
-		if err := e.writeOutcome(ctx, true, "failed", nil, submitErr.Error()); err != nil {
+		if err := e.writeOutcome(ctx, true, "failed", nil, e.errorText(submitErr)); err != nil {
 			return out, errors.Join(submitErr, err)
 		}
 		return out, submitErr
@@ -210,7 +227,9 @@ type effectSubmissionRow struct {
 }
 
 // reserve commits the request before either adapter callback sees it. Done
-// legacy rows (including forked receipts) can replay without a provider key.
+// legacy rows (including forked receipts) can replay without a provider key. In a
+// replay nothing will be submitted, so nothing is reserved: a request that the journal does
+// not have is new.
 func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage) (row effectSubmissionRow, err error) {
 	intent := e.target
 	intent.Payload = payload
@@ -223,24 +242,39 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 	identity, _ := json.Marshal([6]string{service, e.scope, e.key, intent.Namespace, intent.AggregateType, intent.AggregateID.String()})
 	digest := sha256.Sum256(identity)
 	providerKey := hex.EncodeToString(digest[:])
-	e.c.mayClaim.Store(true)
-	tag, err := e.c.db.Exec(ctx, claimClock+`
-		INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, submit_worker, submit_worker_until, trace)
-		SELECT $1,$2,$3,'running',$4,$5,at + $6::bigint * interval '1 microsecond',
-			$7,at + $6::bigint * interval '1 microsecond',$8
-		FROM claim_clock WHERE true
-		ON CONFLICT DO NOTHING`, service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.c.loopWorker, storedTrace(ctx))
-	if err != nil {
-		return row, err
+	if e.c.isolated == nil {
+		e.c.mayClaim.Store(true)
+		cond, args := e.a.fence(service, e.scope, e.key, providerKey, string(raw), effectSubmitLease.Microseconds(), e.p.effectVersion(), e.c.loopWorker, storedTrace(ctx))
+		tag, err := e.c.db.Exec(ctx, claimClock+`
+			INSERT INTO loom_effects (service, scope, key, status, provider_key, intent, submit_until, definition_version, ended, started_at,
+				submit_worker, submit_worker_until, trace)
+			SELECT $1::text,$2::text,$3::text,'running',$4::text,$5::text,claim_clock.at + $6::bigint * interval '1 microsecond',$7::int,0,clock_timestamp(),
+				$8::text,claim_clock.at + $6::bigint * interval '1 microsecond',$9::text
+			FROM claim_clock WHERE `+cond+`
+			ON CONFLICT DO NOTHING`, args...)
+		if err != nil {
+			return row, err
+		}
+		if tag.RowsAffected() == 1 {
+			row.status, e.attempt = "new", 1
+			e.a.claimed(e.key)
+		}
 	}
-	if tag.RowsAffected() == 1 {
-		row.status, e.attempt = "new", 1
-	} else {
+	if row.status == "" {
 		var storedKey, storedIntent *string
+		var held bool
+		cond, args := e.a.fence(service, e.scope, e.key)
 		err := e.c.db.QueryRow(ctx, `
-			SELECT status, result, attempts, provider_key, intent, submit_until, COALESCE(submit_until > now(), false)
-			FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`, service, e.scope, e.key).
-			Scan(&row.status, &row.result, &e.attempt, &storedKey, &storedIntent, &row.submitUntil, &row.active)
+			SELECT status, result, attempts, provider_key, intent, submit_until, COALESCE(submit_until > now(), false), `+cond+`
+			FROM loom_effects WHERE service=$1 AND scope=$2 AND key=$3`, args...).
+			Scan(&row.status, &row.result, &e.attempt, &storedKey, &storedIntent, &row.submitUntil, &row.active, &held)
+		if e.c.isolated != nil && errors.Is(err, ErrNoRows) {
+			row.status, e.intent.ProviderKey = "new", providerKey
+			return row, e.a.stands(ctx, e.c.db)
+		}
+		if e.a != nil && (errors.Is(err, ErrNoRows) || err == nil && !held) {
+			return row, e.a.lost(ctx, e.c.db)
+		}
 		if err != nil {
 			return row, err
 		}
@@ -266,21 +300,25 @@ func (e *effectSubmission) reserve(ctx context.Context, payload json.RawMessage)
 
 func (e *effectSubmission) reclaim(ctx context.Context, from string) error {
 	e.c.mayClaim.Store(true)
+	cond, args := e.a.fence(e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds(), e.c.loopWorker, storedTrace(ctx))
 	tag, err := e.c.db.Exec(ctx, claimClock+`
-		UPDATE loom_effects SET status='running', attempts=attempts+1, error='', started_at=now(),
+		UPDATE loom_effects SET status='running', ended=coalesce(ended, attempts), attempts=attempts+1, error='', started_at=clock_timestamp(),
 			settled_at=NULL, in_doubt_at=NULL, doubt_notified_at=NULL, trace=$8,
 			submit_until=claim_clock.at + $6::bigint * interval '1 microsecond',
 			submit_worker=$7, submit_worker_until=claim_clock.at + $6::bigint * interval '1 microsecond'
 		FROM claim_clock
-		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status=$5`,
-		e.c.reg.Service, e.scope, e.key, e.attempt, from, effectSubmitLease.Microseconds(), e.c.loopWorker, storedTrace(ctx))
+		WHERE service=$1 AND scope=$2 AND key=$3 AND attempts=$4 AND status=$5 AND `+cond, args...)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
+		if err := e.a.stands(ctx, e.c.db); err != nil {
+			return err
+		}
 		return ErrEffectInProgress
 	}
 	e.attempt++
+	e.a.claimed(e.key)
 	return nil
 }
 
@@ -303,7 +341,7 @@ func (e *effectSubmission) markUnsettledSubmission(ctx context.Context) error {
 func (e *effectSubmission) recordUncertainty(ctx context.Context, submitting bool, cause error) error {
 	message := "provider could not establish acceptance"
 	if cause != nil {
-		message = cause.Error()
+		message = e.errorText(cause)
 	}
 	return e.writeOutcome(ctx, submitting, "running", nil, message)
 }
@@ -311,9 +349,10 @@ func (e *effectSubmission) recordUncertainty(ctx context.Context, submitting boo
 func saveEffectReceipt[T any](ctx context.Context, e *effectSubmission, submitting bool, receipt T) error {
 	raw, err := json.Marshal(receipt)
 	if err != nil {
-		cause := fmt.Errorf("receipt does not serialize: %w", err)
+		cause := errorf("receipt does not serialize: %w", err)
 		doubt := &EffectInDoubtError{Scope: e.scope, Key: e.key, Reconcile: cause}
-		if err := e.recordUncertainty(ctx, submitting, cause); err != nil {
+		// The encoder's error can quote what is in the receipt, so the record has the types alone.
+		if err := e.recordUncertainty(ctx, submitting, fmt.Errorf("receipt does not serialize: %T of a %T", err, receipt)); err != nil {
 			return errors.Join(doubt, err)
 		}
 		return Persistent(doubt)

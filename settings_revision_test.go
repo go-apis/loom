@@ -32,10 +32,10 @@ func TestProductGapG34(t *testing.T) {
 			return c
 		}
 		set := func(c *Client, value any, opts ...SettingOption) (int64, error) {
-			return c.SetSetting(context.Background(), "a", "build_cap", value, "more runners", opts...)
+			return c.SetSettingRevision(context.Background(), "a", "build_cap", value, "more runners", opts...)
 		}
 		reset := func(c *Client, opts ...SettingOption) (int64, error) {
-			return c.ResetSetting(context.Background(), "a", "build_cap", "back", opts...)
+			return c.ResetSettingRevision(context.Background(), "a", "build_cap", "back", opts...)
 		}
 		// at checks what the setting is at: its value, revision, and number of
 		// history rows and events.
@@ -98,9 +98,9 @@ func TestProductGapG34(t *testing.T) {
 			at(t, c, 3, first, 1)
 
 			// other settings and namespaces have revisions of their own
-			made(t, 0)(c.SetSetting(t.Context(), "a", "paused", true, "x", ExpectRevision(NoSettingHistory)))
-			made(t, 0)(c.SetSetting(t.Context(), "b", "build_cap", 7, "x", ExpectRevision(NoSettingHistory)))
-			every := made(t, 0)(c.SetSetting(t.Context(), EveryNamespace, "build_cap", 5, "x", ExpectRevision(NoSettingHistory)))
+			made(t, 0)(c.SetSettingRevision(t.Context(), "a", "paused", true, "x", ExpectRevision(NoSettingHistory)))
+			made(t, 0)(c.SetSettingRevision(t.Context(), "b", "build_cap", 7, "x", ExpectRevision(NoSettingHistory)))
+			every := made(t, 0)(c.SetSettingRevision(t.Context(), EveryNamespace, "build_cap", 5, "x", ExpectRevision(NoSettingHistory)))
 			if v, err := c.SettingValue(t.Context(), "c", "build_cap"); err != nil || v.Value != int64(5) || v.From != SettingFromEvery || v.Revision != NoSettingHistory {
 				t.Errorf("a namespace that set nothing = %+v, %v", v, err)
 			}
@@ -233,7 +233,7 @@ func TestProductGapG34(t *testing.T) {
 			c := open(t, "g34_repeat")
 			keyed := func() (int64, error) {
 				ctx, _ := WithIdempotencyKey(t.Context(), "k")
-				return c.SetSetting(ctx, "a", "build_cap", 3, "x", ExpectRevision(NoSettingHistory))
+				return c.SetSettingRevision(ctx, "a", "build_cap", 3, "x", ExpectRevision(NoSettingHistory))
 			}
 			made(t, 0)(keyed())
 			second := made(t, 0)(set(c, 4))

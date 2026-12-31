@@ -250,7 +250,12 @@ func (g *generator) look() string {
 	b.WriteString("import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n)\n\n")
 	b.WriteString("// Look drives the recurring look each @loop aggregate declares: loom\n// calls the aggregate's method on an interval and waits between calls —\n// the wait is built in — until it has commands to dispatch.\ntype Look interface {\n")
 	for _, a := range g.loopingAggregates() {
-		fmt.Fprintf(&b, "\t%s(ctx context.Context) (loom.Commands, error)\n", lookMethod(a))
+		for _, m := range lookMethods(a) {
+			if m.doc != "" {
+				fmt.Fprintf(&b, "\t// %s\n", m.doc)
+			}
+			fmt.Fprintf(&b, "\t%s(ctx context.Context) (loom.Commands, error)\n", m.name)
+		}
 	}
 	b.WriteString("}\n")
 	for _, a := range g.loopingAggregates() {
@@ -316,8 +321,6 @@ func (g *generator) upcastHops() []upcastHop {
 	}
 	return out
 }
-
-func lookMethod(a *schema.Aggregate) string { return "Look" + exported(a.Name) }
 
 // loopingAggregates lists every aggregate declaring @loop, in schema
 // order (schema order is name order — Sort runs before generation) —

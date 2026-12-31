@@ -211,7 +211,7 @@ func (g *group) handle(ctx, hctx context.Context, i *groupItem) error {
 		s.state = nil
 	default:
 		for n, e := range i.events {
-			payload, err := c.decode(e.Type, e.SchemaVersion, i.data[n])
+			payload, err := c.decode(ctx, e.Type, e.SchemaVersion, i.data[n])
 			if err != nil {
 				return err
 			}

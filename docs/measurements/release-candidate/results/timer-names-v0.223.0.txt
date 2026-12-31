@@ -1,0 +1,66 @@
+What v0.223.0 does with names that are not valid UTF-8 and are stored as JSON, a limit that docs/adr/0002 lists. This release does the same.
+Run on 29 December 2026 on `git archive v0.223.0` and on this release, with the test below as a file of the root package:
+go test -count=1 -v -run TestZZNames .
+
+postgres
+     arm a retry of process "react\xff": ERROR: invalid byte sequence for encoding "UTF8": 0xff (SQLSTATE 22021)
+     arm a command to namespace "ns\xff": ERROR: invalid byte sequence for encoding "UTF8": 0xff (SQLSTATE 22021)
+     0 fired: <nil>
+sqlite
+     arm a retry of process "react\xff": <nil>
+     arm a command to namespace "ns\xff": <nil>
+     2 fired: <nil>
+     parked: "retry for unknown process react�"
+     the event is in namespace "ns�"
+
+The test:
+
+package loom
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/go-apis/loom/internal/e2e"
+	"github.com/google/uuid"
+)
+
+type zzNote struct{ CommandBase }
+
+func (*zzNote) LoomCommand() string { return "ZZNote" }
+
+func TestZZNames(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		react := &ReactorDef{Name: "react\xff", Events: []string{"LeaseNoted"}, Retry: &RetryPolicy{Max: 3, Min: time.Second, MaxBackoff: time.Second},
+			React: func(context.Context, *Event) ([]Command, error) { t.Log("the reaction ran"); return nil, nil }}
+		c, err := New(Config{DB: store.DB, SQLitePath: store.SQLitePath, Generation: -1, Bus: NewMemoryBus(), Logger: slog.New(slog.DiscardHandler),
+			Registry: &Registry{Service: "Lease", Processes: []*ReactorDef{react},
+				Aggregates: []*AggregateDef{{Name: "Lease", NewState: func() AggregateState { return &intentState{} },
+					Commands: []*CommandDef{{Name: "ZZNote", New: func() Command { return &zzNote{} }, Emits: []string{"LeaseNoted"},
+						Handle: func(context.Context, AggregateState, Command) ([]any, error) { return []any{&intentEvent{}}, nil }}}}},
+				Events: []*EventDef{{Name: "LeaseNoted", SchemaVersion: 1, New: func() any { return &intentEvent{} }}}}})
+		if err == nil {
+			err = c.Migrate(t.Context())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-time.Hour).UTC()
+		evt := &Event{Service: "Lease", Namespace: "ns", AggregateType: "Lease", AggregateID: uuid.New(), GlobalSeq: 1000, Version: 1, Type: "LeaseNoted", SchemaVersion: 1, Data: &intentEvent{}}
+		t.Logf("arm a retry of process %q: %v", react.Name, c.exhausted(t.Context(), "process:"+react.Name, react, evt, errors.New("scripted"), 3))
+		t.Logf("arm a command to namespace %q: %v", "ns\xff", c.Schedule(t.Context(), WithKey(At(&zzNote{CommandBase{AggregateID: uuid.New(), Namespace: "ns\xff"}}, past), "key")))
+		_, _ = c.db.Exec(t.Context(), `UPDATE loom_timers SET fire_at=$1`, past)
+		n, err := c.fireDueTimers(t.Context(), 10)
+		t.Logf("%d fired: %v", n, err)
+		var text string
+		if c.db.QueryRow(t.Context(), `SELECT error FROM loom_dead_letters`).Scan(&text) == nil {
+			t.Logf("parked: %q", text)
+		}
+		if c.db.QueryRow(t.Context(), `SELECT namespace FROM loom_events`).Scan(&text) == nil {
+			t.Logf("the event is in namespace %q", text)
+		}
+	})
+}

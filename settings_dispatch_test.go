@@ -190,7 +190,7 @@ func TestProductGapG32(t *testing.T) {
 		t.Run("SetSetting and ResetSetting", func(t *testing.T) {
 			c := open(t, "g32_set")
 			changes, wakes := watchers(t, c)
-			if _, err := c.ResetSetting(t.Context(), "a", "build_cap", "nothing there"); err != nil {
+			if _, err := c.ResetSettingRevision(t.Context(), "a", "build_cap", "nothing there"); err != nil {
 				t.Fatal(err)
 			}
 			want(t, c, 2, 0)
@@ -202,7 +202,7 @@ func TestProductGapG32(t *testing.T) {
 					t.Errorf("%T without a reason = %v", cmd, err)
 				}
 			}
-			if _, err := c.SetSetting(actor(t.Context()), "a", "build_cap", 3, "set"); err != nil {
+			if _, err := c.SetSettingRevision(actor(t.Context()), "a", "build_cap", 3, "set"); err != nil {
 				t.Fatal(err)
 			}
 			if change := next(t, changes); change.Version != 1 {
@@ -220,7 +220,7 @@ func TestProductGapG32(t *testing.T) {
 				t.Errorf("reset event = %+v", got)
 			}
 			// another setting is another stream, which this watcher left out
-			if _, err := c.SetSetting(t.Context(), "a", "paused", true, "pause"); err != nil {
+			if _, err := c.SetSettingRevision(t.Context(), "a", "paused", true, "pause"); err != nil {
 				t.Fatal(err)
 			}
 			select {

@@ -167,39 +167,39 @@ func (c *Client) migrateTables(ctx context.Context) error {
 	}
 	var drift []string
 	for _, ts := range sortedTables(c.tables) {
-		def := ts.def
-		pre, err := c.liveColumns(ctx, def.Name)
-		if err != nil {
+		// a @table aggregate's mirror created after the aggregate has
+		// history starts empty — replay every stream into it once. Whether
+		// it is new is read before the first try alone: a try that created
+		// it and then met a deadlock leaves it there, not yet filled
+		var pre map[string]string
+		if err := c.retryDeadlock(ctx, func() (err error) {
+			pre, err = c.liveColumns(ctx, ts.def.Name)
+			return err
+		}); err != nil {
 			return err
 		}
-		if err := c.oweTableFill(ctx, ts, len(pre) > 0); err != nil {
+		if err := c.retryDeadlock(ctx, func() error { return c.oweTableFill(ctx, ts, len(pre) > 0) }); err != nil {
 			return err
 		}
-		if _, err := c.db.Exec(ctx, def.DDL); err != nil {
-			return fmt.Errorf("loom: create %s: %w", def.Name, err)
-		}
-		if err := c.migrateMirrorVersion(ctx, ts); err != nil {
-			return err
-		}
-		live, err := c.liveColumns(ctx, def.Name)
-		if err != nil {
-			return err
-		}
-		for _, col := range def.Columns {
-			liveType, ok := live[col.Name]
-			if !ok {
-				if _, err := c.db.Exec(ctx, fmt.Sprintf(
-					`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s`,
-					def.Name, quoteIdent(col.Name), col.Type)); err != nil {
-					return fmt.Errorf("loom: add %s.%s: %w", def.Name, col.Name, err)
-				}
-				continue
+		if err := c.retryDeadlock(ctx, func() error {
+			if _, err := c.db.Exec(ctx, ts.def.DDL); err != nil {
+				return fmt.Errorf("loom: create %s: %w", ts.def.Name, err)
 			}
-			if liveType != pgTypeName(col.Type) {
-				drift = append(drift, fmt.Sprintf(
-					"%s.%s is %s, schema wants %s", def.Name, col.Name, liveType, col.Type))
-			}
+			return nil
+		}); err != nil {
+			return err
 		}
+		if err := c.retryDeadlock(ctx, func() error { return c.migrateMirrorVersion(ctx, ts) }); err != nil {
+			return err
+		}
+		var differs []string
+		if err := c.retryDeadlock(ctx, func() (err error) {
+			differs, err = c.migrateTableColumns(ctx, ts.def)
+			return err
+		}); err != nil {
+			return err
+		}
+		drift = append(drift, differs...)
 	}
 	if len(drift) > 0 {
 		return fmt.Errorf(
@@ -207,11 +207,36 @@ func (c *Client) migrateTables(ctx context.Context) error {
 			strings.Join(drift, "\n  - "))
 	}
 	// every declared column is there by now, also on a table that an older
-	// build began to fill
-	if err := c.fillAggregateTables(ctx); err != nil {
+	// build began to fill. Its upserts are safe to repeat
+	if err := c.retryDeadlock(ctx, func() error { return c.fillAggregateTables(ctx) }); err != nil {
 		return err
 	}
 	return c.backfillMirrorVersions(ctx)
+}
+
+// migrateTableColumns adds the columns that a typed table lacks, and answers
+// those whose type is not the declared one.
+func (c *Client) migrateTableColumns(ctx context.Context, def *TableDef) (drift []string, err error) {
+	live, err := c.liveColumns(ctx, def.Name)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range def.Columns {
+		liveType, ok := live[col.Name]
+		if !ok {
+			if _, err := c.db.Exec(ctx, fmt.Sprintf(
+				`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s`,
+				def.Name, quoteIdent(col.Name), col.Type)); err != nil {
+				return nil, fmt.Errorf("loom: add %s.%s: %w", def.Name, col.Name, err)
+			}
+			continue
+		}
+		if liveType != pgTypeName(col.Type) {
+			drift = append(drift, fmt.Sprintf(
+				"%s.%s is %s, schema wants %s", def.Name, col.Name, liveType, col.Type))
+		}
+	}
+	return drift, nil
 }
 
 // indexAttempts bounds how many times Migrate creates one declared index
@@ -228,7 +253,8 @@ func (c *Client) migrateIndexes(ctx context.Context) error {
 	}
 	for _, ts := range sortedTables(c.tables) {
 		for _, idx := range ts.def.Indexes {
-			if err := c.createIndex(ctx, ts.def.Name, idx); err != nil {
+			own := false
+			if err := c.retryDeadlock(ctx, func() error { return c.createIndex(ctx, ts.def.Name, idx, &own) }); err != nil {
 				return err
 			}
 		}
@@ -263,7 +289,12 @@ func (c *Client) dropRetiredIndexes(ctx context.Context) error {
 	}
 	defer conn.Release()
 	for _, name := range retiredIndexes {
-		if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(name)); err != nil {
+		// a DROP that stopped halfway leaves an invalid index, which the
+		// next one drops
+		if err := c.retryDeadlock(ctx, func() error {
+			_, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(name))
+			return err
+		}); err != nil {
 			return fmt.Errorf("loom: drop retired index %s: %w", name, err)
 		}
 	}
@@ -276,7 +307,11 @@ func (c *Client) dropRetiredIndexes(ctx context.Context) error {
 // while the planner never uses it: an invalid one is dropped concurrently
 // and created again, up to indexAttempts times. A valid one is a no-op, so
 // a second Migrate changes nothing.
-func (c *Client) createIndex(ctx context.Context, table string, idx TableIndex) error {
+//
+// A deadlock returns at once, for retryDeadlock to wait and call again. own
+// then says that the invalid index is this Migrate's: a mode that preserves
+// what it finds has found none, and may drop it.
+func (c *Client) createIndex(ctx context.Context, table string, idx TableIndex, own *bool) error {
 	conn, err := c.db.Acquire(ctx)
 	if err != nil {
 		return err
@@ -299,16 +334,23 @@ func (c *Client) createIndex(ctx context.Context, table string, idx TableIndex) 
 				idx.Name, table, indexAttempts, lastErr)
 		}
 		if exists {
-			if migrationmode.PreservingExisting(ctx) {
+			if migrationmode.PreservingExisting(ctx) && !*own {
 				return fmt.Errorf("loom: invalid index %s requires review", idx.Name)
 			}
 			if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(idx.Name)); err != nil {
 				lastErr = fmt.Errorf("drop invalid index: %w", err)
+				if isDeadlock(err) {
+					return fmt.Errorf("loom: index %s on %s: %w", idx.Name, table, lastErr)
+				}
 				continue
 			}
 		}
 		if _, err := conn.Exec(ctx, idx.DDL); err != nil {
 			lastErr = err
+			if isDeadlock(err) {
+				*own = true
+				return fmt.Errorf("loom: create index %s on %s: %w", idx.Name, table, err)
+			}
 		}
 	}
 }
@@ -461,7 +503,7 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 	}
 
 	if q.After != nil {
-		keysetFilter(&b, &args, orderCol, "id", desc, notNull, *q.After)
+		keysetFilter(&b, &args, orderCol, keysetNamespace(q), "id", desc, notNull, *q.After)
 	}
 
 	dir, idDir := "ASC", "ASC"
@@ -473,7 +515,7 @@ func tableListSQL(def *TableDef, service string, q Query) (string, []any, error)
 			dir = "DESC NULLS LAST"
 		}
 	}
-	fmt.Fprintf(&b, " ORDER BY %s %s, id %s LIMIT %d", orderCol, dir, idDir, q.Limit)
+	fmt.Fprintf(&b, " %s LIMIT %d", keysetOrder(orderCol, dir, keysetNamespace(q), idDir), q.Limit)
 	return b.String(), args, nil
 }
 

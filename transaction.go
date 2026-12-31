@@ -33,6 +33,9 @@ type Transaction struct {
 	appended, published, batched bool
 
 	done bool
+	// leave ends the client's count of the transaction (Client.enter), so
+	// Close waits for its Commit or Rollback. A savepoint has none.
+	leave func()
 	// broken is the error of a Dispatch that could not be undone: the
 	// transaction holds part of a unit of work and must not commit
 	broken error
@@ -40,16 +43,31 @@ type Transaction struct {
 
 // Begin opens a transaction. End it with Commit or Rollback, which does
 // nothing after a Commit and so can be deferred. ctx must last as long as
-// the transaction: on SQLite its end rolls the transaction back.
+// the transaction: on SQLite its end rolls the transaction back. A closed
+// client refuses it with ErrClosed, and Close waits for one that is open
+// to end.
 func (c *Client) Begin(ctx context.Context) (*Transaction, error) {
 	if Planning(ctx) {
 		return nil, errors.New("loom: Begin while planning: a plan runs nothing")
 	}
-	tx, err := c.db.Begin(ctx)
+	ctx, leave, err := c.enter(ctx, "transaction")
 	if err != nil {
 		return nil, err
 	}
-	return &Transaction{c: c, tx: tx}, nil
+	tx, err := c.db.Begin(ctx)
+	if err != nil {
+		leave()
+		return nil, err
+	}
+	return &Transaction{c: c, tx: tx, leave: leave}, nil
+}
+
+// end ends the count of a transaction that is over.
+func (t *Transaction) end() {
+	if t.leave != nil {
+		t.leave()
+		t.leave = nil
+	}
 }
 
 type inTransactionKey struct{}
@@ -256,6 +274,7 @@ func (t *Transaction) Commit(ctx context.Context) error {
 		return err
 	}
 	t.done = true
+	defer t.end()
 	if p := t.parent; p != nil {
 		p.appended = p.appended || t.appended
 		p.published = p.published || t.published
@@ -274,6 +293,7 @@ func (t *Transaction) Rollback(ctx context.Context) error {
 		return nil
 	}
 	t.done = true
+	defer t.end()
 	err := rollback(ctx, t.tx)
 	if err != nil && t.parent != nil && t.parent.broken == nil {
 		t.parent.broken = fmt.Errorf("savepoint rollback: %w", err)

@@ -22,10 +22,10 @@ func (o storeOwner) do(ctx context.Context, f func(context.Context)) {
 	pprof.Do(ctx, pprof.Labels(steppedLabel, string(o)), f)
 }
 
-// owned runs f, which starts goroutines, under the label of a stepped client,
+// asOwned runs f, which starts goroutines, under the label of a stepped client,
 // whose close waits for them. For any other client it only calls f. Goroutines
 // that call the application do that by way of unowned.
-func (c *Client) owned(ctx context.Context, f func(context.Context)) {
+func (c *Client) asOwned(ctx context.Context, f func(context.Context)) {
 	if !c.stepped {
 		f(ctx)
 		return
@@ -34,7 +34,7 @@ func (c *Client) owned(ctx context.Context, f func(context.Context)) {
 }
 
 // unowned calls f, the application's, without that label. caller is the
-// context that owned was given.
+// context that asOwned was given.
 func (c *Client) unowned(ctx, caller context.Context, f func(context.Context)) {
 	if !c.stepped {
 		f(ctx)

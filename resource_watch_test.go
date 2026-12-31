@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/internal/faultschedule"
 )
 
 // watchedBackend is a fenceBackend that can be watched.
@@ -29,7 +30,11 @@ func (d watchedBackend) Watch(ctx context.Context, scope ResourceScope) (<-chan 
 // works on this one's attempts alone.
 func newRunningFence(t *testing.T, store e2e.ResourceStore) *fence {
 	t.Helper()
-	f := newFence(t, store)
+	return newFence(t, store).withStarted(t)
+}
+
+func (f *fence) withStarted(t *testing.T) *fence {
+	t.Helper()
 	execResource(t, f.other, `UPDATE loom_resources SET desired='release', status='released' WHERE outside<>$1`, f.a.outside)
 	if !f.work(t, f.Client, f.a, true, fenceStart) {
 		t.Fatal("refused")
@@ -55,7 +60,7 @@ func (f *fence) running(t *testing.T) (stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); f.runResources(ctx) }()
+	f.clock.Go(ctx, func(ctx context.Context) { defer close(done); f.runResources(ctx) })
 	stop = sync.OnceFunc(func() {
 		cancel()
 		select {
@@ -173,19 +178,24 @@ func TestResourceObservationLoss(t *testing.T) {
 		})
 
 		t.Run("shutdown while reconnecting", func(t *testing.T) {
-			f := newRunningFence(t, store)
+			clock := faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond))
+			f := newFenceOn(t, store, openResourceTestOn(clock)).withStarted(t)
 			var tries atomic.Int32
 			f.resourceDrivers["fake"] = watchedBackend{f.backend, func(context.Context, ResourceScope) (<-chan ResourceHandle, error) {
 				tries.Add(1)
 				return nil, errors.New("refused")
 			}}
 			stop := f.running(t)
-			eventually(t, "three tries", func() bool { return tries.Load() == 3 }) // the next is 4s away
+			timerAdvance(t, clock, 3*time.Second) // after 1s and 2s more
+			if n := tries.Load(); n != 3 {
+				t.Fatalf("%d tries in 3s, want 3", n) // the next is 4s away
+			}
 			stop()
 		})
 
 		t.Run("superseded", func(t *testing.T) {
-			f := newRunningFence(t, store)
+			clock := faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond))
+			f := newFenceOn(t, store, openResourceTestOn(clock)).withStarted(t)
 			var open, opened atomic.Int32
 			f.resourceDrivers["fake"] = watchedBackend{f.backend, func(ctx context.Context, _ ResourceScope) (<-chan ResourceHandle, error) {
 				open.Add(1)
@@ -196,15 +206,16 @@ func TestResourceObservationLoss(t *testing.T) {
 			f.running(t)
 			eventually(t, "a subscription", func() bool { return open.Load() == 1 })
 			f.superseded.Store(true)
+			timerAdvance(t, clock, LoopSoon) // its next turn, and what was under way is over
 			eventually(t, "it to end", func() bool { return open.Load() == 0 })
-			time.Sleep(LoopSoon / 2) // for a probe already under way
 			before := f.now(t)
 			due(t, f)
-			time.Sleep(2 * LoopSoon)
+			timerAdvance(t, clock, 2*LoopSoon)
 			if a := f.now(t); a.claimEpoch != before.claimEpoch {
 				t.Fatal("a superseded controller probed")
 			}
 			f.superseded.Store(false)
+			timerAdvance(t, clock, LoopSoon)
 			eventually(t, "another", func() bool { return open.Load() == 1 && opened.Load() == 2 })
 		})
 
@@ -250,23 +261,42 @@ func TestResourceObservationLoss(t *testing.T) {
 		})
 
 		t.Run("subscriptions", func(t *testing.T) {
-			f := newRunningFence(t, store)
+			// On a clock that is moved: a call that hangs is ended after
+			// resourceCallTimeout, and no other needs any time.
+			clock := faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond))
+			f := newFenceOn(t, store, openResourceTestOn(clock)).withStarted(t)
 			type watch = func(context.Context, ResourceScope) (<-chan ResourceHandle, error)
 			for name, w := range map[string]watch{
 				"refused": func(context.Context, ResourceScope) (<-chan ResourceHandle, error) { return nil, errors.New("refused") },
 				"nothing": func(context.Context, ResourceScope) (<-chan ResourceHandle, error) { return nil, nil },
 				"panics":  func(context.Context, ResourceScope) (<-chan ResourceHandle, error) { panic("secret") },
 				"hangs": func(ctx context.Context, _ ResourceScope) (<-chan ResourceHandle, error) {
+					f.clock.Idle(ctx)
 					<-ctx.Done()
 					return nil, ctx.Err()
 				},
 			} {
-				from := time.Now()
-				if err := f.followResources(ctx, "fake", watchedBackend{f.backend, w}); !errors.Is(err, errResourceWatch) || f.resourceHints.pending() {
-					t.Fatalf("%s: %v", name, err)
+				// In real time, from the start of the call and with the clock's steps.
+				const limit = resourceCallTimeout + 2*time.Second
+				from, late, ended := time.Now(), time.After(limit), make(chan error, 1)
+				f.clock.Go(ctx, func(ctx context.Context) { ended <- f.followResources(ctx, "fake", watchedBackend{f.backend, w}) })
+				if name == "hangs" {
+					timerAdvance(t, clock, resourceCallTimeout-time.Millisecond)
+					if len(ended) != 0 {
+						t.Fatalf("%s ended before its time: %v", name, <-ended)
+					}
+					timerAdvance(t, clock, time.Millisecond)
 				}
-				if took := time.Since(from); took > resourceCallTimeout+2*time.Second {
-					t.Fatalf("%s took %s", name, took)
+				select {
+				case err := <-ended:
+					if took := time.Since(from); took > limit {
+						t.Fatalf("%s took %s", name, took)
+					}
+					if !errors.Is(err, errResourceWatch) || f.resourceHints.pending() {
+						t.Fatalf("%s: %v", name, err)
+					}
+				case <-late:
+					t.Fatalf("%s took longer than %s", name, limit)
 				}
 			}
 			// Hints from outside the scope are not this controller's.

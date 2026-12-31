@@ -11,10 +11,14 @@ func TestDialectSQLite(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
 		{"SELECT LEAST($2::int,$1) FOR UPDATE SKIP LOCKED", "SELECT MIN(?2,?1)"},
 		{"SELECT trusted FROM b WHERE service=$1 FOR SHARE", "SELECT trusted FROM b WHERE service=?1"},
+		{"SELECT 1 FROM b WHERE id=$1 FOR KEY SHARE", "SELECT 1 FROM b WHERE id=?1"},
+		{"SELECT 1 FROM b WHERE id=$1 FOR NO KEY UPDATE", "SELECT 1 FROM b WHERE id=?1"},
+		{"LOCK TABLE loom_delivery_versions IN EXCLUSIVE MODE", "SELECT 1"},
 		{"SELECT make_interval(secs => $1::float8)", "SELECT CAST(ROUND((?1) * 1000000) AS INTEGER)"},
 		{"SELECT interval '1 microsecond', interval '1 second', interval '1 minute'", "SELECT 1, 1000000, 60000000"},
 		{"SELECT pg_try_advisory_xact_lock(hashtext($1)), pg_advisory_unlock(hashtext($1))", "SELECT 1, 1"},
 		{"SELECT to_regclass('loom_events')", "SELECT (SELECT 1 FROM sqlite_master WHERE type='table' AND name='loom_events')"},
+		{"SELECT strpos(scope, '/')", "SELECT instr(scope, '/')"},
 		{"CREATE INDEX CONCURRENTLY idx ON t (id)", "CREATE INDEX  idx ON t (id)"},
 	} {
 		if got := Rewrite(tc.src); got != tc.want {
