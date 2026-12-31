@@ -80,8 +80,8 @@ func TestAnUndeclaredResourceIsNotAbandoned(t *testing.T) {
 			h.nextBuild(declaresNothing, sameConfig)
 			h.say(func(context.Context) error { return nil })
 			c := h.client(t, true)
+			before := strings.Count(h.backend.log(), "alive") // the controller may probe before start returns
 			h.start(t, c)
-			before := strings.Count(h.backend.log(), "alive")
 			h.until(t, "a probe", func() bool { return strings.Count(h.backend.log(), "alive") > before+1 })
 			if all := h.attempts(t, c); len(all) != 2 || all[0].Status != "running" || all[0].NextAction != loom.ResourceActionObserve {
 				t.Fatalf("inspected %+v", all)
@@ -128,6 +128,9 @@ func TestAnUndeclaredResourceIsNotAbandoned(t *testing.T) {
 			declared := h.extend
 			h.nextBuild(declaresNothing, sameConfig)
 			h.again = 5 * loom.LoopSoon
+			// This build has its share of the looks, and may take a minute to learn
+			// that there are resources to tell them of.
+			h.patience = 3 * loom.LoopEvery
 			h.say(func(context.Context) error { return nil })
 			late := h.client(t, true)
 			if err := late.Migrate(t.Context()); err != nil {

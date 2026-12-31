@@ -25,6 +25,11 @@ type pageSource struct {
 // scope for an eligible public document or typed entity projection. Re-enabling
 // rebuilds the index and invalidates its existing cursors.
 func (c *Client) EnableProjectionPaging(ctx context.Context, projection, namespace string) error {
+	ctx, leave, err := c.enter(ctx, "enable projection paging")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if namespace == "" || strings.ContainsRune(namespace, 0) || strings.ContainsRune(c.reg.Service, 0) {
 		return errors.New("loom: invalid paging namespace or service")
 	}

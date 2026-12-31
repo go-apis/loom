@@ -28,6 +28,11 @@ func (c *Client) subscribeProjectionInbox(lifetime context.Context, ready <-chan
 		if err := lifetime.Err(); err != nil {
 			return err
 		}
+		ctx, leave, err := c.enter(ctx, "subscription:projections")
+		if err != nil {
+			return err
+		}
+		defer leave()
 		select {
 		case <-ready:
 		default:
@@ -52,7 +57,7 @@ func (c *Client) ingestProjection(ctx context.Context, def *EventDef, env *Envel
 	if done, err := c.alreadyProcessed(ctx, ProjectionInbox, key); err != nil || done {
 		return err
 	}
-	evt, err := c.eventFromEnvelope(env)
+	evt, err := c.eventFromEnvelope(ctx, env)
 	if err != nil {
 		return err
 	}

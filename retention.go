@@ -57,7 +57,7 @@ func (c *Client) sweepRetention(ctx context.Context) error {
 		if c.archiveAge(a) == 0 {
 			continue
 		}
-		if _, err := c.ArchiveEvents(ctx, a.Name); err != nil {
+		if _, err := c.archiveEvents(ctx, a.Name); err != nil {
 			return err
 		}
 	}
@@ -69,6 +69,15 @@ func (c *Client) sweepRetention(ctx context.Context) error {
 // Under the same policy it archives the aggregate's settled resource attempts
 // (resource_retention.go), which are not in the count.
 func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, error) {
+	ctx, leave, err := c.enter(ctx, "archive events")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+	return c.archiveEvents(ctx, aggregate)
+}
+
+func (c *Client) archiveEvents(ctx context.Context, aggregate string) (int, error) {
 	if c.retentionDryRun {
 		return 0, fmt.Errorf("loom: retention is in dry-run mode")
 	}
@@ -89,7 +98,7 @@ func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, erro
 				return total, err
 			}
 			if c.archiveOffload {
-				_, err = c.OffloadArchives(ctx, aggregate)
+				_, err = c.offloadArchives(ctx, aggregate)
 			}
 			return total, err
 		}

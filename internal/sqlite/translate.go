@@ -45,9 +45,11 @@ func Translate(s string) string {
 func Rewrite(s string) string {
 	s = reDollarParam.ReplaceAllString(s, "?$1")
 	s = reForUpdate.ReplaceAllString(s, "")
+	s = reLockTable.ReplaceAllString(s, "SELECT 1")
 	s = reConcurrently.ReplaceAllString(s, "")
 	s = reAdvisoryLock.ReplaceAllString(s, "1")
 	s = reLeast.ReplaceAllString(s, "MIN(")
+	s = reStrpos.ReplaceAllString(s, "instr(")
 	s = reMakeInterval.ReplaceAllString(s, "(CAST(($1) AS INTEGER) * 1000000)")
 	s = reIntervalMicro.ReplaceAllString(s, "1")
 	s = reIntervalSec.ReplaceAllString(s, "1000000")
@@ -66,16 +68,18 @@ var (
 	// always keep ascending.
 	reDollarParam = regexp.MustCompile(`\$(\d+)`)
 	// a lock this package takes to serialize writers has nothing to
-	// serialize against in a single SQLite process; FOR UPDATE, FOR SHARE
+	// serialize against in a single SQLite process; FOR UPDATE, FOR SHARE, their KEY forms
 	// and SKIP LOCKED likewise guard against a concurrent claimant that cannot
 	// exist here.
-	reForUpdate    = regexp.MustCompile(`(?i)\s+FOR\s+(?:UPDATE|SHARE)(\s+OF\s+\w+)?(\s+SKIP\s+LOCKED)?`)
+	reForUpdate    = regexp.MustCompile(`(?i)\s+FOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)(\s+OF\s+\w+)?(\s+SKIP\s+LOCKED)?`)
+	reLockTable    = regexp.MustCompile(`(?i)^\s*LOCK\s+TABLE\s+\w+\s+IN\s+[\w\s]+\s+MODE\s*$`) // likewise
 	reConcurrently = regexp.MustCompile(`(?i)\bCONCURRENTLY\b`)
 	// pg_(try_)advisory_(xact_)(un)lock(hashtext(...)) all become the
 	// literal that a try-lock reports when it always succeeds: single
 	// process, nothing else ever holds the lock.
 	reAdvisoryLock = regexp.MustCompile(`(?i)pg_(?:try_)?advisory_(?:xact_)?(?:un)?lock\(hashtext\([^()]*\)\)`)
 	reLeast        = regexp.MustCompile(`(?i)\bLEAST\(`)
+	reStrpos       = regexp.MustCompile(`(?i)\bSTRPOS\(`)
 	// make_interval(secs => EXPR) -> EXPR microseconds, an integer so a
 	// stripped ::float8 upstream of it cannot turn the sum it feeds into
 	// a REAL and break a later time.Time Scan.

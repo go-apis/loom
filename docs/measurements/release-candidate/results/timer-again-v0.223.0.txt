@@ -1,0 +1,73 @@
+What becomes of a timer whose command has committed, if the store refuses to delete its row, once. It is a limit that docs/adr/0002 lists. v0.223.0
+and this release do the same. A trigger refuses it here. SQLite does so by itself if other writers keep the database locked for more than 5 seconds.
+Run on 29 December 2026 on `git archive v0.223.0` and on this release, with the test below as a file of the root package:
+go test -count=1 -v -run TestZZAgain .
+
+postgres
+     0 fired: ERROR: refused (SQLSTATE P0001); 1 events, 1 timers left
+     1 fired: <nil>; 2 events, 0 timers left
+sqlite
+     0 fired: ERROR: constraint failed: refused (1811) (SQLSTATE 23000); 1 events, 1 timers left
+     1 fired: <nil>; 2 events, 0 timers left
+
+The test:
+
+package loom
+
+import (
+	"context"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/go-apis/loom/internal/e2e"
+	"github.com/google/uuid"
+)
+
+type zzAgain struct{ CommandBase }
+
+func (*zzAgain) LoomCommand() string { return "ZZAgain" }
+
+// The store refuses to delete a row whose command has committed, once.
+func TestZZAgain(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		c, err := New(Config{DB: store.DB, SQLitePath: store.SQLitePath, Generation: -1, Bus: NewMemoryBus(), Logger: slog.New(slog.DiscardHandler),
+			Registry: &Registry{Service: "Lease",
+				Aggregates: []*AggregateDef{{Name: "Lease", NewState: func() AggregateState { return &intentState{} },
+					Commands: []*CommandDef{{Name: "ZZAgain", New: func() Command { return &zzAgain{} }, Emits: []string{"LeaseNoted"},
+						Handle: func(context.Context, AggregateState, Command) ([]any, error) { return []any{&intentEvent{}}, nil }}}}},
+				Events: []*EventDef{{Name: "LeaseNoted", SchemaVersion: 1, New: func() any { return &intentEvent{} }}}}})
+		if err == nil {
+			err = c.Migrate(t.Context())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(sql string) {
+			if _, err := c.db.Exec(t.Context(), sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.Schedule(t.Context(), WithKey(At(&zzAgain{CommandBase{AggregateID: uuid.New(), Namespace: "ns"}}, time.Now().Add(-time.Hour)), "key")); err != nil {
+			t.Fatal(err)
+		}
+		if store.DB != nil {
+			exec(`CREATE FUNCTION zz_refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''refused''; END'`)
+			exec(`CREATE TRIGGER zz BEFORE DELETE ON loom_timers FOR EACH ROW EXECUTE FUNCTION zz_refuse()`)
+		} else {
+			exec(`CREATE TRIGGER zz BEFORE DELETE ON loom_timers BEGIN SELECT RAISE(FAIL, 'refused'); END`)
+		}
+		for _, drop := range []bool{true, false} {
+			n, err := c.fireDueTimers(t.Context(), 10)
+			var events, left int
+			_ = c.db.QueryRow(t.Context(), `SELECT count(*) FROM loom_events`).Scan(&events)
+			_ = c.db.QueryRow(t.Context(), `SELECT count(*) FROM loom_timers`).Scan(&left)
+			t.Logf("%d fired: %.60v; %d events, %d timers left", n, err, events, left)
+			if drop && store.DB != nil {
+				exec(`DROP TRIGGER zz ON loom_timers`)
+			} else if drop {
+				exec(`DROP TRIGGER zz`)
+			}
+		}
+	})
+}

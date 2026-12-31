@@ -36,6 +36,11 @@ import (
 // reset: their unwrapped-key caches can hold a deleted stream's key,
 // and a re-created stream with the same id mints a fresh one.
 func (c *Client) Reset(ctx context.Context) ([]string, error) {
+	ctx, leave, err := c.enter(ctx, "reset")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -94,6 +99,9 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		// start over from: they keep identities from being used twice.
 		tables = slices.DeleteFunc(tables, func(t string) bool { return strings.HasPrefix(t, "loom_resource_") })
 	}
+
+	// Nor is what tells Loom's files beside a SQLite database from others.
+	tables = slices.DeleteFunc(tables, func(t string) bool { return t == "loom_timer_files" })
 
 	paging := slices.Contains(tables, "loom_page_scopes")
 	if paging && c.pool != nil {
@@ -154,10 +162,15 @@ func (c *Client) Reset(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
+	// the floors are gone too: each is written again when it is next needed
+	c.floors.mu.Lock()
+	c.floors.seen = nil
+	c.floors.mu.Unlock()
+
 	// the key rows are gone; a cached unwrapped key must not outlive them
 	c.dekMu.Lock()
 	c.dekEpoch++
-	c.deks = map[string][]byte{}
+	c.deks = map[string]*dataKey{}
 	c.keyHomes = map[string]string{}
 	c.dekMu.Unlock()
 	c.fan.wakeAll()

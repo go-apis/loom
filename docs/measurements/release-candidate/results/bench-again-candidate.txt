@@ -1,0 +1,168 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5242911 ns/op	       190.7 dispatches/s	         1.000 events/op	     19105 projection-events/s	         2.000 projection-steps	   25894 B/op	     272 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	15801564587 ns/op	         5.000 conns	        38.95 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   6215701 ns/op	       160.9 dispatches/s	         1.000 events/op	     24876 projection-events/s	         2.000 projection-steps	    8454 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	14373221049 ns/op	         5.000 conns	        43.13 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4991798 ns/op	       200.3 dispatches/s	         1.000 events/op	     22128 projection-events/s	         2.000 projection-steps	    8569 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	14397181691 ns/op	         5.000 conns	        46.09 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   7953601 ns/op	       125.7 dispatches/s	         1.000 events/op	     16714 projection-events/s	         2.000 projection-steps	    8428 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	14747190153 ns/op	         5.000 conns	        44.65 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4967125 ns/op	       201.3 dispatches/s	         1.000 events/op	     24974 projection-events/s	         2.000 projection-steps	    8612 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	14570623118 ns/op	         5.000 conns	        43.21 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5022122 ns/op	       199.1 dispatches/s	         1.000 events/op	     27514 projection-events/s	         2.000 projection-steps	    8557 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	15518866998 ns/op	         5.000 conns	        39.15 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4800213 ns/op	       208.3 dispatches/s	         1.000 events/op	     28601 projection-events/s	         2.000 projection-steps	    8590 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	18937063085 ns/op	         5.000 conns	        31.55 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4050030 ns/op	       246.9 dispatches/s	         1.000 events/op	     31149 projection-events/s	         2.000 projection-steps	   19154 B/op	     258 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkTimers/sqlite/wait=5ms-32         	       1	12916515643 ns/op	         5.000 conns	        46.74 timers/s
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4074229 ns/op	       245.4 dispatches/s	         1.000 events/op	     30367 projection-events/s	         2.000 projection-steps	    8632 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4725140 ns/op	       211.6 dispatches/s	         1.000 events/op	     26405 projection-events/s	         2.000 projection-steps	    8686 B/op	     182 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3692908 ns/op	       270.8 dispatches/s	         1.000 events/op	     30169 projection-events/s	         2.000 projection-steps	    8645 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3741013 ns/op	       267.3 dispatches/s	         1.000 events/op	     27542 projection-events/s	         2.000 projection-steps	    8657 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5500185 ns/op	       181.8 dispatches/s	         1.000 events/op	     27351 projection-events/s	         2.000 projection-steps	    8483 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5050229 ns/op	       198.0 dispatches/s	         1.000 events/op	     33439 projection-events/s	         2.000 projection-steps	    8472 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3940570 ns/op	       253.8 dispatches/s	         1.000 events/op	     20248 projection-events/s	         2.000 projection-steps	    8648 B/op	     182 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   4259397 ns/op	       234.8 dispatches/s	         1.000 events/op	     32465 projection-events/s	         2.000 projection-steps	    8683 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3731570 ns/op	       268.0 dispatches/s	         1.000 events/op	     32638 projection-events/s	         2.000 projection-steps	    8564 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   3737928 ns/op	       267.5 dispatches/s	         1.000 events/op	     29717 projection-events/s	         2.000 projection-steps	    8468 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   5500084 ns/op	       181.8 dispatches/s	         1.000 events/op	     33100 projection-events/s	         2.000 projection-steps	    8646 B/op	     181 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkCommandPathDispatch/SQLite/Baseline/writers=1-32         	     300	   6508521 ns/op	       153.6 dispatches/s	         1.000 events/op	     19515 projection-events/s	         2.000 projection-steps	    8573 B/op	     181 allocs/op
+PASS

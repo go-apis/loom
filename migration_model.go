@@ -18,11 +18,34 @@ var (
 
 // These are the column forms in the shared DDL and generated storage declarations.
 var columnPattern = regexp.MustCompile(`^("[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*)\s+((?i:uuid text|jsonb text|double precision|bigint|int|integer|smallint|text|uuid|timestamptz|timestamp|boolean|jsonb|bytea|blob))( NOT NULL)?( GENERATED ALWAYS AS IDENTITY)?( PRIMARY KEY)?( AUTOINCREMENT)?( REFERENCES loom_events\(global_seq\) ON DELETE CASCADE)?(?: DEFAULT (now\(\)|\(now\(\)\)|'[^']*'|[0-9]+|false))?$`)
-var indexKeysPattern = regexp.MustCompile(`^\((?:"?[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)(?:,\s*"?[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)*\)$`)
+var indexKeysPattern = regexp.MustCompile(`^\((?:(?:#|"?)[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)(?:,\s*(?:#|"?)[a-z_][a-z0-9_]*"?(?: (?:ASC|DESC))?(?: NULLS (?:FIRST|LAST))?)*\)$`)
 
-// resourceDueKey is the one index key that is an expression: when an attempt
-// is due. indexKeysPattern knows column names alone, so it is checked as one.
+// resourceDueKey is when an attempt is due.
 const resourceDueKey = "(coalesce(retry_at, opened_at))"
+
+// indexExpressions are the keys of Loom's own indexes that are no columns, each with the
+// name that stands for it here, as indexKeysPattern knows names alone, and as
+// PostgreSQL writes it. Those without that are in an index on SQLite only. No column can have
+// a name with a #, or an index of a service's own on such a column would be taken for one of these.
+var indexExpressions = []struct{ key, name, live string }{
+	{resourceDueKey, "#due_expression", "COALESCE(retry_at, opened_at)"},
+	{"(" + timerHash + ")", "#hash_expression", "hashtextextended(((((service || ' '::text) || " +
+		"COALESCE((command ->> 'aggregate_id'::text), ((command -> 'event'::text) ->> 'aggregate_id'::text), ''::text)) || ' '::text) || " +
+		"COALESCE((command ->> 'namespace'::text), ((command -> 'event'::text) ->> 'namespace'::text), namespace)), (0)::bigint)"},
+	{"(" + timerKeyStart + ")", "#key_start", "left(key, 100)"},
+	{"(" + timerKeyHash + ")", "#key_hash", "hashtextextended(key, (0)::bigint)"},
+	{"(" + sqliteTarget + ")", "#target_expression", ""},
+	{"(" + sqliteNamespace + ")", "#namespace_expression", ""},
+	{"(" + sqliteClaimText + ")", "#sqlite_claim_expression", ""},
+	{"(" + timerClaimText + ")", "#claim_expression", "COALESCE((meta ->> 'claimed_until'::text), 'waits'::text)"},
+}
+
+func nameIndexExpressions(keys string) string {
+	for _, e := range indexExpressions {
+		keys = strings.Replace(keys, e.key, e.name, 1)
+	}
+	return keys
+}
 
 type migrationColumn struct {
 	typ, alt, defaultSQL    string
@@ -197,7 +220,7 @@ func (m migrationModel) index(stmt, name, table string) error {
 	}
 	keys, pred, _ := strings.Cut(a[5], " WHERE ")
 	if name == "" {
-		keys = strings.Replace(keys, resourceDueKey, "due", 1)
+		keys = nameIndexExpressions(keys)
 	}
 	if !indexKeysPattern.MatchString(keys) || (pred != "" && (name != "" || strings.ContainsAny(pred, ";\""))) {
 		return fmt.Errorf("unsupported index definition for %s", indexName)
@@ -266,7 +289,7 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 	}
 	expected := idx.body
 	keys, pred, partial := strings.Cut(expected, " WHERE ")
-	keys = strings.Replace(keys, resourceDueKey, "due", 1)
+	keys = nameIndexExpressions(keys)
 	// PostgreSQL omits explicit default sort/null order when deparsing.
 	parts := strings.Split(strings.Trim(keys, "()"), ",")
 	for i, part := range parts {
@@ -282,8 +305,10 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 				key += " NULLS " + pos
 			}
 		}
-		if key == "due" && idx.table == "loom_resources" {
-			key = "COALESCE(retry_at, opened_at)"
+		for _, e := range indexExpressions {
+			if key == e.name {
+				key = e.live
+			}
 		}
 		parts[i] = key
 	}
@@ -292,12 +317,16 @@ func indexMatches(idx migrationIndex, live catalogObject, sqlite bool) bool {
 		switch pred {
 		case "status IN ('pending','working')":
 			pred = "(status = ANY (ARRAY['pending'::text, 'working'::text]))"
+		case "status='running'":
+			pred = "(status = 'running'::text)"
 		case "status <> 'done'":
 			pred = "(status <> 'done'::text)"
 		case "desired='hold' AND status='requested' AND NOT uncertain_start":
 			pred = "((desired = 'hold'::text) AND (status = 'requested'::text) AND (NOT uncertain_start))"
 		case "desired='hold' AND (uncertain_start OR status IN ('starting', 'running', 'unknown'))":
 			pred = "((desired = 'hold'::text) AND (uncertain_start OR (status = ANY (ARRAY['starting'::text, 'running'::text, 'unknown'::text]))))"
+		case "meta->>'claimed_until' IS NOT NULL":
+			pred = "((meta ->> 'claimed_until'::text) IS NOT NULL)"
 		case "desired='release' AND status<>'released'":
 			pred = "((desired = 'release'::text) AND (status <> 'released'::text))"
 		default:

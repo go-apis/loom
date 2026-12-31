@@ -1,0 +1,100 @@
+# postgres
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowT03RiggerPlan
+BenchmarkWorkflowT03RiggerPlan/postgres
+    workflow_t03_bench_test.go:415: written to loom_event_floors      rows=2 per_transition=0.004
+    workflow_t03_bench_test.go:415: written to loom_events            rows=331 per_transition=0.744
+    workflow_t03_bench_test.go:415: written to loom_loop_due          rows=582 per_transition=1.308
+    workflow_t03_bench_test.go:415: written to loom_operation_history rows=445 per_transition=1.000
+    workflow_t03_bench_test.go:415: written to loom_operation_plans   rows=1 per_transition=0.002
+    workflow_t03_bench_test.go:415: written to loom_operation_runs    rows=445 per_transition=1.000
+    workflow_t03_bench_test.go:428: left in loom_event_floors        rows=2 row_bytes=86 disk_bytes=16384 compacted_disk_bytes=16384
+    workflow_t03_bench_test.go:428: left in loom_events              rows=331 row_bytes=131516 disk_bytes=286720 compacted_disk_bytes=221184
+    workflow_t03_bench_test.go:428: left in loom_loop_due            rows=0 row_bytes=0 disk_bytes=65536 compacted_disk_bytes=0
+    workflow_t03_bench_test.go:428: left in loom_operation_history   rows=445 row_bytes=120047 disk_bytes=262144 compacted_disk_bytes=188416
+    workflow_t03_bench_test.go:428: left in loom_operation_plans     rows=1 row_bytes=3113 disk_bytes=32768 compacted_disk_bytes=32768
+    workflow_t03_bench_test.go:428: left in loom_operation_runs      rows=1 row_bytes=1659 disk_bytes=442368 compacted_disk_bytes=16384
+    workflow_t03_bench_test.go:432: samples: 244 starts with a free slot, 20 that waited for a slot; 445 revisions
+BenchmarkWorkflowT03RiggerPlan/postgres-32         	       1	36541287841 ns/op	    475136 compacted_bytes_left	   1105920 disk_bytes_left	        35.15 plan_s	    256421 row_bytes_left	         4.058 row_writes/transition	       780.0 rows_left	   2441621 slot_wait_p50_us	   3560335 slot_wait_p95_us	   3596408 slot_wait_p99_us	    169369 start_p50_us	    392235 start_p95_us	    482244 start_p99_us
+    workflow_t03_bench_test.go:415: written to loom_event_floors      rows=2 per_transition=0.005
+    workflow_t03_bench_test.go:415: written to loom_events            rows=331 per_transition=0.747
+    workflow_t03_bench_test.go:415: written to loom_loop_due          rows=592 per_transition=1.336
+    workflow_t03_bench_test.go:415: written to loom_operation_history rows=443 per_transition=1.000
+    workflow_t03_bench_test.go:415: written to loom_operation_plans   rows=1 per_transition=0.002
+    workflow_t03_bench_test.go:415: written to loom_operation_runs    rows=443 per_transition=1.000
+    workflow_t03_bench_test.go:428: left in loom_event_floors        rows=2 row_bytes=86 disk_bytes=16384 compacted_disk_bytes=16384
+    workflow_t03_bench_test.go:428: left in loom_events              rows=331 row_bytes=131516 disk_bytes=270336 compacted_disk_bytes=221184
+    workflow_t03_bench_test.go:428: left in loom_loop_due            rows=0 row_bytes=0 disk_bytes=65536 compacted_disk_bytes=0
+    workflow_t03_bench_test.go:428: left in loom_operation_history   rows=443 row_bytes=119909 disk_bytes=245760 compacted_disk_bytes=188416
+    workflow_t03_bench_test.go:428: left in loom_operation_plans     rows=1 row_bytes=3113 disk_bytes=32768 compacted_disk_bytes=32768
+    workflow_t03_bench_test.go:428: left in loom_operation_runs      rows=1 row_bytes=1659 disk_bytes=425984 compacted_disk_bytes=16384
+    workflow_t03_bench_test.go:432: samples: 248 starts with a free slot, 16 that waited for a slot; 443 revisions
+BenchmarkWorkflowT03RiggerPlan/postgres-32         	       1	35021860578 ns/op	    475136 compacted_bytes_left	   1056768 disk_bytes_left	        33.73 plan_s	    256283 row_bytes_left	         4.090 row_writes/transition	       778.0 rows_left	   2351536 slot_wait_p50_us	   3642752 slot_wait_p95_us	   3642752 slot_wait_p99_us	    161393 start_p50_us	    437560 start_p95_us	    480401 start_p99_us
+    workflow_t03_bench_test.go:415: written to loom_event_floors      rows=2 per_transition=0.004
+    workflow_t03_bench_test.go:415: written to loom_events            rows=331 per_transition=0.744
+    workflow_t03_bench_test.go:415: written to loom_loop_due          rows=580 per_transition=1.303
+    workflow_t03_bench_test.go:415: written to loom_operation_history rows=445 per_transition=1.000
+    workflow_t03_bench_test.go:415: written to loom_operation_plans   rows=1 per_transition=0.002
+    workflow_t03_bench_test.go:415: written to loom_operation_runs    rows=445 per_transition=1.000
+    workflow_t03_bench_test.go:428: left in loom_event_floors        rows=2 row_bytes=86 disk_bytes=16384 compacted_disk_bytes=16384
+    workflow_t03_bench_test.go:428: left in loom_events              rows=331 row_bytes=131516 disk_bytes=278528 compacted_disk_bytes=221184
+    workflow_t03_bench_test.go:428: left in loom_loop_due            rows=0 row_bytes=0 disk_bytes=65536 compacted_disk_bytes=0
+    workflow_t03_bench_test.go:428: left in loom_operation_history   rows=445 row_bytes=120036 disk_bytes=270336 compacted_disk_bytes=188416
+    workflow_t03_bench_test.go:428: left in loom_operation_plans     rows=1 row_bytes=3113 disk_bytes=32768 compacted_disk_bytes=32768
+    workflow_t03_bench_test.go:428: left in loom_operation_runs      rows=1 row_bytes=1659 disk_bytes=237568 compacted_disk_bytes=16384
+    workflow_t03_bench_test.go:432: samples: 247 starts with a free slot, 17 that waited for a slot; 445 revisions
+BenchmarkWorkflowT03RiggerPlan/postgres-32         	       1	35530227042 ns/op	    475136 compacted_bytes_left	    901120 disk_bytes_left	        34.22 plan_s	    256410 row_bytes_left	         4.054 row_writes/transition	       780.0 rows_left	   1896416 slot_wait_p50_us	   3350238 slot_wait_p95_us	   3350238 slot_wait_p99_us	    169052 start_p50_us	    359420 start_p95_us	    408455 start_p99_us
+PASS
+ok  	github.com/go-apis/loom	228.424s
+
+# sqlite
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowT03RiggerPlan
+BenchmarkWorkflowT03RiggerPlan/sqlite
+    workflow_t03_bench_test.go:415: written to loom_event_floors      rows=2 per_transition=0.005
+    workflow_t03_bench_test.go:415: written to loom_events            rows=331 per_transition=0.745
+    workflow_t03_bench_test.go:415: written to loom_loop_due          rows=584 per_transition=1.315
+    workflow_t03_bench_test.go:415: written to loom_operation_history rows=444 per_transition=1.000
+    workflow_t03_bench_test.go:415: written to loom_operation_plans   rows=1 per_transition=0.002
+    workflow_t03_bench_test.go:415: written to loom_operation_runs    rows=444 per_transition=1.000
+    workflow_t03_bench_test.go:428: left in loom_event_floors        rows=2 row_bytes=76 disk_bytes=0 compacted_disk_bytes=0
+    workflow_t03_bench_test.go:428: left in loom_events              rows=331 row_bytes=119185 disk_bytes=159744 compacted_disk_bytes=159744
+    workflow_t03_bench_test.go:428: left in loom_operation_history   rows=444 row_bytes=152256 disk_bytes=196608 compacted_disk_bytes=196608
+    workflow_t03_bench_test.go:428: left in loom_operation_plans     rows=1 row_bytes=33269 disk_bytes=32768 compacted_disk_bytes=32768
+    workflow_t03_bench_test.go:428: left in loom_operation_runs      rows=1 row_bytes=41262 disk_bytes=40960 compacted_disk_bytes=40960
+    workflow_t03_bench_test.go:432: samples: 245 starts with a free slot, 19 that waited for a slot; 444 revisions
+BenchmarkWorkflowT03RiggerPlan/sqlite-32         	       1	36042872569 ns/op	    430080 compacted_bytes_left	    430080 disk_bytes_left	        34.72 plan_s	    346048 row_bytes_left	         4.068 row_writes/transition	       779.0 rows_left	   2248144 slot_wait_p50_us	   3479415 slot_wait_p95_us	   3479415 slot_wait_p99_us	    163080 start_p50_us	    352427 start_p95_us	    454570 start_p99_us
+    workflow_t03_bench_test.go:415: written to loom_event_floors      rows=2 per_transition=0.005
+    workflow_t03_bench_test.go:415: written to loom_events            rows=331 per_transition=0.745
+    workflow_t03_bench_test.go:415: written to loom_loop_due          rows=572 per_transition=1.288
+    workflow_t03_bench_test.go:415: written to loom_operation_history rows=444 per_transition=1.000
+    workflow_t03_bench_test.go:415: written to loom_operation_plans   rows=1 per_transition=0.002
+    workflow_t03_bench_test.go:415: written to loom_operation_runs    rows=444 per_transition=1.000
+    workflow_t03_bench_test.go:428: left in loom_event_floors        rows=2 row_bytes=76 disk_bytes=0 compacted_disk_bytes=0
+    workflow_t03_bench_test.go:428: left in loom_events              rows=331 row_bytes=119185 disk_bytes=159744 compacted_disk_bytes=159744
+    workflow_t03_bench_test.go:428: left in loom_operation_history   rows=444 row_bytes=152254 disk_bytes=196608 compacted_disk_bytes=196608
+    workflow_t03_bench_test.go:428: left in loom_operation_plans     rows=1 row_bytes=33269 disk_bytes=32768 compacted_disk_bytes=32768
+    workflow_t03_bench_test.go:428: left in loom_operation_runs      rows=1 row_bytes=41262 disk_bytes=40960 compacted_disk_bytes=40960
+    workflow_t03_bench_test.go:432: samples: 245 starts with a free slot, 19 that waited for a slot; 444 revisions
+BenchmarkWorkflowT03RiggerPlan/sqlite-32         	       1	32046586967 ns/op	    430080 compacted_bytes_left	    430080 disk_bytes_left	        30.71 plan_s	    346046 row_bytes_left	         4.041 row_writes/transition	       779.0 rows_left	   2098561 slot_wait_p50_us	   3124734 slot_wait_p95_us	   3124734 slot_wait_p99_us	    143864 start_p50_us	    244191 start_p95_us	    400800 start_p99_us
+    workflow_t03_bench_test.go:415: written to loom_event_floors      rows=2 per_transition=0.004
+    workflow_t03_bench_test.go:415: written to loom_events            rows=331 per_transition=0.736
+    workflow_t03_bench_test.go:415: written to loom_loop_due          rows=582 per_transition=1.293
+    workflow_t03_bench_test.go:415: written to loom_operation_history rows=450 per_transition=1.000
+    workflow_t03_bench_test.go:415: written to loom_operation_plans   rows=1 per_transition=0.002
+    workflow_t03_bench_test.go:415: written to loom_operation_runs    rows=450 per_transition=1.000
+    workflow_t03_bench_test.go:428: left in loom_event_floors        rows=2 row_bytes=76 disk_bytes=0 compacted_disk_bytes=0
+    workflow_t03_bench_test.go:428: left in loom_events              rows=331 row_bytes=119185 disk_bytes=159744 compacted_disk_bytes=159744
+    workflow_t03_bench_test.go:428: left in loom_operation_history   rows=450 row_bytes=152763 disk_bytes=196608 compacted_disk_bytes=196608
+    workflow_t03_bench_test.go:428: left in loom_operation_plans     rows=1 row_bytes=33269 disk_bytes=32768 compacted_disk_bytes=32768
+    workflow_t03_bench_test.go:428: left in loom_operation_runs      rows=1 row_bytes=41262 disk_bytes=40960 compacted_disk_bytes=40960
+    workflow_t03_bench_test.go:432: samples: 245 starts with a free slot, 19 that waited for a slot; 450 revisions
+BenchmarkWorkflowT03RiggerPlan/sqlite-32         	       1	33521091842 ns/op	    430080 compacted_bytes_left	    430080 disk_bytes_left	        32.25 plan_s	    346555 row_bytes_left	         4.036 row_writes/transition	       785.0 rows_left	   2173859 slot_wait_p50_us	   3453485 slot_wait_p95_us	   3453485 slot_wait_p99_us	    149205 start_p50_us	    245643 start_p95_us	    458086 start_p99_us
+PASS
+ok  	github.com/go-apis/loom	205.577s

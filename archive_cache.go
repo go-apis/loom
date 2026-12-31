@@ -136,6 +136,8 @@ func (c *Client) cachedBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 	if data := b.get(id, true); data != nil {
 		return data, nil
 	}
+	// The download goes on when its last waiter has left. Close waits for it.
+	leave := c.work.join("archive download")
 	result := b.requests.DoChan(string(id[:]), func() (any, error) {
 		if data := b.get(id, false); data != nil {
 			return data, nil
@@ -157,8 +159,10 @@ func (c *Client) cachedBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 	})
 	select {
 	case <-ctx.Done():
+		go func() { <-result; leave() }()
 		return nil, ctx.Err()
 	case res := <-result:
+		leave()
 		if res.Err != nil {
 			return nil, res.Err
 		}

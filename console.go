@@ -13,7 +13,8 @@ import (
 // The console is the ops UI every service carries: mount HTTPHandler and
 // /console renders Overview, Design (the schema as the registry sees it,
 // including reaction dispatch contracts), Events (log browser), and
-// Issues (dead letters with redrive, in-doubt effects with resolve,
+// Issues (dead letters with redrive and dismiss, the dismissed ones, waiting reactions with their reason,
+// in-doubt effects with resolve,
 // runner lag, overdue timers) and Performance (throughput, fold duration
 // and lag history with per-runner drill-down, perf.go), Resources (held
 // attempts, resource_report.go), and Retention
@@ -180,10 +181,19 @@ func (c *Client) apiTimers(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
+	args := []any{c.reg.Service, limit, retryTimerType}
+	bind := func(arg any) string { args = append(args, arg); return "$" + strconv.Itoa(len(args)) }
+	names, err := c.askedCommands(r.Context(), c.db)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	asked, asks := c.isAsked(names, bind), c.timerSQL()
 	rows, err := c.db.Query(r.Context(), `
-		SELECT key, namespace, command_type, fire_at, created_at,
-		       CASE WHEN command_type=$3 THEN command->'failure' END FROM loom_timers
-		WHERE service=$1 ORDER BY fire_at ASC LIMIT $2`, c.reg.Service, limit, retryTimerType)
+		SELECT key, `+asks.namespace+`, command_type, fire_at, created_at,
+		       CASE WHEN command_type=$3 AND `+asks.readable+` THEN command->'failure' END,
+		       command_version, CASE WHEN `+asked+` THEN command END FROM loom_timers
+		WHERE service=$1 ORDER BY fire_at ASC LIMIT $2`, args...)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -202,10 +212,16 @@ func (c *Client) apiTimers(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	for rows.Next() {
 		var t timer
-		var failure []byte
-		if err := rows.Scan(&t.Key, &t.Namespace, &t.CommandType, &t.FireAt, &t.CreatedAt, &failure); err != nil {
+		var failure, command []byte
+		var version int
+		if err := rows.Scan(&t.Key, &t.Namespace, &t.CommandType, &t.FireAt, &t.CreatedAt, &failure, &version, &command); err != nil {
 			apiError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if len(command) > 0 {
+			if namespace, _, ok := c.storedTarget(t.CommandType, version, command); ok {
+				t.Namespace = namespace
+			}
 		}
 		if len(failure) > 0 {
 			if err := json.Unmarshal(failure, &t.Failure); err != nil {

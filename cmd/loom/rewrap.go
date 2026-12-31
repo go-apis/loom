@@ -62,6 +62,7 @@ func runRewrap(args []string) error {
 	if err != nil {
 		return fmt.Errorf("rewrap: %d keys done, then: %w", n, err)
 	}
-	fmt.Printf("rewrapped %d data keys\n", n)
+	fmt.Printf("rewrapped %d data keys; none needs the old master now\n", n)
+	fmt.Println("An instance that still wraps with the old master can make another at any time: once the last one has stopped, run this again before you retire that master.")
 	return nil
 }

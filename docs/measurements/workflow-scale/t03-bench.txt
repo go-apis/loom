@@ -1,0 +1,142 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowT03SingleTurn/postgres-32         	      67	  16824009 ns/op	      4857 oldest_due_us	         3.000 row_writes/transition	        59.44 transitions/s	      8361 wake_p50_us	      9662 wake_p95_us	     17595 wake_p99_us	   26415 B/op	     496 allocs/op
+BenchmarkWorkflowT03SingleTurn/postgres-32         	      60	  17750492 ns/op	      8322 oldest_due_us	         3.000 row_writes/transition	        56.34 transitions/s	      9105 wake_p50_us	     10154 wake_p95_us	     12756 wake_p99_us	   26420 B/op	     496 allocs/op
+BenchmarkWorkflowT03SingleTurn/postgres-32         	      67	  16887326 ns/op	      7073 oldest_due_us	         3.000 row_writes/transition	        59.22 transitions/s	      8559 wake_p50_us	      9793 wake_p95_us	     14697 wake_p99_us	   26439 B/op	     496 allocs/op
+BenchmarkWorkflowT03SingleTurn/sqlite-32           	      86	  15497220 ns/op	     10748 oldest_due_us	         3.000 row_writes/transition	        64.53 transitions/s	      9415 wake_p50_us	     13486 wake_p95_us	     25648 wake_p99_us	   33442 B/op	     755 allocs/op
+BenchmarkWorkflowT03SingleTurn/sqlite-32           	      93	  13332606 ns/op	      8391 oldest_due_us	         3.000 row_writes/transition	        75.00 transitions/s	      8917 wake_p50_us	     10205 wake_p95_us	     13015 wake_p99_us	   32747 B/op	     753 allocs/op
+BenchmarkWorkflowT03SingleTurn/sqlite-32           	      88	  14264843 ns/op	      9226 oldest_due_us	         3.000 row_writes/transition	        70.10 transitions/s	      8969 wake_p50_us	     11866 wake_p95_us	     17054 wake_p99_us	   32681 B/op	     753 allocs/op
+BenchmarkWorkflowT03DuplicateBurst/postgres-32     	       1	3815598573 ns/op	       262.1 deliveries/s	   3796713 oldest_due_us	         5.000 row_writes/transition	         0.2621 transitions/s	   3803353 wake_p50_us	   3803353 wake_p95_us	   3803353 wake_p99_us	 4418320 B/op	  104567 allocs/op
+BenchmarkWorkflowT03DuplicateBurst/postgres-32     	       1	3686114632 ns/op	       271.3 deliveries/s	   3669331 oldest_due_us	         5.000 row_writes/transition	         0.2713 transitions/s	   3675216 wake_p50_us	   3675216 wake_p95_us	   3675216 wake_p99_us	 4417360 B/op	  104551 allocs/op
+BenchmarkWorkflowT03DuplicateBurst/postgres-32     	       1	3484277635 ns/op	       287.0 deliveries/s	   3468499 oldest_due_us	         5.000 row_writes/transition	         0.2870 transitions/s	   3472825 wake_p50_us	   3472825 wake_p95_us	   3472825 wake_p99_us	 4418536 B/op	  104573 allocs/op
+BenchmarkWorkflowT03DuplicateBurst/sqlite-32       	       8	 132858289 ns/op	      7527 deliveries/s	    153450 oldest_due_us	         5.000 row_writes/transition	         7.527 transitions/s	    124463 wake_p50_us	    157726 wake_p95_us	    157726 wake_p99_us	 5725998 B/op	  150818 allocs/op
+BenchmarkWorkflowT03DuplicateBurst/sqlite-32       	       9	 118724519 ns/op	      8423 deliveries/s	    116464 oldest_due_us	         5.000 row_writes/transition	         8.423 transitions/s	    117578 wake_p50_us	    121683 wake_p95_us	    121683 wake_p99_us	 5709542 B/op	  150786 allocs/op
+BenchmarkWorkflowT03DuplicateBurst/sqlite-32       	      10	 120934309 ns/op	      8269 deliveries/s	    128546 oldest_due_us	         5.000 row_writes/transition	         8.269 transitions/s	    110343 wake_p50_us	    137812 wake_p95_us	    137812 wake_p99_us	 5710286 B/op	  150787 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/5-32          	      12	  95132087 ns/op	        52.56 children/s	     48053 oldest_due_us	         4.429 row_writes/transition	        73.58 transitions/s	     43689 wake_p50_us	     52105 wake_p95_us	     52105 wake_p99_us	  215956 B/op	    3712 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/5-32          	      10	 101446954 ns/op	        49.29 children/s	     52361 oldest_due_us	         4.429 row_writes/transition	        69.00 transitions/s	     48303 wake_p50_us	     59013 wake_p95_us	     59013 wake_p99_us	  216940 B/op	    3713 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/5-32          	      12	  96290987 ns/op	        51.93 children/s	     49178 oldest_due_us	         4.429 row_writes/transition	        72.70 transitions/s	     45675 wake_p50_us	     55079 wake_p95_us	     55079 wake_p99_us	  216975 B/op	    3718 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/20-32         	       4	 278986638 ns/op	        71.69 children/s	    191642 oldest_due_us	         4.136 row_writes/transition	        78.86 transitions/s	    185338 wake_p50_us	    196499 wake_p95_us	    196499 wake_p99_us	 1163088 B/op	   14243 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/20-32         	       3	 340600101 ns/op	        58.72 children/s	    230190 oldest_due_us	         4.136 row_writes/transition	        64.59 transitions/s	    227007 wake_p50_us	    239224 wake_p95_us	    239224 wake_p99_us	 1151554 B/op	   14249 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/20-32         	       4	 324623054 ns/op	        61.61 children/s	    224737 oldest_due_us	         4.136 row_writes/transition	        67.77 transitions/s	    203760 wake_p50_us	    229409 wake_p95_us	    229409 wake_p99_us	 1147308 B/op	   14154 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/100-32        	       1	1307237867 ns/op	        76.50 children/s	    966255 oldest_due_us	         4.029 row_writes/transition	        78.03 transitions/s	    970600 wake_p50_us	    970600 wake_p95_us	    970600 wake_p99_us	17130320 B/op	  169073 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/100-32        	       1	1259084990 ns/op	        79.42 children/s	    950566 oldest_due_us	         4.029 row_writes/transition	        81.01 transitions/s	    954451 wake_p50_us	    954451 wake_p95_us	    954451 wake_p99_us	17121032 B/op	  169062 allocs/op
+BenchmarkWorkflowT03Grouped/postgres/100-32        	       1	1307078774 ns/op	        76.51 children/s	    978845 oldest_due_us	         4.029 row_writes/transition	        78.04 transitions/s	    983842 wake_p50_us	    983842 wake_p95_us	    983842 wake_p99_us	17121896 B/op	  169059 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/5-32            	      26	  48087464 ns/op	       104.0 children/s	     35383 oldest_due_us	         4.429 row_writes/transition	       145.6 transitions/s	     28273 wake_p50_us	     41402 wake_p95_us	     42703 wake_p99_us	  300391 B/op	    4731 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/5-32            	      24	  48428824 ns/op	       103.2 children/s	     42760 oldest_due_us	         4.429 row_writes/transition	       144.5 transitions/s	     27107 wake_p50_us	     48718 wake_p95_us	     59280 wake_p99_us	  308183 B/op	    4732 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/5-32            	      22	  47184723 ns/op	       106.0 children/s	     43416 oldest_due_us	         4.429 row_writes/transition	       148.4 transitions/s	     26880 wake_p50_us	     35287 wake_p95_us	     49203 wake_p99_us	  298984 B/op	    4729 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/20-32           	       8	 132156188 ns/op	       151.3 children/s	    136954 oldest_due_us	         4.136 row_writes/transition	       166.5 transitions/s	    107028 wake_p50_us	    142270 wake_p95_us	    142270 wake_p99_us	 1200718 B/op	   16483 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/20-32           	       9	 125153499 ns/op	       159.8 children/s	    118269 oldest_due_us	         4.136 row_writes/transition	       175.8 transitions/s	    104412 wake_p50_us	    122721 wake_p95_us	    122721 wake_p99_us	 1233896 B/op	   16503 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/20-32           	       9	 128265790 ns/op	       155.9 children/s	    141389 oldest_due_us	         4.136 row_writes/transition	       171.5 transitions/s	    102079 wake_p50_us	    145145 wake_p95_us	    145145 wake_p99_us	 1212130 B/op	   16487 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/100-32          	       2	 676103323 ns/op	       147.9 children/s	    683386 oldest_due_us	         4.029 row_writes/transition	       150.9 transitions/s	    525686 wake_p50_us	    687119 wake_p95_us	    687119 wake_p99_us	16705348 B/op	  190264 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/100-32          	       2	 742491206 ns/op	       134.7 children/s	    718937 oldest_due_us	         4.029 row_writes/transition	       137.4 transitions/s	    615766 wake_p50_us	    723331 wake_p95_us	    723331 wake_p99_us	16712036 B/op	  190250 allocs/op
+BenchmarkWorkflowT03Grouped/sqlite/100-32          	       2	 813650510 ns/op	       122.9 children/s	    750597 oldest_due_us	         4.029 row_writes/transition	       125.4 transitions/s	    728565 wake_p50_us	    755720 wake_p95_us	    755720 wake_p99_us	16671732 B/op	  190206 allocs/op
+BenchmarkWorkflowT03RestartDrain/postgres/workers=1-32         	       1	81049894985 ns/op	   8732441 oldest_due_us	         2.000 row_writes/transition	       122.8 transitions/s	  48089545 wake_p50_us	  82147719 wake_p95_us	  85328009 wake_p99_us	130719304 B/op	 2595987 allocs/op
+BenchmarkWorkflowT03RestartDrain/postgres/workers=1-32         	       1	80300089858 ns/op	   9439664 oldest_due_us	         2.000 row_writes/transition	       123.9 transitions/s	  48855717 wake_p50_us	  82947034 wake_p95_us	  86008353 wake_p99_us	130639440 B/op	 2595769 allocs/op
+BenchmarkWorkflowT03RestartDrain/postgres/workers=1-32         	       1	95892340659 ns/op	   9604897 oldest_due_us	         2.000 row_writes/transition	       103.8 transitions/s	  64836527 wake_p50_us	  97304389 wake_p95_us	 100364463 wake_p99_us	130593592 B/op	 2595656 allocs/op
+BenchmarkWorkflowT03RestartDrain/postgres/workers=2-32         	       1	45663735759 ns/op	   8733086 oldest_due_us	         2.073 row_writes/transition	       217.9 transitions/s	  30991115 wake_p50_us	  51245116 wake_p95_us	  52516368 wake_p99_us	130686208 B/op	 2596368 allocs/op
+BenchmarkWorkflowT03RestartDrain/postgres/workers=2-32         	       1	56765760807 ns/op	   9524075 oldest_due_us	         2.000 row_writes/transition	       175.3 transitions/s	  40013494 wake_p50_us	  61755424 wake_p95_us	  62831072 wake_p99_us	130649992 B/op	 2595974 allocs/op
+BenchmarkWorkflowT03RestartDrain/postgres/workers=2-32         	       1	59444136846 ns/op	  33007373 oldest_due_us	         2.007 row_writes/transition	       167.4 transitions/s	  66004849 wake_p50_us	  88777073 wake_p95_us	  90457938 wake_p99_us	130746200 B/op	 2598643 allocs/op
+BenchmarkWorkflowT03RestartDrain/sqlite/workers=1-32           	       1	147266038203 ns/op	   1708189 oldest_due_us	         2.064 row_writes/transition	        67.56 transitions/s	  52717238 wake_p50_us	 137065273 wake_p95_us	 140665229 wake_p99_us	187172864 B/op	 4398601 allocs/op
+BenchmarkWorkflowT03RestartDrain/sqlite/workers=1-32           	       1	134841842221 ns/op	   1738416 oldest_due_us	         2.083 row_writes/transition	        73.79 transitions/s	  56872954 wake_p50_us	 119935144 wake_p95_us	 124244334 wake_p99_us	187077000 B/op	 4396329 allocs/op
+BenchmarkWorkflowT03RestartDrain/sqlite/workers=1-32           	       1	115520169752 ns/op	   2160772 oldest_due_us	         2.051 row_writes/transition	        86.13 transitions/s	  55601935 wake_p50_us	 108200599 wake_p95_us	 112494563 wake_p99_us	186570048 B/op	 4382174 allocs/op
+BenchmarkWorkflowT03Status/postgres/active=10000-32            	      57	  18831520 ns/op	   7720582 oldest_due_us	        53.10 reads/s	    8326 B/op	      71 allocs/op
+BenchmarkWorkflowT03Status/postgres/active=10000-32            	      61	  21444924 ns/op	   9509658 oldest_due_us	        46.63 reads/s	    8318 B/op	      71 allocs/op
+BenchmarkWorkflowT03Status/postgres/active=10000-32            	      57	  21286326 ns/op	   7449781 oldest_due_us	        46.98 reads/s	    8326 B/op	      71 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=5-32               	     552	   2110018 ns/op	       473.9 reads/s	   23136 B/op	     355 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=5-32               	     730	   1641182 ns/op	       609.3 reads/s	   23138 B/op	     355 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=5-32               	     855	   1578041 ns/op	       633.7 reads/s	   23138 B/op	     355 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=20-32              	     712	   2261293 ns/op	       442.2 reads/s	   74992 B/op	     868 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=20-32              	     525	   2182904 ns/op	       458.1 reads/s	   75247 B/op	     868 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=20-32              	     513	   2619288 ns/op	       381.8 reads/s	   75246 B/op	     868 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=100-32             	     301	   4093439 ns/op	       244.3 reads/s	  326875 B/op	    3520 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=100-32             	     375	   3170322 ns/op	       315.4 reads/s	  326979 B/op	    3520 allocs/op
+BenchmarkWorkflowT03Status/postgres/grouped=100-32             	     367	   3099243 ns/op	       322.7 reads/s	  327090 B/op	    3520 allocs/op
+BenchmarkWorkflowT03Status/sqlite/active=10000-32              	      61	  17564407 ns/op	   2296430 oldest_due_us	        56.93 reads/s	   11545 B/op	     152 allocs/op
+BenchmarkWorkflowT03Status/sqlite/active=10000-32              	      68	  17550715 ns/op	   2413011 oldest_due_us	        56.98 reads/s	   11527 B/op	     152 allocs/op
+BenchmarkWorkflowT03Status/sqlite/active=10000-32              	      75	  17006553 ns/op	   2473982 oldest_due_us	        58.80 reads/s	   11565 B/op	     152 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=5-32                 	    9084	    164653 ns/op	      6073 reads/s	   27663 B/op	     410 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=5-32                 	    7581	    161519 ns/op	      6191 reads/s	   27662 B/op	     410 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=5-32                 	    6496	    165327 ns/op	      6049 reads/s	   27662 B/op	     410 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=20-32                	    2326	    474741 ns/op	      2106 reads/s	   88482 B/op	     968 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=20-32                	    3067	    411273 ns/op	      2431 reads/s	   88477 B/op	     968 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=20-32                	    2962	    451571 ns/op	      2214 reads/s	   88482 B/op	     968 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=100-32               	     870	   1329880 ns/op	       751.9 reads/s	  384012 B/op	    3861 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=100-32               	     762	   1453832 ns/op	       687.8 reads/s	  384012 B/op	    3861 allocs/op
+BenchmarkWorkflowT03Status/sqlite/grouped=100-32               	     687	   1543589 ns/op	       647.8 reads/s	  384009 B/op	    3861 allocs/op
+PASS
+ok  	github.com/go-apis/loom	2057.361s
+PASS
+ok  	github.com/go-apis/loom/adopt	0.005s
+PASS
+ok  	github.com/go-apis/loom/cli/diagnostics	0.010s
+PASS
+ok  	github.com/go-apis/loom/cli/migrate	0.011s
+PASS
+ok  	github.com/go-apis/loom/cli/recovery	0.010s
+PASS
+ok  	github.com/go-apis/loom/cli/replay	0.008s
+PASS
+ok  	github.com/go-apis/loom/cli/shadow	0.008s
+PASS
+ok  	github.com/go-apis/loom/cli/timetravel	0.013s
+PASS
+ok  	github.com/go-apis/loom/cmd/explainlist	0.009s
+PASS
+ok  	github.com/go-apis/loom/cmd/loom	0.014s
+PASS
+ok  	github.com/go-apis/loom/compat	0.006s
+?   	github.com/go-apis/loom/contract	[no test files]
+PASS
+ok  	github.com/go-apis/loom/depgraph	0.006s
+PASS
+ok  	github.com/go-apis/loom/gen	0.019s
+PASS
+ok  	github.com/go-apis/loom/graphql	0.007s
+PASS
+ok  	github.com/go-apis/loom/internal/architecture	0.005s
+PASS
+ok  	github.com/go-apis/loom/internal/e2e	0.012s
+?   	github.com/go-apis/loom/internal/e2e/billing	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/billing/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/clock	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/clock/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/orders	[no test files]
+?   	github.com/go-apis/loom/internal/e2e/orders/loomgen	[no test files]
+PASS
+ok  	github.com/go-apis/loom/internal/e2e/solo	0.009s
+?   	github.com/go-apis/loom/internal/e2e/solo/loomgen	[no test files]
+?   	github.com/go-apis/loom/internal/faultschedule	[no test files]
+?   	github.com/go-apis/loom/internal/gateway	[no test files]
+?   	github.com/go-apis/loom/internal/migrationmode	[no test files]
+PASS
+ok  	github.com/go-apis/loom/internal/postgres	0.006s
+PASS
+ok  	github.com/go-apis/loom/internal/project	0.006s
+PASS
+ok  	github.com/go-apis/loom/internal/retry	0.004s
+PASS
+ok  	github.com/go-apis/loom/internal/sqlite	0.004s
+PASS
+ok  	github.com/go-apis/loom/internal/telemetry	0.004s
+PASS
+ok  	github.com/go-apis/loom/legacy	0.009s
+PASS
+ok  	github.com/go-apis/loom/loomtest	0.008s
+?   	github.com/go-apis/loom/mcp	[no test files]
+PASS
+ok  	github.com/go-apis/loom/mesh	0.005s
+PASS
+ok  	github.com/go-apis/loom/providers/gcs	0.010s
+?   	github.com/go-apis/loom/providers/gkms	[no test files]
+PASS
+ok  	github.com/go-apis/loom/providers/pubsub	0.012s
+PASS
+ok  	github.com/go-apis/loom/providers/s3	0.009s
+PASS
+ok  	github.com/go-apis/loom/schema	0.007s
+PASS
+ok  	github.com/go-apis/loom/sdl	0.009s
+PASS
+ok  	github.com/go-apis/loom/skill	0.005s

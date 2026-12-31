@@ -30,13 +30,12 @@ func (c *Client) runLogLoop(ctx context.Context, runner string, poll time.Durati
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	boundedStep := func(ctx context.Context) (int, error) {
-		select {
-		case c.stepSem <- struct{}{}:
-			defer func() { <-c.stepSem }()
-			return step(ctx)
-		case <-ctx.Done():
-			return 0, ctx.Err()
+		turn := &stepTurn{slots: c.stepSem}
+		if err := turn.take(ctx); err != nil {
+			return 0, err
 		}
+		defer turn.end()
+		return step(context.WithValue(ctx, stepTurnKey{}, turn))
 	}
 	started := time.Now()
 	checkpointed := false

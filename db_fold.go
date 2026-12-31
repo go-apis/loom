@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,29 +18,88 @@ func (c *Client) loadState(ctx context.Context, q querier, agg *AggregateDef, na
 	return c.foldState(ctx, q, agg, namespace, id, nil)
 }
 
+// A snapshot counts only with the shape of this build's state, and only if
+// that shape was written for this version: an older build's upsert replaces
+// state and version and leaves the shape of the snapshot before it. Any other
+// one is as good as none, and the next due write replaces it. So is one with
+// no shape, from before there was one: nothing says what its state lacks. It is
+// read only for a stream that cannot be folded from its events (foldState).
 const streamSnapshotSQL = `
 	SELECT version, state FROM loom_snapshots
-	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4`
+	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+	  AND shape=$5 AND shape_version=version`
 
 // The scalar subquery still yields a lower bound when the stream has no
-// snapshot. Filter by version before selecting any archived payload.
+// snapshot of this shape. Filter by version before selecting any archived payload.
 const snapshotTailSQL = `
 	WITH snap AS (` + streamSnapshotSQL + `)
-	SELECT true AS is_snapshot, 0 AS global_seq, version, '' AS type, 0 AS schema_version, state, NULL AS packed FROM snap
+	SELECT true AS is_snapshot, 0 AS global_seq, version, '' AS type, 0 AS schema_version, timestamptz 'epoch' AS at, state, NULL AS packed FROM snap
 	UNION ALL
-	SELECT false, global_seq, version, type, schema_version, ` + eventPayloadSQL + ` FROM loom_events
+	SELECT false, global_seq, version, type, schema_version, at, ` + eventPayloadSQL + ` FROM loom_events
 	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
 	  AND version > COALESCE((SELECT version FROM snap), 0)
 	ORDER BY is_snapshot DESC, version ASC`
 
-func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (AggregateState, int, error) {
+// oldSnapshotTailSQL has the snapshot that a build from before the shape wrote,
+// and the events after it. It has no row if there is none. It is one statement on
+// both stores and for whoever loads: between two, the stream could be deleted and
+// made again. SQLite takes the type of a column from the first SELECT. See foldState.
+const oldSnapshotTailSQL = `
+	WITH snap AS (
+		SELECT version, state FROM loom_snapshots
+		WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+		  AND COALESCE(shape_version, 0) <> version)
+	SELECT false AS is_snapshot, global_seq, version, type, schema_version, at, ` + eventPayloadSQL + ` FROM loom_events
+	WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4
+	  AND version > (SELECT version FROM snap)
+	UNION ALL
+	SELECT true, 0, version, '', 0, now(), state, NULL FROM snap
+	ORDER BY is_snapshot DESC, version ASC`
+
+// foldState folds with one key from the snapshot to the last event: what an
+// erased key opens is not mixed with what the next one does.
+//
+// If a value does not open, and it is not certain that it was erased, or the key
+// cannot be unwrapped, a snapshot that v0.223.0 wrote after it still counts:
+// v0.223.0 loads the stream from it, and needs no key if nothing in it is sealed.
+// If that load fails, the error is the one that v0.223.0 answers, and the KeyWrapper
+// is not asked again for the key that it has just refused.
+// Nothing says what such a state lacks, so nobody may keep it as one that was
+// folded from the events: source.old says so.
+//
+// Whether it is such a failure foldStateOnce says itself, in source.shut. The error
+// of the load is not asked: it can be the service's, and answer only once.
+func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource) (state AggregateState, version int, err error) {
+	if source == nil {
+		source = &foldSource{protected: true} // so that no event is looked up for it
+	}
+	err = c.withOneKey(ctx, func(ctx context.Context) (err error) {
+		source.old, source.shut = false, nil
+		state, version, err = c.foldStateOnce(ctx, q, agg, namespace, id, source, false)
+		_, unopened := source.shut.(*unopenedError)
+		unwrap, refused := source.shut.(*unwrapError)
+		if agg.SnapshotEvery > 0 && (unopened || refused) {
+			if s, v, failed := c.foldStateOnce(context.WithValue(ctx, keyRefused{}, unwrap), q, agg, namespace, id, source, true); failed != errNoOldSnapshot {
+				state, version, err, source.old = s, v, failed, failed == nil
+			}
+		}
+		return err
+	})
+	return state, version, err
+}
+
+// errNoOldSnapshot is that a stream has no snapshot of v0.223.0 to load.
+var errNoOldSnapshot = errors.New("loom: no old snapshot")
+
+func (c *Client) foldStateOnce(ctx context.Context, q querier, agg *AggregateDef, namespace string, id uuid.UUID, source *foldSource, old bool) (AggregateState, int, error) {
 	state := agg.NewState()
 	version := 0
 
 	var snap []byte
 	var snapVersion int
 	restore := func(snap []byte) error {
-		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII)
+		data, err := c.decryptFields(ctx, q, namespace, id, snap, agg.StatePII, c.snapshotSealed(agg.Name, namespace, id, snapVersion))
+		source.shut = err
 		if err == nil {
 			err = json.Unmarshal(data, state)
 		}
@@ -49,9 +109,9 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		return nil
 	}
 
-	combined := agg.SnapshotEvery > 0 && nativePGTx(q) != nil
+	combined := agg.SnapshotEvery > 0 && (old || nativePGTx(q) != nil)
 	if agg.SnapshotEvery > 0 && !combined {
-		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id).Scan(&snapVersion, &snap)
+		err := q.QueryRow(ctx, streamSnapshotSQL, c.reg.Service, namespace, agg.Name, id, snapshotShape(agg, state)).Scan(&snapVersion, &snap)
 		switch {
 		case err == nil:
 			if err := restore(snap); err != nil {
@@ -66,11 +126,19 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 
 	var rows Rows
 	var err error
-	if combined {
-		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id)
+	// When an event was sealed matters only to what opens it. A long stream is
+	// loaded faster without.
+	at := ""
+	if slices.ContainsFunc(c.reg.Events, func(e *EventDef) bool { return len(e.PII) > 0 }) {
+		at = "at, "
+	}
+	if old {
+		rows, err = q.Query(ctx, oldSnapshotTailSQL, c.reg.Service, namespace, agg.Name, id)
+	} else if combined {
+		rows, err = q.Query(ctx, snapshotTailSQL, c.reg.Service, namespace, agg.Name, id, snapshotShape(agg, state))
 	} else {
 		rows, err = q.Query(ctx, `
-			SELECT global_seq, version, type, schema_version, `+eventPayloadSQL+` FROM loom_events
+			SELECT global_seq, version, type, schema_version, `+at+eventPayloadSQL+` FROM loom_events
 			WHERE service=$1 AND namespace=$2 AND aggregate_type=$3 AND aggregate_id=$4 AND version > $5
 			ORDER BY version ASC`,
 			c.reg.Service, namespace, agg.Name, id, version)
@@ -81,6 +149,8 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	defer rows.Close()
 	type stored struct {
 		v, sv int
+		seq   int64
+		at    time.Time
 		typ   string
 		data  []byte
 	}
@@ -94,13 +164,15 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	var hasSnapshot bool
 	for rows.Next() {
 		var e stored
-		var seq int64
 		var packed []byte
 		var isSnapshot bool
-		if combined {
-			err = rows.Scan(&isSnapshot, &seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
-		} else {
-			err = rows.Scan(&seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+		switch {
+		case combined:
+			err = rows.Scan(&isSnapshot, &e.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &packed)
+		case at == "":
+			err = rows.Scan(&e.seq, &e.v, &e.typ, &e.sv, &e.data, &packed)
+		default:
+			err = rows.Scan(&e.seq, &e.v, &e.typ, &e.sv, &e.at, &e.data, &packed)
 		}
 		if err != nil {
 			return nil, 0, err
@@ -109,14 +181,13 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 			hasSnapshot, snapVersion, snap = true, e.v, e.data
 			continue
 		}
-		if source != nil {
-			source.last = seq
-			if def := c.reg.eventDef(e.typ); def == nil || len(def.PII) != 0 {
-				source.protected = true
-			}
+		source.last = e.seq
+		if !source.protected {
+			def := c.reg.eventDef(e.typ)
+			source.protected = def == nil || len(def.PII) != 0
 		}
 		if e.data == nil {
-			archives = append(archives, archive{index: len(evts), seq: seq, packed: packed})
+			archives = append(archives, archive{index: len(evts), seq: e.seq, packed: packed})
 		}
 		evts = append(evts, e)
 	}
@@ -127,6 +198,9 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 	// key. Drain and close the result before either, including on a pool
 	// limited to one connection.
 	rows.Close()
+	if old && !hasSnapshot {
+		return nil, 0, errNoOldSnapshot
+	}
 	if hasSnapshot {
 		if err := restore(snap); err != nil {
 			return nil, 0, err
@@ -145,11 +219,12 @@ func (c *Client) foldState(ctx context.Context, q querier, agg *AggregateDef, na
 		start = time.Now()
 	}
 	for _, e := range evts {
-		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data)
+		data, err := c.decryptEventData(ctx, q, namespace, id, e.typ, e.data, sealedWhen{seq: e.seq, at: e.at})
 		if err != nil {
+			source.shut = err
 			return nil, 0, err
 		}
-		payload, err := c.decode(e.typ, e.sv, data)
+		payload, err := c.decode(ctx, e.typ, e.sv, data)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -179,14 +254,16 @@ func (c *Client) sealSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, nam
 	return c.encryptFields(ctx, tx, namespace, id, data, agg.StatePII)
 }
 
+const upsertSnapshotSQL = `
+	INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state, shape, shape_version)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$5)
+	ON CONFLICT (service, namespace, aggregate_type, aggregate_id)
+	DO UPDATE SET version = EXCLUDED.version, state = EXCLUDED.state,
+		shape = EXCLUDED.shape, shape_version = EXCLUDED.shape_version`
+
 // writeSnapshot persists data — already sealed by sealSnapshot — as agg's
-// snapshot at version.
-func (c *Client) writeSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, namespace string, id uuid.UUID, data []byte, version int) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO loom_snapshots (service, namespace, aggregate_type, aggregate_id, version, state)
-		VALUES ($1,$2,$3,$4,$5,$6)
-		ON CONFLICT (service, namespace, aggregate_type, aggregate_id)
-		DO UPDATE SET version = EXCLUDED.version, state = EXCLUDED.state`,
-		c.reg.Service, namespace, agg.Name, id, version, data)
+// snapshot at version, with the shape of the state it was sealed from.
+func (c *Client) writeSnapshot(ctx context.Context, tx Tx, agg *AggregateDef, namespace string, id uuid.UUID, data []byte, version int, shape string) error {
+	_, err := tx.Exec(ctx, upsertSnapshotSQL, c.reg.Service, namespace, agg.Name, id, version, data, shape)
 	return err
 }

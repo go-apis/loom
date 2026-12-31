@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"runtime/debug"
 	"strings"
 	"time"
 
+	"github.com/go-apis/loom/internal/panics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -23,11 +24,14 @@ import (
 // Keys make scheduling idempotent (default: command type + target), so
 // redelivered reactions overwrite rather than duplicate, and CancelTimer
 // with the same key deletes the pending timer.
+//
+// Never wait for a timer inside an open transaction (At).
 
 type scheduledCommand struct {
 	Command
 	at  time.Time
 	key string
+	in  *time.Duration // from now, as After was given it
 }
 
 type cancelTimer struct {
@@ -36,18 +40,42 @@ type cancelTimer struct {
 }
 
 // At schedules cmd to be dispatched at t.
+//
+// Do not wait, inside an open transaction, for something that a timer or a
+// process has to do first: not in a handler, not in a reaction, nor anywhere
+// else, and whatever Config.TimerConcurrency says, also with one timer at a time.
+// The store cannot see such a wait, and it can last for ever. Two examples: the
+// transaction holds the row of a timer that another timer cancels too, which then
+// takes the only slot; or it cancels more than 500 earlier timers of one instance
+// and waits for a later one. v0.223.0 got through both, so look for such code
+// before you upgrade. Commit first, then wait (docs/cloud-run.md, "Waits inside a
+// transaction").
 func At(cmd Command, t time.Time) Command {
 	return &scheduledCommand{Command: cmd, at: t.UTC()}
 }
 
-// After schedules cmd to be dispatched d from now.
+// After schedules cmd to be dispatched d from now. Do not wait for it, or for
+// anything else that a timer or a process has to do first, inside an open
+// transaction: that can last for ever (At).
 func After(cmd Command, d time.Duration) Command {
-	return At(cmd, time.Now().Add(d))
+	return &scheduledCommand{Command: cmd, at: time.Now().Add(d).UTC(), in: &d}
+}
+
+// fireAt is when a scheduled command is due. In a replay After counts from the
+// replay's time.
+func (c *Client) fireAt(sc *scheduledCommand) time.Time {
+	if c.isolated != nil && sc.in != nil {
+		return c.workflowNow().Add(*sc.in)
+	}
+	return sc.at
 }
 
 // WithKey overrides a timer's idempotency key. Apply to the result of
 // At/After (or to CancelTimer's argument) when the default key — command
 // type + target aggregate — is not unique enough.
+//
+// Keys that begin with "loom:retry:process:" are those of durable retries. A timer
+// armed with the key of one that waits replaces it.
 func WithKey(cmd Command, key string) Command {
 	switch c := cmd.(type) {
 	case *scheduledCommand:
@@ -57,12 +85,16 @@ func WithKey(cmd Command, key string) Command {
 		c.key = key
 		return c
 	default:
-		return &scheduledCommand{Command: cmd, at: time.Now().UTC(), key: key}
+		return &scheduledCommand{Command: cmd, at: time.Now().UTC(), key: key, in: new(time.Duration)}
 	}
 }
 
 // CancelTimer deletes the pending timer that would dispatch a command like
 // cmd (same type, same target, or the same explicit key).
+//
+// The transaction holds the row of that timer until it ends. Do not wait in it
+// for something that a timer or a process has to do first, also with one timer at
+// a time: that can last for ever (At). Commit first, then wait.
 func CancelTimer(cmd Command) Command {
 	return &cancelTimer{Command: cmd}
 }
@@ -92,66 +124,27 @@ func (c *Client) writeTimer(ctx context.Context, tx Tx, sc *scheduledCommand, me
 		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at, command_version)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (service, key)
-		DO UPDATE SET command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version`,
-		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, sc.at, c.commandVersion(sc.LoomCommand()))
+		DO UPDATE SET namespace = EXCLUDED.namespace, command_type = EXCLUDED.command_type, command = EXCLUDED.command, meta = EXCLUDED.meta, fire_at = EXCLUDED.fire_at, command_version = EXCLUDED.command_version,
+			created_at = now()`,
+		c.reg.Service, ns, timerKey(sc.Command, sc.key), sc.LoomCommand(), data, metaRaw, c.fireAt(sc), c.commandVersion(sc.LoomCommand()))
 	return err
 }
 
 func (c *Client) deleteTimer(ctx context.Context, tx Tx, ct *cancelTimer) error {
-	_, err := tx.Exec(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2`,
-		c.reg.Service, timerKey(ct.Command, ct.key))
-	return err
-}
-
-// startTimerRunner fires due timers until ctx ends. Runs on every
-// instance of the newest generation alive (every instance, with no
-// generations); SKIP LOCKED leases make concurrent runners safe.
-func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
-	go func() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-c.beatReady():
-		}
-		t := time.NewTicker(poll)
-		defer t.Stop()
-		var ensured time.Time
-		for {
-			// the newest build's registry is the schedule: read it into
-			// the timer table now and again (schedules.go)
-			if c.newest() && time.Since(ensured) >= scheduleEnsure {
-				if err := c.ensureSchedules(ctx); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					c.log.ErrorContext(ctx, "schedules not written", "error", err)
-				} else {
-					ensured = time.Now()
-				}
-			}
-			// an instance a newer generation has superseded leaves the
-			// timers to it: they hold commands, and the newest build is
-			// the one to run them (instances.go)
-			for c.newest() {
-				n, err := c.fireDueTimers(ctx, 50)
-				if err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					c.log.ErrorContext(ctx, "timer runner failed", "error", err)
-					break
-				}
-				if n == 0 {
-					break
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-		}
-	}()
+	key := timerKey(ct.Command, ct.key)
+	var was string
+	var record []byte
+	err := tx.QueryRow(ctx, `DELETE FROM loom_timers WHERE service=$1 AND key=$2 RETURNING command_type, command`, c.reg.Service, key).Scan(&was, &record)
+	if errors.Is(err, ErrNoRows) {
+		return nil
+	}
+	if err != nil || was != retryTimerType {
+		return err
+	}
+	if of := storedRetryDelivery(key, record); of != nil {
+		return c.dropDelivery(ctx, tx, *of, true)
+	}
+	return nil
 }
 
 // timerLease is how long a claimed timer is hidden from other pollers
@@ -160,6 +153,9 @@ func (c *Client) startTimerRunner(ctx context.Context, poll time.Duration) {
 // the lease runs out and is re-fired (at-least-once, as before). A fire
 // that outlasts the lease may be fired a second time by another poller —
 // the same duplicate a crash could always cause.
+//
+// On SQLite the lease is only the fallback: a claim is given back as soon as
+// whoever fired it has gone, and never before that (timer_hold.go).
 const timerLease = 5 * time.Minute
 
 // dueTimer is one claimed loom_timers row. leasedAt and cmd are the row's
@@ -172,14 +168,15 @@ type dueTimer struct {
 	cmd, meta    []byte
 	leasedAt     time.Time
 	dueAt        time.Time
+	storedAt     time.Time // cmd, sealed as it is
 }
 
 // No transaction across a dispatch (docs/adr/0002). The audit, per
 // runner:
 //
-//   - timers (fireDueTimers, here): claim -> commit -> fire. The claim is
-//     one autocommitted UPDATE that leases the batch; every fire, park and
-//     conditional delete runs after it, with no claim transaction open.
+//   - timers (timer_runner.go): claim -> commit -> fire. The claim is one
+//     autocommitted UPDATE that leases the row; its fire, park and
+//     conditional delete run after it, with no claim transaction open.
 //     Before this, the claim transaction held the rows' FOR UPDATE locks
 //     across each fire: a fired command whose reactions re-armed the same
 //     key waited on that row lock while holding the namespace append lock
@@ -187,7 +184,7 @@ type dueTimer struct {
 //     dispatch — a cycle half in the application, which Postgres cannot
 //     see (runsheet on v0.50.0, 2026-09-25).
 //   - durable reaction retries and effect lease waits (retry.go fireRetry):
-//     claimed in the same lease;
+//     claimed by the same lease;
 //     c.react runs with no transaction open, and only its outcome (clear,
 //     re-arm, park) is written, in a short transaction of its own.
 //   - batches (batch.go batchStep): already claim -> commit -> work; each
@@ -205,149 +202,63 @@ type dueTimer struct {
 //     outbox and timer rows are none the relay holds, so it cannot close
 //     this cycle. Documented, not changed.
 
-// fireDueTimers leases a batch of due timers, then — the claim committed —
-// dispatches each in its own unit of work and deletes the fired row if it
-// is still the version it claimed. A timer whose dispatch keeps failing is
-// parked to dead letters — fired loudly-broken, never lost.
-func (c *Client) fireDueTimers(ctx context.Context, limit int) (int, error) {
-	batch, err := c.claimDueTimers(ctx, limit)
-	if err != nil || len(batch) == 0 {
-		return 0, err
-	}
-	for i, d := range batch {
-		if err := c.fireClaimed(ctx, d); err != nil {
-			c.releaseTimers(batch[i:])
-			return 0, err
-		}
-	}
-	return len(batch), nil
-}
-
-// claimDueTimers leases up to limit due timers in one autocommitted
-// statement: SKIP LOCKED keeps concurrent pollers apart for the instant of
-// the claim, and the pushed-out fire_at keeps them apart afterwards, with
-// no lock held.
-func (c *Client) claimDueTimers(ctx context.Context, limit int) ([]dueTimer, error) {
-	if c.pool == nil {
-		return c.claimDueTimersSQLite(ctx, limit)
-	}
-	rows, err := c.db.Query(ctx, `
-		UPDATE loom_timers t SET fire_at = now() + make_interval(secs => $3)
-		FROM (
-			SELECT service, key, fire_at FROM loom_timers
-			WHERE service = $1 AND fire_at <= now()
-			ORDER BY fire_at ASC
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
-		) due
-		WHERE t.service = due.service AND t.key = due.key
-		RETURNING t.key, t.command_type, t.command_version, t.command, t.meta, t.fire_at, due.fire_at`,
-		c.reg.Service, limit, timerLease.Seconds())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var batch []dueTimer
-	for rows.Next() {
-		var d dueTimer
-		if err := rows.Scan(&d.key, &d.cmdType, &d.cmdVersion, &d.cmd, &d.meta, &d.leasedAt, &d.dueAt); err != nil {
-			return nil, err
-		}
-		batch = append(batch, d)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.SliceStable(batch, func(i, j int) bool { return batch[i].dueAt.Before(batch[j].dueAt) })
-	return batch, nil
-}
-
-// claimDueTimersSQLite is claimDueTimers on SQLite, where UPDATE cannot
-// both join a FOR UPDATE SKIP LOCKED-claimed subquery and RETURNING the
-// row's pre-update value. A single process has no other claimant to
-// skip past, so the CAS on fire_at — update only if it still reads what
-// this read just saw — is enough: a row that changed between the two
-// (another poller, in theory, or the row firing twice) is simply
-// skipped, exactly as a lost SKIP LOCKED race would be.
-func (c *Client) claimDueTimersSQLite(ctx context.Context, limit int) ([]dueTimer, error) {
-	rows, err := c.db.Query(ctx, `
-		SELECT service, key, fire_at FROM loom_timers
-		WHERE service = $1 AND fire_at <= now()
-		ORDER BY fire_at ASC
-		LIMIT $2`, c.reg.Service, limit)
-	if err != nil {
-		return nil, err
-	}
-	type seen struct {
-		service, key string
-		fireAt       time.Time
-	}
-	var dues []seen
-	for rows.Next() {
-		var s seen
-		if err := rows.Scan(&s.service, &s.key, &s.fireAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		dues = append(dues, s)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	leaseTo := nowUTC().Add(timerLease)
-	var batch []dueTimer
-	for _, s := range dues {
-		tag, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at = $4
-			WHERE service = $1 AND key = $2 AND fire_at = $3`,
-			s.service, s.key, s.fireAt, leaseTo)
-		if err != nil {
-			return nil, err
-		}
-		if tag.RowsAffected() == 0 {
-			continue // claimed, deleted or rearmed since the read above
-		}
-		var d dueTimer
-		d.key = s.key
-		d.dueAt = s.fireAt
-		d.leasedAt = leaseTo
-		if err := c.db.QueryRow(ctx, `
-			SELECT command_type, command_version, command, meta FROM loom_timers
-			WHERE service = $1 AND key = $2`, s.service, s.key).
-			Scan(&d.cmdType, &d.cmdVersion, &d.cmd, &d.meta); err != nil {
-			if errors.Is(err, ErrNoRows) {
-				continue
-			}
-			return nil, err
-		}
-		batch = append(batch, d)
-	}
-	sort.SliceStable(batch, func(i, j int) bool { return batch[i].dueAt.Before(batch[j].dueAt) })
-	return batch, nil
-}
-
 // fireClaimed fires one leased timer. Nothing here runs inside the claim.
+//
+// Once ctx has ended nothing starts, and the claim is to be given back. What has begun by
+// then and runs to its end is recorded all the same (recording). What it answers with an error
+// after the stop may be the stop's doing (cutOff), so it is given back too, and runs again.
+//
+// A panic of the service's code is an error like any other: the command is parked, a retry goes on by
+// its policy, a schedule has its next tick (caught).
 func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if d.cmdType == retryTimerType { // a durable reaction retry (retry.go)
 		return c.fireRetry(ctx, d)
 	}
 	if strings.HasPrefix(d.key, scheduleKeyPrefix) { // a schedule's tick (schedules.go)
 		return c.fireSchedule(ctx, d)
 	}
-	fireErr := c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta)
+	return c.settleFired(ctx, d, c.fireTimer(ctx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.meta, sealedWhen{at: d.storedAt}))
+}
+
+var errPanicked = errors.New("panicked")
+
+// caught has a panic in the work of a timer or of a batch end that work with an error (errPanicked), and not the process. A
+// process that has gone would leave the row, and the next one would come to the same panic. Defer it as it is.
+func (c *Client) caught(ctx context.Context, what string, err *error) {
+	if r := recover(); r != nil {
+		text := panics.Text(r)
+		*err = fmt.Errorf("loom: %s %w: %s", what, errPanicked, text)
+		if c.reg.hasPII() {
+			// It can quote any value that the work has read, and not only those of its own command or event. v0.223.0 stored no panic.
+			*err = fmt.Errorf("loom: %s %w: a %T, which the log has", what, errPanicked, r)
+		}
+		c.log.ErrorContext(ctx, "work panicked", "work", what, "panic", text, "stack", string(debug.Stack()))
+	}
+}
+
+// settleFired records how the command of a leased timer ended.
+func (c *Client) settleFired(ctx context.Context, d dueTimer, fireErr error) error {
+	if cutOff(ctx, fireErr) {
+		return ctx.Err()
+	}
+	// Nothing cancels this one before the return. But with a context that cannot be canceled,
+	// timers to many instances fired 4% slower on SQLite in memory.
+	ctx, cancel := context.WithCancel(recording(ctx))
+	defer cancel()
+	if fireErr == nil {
+		return c.deleteClaimed(ctx, c.db, d) // one statement, so no transaction around it
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if fireErr != nil {
-		c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
-		if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, fireErr); err != nil {
-			return err
-		}
+	c.log.ErrorContext(ctx, "timer dispatch failed; parking", "key", d.key, "error", fireErr)
+	if err := c.parkTimer(ctx, tx, d.key, d.cmdType, d.cmdVersion, d.cmd, d.storedAt, fireErr); err != nil {
+		return err
 	}
 	if err := c.deleteClaimed(ctx, tx, d); err != nil {
 		return err
@@ -355,46 +266,99 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 	return tx.Commit(ctx)
 }
 
+// recording is ctx for the record of work that has ended: it goes on when ctx ends, for as long
+// as the store takes. Given up, the work would run again, and only because its runner
+// stopped. Nor does the runner wait for it any longer than it is asked to: that is up to the
+// context of Close.
+func recording(ctx context.Context) context.Context { return context.WithoutCancel(ctx) }
+
+// timerStopGrace is how long a claim, or the commit of a command, may go on after its runner
+// was told to stop, and how long it may take to give a claim back. Only a test has another (Client.stopGrace).
+const timerStopGrace = 5 * time.Second
+
+// cutOff says that work which ended with err may have done so because ctx has ended. Ask as
+// soon as it has returned.
+func cutOff(ctx context.Context, err error) bool { return err != nil && ctx.Err() != nil }
+
+// pastStop is ctx for a claim or a commit. What it is for has not taken effect yet, so it may
+// be given up, but not at once when ctx ends: it could take effect all the same. It
+// has grace from then on. While ctx lives there is no limit, as there is none on
+// ctx: a statement that waits for a lock has not failed.
+func pastStop(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	return pastStopOf(ctx, ctx, grace)
+}
+
+// pastStopOf is that if it is run whose end is the stop. The end of ctx is not heeded.
+func pastStopOf(ctx, run context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	past, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	end := context.AfterFunc(run, func() {
+		late := time.NewTimer(grace)
+		defer late.Stop()
+		select {
+		case <-late.C:
+			cancel()
+		case <-past.Done():
+		}
+	})
+	return past, func() { end(); cancel() }
+}
+
 // deleteClaimed deletes a fired timer only if it is still the row the
-// claim leased: a same-key re-arm (writeTimer's upsert) changed fire_at
-// and command, and is the next firing — not this one's to clear.
+// claim leased (stillClaimed): a same-key re-arm (writeTimer's upsert) is the
+// next firing, and not this one's to clear.
 func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) error {
-	_, err := q.Exec(ctx, `
-		DELETE FROM loom_timers
-		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-		c.reg.Service, d.key, d.leasedAt, d.cmd)
+	_, err := q.Exec(withSQLiteKept(ctx), timerDelete, c.reg.Service, d.key, d.leasedAt, d.cmd)
 	return err
 }
 
-// releaseTimers hands claims back unfired (the runner is stopping, or a
-// fire's bookkeeping failed), restoring their due time so the next poll
-// takes them instead of waiting out the lease. Best effort: a release that
-// fails leaves the lease to expire.
-func (c *Client) releaseTimers(batch []dueTimer) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+const timerDelete = `DELETE FROM loom_timers WHERE ` + stillClaimed
+
+// stillClaimed is the condition that a row is as a claim left it. Arming a key again changes fire_at and
+// command, but not if it is for the end of the lease, to the microsecond, with a command that reads the same. It always
+// takes the mark of the claim away.
+const stillClaimed = `service=$1 AND key=$2 AND fire_at=$3 AND command=$4 AND meta->>'` + timerClaimed + `' IS NOT NULL`
+
+// releaseTimer hands a claim back (the runner is stopping, or a fire's
+// bookkeeping failed), restoring its due time so the next poll takes it
+// instead of waiting out the lease. Best effort: a release that fails
+// leaves the lease to expire, or on SQLite the claim to be found by the next
+// pass.
+func (c *Client) releaseTimer(d dueTimer) (released bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.stopGrace)
 	defer cancel()
-	for _, d := range batch {
-		if _, err := c.db.Exec(ctx, `
-			UPDATE loom_timers SET fire_at=$5
-			WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-			c.reg.Service, d.key, d.leasedAt, d.cmd, d.dueAt); err != nil {
-			c.log.WarnContext(ctx, "timer release failed; lease will expire", "key", d.key, "error", err)
-			return
-		}
+	if _, err := c.db.Exec(ctx, `
+		UPDATE loom_timers SET fire_at=$5 WHERE `+stillClaimed,
+		c.reg.Service, d.key, d.leasedAt, d.cmd, d.dueAt); err != nil {
+		c.log.WarnContext(ctx, "timer release failed; lease will expire", "key", d.key, "error", err)
+		return false
 	}
+	return true
 }
 
-func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte) (retErr error) {
+func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion int, cmdRaw, metaRaw []byte, sealed sealedWhen) (retErr error) {
 	ctx, end := c.tel.span(ctx, "loom.timer.fire",
 		attribute.String("loom.timer", key), attribute.String("loom.command", cmdType))
 	defer func() { end(retErr) }()
 	c.tel.count(ctx, c.tel.timersFired, 1)
-	cmdRaw, err := c.openCommand(ctx, c.db, cmdType, cmdRaw)
-	if err != nil {
+	var cmd Command
+	var plain []byte
+	defer func() { retErr = c.hideCommand(cmdType, plain, retErr) }()
+	opened := ctx // with the key of the command
+	open := func() (err error) {
+		defer c.caught(ctx, "reading the command of a timer", &err)
+		opened, _ = c.trackKeys(ctx)
+		raw, err := c.openCommand(opened, c.db, cmdType, cmdRaw, sealed)
+		if err == nil {
+			plain = raw
+			cmd, err = c.decodeStoredCommand(cmdType, cmdVersion, raw)
+		}
 		return err
 	}
-	cmd, err := c.decodeStoredCommand(cmdType, cmdVersion, cmdRaw)
-	if err != nil {
+	send := func(meta Metadata) (err error) {
+		defer c.caught(ctx, "the command of a timer", &err)
+		return c.Dispatch(WithMeta(opened, meta), cmd)
+	}
+	if err := open(); err != nil {
 		return err
 	}
 	var meta Metadata
@@ -405,53 +369,84 @@ func (c *Client) fireTimer(ctx context.Context, key, cmdType string, cmdVersion 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		lastErr = c.Dispatch(WithMeta(ctx, meta), cmd)
+		lastErr = send(meta)
+		for again := 1; lastErr == errKeyReplaced && again < keyAttempts; again++ {
+			if err := open(); err != nil {
+				return err
+			}
+			lastErr = send(meta)
+		}
 		if lastErr == nil {
 			return nil
 		}
 		if attempt+1 == processRetries {
 			break
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		if err := c.pauseRetry(ctx, attempt); err != nil {
+			return err
 		}
 	}
 	return lastErr
 }
 
-func (c *Client) parkTimer(ctx context.Context, q executor, key, cmdType string, cmdVersion int, cmdRaw []byte, cause error) error {
-	envelope, _ := json.Marshal(map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": json.RawMessage(cmdRaw)})
-	_, err := q.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, redrive_at)
-		VALUES ($1,'timer',$2,$3,$4,$5)`,
-		c.reg.Service, envelope, cause.Error(), processRetries, c.firstRedrive("timer", cause))
+// parkTimer keeps the command of a timer as it was stored, with its @pii fields sealed, also if it is from before they were @pii. It is
+// an error if there is no key for that now: the timer stays, and is due again.
+func (c *Client) parkTimer(ctx context.Context, q dbConn, key, cmdType string, cmdVersion int, cmdRaw []byte, storedAt time.Time, cause error) error {
+	command := json.RawMessage(cmdRaw)
+	if !json.Valid(cmdRaw) {
+		command, _ = json.Marshal(string(cmdRaw))
+	}
+	doc := map[string]any{"timer_key": key, "command_type": cmdType, "command_version": cmdVersion, "command": command}
+	if fields := c.reg.piiForCommand(cmdType); len(fields) > 0 {
+		var target CommandBase
+		_ = json.Unmarshal(cmdRaw, &target)
+		sealed, err := c.sealStored(ctx, q, target.Namespace, target.AggregateID, command, fields)
+		if err != nil {
+			return errorf("loom: the command %s cannot be sealed for its dead letter: %w", cmdType, asked(err))
+		}
+		doc["command"] = sealed
+	}
+	envelope, _ := json.Marshal(doc)
+	envelope = markSealed(envelope, sealedWhen{at: storedAt})
+	cause = asked(cause)
+	_, err := c.writeLetter(ctx, q, nil, newLetter{runner: "timer", envelope: envelope, text: keptText(cause), attempts: processRetries, redriveAt: c.firstRedrive("timer", cause)})
 	return err
 }
 
 func (c *Client) decodeCommand(cmdType string, raw []byte) (Command, error) {
+	if empty := c.newCommand(cmdType); empty != nil {
+		cmd := empty()
+		return cmd, json.Unmarshal(raw, cmd)
+	}
+	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
+}
+
+// newCommand is what makes an empty command of a type, or nil if the registry has none.
+func (c *Client) newCommand(cmdType string) func() Command {
 	for _, agg := range c.reg.Aggregates {
 		for _, def := range agg.Commands {
 			if def.Name == cmdType {
-				cmd := def.New()
-				return cmd, json.Unmarshal(raw, cmd)
+				return def.New
 			}
 		}
 	}
 	for _, rec := range c.reg.Records {
 		for _, def := range rec.Commands {
 			if def.Name == cmdType {
-				cmd := def.New()
-				return cmd, json.Unmarshal(raw, cmd)
+				return def.New
 			}
 		}
 	}
-	return nil, fmt.Errorf("loom: timer holds unknown command type %q", cmdType)
+	return nil
 }
 
 // Schedule writes a timer outside any unit of work — for API-layer code.
 func (c *Client) Schedule(ctx context.Context, cmd Command) error {
+	ctx, leave, err := c.enter(ctx, "schedule")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	sc, ok := cmd.(*scheduledCommand)
 	if !ok {
 		return fmt.Errorf("loom: Schedule wants loom.At/loom.After")

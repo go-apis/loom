@@ -31,9 +31,8 @@ func kilnFired(t *testing.T, ctx context.Context, cli *loom.Client, kiln loom.Co
 // has expired and who was to answer, and acts on it. The expiry is told
 // once.
 func TestWaitExpiredCallsItsLoop(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	cli, _ := loopClock(t, ctx, true)
+	ctx := t.Context()
+	cli, _, at := simulatedLoopClock(t, loom.Config{})
 
 	var expiries atomic.Int64
 	var owner atomic.Value
@@ -61,7 +60,7 @@ func TestWaitExpiredCallsItsLoop(t *testing.T) {
 	}
 	// the first look starts the wait: it is kept with the instance, and
 	// its deadline is the next look
-	waitFor(t, ctx, "the look to start its wait", func() bool {
+	at.waitFor(t, "the look to start its wait", func() bool {
 		due, ok, err := cli.LoopDue(ctx, "Kiln", kiln.Namespace, kiln.AggregateID)
 		return err == nil && ok && len(due.Waits) == 1
 	})
@@ -69,18 +68,21 @@ func TestWaitExpiredCallsItsLoop(t *testing.T) {
 	if w := due.Waits[0]; w.Name != "smith" || w.Owner != "user:smith" || !due.NextLook.Equal(w.Deadline.Truncate(time.Microsecond)) && due.NextLook.After(w.Deadline) {
 		t.Errorf("the wait as kept: %+v, next look %s", due.Waits, due.NextLook)
 	}
-	// while it runs, nothing
-	time.Sleep(600 * time.Millisecond)
+	if asked := due.Waits[0].Deadline.Sub(due.Looked); asked != 1500*time.Millisecond {
+		t.Fatalf("the wait's deadline is %s after the look that asked for 1.5s", asked)
+	}
+	// while it runs, up to its deadline, nothing
+	at.passUntilJustBefore(t, due.Waits[0].Deadline, 1500*time.Millisecond)
 	if kilnFired(t, ctx, cli, kiln) || expiries.Load() != 0 {
 		t.Fatal("the wait expired before its deadline")
 	}
 	// the deadline passes: the look is told, and acts
-	waitFor(t, ctx, "the kiln to be fired once the wait expired", func() bool { return kilnFired(t, ctx, cli, kiln) })
+	at.waitWithin(t, loom.LoopSoon, "the kiln to be fired once the wait expired", func() bool { return kilnFired(t, ctx, cli, kiln) })
 	if got, _ := owner.Load().(string); got != "user:smith" {
 		t.Errorf("the look was told the wait's owner is %q", got)
 	}
 	// told once: the looks that follow are not told it again
-	time.Sleep(1500 * time.Millisecond)
+	at.pass(t, 1500*time.Millisecond)
 	if n := expiries.Load(); n != 1 {
 		t.Errorf("the expiry was told %d times, want once", n)
 	}

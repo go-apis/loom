@@ -296,6 +296,11 @@ func (c *Client) Settings(ctx context.Context, namespace string) ([]SettingValue
 // Metadata.Actor), when, the reason and the value before. An empty
 // reason is ErrNoReason; a value of the wrong type is refused.
 func (c *Client) SetSetting(ctx context.Context, namespace, name string, value any, reason string) error {
+	ctx, leave, err := c.enter(ctx, "change setting")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	d, err := c.settingDef(name)
 	if err != nil {
 		return err
@@ -311,6 +316,11 @@ func (c *Client) SetSetting(ctx context.Context, namespace, name string, value a
 // for every namespace or by default again. The reset is kept as a
 // change, and needs a reason like any other.
 func (c *Client) ResetSetting(ctx context.Context, namespace, name, reason string) error {
+	ctx, leave, err := c.enter(ctx, "change setting")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	d, err := c.settingDef(name)
 	if err != nil {
 		return err

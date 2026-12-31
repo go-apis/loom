@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/go-apis/loom/internal/e2e"
+	"github.com/go-apis/loom/internal/faultschedule"
 )
 
 // What becomes of attempts that a later build does not know: its schema no
@@ -508,13 +509,16 @@ func TestARenamedDriverIsNotSilent(t *testing.T) {
 	})
 }
 
+// Two of its cases wait resourceClaimMargin in real time, as it is a
+// controller's real clock that ends its tries. So its cases run beside each
+// other, and beside other tests.
 func TestAProvenRefusalSurvivesALostCommit(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
 		ctx := t.Context()
 		// refusing has a driver that proves every start did not happen, and a
 		// store that loses the first n commits of an answer.
 		refusing := func(t *testing.T, n int, fault commitFault) (*fence, *atomic.Int32) {
-			f := newFence(t, store)
+			f := newFence(t, store.Own(t))
 			f.backend.startErr = &ResourceNotStarted{}
 			var lost atomic.Int32
 			f.store.commit = func(sql string) commitFault {
@@ -529,6 +533,7 @@ func TestAProvenRefusalSurvivesALostCommit(t *testing.T) {
 		const refused = "hold/requested epoch=1 claimed=false uncertain=false handle=false due=false notes=[] wakes=0"
 
 		t.Run("the recording is retried", func(t *testing.T) {
+			t.Parallel()
 			for name, fault := range map[string]commitFault{"lost": commitLost, "unacknowledged": commitUnacked} {
 				f, lost := refusing(t, 3, fault)
 				ok, err := f.advanceResource(ctx, f.a)
@@ -540,6 +545,7 @@ func TestAProvenRefusalSurvivesALostCommit(t *testing.T) {
 		})
 
 		t.Run("time that runs out during a try hides no cause", func(t *testing.T) {
+			t.Parallel()
 			f, _ := refusing(t, 0, commitKept)
 			broken, tries := errors.New("the store is read only"), 0
 			f.store.before = func(sql string) error {
@@ -558,6 +564,7 @@ func TestAProvenRefusalSurvivesALostCommit(t *testing.T) {
 		})
 
 		t.Run("reconciliation uses the kept proof", func(t *testing.T) {
+			t.Parallel()
 			f, lost := refusing(t, 1<<30, commitLost)
 			from := time.Now()
 			if ok, err := f.advanceResource(ctx, f.a); ok || !errors.Is(err, errFenceCommit) {
@@ -586,11 +593,19 @@ func TestAProvenRefusalSurvivesALostCommit(t *testing.T) {
 		})
 
 		t.Run("only for the try it is of", func(t *testing.T) {
-			f, _ := refusing(t, 1<<30, commitLost)
-			if ok, err := f.advanceResource(ctx, f.a); ok || err == nil {
+			t.Parallel()
+			f, _ := refusing(t, 0, commitKept)
+			// Its answer is never recorded, however often it tries.
+			f.store.before = func(sql string) error {
+				if strings.Contains(sql, completeWrite) {
+					return errKilled
+				}
+				return nil
+			}
+			if ok, err := f.advanceResource(ctx, f.a); ok || !errors.Is(err, errKilled) {
 				t.Fatalf("ok=%v err=%v", ok, err)
 			}
-			f.store.commit = nil
+			f.store.before = nil
 			f.expire(t)
 			// Another controller has tried since, and what came of that is open.
 			execResource(t, f.other, `UPDATE loom_resources SET start_tries=start_tries+1 WHERE outside=$1`, f.a.outside)
@@ -679,6 +694,35 @@ func TestABackwardStoreClockDoesNotStallResources(t *testing.T) {
 			eventually(t, "the stop", func() bool { return f.now(t).status == ResourceReleased })
 		})
 
+		// A look holds the row for a moment, and may do so at each turn. So the
+		// next turn is not a minute away.
+		t.Run("a row that is locked", func(t *testing.T) {
+			if store.DB == nil {
+				t.Skip("SQLite has one writer")
+			}
+			f := newRunningFence(t, store)
+			late(t, f, "retry_at", "observed_at")
+			tx, err := f.other.db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM loom_resources WHERE outside=$1 FOR UPDATE`, f.a.outside); err != nil {
+				t.Fatal(err)
+			}
+			for _, locked := range []bool{true, false} {
+				if skipped, err := f.other.boundResourceTimes(ctx); err != nil || skipped != locked {
+					t.Fatalf("locked %t: skipped %t, %v", locked, skipped, err)
+				}
+				if waits := f.now(t).retryAt != nil; waits != locked {
+					t.Fatalf("locked %t: put off %t", locked, waits)
+				}
+				if err := tx.Rollback(ctx); err != nil && locked {
+					t.Fatal(err)
+				}
+			}
+		})
+
 		t.Run("every time is bounded", func(t *testing.T) {
 			h := newReleases(t, store)
 			h.running()
@@ -702,8 +746,8 @@ func TestABackwardStoreClockDoesNotStallResources(t *testing.T) {
 			// What is right is left alone.
 			bound := func() {
 				t.Helper()
-				if err := h.boundResourceTimes(ctx); err != nil {
-					t.Fatal(err)
+				if skipped, err := h.boundResourceTimes(ctx); err != nil || skipped {
+					t.Fatal(skipped, err)
 				}
 			}
 			pod, egress, ending := h.attempt("pod", 1), h.attempt("egress", 1), h.ending()
@@ -747,23 +791,34 @@ func TestABackwardStoreClockDoesNotStallResources(t *testing.T) {
 		})
 
 		t.Run("an abandoned claim", func(t *testing.T) {
-			defer func(d time.Duration) { resourceLease = d }(resourceLease)
+			// Given back once the runner has ended, which reads it.
+			lease := resourceLease
+			t.Cleanup(func() { resourceLease = lease })
 			resourceLease = 200 * time.Millisecond
-			f := newRunningFence(t, store)
+			clock := faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond))
+			f := newFenceOn(t, store, openResourceTestOn(clock)).withStarted(t)
 			f.release(t)
 			f.claim(t, f.other) // by a controller that died
 			late(t, f, "lease_until")
 			f.running(t)
-			from := time.Now()
-			eventually(t, "the stop", func() bool { return f.now(t).status == ResourceReleased })
-			// It got all the time a claim can have, counted from the step.
-			if took := time.Since(from); took < resourceClaimMargin-time.Second {
-				t.Fatalf("taken over after %s", took)
+			// It gets all the time a claim can have, counted from the step: the
+			// lease and 5s. The number is the test's own, not the code's.
+			const longest = 5200 * time.Millisecond
+			timerAdvance(t, clock, longest-time.Millisecond)
+			if a := f.now(t); a.claimEpoch != 2 || a.claimID == nil {
+				t.Fatalf("taken over too soon: %s", f.state(t))
+			}
+			timerAdvance(t, clock, LoopSoon)
+			if a := f.now(t); a.status != ResourceReleased {
+				t.Fatalf("not taken over: %s", f.state(t))
 			}
 		})
 
 		t.Run("a holder that still works", func(t *testing.T) {
-			f := newFence(t, store)
+			// On a clock that stands still, what the runner does as it begins
+			// is over before the answer comes.
+			clock := faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond))
+			f := newFenceOn(t, store, openResourceTestOn(clock))
 			execResource(t, f.other, `UPDATE loom_resources SET desired='release', status='released' WHERE outside<>$1`, f.a.outside)
 			called, resume := make(chan struct{}), make(chan struct{})
 			f.backend.onStart = func(ResourceKey) { close(called); <-resume }
@@ -778,9 +833,12 @@ func TestABackwardStoreClockDoesNotStallResources(t *testing.T) {
 			<-called
 			late(t, f, "lease_until")
 			stop := f.running(t)
-			eventually(t, "the claim to be bounded", func() bool { return time.Until(*f.now(t).leaseUntil) < 2*time.Minute })
-			if a := f.now(t); a.claimID == nil || a.claimEpoch != 1 || time.Until(*a.leaseUntil) < resourceLease {
-				t.Fatalf("epoch %d, %s left", a.claimEpoch, time.Until(*a.leaseUntil))
+			if err := clock.Settle(); err != nil {
+				t.Fatal(err)
+			}
+			// The lease of a minute and 5s, by the test's own number.
+			if a := f.now(t); a.claimID == nil || a.claimEpoch != 1 || a.leaseUntil.Sub(clock.Now()) != 65*time.Second {
+				t.Fatalf("epoch %d, %s left", a.claimEpoch, a.leaseUntil.Sub(clock.Now()))
 			}
 			close(resume)
 			if err := <-worked; err != nil {

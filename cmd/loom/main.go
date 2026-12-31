@@ -8,7 +8,7 @@
 //	loom skill --check    exit 1 when the repo's loom skill is missing or from another version
 //	loom rewrap           re-wrap sealed data keys under a new KeyWrapper
 //	loom resources list   list a running service's held resources, redacted
-//	loom workflow         inspect workflow status or one instance within a namespace
+//	loom workflow         inspect workflow status, one instance or its waiting reactions within a namespace, and versions in use
 package main
 
 import (
@@ -97,7 +97,8 @@ func usage() {
 func writeUsage(out io.Writer) {
 	fmt.Fprintln(out, "usage: loom init <service>")
 	fmt.Fprintln(out, "       loom paging --trust-registration --service NAME --namespace NS --projection NAME (--sqlite FILE | --postgres) [--cursor TOKEN --limit N --min-seq SEQ]")
-	fmt.Fprintln(out, "       loom workflow <status|inspect> --help")
+	fmt.Fprintln(out, "       loom workflow <status|inspect|retries|versions> --help")
+	fmt.Fprintln(out, "       loom workflow <migrate|redrive> --help (application-bound operator command)")
 	fmt.Fprintln(out, "       loom diagnostics [--require-ready] [--dir PROJECT] [--sqlite FILE [--sqlite-list-indexes]]")
 	fmt.Fprintln(out, "       loom health --url URL [--json]")
 	fmt.Fprintln(out, "       loom resources list --url URL [--driver D] [--status S] [--namespace NS] [--limit N] [--json]")

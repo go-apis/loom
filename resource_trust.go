@@ -188,7 +188,12 @@ func (c *Client) ResourceBinding(ctx context.Context) (binding ResourceBinding, 
 // This and the other binding operations authorize nobody. Expose them only
 // to trusted operators.
 func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
-	auth, err := c.checkResourceAuthority(auth, true)
+	ctx, leave, err := c.enter(ctx, "bind resources")
+	if err != nil {
+		return ResourceBinding{}, err
+	}
+	defer leave()
+	auth, err = c.checkResourceAuthority(auth, true)
 	if err != nil {
 		return ResourceBinding{}, err
 	}
@@ -232,7 +237,12 @@ func (c *Client) BindResources(ctx context.Context, auth ResourceAuthority) (Res
 // was made, and nothing in the store shows that. Before TrustResources repeat
 // them from a record kept elsewhere: ReleaseResource and SettleResourceGrant.
 func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority) (ResourceBinding, error) {
-	auth, err := c.checkResourceAuthority(auth, false)
+	ctx, leave, err := c.enter(ctx, "reset resource trust")
+	if err != nil {
+		return ResourceBinding{}, err
+	}
+	defer leave()
+	auth, err = c.checkResourceAuthority(auth, false)
 	if err != nil {
 		return ResourceBinding{}, err
 	}
@@ -267,8 +277,13 @@ func (c *Client) ResetResourceTrust(ctx context.Context, auth ResourceAuthority)
 // A store that is trusted already is refused, and no driver is asked: call
 // ResetResourceTrust first to have its inventory checked again.
 func (c *Client) TrustResources(ctx context.Context, auth ResourceAuthority, evidence ...ResourceOwnership) (ResourceReconciliation, error) {
+	ctx, leave, err := c.enter(ctx, "trust resources")
+	if err != nil {
+		return ResourceReconciliation{}, err
+	}
+	defer leave()
 	var report ResourceReconciliation
-	auth, err := c.checkResourceAuthority(auth, true)
+	auth, err = c.checkResourceAuthority(auth, true)
 	if err != nil {
 		return report, err
 	}

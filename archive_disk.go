@@ -2,6 +2,7 @@ package loom
 
 import (
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -196,6 +197,11 @@ func (d *archiveDisk) put(id [32]byte, data []byte) {
 // ClearArchiveDisk deletes only managed blocks. ClearArchiveCache separately
 // to also evict memory. Quiesce readers first to prevent concurrent refill.
 func (c *Client) ClearArchiveDisk() error {
+	_, leave, err := c.enter(context.Background(), "clear archive disk")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	d := c.archiveDisk
 	if d == nil {
 		return nil

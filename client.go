@@ -3,6 +3,7 @@ package loom
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -85,9 +86,46 @@ type Config struct {
 	// run at once. A NOTIFY wakes every runner simultaneously (one per
 	// read model + process — dozens on a wide schema), and unbounded
 	// they saturate small connection pools and starve Dispatch of a
-	// connection. Default: half the pool's MaxConns, floor 2, so
-	// dispatches always find headroom regardless of pool size.
+	// connection. Default: half the pool's MaxConns, floor 2.
+	//
+	// A process step that reacts may hold a connection and wait for another, as
+	// a timer may (docs/cloud-run.md). If this is set above 1, Start refuses a pool without room
+	// for that many beside one timer.
+	// Only as many count as there are processes of the service's own events.
 	StepConcurrency int
+
+	// TimerConcurrency is how many due timers one client fires at a time.
+	//
+	// Whatever it is, also for one timer at a time: a handler, a reaction or any
+	// other code must not wait, inside an open transaction, for something that a
+	// timer or a process has to do first. The store cannot see such a wait, and it
+	// can last for ever. Two examples: the transaction holds the row of a timer
+	// that another timer cancels too, which then takes the only slot; or it cancels
+	// more than 500 earlier timers of one instance and waits for a later one.
+	// v0.223.0 got through both, so look for such code before you upgrade. Commit
+	// first, then wait (docs/cloud-run.md, "Waits inside a transaction").
+	//
+	// Timers are commands from At and After, schedules, Every functions and @retry
+	// reactions together. Zero (the default) is one, on every pool and on both
+	// stores: each waits until the one before it has ended, so one that hangs
+	// delays all the rest.
+	//
+	// Set it above 1 to fire them side by side. One that hangs then takes one of
+	// these and delays none of the others while another is free. Functions and
+	// reactions that run at once must guard what they share. Commands to the same aggregate
+	// instance keep their due order, and so do an instance's events that one
+	// process retries. On SQLite, which has one writer, commands take turns
+	// whatever this says.
+	//
+	// As many processes react at once as Config.StepConcurrency says, whatever
+	// this is. If more than one timer fires, each of them and each reaction may
+	// hold two connections. What does not fit beside one connection to work with,
+	// and those the client keeps for as long as it runs, is lowered, to 1 at the
+	// least: Start logs a warning that says to what, and which MaxConns would do
+	// (docs/cloud-run.md). Reactions to events of another service, redrives of
+	// RedriveLadder and the looks of loops come on top: add 2 to MaxConns for each
+	// that can run at once. On SQLite Loom opens the connections, and any number fits.
+	TimerConcurrency int
 
 	// RunnerIdlePoll is how long a projection or process runner with
 	// nothing to do may sleep before it steps unwoken. New events wake a
@@ -124,7 +162,8 @@ type Config struct {
 	// redrive, at which a process or timer dead letter is redriven before
 	// OnDeadLetter is called: []time.Duration{time.Minute, 10 *
 	// time.Minute} redrives a letter a minute after it parks and ten
-	// minutes after that, then reports it. Empty (the default) redrives
+	// minutes after that, then reports it. A reaction that panicked in its
+	// last @retry attempt is reported at once. Empty (the default) redrives
 	// nothing on its own.
 	RedriveLadder []time.Duration
 
@@ -215,6 +254,10 @@ type Config struct {
 	MeshTenant     string
 	MeshHookSecret []byte
 
+	// OperationMigrations registers the moves of an operation's policy between
+	// revisions that Client.MigrateOperation can make. None runs by itself.
+	OperationMigrations []OperationMigration
+
 	// ResourceDrivers registers the drivers named by the schema's resources.
 	// Keep one registered for as long as the store holds attempts of it, also
 	// when no resource names it any more: they are probed, and released when
@@ -253,10 +296,9 @@ type Config struct {
 	// that lacks the driver of a held attempt offers the lead to the others now
 	// and then.
 	//
-	// The leader keeps a connection of DB for it. Start refuses a pool that is
-	// not larger than what this client may keep: at least 3, and 4 if it also
-	// has a process of local events, or OnDeadLetter, OnRunnerLag or
-	// OnEffectInDoubt.
+	// The leader keeps a connection of DB for it, and Start counts it: the
+	// smallest pool is then 4, and 5 if the client also has a process of local
+	// events, or OnDeadLetter, OnRunnerLag or OnEffectInDoubt (TimerConcurrency).
 	//
 	// The runner also compares each driver's inventory with the store every
 	// LoopEvery, and reports instances no attempt accounts for: orphans.
@@ -288,47 +330,64 @@ type Client struct {
 	cacheAggregates map[string]bool
 	entityCache     byteCache
 	cacheEntities   map[string]*entityReuse
+	wideLanes       sync.Map // by timerOwner: whether its timers share a lane (timer_lane.go)
+	ownedOnce       sync.Once
+	owned           map[timerOwner][]*CommandDef // the commands of each owner (ownedCommands)
+	widened         atomic.Int64                 // how often an owner was added to those that share a lane (widen)
+	spelled         atomic.Pointer[[]string]     // the commands that say otherwise than CommandBase where they go; nil until asked (askedCommands)
+	timerSizes      timerSizes                   // of a test; zero for those in timer_backlog.go
+	stopGrace       time.Duration                // timerStopGrace, but in a test
+	leaseDrain      time.Duration                // handoverDrain, but in a test
 	db              Storage
 	// pool is the raw pool db wraps, kept for the one piece of Postgres
 	// session machinery (migrateLock) that must key and operate on the
 	// pool's own identity, shared as it is by every Client wrapping it.
 	pool *pgxpool.Pool
+	// sqlite is the database New opened, for Close; nil with Config.DB.
+	sqlite *sql.DB
+	// timerHolds is how SQLite tells who fires a timer (timer_hold.go).
+	timerHolds timerHolds
+	work       clientWork // what runs in the background, for Close (close.go)
 	// seriesTimescale records what migrateSeries found: with the extension,
 	// retention is a hypertable policy and partition upkeep is a no-op.
-	seriesTimescale bool
-	bus             Bus
-	reg             *Registry
-	log             *slog.Logger
-	readerNudge     chan struct{} // log advanced: wake the fan-out reader (runReader)
-	fan             *logFanout    // shared log tail + typed runner wake-ups
-	relayNudge      chan struct{} // outbox rows written: wake the relay
-	batchNudge      chan struct{} // batch enqueued: wake the batch runner
-	stepSem         chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
-	runnerIdlePoll  time.Duration // Config.RunnerIdlePoll
-	checkpointEvery time.Duration // Config.CheckpointEvery
-	posMu           sync.Mutex    // guards positions
-	positions       []*runnerPos  // every runner's position, for the checkpoint flusher
-	notifyMu        sync.Mutex    // guards the burst-scoped notifier
-	notifying       bool
-	notifyPending   bool
-	started         atomic.Bool                   // Start is called at most once successfully
-	loopFails       int                           // Config.LoopFailureLimit
-	loopWorker      string                        // identifies this client's workflow claims
-	clock           runnerClock                   // real time, except in this module's own tests (clock.go)
-	leader          leaderFlag                    // this instance holds the service's process lease (election.go)
-	gen             generation                    // Config.Generation, Config.Revision as the election orders them
-	release         int64                         // Config.Release, or LOOM_RELEASE
-	floors          floors                        // what is known of loom_event_floors (floor.go)
-	genOnce         sync.Once                     // the generation is resolved once, by whichever runner needs it first
-	resourceLeader  leaderFlag                    // this instance leads the service's resource work (election.go)
-	superseded      atomic.Bool                   // a newer generation is alive: this instance leaves the service's work to it (instances.go)
-	beaten          atomic.Pointer[chan struct{}] // closed after the instance's first beat; nil until Start
-	beatNudge       chan struct{}                 // another instance announced itself: beat now (instances.go)
-	beatAt          atomic.Pointer[time.Time]     // last successful instance beat
-	beatStale       atomic.Bool                   // a stale episode has been reported
-	beatFreshFor    time.Duration                 // initialized before beaten closes
-	every           []*ScheduleDef                // recurring functions added with Every (schedules.go)
-	procSteps       atomic.Int64                  // process runner steps in flight (a yielding leader drains them)
+	seriesTimescale  bool
+	bus              Bus
+	reg              *Registry
+	log              *slog.Logger
+	readerNudge      chan struct{} // log advanced: wake the fan-out reader (runReader)
+	fan              *logFanout    // shared log tail + typed runner wake-ups
+	relayNudge       chan struct{} // outbox rows written: wake the relay
+	batchNudge       chan struct{} // batch enqueued: wake the batch runner
+	stepSem          chan struct{} // bounds concurrent runner steps (see Config.StepConcurrency)
+	stepsAsked       bool          // Config.StepConcurrency was set, and not taken from the pool
+	shares           *poolShares   // what timers and reactions may take of the pool; nil until Start (pool_shares.go)
+	timerConcurrency int           // Config.TimerConcurrency; 0 for one
+	runnerIdlePoll   time.Duration // Config.RunnerIdlePoll
+	checkpointEvery  time.Duration // Config.CheckpointEvery
+	posMu            sync.Mutex    // guards positions
+	positions        []*runnerPos  // every runner's position, for the checkpoint flusher
+	notifyMu         sync.Mutex    // guards the burst-scoped notifier
+	notifying        bool
+	notifyPending    bool
+	started          atomic.Bool                   // Start is called at most once successfully
+	loopFails        int                           // Config.LoopFailureLimit
+	loopWorker       string                        // identifies this client's workflow claims
+	clock            runnerClock                   // real time, except in this module's own tests and replays (clock.go)
+	isolated         *isolation                    // refuses live calls in a replay; nil otherwise (replay_isolation.go)
+	leader           leaderFlag                    // this instance holds the service's process lease (election.go)
+	gen              generation                    // Config.Generation, Config.Revision as the election orders them
+	release          int64                         // Config.Release, or LOOM_RELEASE
+	floors           floors                        // what is known of loom_event_floors (floor.go)
+	genOnce          sync.Once                     // the generation is resolved once, by whichever runner needs it first
+	resourceLeader   leaderFlag                    // this instance leads the service's resource work (election.go)
+	superseded       atomic.Bool                   // a newer generation is alive: this instance leaves the service's work to it (instances.go)
+	beaten           atomic.Pointer[chan struct{}] // closed after the instance's first beat; nil until Start
+	beatNudge        chan struct{}                 // another instance announced itself: beat now (instances.go)
+	beatAt           atomic.Pointer[time.Time]     // last successful instance beat
+	beatStale        atomic.Bool                   // a stale episode has been reported
+	beatFreshFor     time.Duration                 // initialized before beaten closes
+	every            []*ScheduleDef                // recurring functions added with Every (schedules.go)
+	procSteps        atomic.Int64                  // process runner steps in flight (a yielding leader drains them)
 
 	watchMu  sync.Mutex
 	watchers map[chan struct{}]bool // SSE streams awaiting log advances
@@ -336,8 +395,8 @@ type Client struct {
 	keys     KeyWrapper
 	blobs    BlobStore
 	dekMu    sync.Mutex
-	dekEpoch uint64            // prevents invalidated in-flight reads from refilling caches
-	deks     map[string][]byte // unwrapped per-stream data keys
+	dekEpoch uint64              // prevents invalidated in-flight reads from refilling caches
+	deks     map[string]*dataKey // unwrapped per-stream data keys
 	// keyHomes maps a stream to the namespace its data key lives in:
 	// its own, or a fork's source's (keyHome)
 	keyHomes map[string]string
@@ -352,6 +411,9 @@ type Client struct {
 
 	// background-work hooks (hooks.go)
 	onDeadLetter    func(context.Context, DeadLetter)
+	redriveLease    time.Duration
+	attemptLease    time.Duration
+	attemptsSwept   atomic.Int64 // when, in Unix nanoseconds (sweepAttemptsDue)
 	onRunnerLag     func(context.Context, RunnerLag)
 	onEffectInDoubt func(context.Context, EffectRecord)
 	onLoopActing    func(context.Context, LoopActing)
@@ -399,6 +461,9 @@ type Client struct {
 	resourceSweepCleanup   bool
 	resourceOrphanGrace    time.Duration
 	resourceSweepMax       int
+	askHolds               atomic.Bool // look for held workflows now (workflow_hold.go)
+	deliveries             openDeliveries
+	operationMigrations    []OperationMigration // Config.OperationMigrations
 }
 
 func New(cfg Config) (*Client, error) {
@@ -407,6 +472,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("loom: Config.Registry is required")
+	}
+	if err := checkOperationMigrations(cfg.Registry, cfg.OperationMigrations); err != nil {
+		return nil, err
 	}
 	resourceDrivers, err := registeredResourceDrivers(cfg)
 	if err != nil {
@@ -468,7 +536,8 @@ func New(cfg Config) (*Client, error) {
 	if cfg.CheckpointEvery <= 0 {
 		cfg.CheckpointEvery = checkpointEvery
 	}
-	if cfg.StepConcurrency <= 0 {
+	stepsAsked := cfg.StepConcurrency > 0
+	if !stepsAsked {
 		cfg.StepConcurrency = 2
 		if cfg.DB != nil {
 			cfg.StepConcurrency = int(cfg.DB.Config().MaxConns) / 2
@@ -476,6 +545,9 @@ func New(cfg Config) (*Client, error) {
 				cfg.StepConcurrency = 2
 			}
 		}
+	}
+	if cfg.TimerConcurrency < 0 {
+		return nil, errors.New("loom: Config.TimerConcurrency cannot be negative")
 	}
 	if cfg.Registry.hasPII() && cfg.Keys == nil {
 		return nil, fmt.Errorf("loom: the schema declares @pii fields — Config.Keys is required (see loom.LocalKeys)")
@@ -493,13 +565,16 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	var db Storage
+	var sdb *sql.DB
 	if cfg.DB != nil {
 		db = &pgPool{pool: cfg.DB}
 	} else {
-		sdb, err := openSQLite(cfg.SQLitePath)
-		if err != nil {
+		if sdb, err = openSQLite(cfg.SQLitePath); err != nil {
 			return nil, fmt.Errorf("loom: open sqlite: %w", err)
 		}
+		// room for what was asked for, the process lease and one to work with
+		steps := min(cfg.StepConcurrency, len(cfg.Registry.Processes))
+		sdb.SetMaxOpenConns(max(sdb.Stats().MaxOpenConnections, max(1, cfg.TimerConcurrency)+steps+2))
 		db = &sqliteStorage{db: sdb}
 	}
 	c := &Client{
@@ -507,23 +582,28 @@ func New(cfg Config) (*Client, error) {
 		archiveDisk:       disk,
 		db:                db,
 		pool:              cfg.DB,
+		sqlite:            sdb,
 		bus:               cfg.Bus,
 		reg:               cfg.Registry,
-		log:               cfg.Logger.With("service", cfg.Registry.Service),
+		log:               slog.New(serviceLog{cfg.Logger.Handler()}).With("service", cfg.Registry.Service),
 		readerNudge:       make(chan struct{}, 1),
 		fan:               &logFanout{},
 		relayNudge:        make(chan struct{}, 1),
 		batchNudge:        make(chan struct{}, 1),
 		stepSem:           make(chan struct{}, cfg.StepConcurrency),
+		stepsAsked:        stepsAsked,
 		mesh:              cfg.Mesh,
 		meshTenant:        cfg.MeshTenant,
 		meshSecret:        cfg.MeshHookSecret,
+		timerConcurrency:  cfg.TimerConcurrency,
+		stopGrace:         timerStopGrace,
+		leaseDrain:        handoverDrain,
 		runnerIdlePoll:    cfg.RunnerIdlePoll,
 		checkpointEvery:   cfg.CheckpointEvery,
 		watchers:          map[chan struct{}]bool{},
 		keys:              cfg.Keys,
 		blobs:             cfg.Blobs,
-		deks:              map[string][]byte{},
+		deks:              map[string]*dataKey{},
 		keyHomes:          map[string]string{},
 		tables:            buildTables(cfg.Registry, cfg.DB == nil),
 		series:            buildSeries(cfg.Registry),
@@ -537,6 +617,8 @@ func New(cfg Config) (*Client, error) {
 		onEffectInDoubt:   cfg.OnEffectInDoubt,
 		onLoopActing:      cfg.OnLoopActing,
 		ladder:            cfg.RedriveLadder,
+		redriveLease:      redriveLease,
+		attemptLease:      attemptLease,
 		lagThreshold:      cfg.RunnerLagThreshold,
 		seriesAhead:       cfg.SeriesPartitionAhead,
 		gen:               generationFrom(cfg.Generation, cfg.Revision),
@@ -549,6 +631,7 @@ func New(cfg Config) (*Client, error) {
 		sqliteListIndexes: cfg.SQLiteListIndexes,
 		sqlitePath:        cfg.SQLitePath,
 
+		operationMigrations:    slices.Clone(cfg.OperationMigrations),
 		resourceDrivers:        resourceDrivers,
 		resourceInstallationID: cfg.ResourceInstallationID,
 		resourceStateDir:       cfg.ResourceStateDir,

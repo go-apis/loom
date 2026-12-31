@@ -73,8 +73,9 @@ func (r *replica) List(ctx context.Context, scope loom.ResourceScope) ([]loom.Re
 	return r.ResourceDriver.List(ctx, scope)
 }
 
-// replicaConns is enough for the listener, a lease and two at work.
-const replicaConns = 4
+// replicaConns is the least that Start accepts: the listener, both leases, a
+// timer and one at work.
+const replicaConns = 5
 
 // replicated bounds the PostgreSQL cases with replicas that run at once. What
 // their replicas connect comes on top of what the fixture allows for.

@@ -15,6 +15,7 @@ import (
 	"github.com/go-apis/loom"
 	"github.com/go-apis/loom/internal/e2e/clock"
 	clockgen "github.com/go-apis/loom/internal/e2e/clock/loomgen"
+	"github.com/go-apis/loom/internal/faultschedule"
 )
 
 // loopClock is a started clock service on a fresh store.
@@ -27,6 +28,63 @@ func loopClock(t *testing.T, ctx context.Context, start bool) (*loom.Client, *pg
 // are the clock's).
 func loopClockWith(t *testing.T, ctx context.Context, start bool, cfg loom.Config) (*loom.Client, *pgxpool.Pool) {
 	t.Helper()
+	return openLoopClock(t, ctx, start, cfg, loom.New)
+}
+
+// simulatedLoopClock is a started loopClockWith whose loops, and the times in
+// its store, are on a simulated clock. The clock moves only as the test says.
+// It would take a deadline in real time for one that is long past, so the
+// client runs without: what bounds a test is waitFor.
+func simulatedLoopClock(t *testing.T, cfg loom.Config) (*loom.Client, *pgxpool.Pool, simulatedTime) {
+	t.Helper()
+	// Ahead of real time, so that a mix of the two shows.
+	at := simulatedTime{faultschedule.NewClock(time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour))}
+	cli, pool := openLoopClock(t, t.Context(), true, cfg, func(cfg loom.Config) (*loom.Client, error) {
+		return faultschedule.OpenController[loom.Config, loom.Client](cfg, at.Clock)
+	})
+	return cli, pool, at
+}
+
+type simulatedTime struct{ *faultschedule.Clock }
+
+// waitFor is waitFor on the simulated clock, with the same limit: it steps
+// through what is due. The limit is well within LoopEvery, so a look that only
+// the minute brings is too late.
+func (at simulatedTime) waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	at.waitWithin(t, 15*time.Second, what, cond)
+}
+
+func (at simulatedTime) waitWithin(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	for end := at.Now().Add(limit); !cond(); {
+		if !at.Now().Before(end) {
+			t.Fatalf("%s did not come within %s", what, limit)
+		}
+		at.pass(t, loopPoll)
+	}
+}
+
+// passUntilJustBefore moves the clock to a millisecond before due. That comes
+// from the code under test, so the test says how far ahead it can be at most.
+func (at simulatedTime) passUntilJustBefore(t *testing.T, due time.Time, most time.Duration) {
+	t.Helper()
+	left := due.Sub(at.Now())
+	if left <= time.Millisecond || left > most {
+		t.Fatalf("%s is %s ahead, want at most %s", due, left, most)
+	}
+	at.pass(t, left-time.Millisecond)
+}
+
+func (at simulatedTime) pass(t *testing.T, d time.Duration) {
+	t.Helper()
+	if err := at.Advance(d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openLoopClock(t *testing.T, ctx context.Context, start bool, cfg loom.Config, open func(loom.Config) (*loom.Client, error)) (*loom.Client, *pgxpool.Pool) {
+	t.Helper()
 	clock.SetKilnLook(nil)
 	t.Cleanup(func() { clock.SetKilnLook(nil) })
 	var pool *pgxpool.Pool
@@ -34,7 +92,7 @@ func loopClockWith(t *testing.T, ctx context.Context, start bool, cfg loom.Confi
 		pool = testDB(t, ctx)
 	}
 	cfg.DB, cfg.Registry = pool, clock.NewRegistry()
-	cli, err := loom.New(cfg)
+	cli, err := open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,9 +341,8 @@ func TestLoopRecoversAPanickingLook(t *testing.T) {
 // 2s, then 4s after each, and none once it succeeds — back to its
 // minute.
 func TestLoopBacksOffAndCountsFailures(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	cli, _ := loopClock(t, ctx, true)
+	ctx := t.Context()
+	cli, _, at := simulatedLoopClock(t, loom.Config{})
 
 	var mu sync.Mutex
 	failing := 3
@@ -303,7 +360,7 @@ func TestLoopBacksOffAndCountsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	for want := 1; want <= 3; want++ {
-		waitFor(t, ctx, fmt.Sprintf("failure %d in a row", want), func() bool { return dueOf(t, ctx, cli, kiln).Failures >= want })
+		at.waitWithin(t, loom.LoopSoon, fmt.Sprintf("failure %d in a row", want), func() bool { return dueOf(t, ctx, cli, kiln).Failures >= want })
 		due := dueOf(t, ctx, cli, kiln)
 		if due.Failures != want {
 			t.Fatalf("read %d failures in a row, want %d", due.Failures, want)
@@ -314,8 +371,13 @@ func TestLoopBacksOffAndCountsFailures(t *testing.T) {
 		if due.LastError != "the kiln is cold" || due.Parked {
 			t.Errorf("after failure %d: last error %q, parked %v", want, due.LastError, due.Parked)
 		}
+		made, _ := clock.KilnLooks(kiln.AggregateID.String())
+		at.passUntilJustBefore(t, due.NextLook, time.Second<<(want-1))
+		if n, _ := clock.KilnLooks(kiln.AggregateID.String()); n != made {
+			t.Fatalf("after failure %d the kiln was looked at before its backoff was over", want)
+		}
 	}
-	waitFor(t, ctx, "the look that succeeds", func() bool { return dueOf(t, ctx, cli, kiln).Failures == 0 })
+	at.waitWithin(t, loom.LoopSoon, "the look that succeeds", func() bool { return dueOf(t, ctx, cli, kiln).Failures == 0 })
 	due := dueOf(t, ctx, cli, kiln)
 	if due.LastError != "" {
 		t.Errorf("after a look that succeeded the last error is %q", due.LastError)
@@ -332,9 +394,8 @@ func TestLoopBacksOffAndCountsFailures(t *testing.T) {
 // operators' wait clears the count and looks at it at once. LoopDue and
 // Status both report it parked.
 func TestLoopParksPastTheFailureLimit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	cli, _ := loopClockWith(t, ctx, true, loom.Config{LoopFailureLimit: 3})
+	ctx := t.Context()
+	cli, _, at := simulatedLoopClock(t, loom.Config{LoopFailureLimit: 3})
 
 	var mu sync.Mutex
 	broken := true
@@ -354,7 +415,7 @@ func TestLoopParksPastTheFailureLimit(t *testing.T) {
 	if err := cli.Dispatch(ctx, &clockgen.LightKiln{CommandBase: kiln}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, ctx, "the kiln to be parked", func() bool { return dueOf(t, ctx, cli, kiln).Parked })
+	at.waitFor(t, "the kiln to be parked", func() bool { return dueOf(t, ctx, cli, kiln).Parked })
 	due := dueOf(t, ctx, cli, kiln)
 	if due.Failures != 3 || due.LastError != "the kiln is cracked" {
 		t.Errorf("parked with %d failures (%q), want 3", due.Failures, due.LastError)
@@ -388,8 +449,8 @@ func TestLoopParksPastTheFailureLimit(t *testing.T) {
 	if err := cli.Dispatch(ctx, &clockgen.StokeKiln{CommandBase: kiln}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, ctx, "a look for the event", func() bool { return looks(kiln) > seen })
-	waitFor(t, ctx, "the event's look to be noted", func() bool { return dueOf(t, ctx, cli, kiln).Failures == 4 })
+	at.waitFor(t, "a look for the event", func() bool { return looks(kiln) > seen })
+	at.waitFor(t, "the event's look to be noted", func() bool { return dueOf(t, ctx, cli, kiln).Failures == 4 })
 	if d := dueOf(t, ctx, cli, kiln); !d.Parked {
 		t.Error("a failed look for an event unparked the kiln")
 	}
@@ -403,8 +464,8 @@ func TestLoopParksPastTheFailureLimit(t *testing.T) {
 	if err := cli.EndWait(ctx, "Kiln", kiln.Namespace, kiln.AggregateID, loom.LoopParkedWait); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, ctx, "a look once the operators answered", func() bool { return looks(kiln) > seen })
-	waitFor(t, ctx, "the kiln to be unparked", func() bool {
+	at.waitFor(t, "a look once the operators answered", func() bool { return looks(kiln) > seen })
+	at.waitFor(t, "the kiln to be unparked", func() bool {
 		d := dueOf(t, ctx, cli, kiln)
 		return !d.Parked && d.Failures == 0 && d.LastError == ""
 	})

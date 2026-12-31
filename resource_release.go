@@ -382,7 +382,7 @@ func (c *Client) finishResourceEnding(ctx context.Context, tx Tx, in loopInstanc
 	const loopIs = ` WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4`
 	err = l.scanClaim(tx.QueryRow(ctx, `
 		SELECT parent_type, parent_id, looked_at, event_at, waits, deadlines_fired, child_notes, wake_version, outside_at, event_version, outside_version,
-		       event_observed_at, outside_observed_at, handoff_contention FROM loom_loop_due`+loopIs+` FOR UPDATE`, loop...), &parentType, &parentID)
+		       event_observed_at, outside_observed_at, handoff_contention, definition_version FROM loom_loop_due`+loopIs+` FOR UPDATE`, loop...), &parentType, &parentID)
 	if errors.Is(err, ErrNoRows) {
 		return true, true, nil
 	}

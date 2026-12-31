@@ -326,13 +326,13 @@ func TestASmallPoolIsRefused(t *testing.T) {
 			config   func(*loom.Config)
 			least    int32 // the smallest pool that Start accepts
 		}{
-			{"a runner that also leads processes", true, reacts, runs, 4},
-			{"a runner that also has a hook", true, nil, watches, 4},
-			{"a runner alone", true, nil, runs, 3},
-			{"a runner with a local driver takes no lease", true, nil, local, 3},
-			{"a runner that may find resources later", true, declaresNothing, watches, 4},
-			{"a replica without the runner", false, nil, watches, 1},
-			{"a service without resources", true, declaresNothing, func(cfg *loom.Config) { watches(cfg); withoutDrivers(cfg) }, 1},
+			{"a runner that also leads processes", true, reacts, runs, 5},
+			{"a runner that also has a hook", true, nil, watches, 5},
+			{"a runner alone", true, nil, runs, 4},
+			{"a runner with a local driver takes no lease", true, nil, local, 4},
+			{"a runner that may find resources later", true, declaresNothing, watches, 5},
+			{"a replica without the runner", false, nil, watches, 4},
+			{"a service without resources", true, declaresNothing, func(cfg *loom.Config) { watches(cfg); withoutDrivers(cfg) }, 4},
 		} {
 			t.Run(is.name, func(t *testing.T) {
 				h := newRealTimeLease(t, apart(t, store), time.Minute, false)
@@ -373,7 +373,7 @@ func TestASmallPoolIsRefused(t *testing.T) {
 			})
 		}
 
-		// One connection is left for all the work there is.
+		// One connection is left for a timer, and one for all other work.
 		for name, gen := range map[string]int64{"the smallest pool works under load": -1, "also with a generation": genEarlier} {
 			t.Run(name, func(t *testing.T) {
 				h := newRealTimeLease(t, apart(t, store), time.Minute, false)
@@ -382,7 +382,7 @@ func TestASmallPoolIsRefused(t *testing.T) {
 				h.extend, h.logs = reacts, logs
 				h.config = func(cfg *loom.Config) {
 					watches(cfg)
-					cfg.DB, cfg.Generation = h.ownPool(t, 4, nil), gen
+					cfg.DB, cfg.Generation = h.ownPool(t, 5, nil), gen
 				}
 				c := h.client(t, true)
 				h.provision(t, c)

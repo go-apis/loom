@@ -101,14 +101,19 @@ func (s MigrationSchema) expected(timescale, sqlite, listIndexes bool) (migratio
 	core := postgres.DDL + dedupDDL + shredEpochDDL + pgArchiveDDL
 	if sqlite {
 		p.Engine = "sqlite"
-		core = sqlitedialect.DDL + sqlitedialect.LoopWorkerColumnDDL + sqlitedialect.LoopWorkerUntilColumnDDL +
+		core = sqlitedialect.DDL + sqlitedialect.SnapshotShapeColumnDDL + sqlitedialect.SnapshotShapeVersionColumnDDL + sqlitedialect.KeyMintedAfterColumnDDL +
+			sqlitedialect.LoopWorkerColumnDDL + sqlitedialect.LoopWorkerUntilColumnDDL +
 			sqlitedialect.LoopWakeColumnDDL + sqlitedialect.LoopEventColumnDDL + sqlitedialect.LoopOutsideColumnDDL +
 			sqlitedialect.LoopEventObservedColumnDDL + sqlitedialect.LoopOutsideObservedColumnDDL +
 			sqlitedialect.LoopFailureColumnDDL + sqlitedialect.LoopRetryAtColumnDDL + sqlitedialect.LoopContentionColumnDDL +
+			sqlitedialect.DedupEventColumnDDL + sqlitedialect.DedupDismissedColumnDDL +
+			sqlitedialect.DeadLetterClaimColumnDDL + sqlitedialect.DeadLetterRedrivingColumnDDL + sqlitedialect.DeadLetterRetryKeyColumnDDL +
 			sqlitedialect.DeadLetterFailureColumnDDL + sqlitedialect.AgentOfferAttemptsColumnDDL +
 			sqlitedialect.AgentOfferUncertainColumnDDL + sqlitedialect.AgentOfferFailureColumnDDL + sqlitedialect.AgentOfferRetryAtColumnDDL +
 			sqlitedialect.AgentTimingColumnDDL +
-			sqlitedialect.EffectProviderKeyDDL + sqlitedialect.EffectIntentDDL + sqlitedialect.EffectSubmitUntilDDL +
+			sqlitedialect.LoopVersionColumnDDL + sqlitedialect.LoopHoldColumnDDL + sqlitedialect.LoopHeldIndexDDL +
+			sqlitedialect.PlanVersionColumnDDL + sqlitedialect.PlanAdvancedByColumnDDL + sqlitedialect.RunAdvancedByColumnDDL + sqlitedialect.RunPolicyColumnDDL +
+			sqlitedialect.EffectProviderKeyDDL + sqlitedialect.EffectIntentDDL + sqlitedialect.EffectSubmitUntilDDL + sqlitedialect.EffectVersionColumnDDL + sqlitedialect.EffectEndedColumnDDL +
 			dedupDDL + shredEpochDDL + sqliteArchiveTableDDL + sqliteArchiveColumnDDL + ";"
 		if listIndexes {
 			core += sqlitedialect.ListIndexDDL

@@ -49,6 +49,11 @@ func (c *Client) apiResolveEffect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "resolved"})
 		return
 	}
+	r, leave, ok := c.apiEnter(w, r, "resolve effect")
+	if !ok {
+		return
+	}
+	defer leave()
 	// resolve first (409 if not in doubt), then redrive: a failed redrive
 	// leaves the resolve standing and the dead letter in place
 	if err := c.resolveEffect(r.Context(), body.Scope, body.Key, body.Result); err != nil {
@@ -83,7 +88,12 @@ func (c *Client) apiRedrive(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	if err := c.RedriveDeadLetter(r.Context(), id); err != nil {
+	err = c.RedriveDeadLetter(r.Context(), id)
+	if errors.Is(err, ErrDeadLetterRedriving) || errors.Is(err, ErrDeadLetterDismissed) || errors.Is(err, ErrDeliveryLost) {
+		apiError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		apiError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -209,6 +219,11 @@ func (c *Client) apiDeleteStreams(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "namespace and ids are required")
 		return
 	}
+	r, leave, ok := c.apiEnter(w, r, "delete stream")
+	if !ok {
+		return
+	}
+	defer leave()
 	remove, status := c.DeleteStream, "deleted"
 	if body.DryRun {
 		remove, status = c.PreviewDeleteStream, "previewed"

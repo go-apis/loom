@@ -57,6 +57,8 @@ type AgentDef struct {
 	Name     string
 	Kind     string
 	Deadline time.Duration
+	// Versions (@in) are the loop's versions that it belongs to; nil is all.
+	Versions []int
 }
 
 // AgentAsk is what a look says about one ask, beyond the declared kind
@@ -561,6 +563,10 @@ func (c *Client) offerAgents(ctx context.Context, aggregate, namespace string, i
 		return
 	}
 	for _, r := range open {
+		if c.isolated != nil {
+			c.refuseOffer(ctx, r)
+			continue
+		}
 		if err := c.offerAgent(ctx, r); err != nil {
 			c.log.WarnContext(ctx, "agent offer incomplete", "aggregate", aggregate,
 				"namespace", namespace, "id", id, "agent", r.Name, "error", err)
@@ -954,7 +960,7 @@ func MeshHookService(body []byte) string {
 // evidence for a numbered follow-up without scheduling another look.
 // Unrelated entries are acknowledged without changing the request. A job.confirm
 // ask is answered run while the request is open, cancel once it is not.
-// A failure to record is 500, which Mesh retries.
+// A failure to record is 500, and a client that was closed 503. Mesh retries both.
 func (c *Client) MeshHook() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -1010,6 +1016,12 @@ func (c *Client) MeshHook() http.Handler {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		ctx, leave, err := c.enter(ctx, "mesh hook")
+		if err != nil { // Mesh sends it again, to an instance that is open
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		defer leave()
 		switch change.Event {
 		case mesh.EventJobTaken:
 			_, err = c.observeAgent(ctx, ref, AgentObservation{Kind: AgentStarted, JobID: change.Job.ID}, true)

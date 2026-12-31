@@ -992,10 +992,10 @@ func TestResourceReleaseDuringStart(t *testing.T) {
 // effect: nothing it writes after that lands.
 func (h *releases) crashDuringStop(work func()) {
 	h.t.Helper()
-	db, crashed := h.db, errors.New("crashed")
+	db := h.db
 	store := &fenceStore{Storage: db, before: func(sql string) error {
 		if strings.Contains(sql, completeWrite) {
-			return crashed
+			return errKilled
 		}
 		return nil
 	}}
@@ -1007,15 +1007,17 @@ func (h *releases) crashDuringStop(work func()) {
 			h.t.Fatal(err)
 		}
 		for _, a := range all {
-			if _, err := h.advanceResource(h.t.Context(), a); err != nil && !errors.Is(err, crashed) {
+			if _, err := h.advanceResource(h.t.Context(), a); err != nil && !errors.Is(err, errKilled) {
 				h.t.Fatal(err)
 			}
 		}
 	}
 }
 
+// Its stores run beside each other: it is the slowest test by far.
 func TestResourceEndingRecovery(t *testing.T) {
-	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+	e2e.ParallelResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		store = store.Own(t)
 		ctx := t.Context()
 		done := func(h *releases) {
 			h.t.Helper()
@@ -1069,14 +1071,14 @@ func TestResourceEndingRecovery(t *testing.T) {
 				done(h)
 				h.one(h.Client, h.attempt("pod", 1))
 				h.backend.took()
-				db, crashed := h.db, errors.New("crashed")
+				db := h.db
 				h.db = &fenceStore{Storage: db, before: func(sql string) error {
 					if strings.Contains(sql, write) {
-						return crashed
+						return errKilled
 					}
 					return nil
 				}}
-				if ok, err := h.advanceResource(ctx, h.attempt("egress", 1)); ok || !errors.Is(err, crashed) {
+				if ok, err := h.advanceResource(ctx, h.attempt("egress", 1)); ok || !errors.Is(err, errKilled) {
 					t.Fatalf("%s: ok=%v err=%v", write, ok, err)
 				}
 				h.db = db
@@ -1249,8 +1251,6 @@ func TestResourceEndingRecovery(t *testing.T) {
 			h.look()
 			h.notes("pod/1 stop_failed")
 		})
-
-		t.Run("fault schedules", func(t *testing.T) { testResourceFaults(t, store) })
 
 		t.Run("a busy parent", func(t *testing.T) {
 			if store.DB == nil {

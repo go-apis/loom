@@ -28,6 +28,9 @@ import (
 //	POST /effects/resolve               settle an in-doubt effect (body: scope, key, result?)
 //	GET  /dead_letters                  parked deliveries
 //	POST /dead_letters/{id}/redrive     re-run one parked delivery
+//	POST /dead_letters/{id}/dismiss     take one off the list for good (body: reason; X-Actor), keeping the record
+//	GET  /dead_letters/dismissed        what was dismissed, by whom, when and why (limit, after)
+//	GET  /retries                       reactions that wait to run again, and why (namespace, process, aggregate, id, limit, after)
 //	POST /shred                         delete a stream's @pii data key and files (body: namespace, id) — irreversible
 //	GET /dedup                           receipt and replay-guard counts
 //	GET /retention                       preview event archival (read only)
@@ -79,6 +82,9 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("POST /effects/resolve", c.apiResolveEffect)
 	mux.HandleFunc("GET /dead_letters", c.apiDeadLetters)
 	mux.HandleFunc("POST /dead_letters/{id}/redrive", c.apiRedrive)
+	mux.HandleFunc("GET /dead_letters/dismissed", c.apiDismissedDeadLetters)
+	mux.HandleFunc("POST /dead_letters/{id}/dismiss", c.apiDismiss)
+	mux.HandleFunc("GET /retries", c.apiRetries)
 	mux.HandleFunc("POST /shred", c.apiShred)
 	mux.HandleFunc("POST /projections/{name}/rebuild", c.apiRebuild)
 	mux.HandleFunc("POST /runners/{name}/skip", c.apiSkip)
@@ -106,5 +112,14 @@ func (c *Client) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /batches/{id}", c.apiGetBatch)
 	mux.HandleFunc("GET /batches/{id}/failures", c.apiBatchFailures)
 	mux.HandleFunc("GET /batches/{id}/stream", c.apiBatchStream)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Whatever writes is a POST. Another instance can take it.
+		if r.Method == http.MethodPost {
+			if err := c.refused(r.Context()); err != nil {
+				apiError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

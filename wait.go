@@ -125,6 +125,11 @@ func settleWaits(held []Wait, told Looking, said *lookSaid) []Wait {
 // deadline passes and told the wait has expired. An instance with no
 // looks due — never created, or done — is given them.
 func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.UUID, w Wait) error {
+	ctx, leave, err := c.enter(ctx, "wait")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if err := w.check(); err != nil {
 		return err
 	}
@@ -141,8 +146,14 @@ func (c *Client) Wait(ctx context.Context, aggregate, namespace string, id uuid.
 // Ending an instance's LoopParkedWait clears the hold and its failure state
 // and durably schedules a fresh look. A parked legacy row with no parking
 // wait can also resume. Live claims and handoff pacing continue. Callers
-// authorize the target and action. Managed waits are refused.
+// authorize the target and action. Managed waits are refused, and so is the
+// LoopParkedWait of an instance that no handler fits (ErrWorkflowHeld).
 func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string) error {
+	ctx, leave, err := c.enter(ctx, "wait")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if ManagedWait(name) {
 		return fmt.Errorf("loom: resolve the request instead of ending its managed wait %q", name)
 	}
@@ -156,6 +167,11 @@ func (c *Client) EndWait(ctx context.Context, aggregate, namespace string, id uu
 // create writes the row for an instance that has none. A parked
 // instance left without its LoopParkedWait is unparked and due at once.
 func (c *Client) changeWaits(ctx context.Context, aggregate, namespace string, id uuid.UUID, create bool, change func(LoopState) (LoopState, bool)) error {
+	if create {
+		if err := c.keepVersionFloor(ctx); err != nil {
+			return err
+		}
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -173,25 +189,29 @@ func (c *Client) endWaitTx(ctx context.Context, tx Tx, aggregate, namespace stri
 
 func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace string, id uuid.UUID, create bool, change func(LoopState) (LoopState, bool)) error {
 	if create {
-		// due a minute on unless a wait or an event says sooner
+		// Due a minute on unless a wait or an event says sooner. The last event in the log is
+		// noted and observed, with its own time, so that neither the look nor a release takes it
+		// for a new one (eventMissed). The zero time says that there was none.
+		const last = `coalesce((SELECT at FROM loom_events
+			WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 ORDER BY version DESC LIMIT 1), $7::timestamptz)`
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, looked_at)
-			VALUES ($1,$2,$3,$4, clock_timestamp() + $5 * interval '1 microsecond', clock_timestamp())
+			INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, looked_at, event_at, event_observed_at, event_version, definition_version)
+			VALUES ($1,$2,$3,$4, clock_timestamp() + $5 * interval '1 microsecond', clock_timestamp(), `+last+`, `+last+`, 0, `+c.newLoopVersionSQL(aggregate, "$6")+`)
 			ON CONFLICT DO NOTHING`,
-			c.reg.Service, aggregate, namespace, id, LoopEvery.Microseconds()); err != nil {
+			c.reg.Service, aggregate, namespace, id, LoopEvery.Microseconds(), c.newLoopVersion(aggregate), time.Time{}); err != nil {
 			return err
 		}
 	}
 	var (
-		raw    []byte
-		parked bool
-		acting int
+		raw, failureRaw, holdRaw []byte
+		parked                   bool
+		acting                   int
 	)
 	err := tx.QueryRow(ctx, `
-		SELECT waits, parked, acting FROM loom_loop_due
+		SELECT waits, parked, acting, workflow_failure, version_hold FROM loom_loop_due
 		WHERE service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4
 		FOR UPDATE`,
-		c.reg.Service, aggregate, namespace, id).Scan(&raw, &parked, &acting)
+		c.reg.Service, aggregate, namespace, id).Scan(&raw, &parked, &acting, &failureRaw, &holdRaw)
 	if errors.Is(err, ErrNoRows) {
 		return nil
 	}
@@ -205,6 +225,13 @@ func (c *Client) changeWaitsTx(ctx context.Context, tx Tx, aggregate, namespace 
 	held.Parked = parked
 	held.Acting = acting
 	changed, lookNow := change(held)
+	if lookNow {
+		if hold, err := storedHold(holdRaw, parked, failureRaw); err != nil {
+			return err
+		} else if hold != nil {
+			return ErrWorkflowHeld
+		}
+	}
 	waits := changed.Waits
 	out, err := json.Marshal(waits)
 	if err != nil {

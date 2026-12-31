@@ -67,6 +67,7 @@ func aggregateDefPayee(h PayeeHandlers) *loom.AggregateDef {
 	return &loom.AggregateDef{
 		Name:          "Payee",
 		SnapshotEvery: 1,
+		StateShape:    "1:f3ef679042e2025063ca4b46fe05db52",
 		StatePII:      []string{"bank_token", "tin"},
 		StateSecret:   []string{"bank_token"},
 		NewState:      func() loom.AggregateState { return &Payee{} },

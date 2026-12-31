@@ -116,6 +116,16 @@ type Aggregate struct {
 	// @retry. One loop per aggregate type, not per instance — see
 	// ADR 0012.
 	Loop bool `yaml:"loop,omitempty" json:"loop,omitempty"`
+	// Version (@v on a @loop aggregate) is the version that new instances
+	// begin at. 0 is a loop that declares no version, which is version 1 with
+	// unversioned generated names (ADR 0022).
+	Version int `yaml:"version,omitempty" json:"version,omitempty"`
+	// Looks (`look @v(n)`) are the other versions whose look the build carries,
+	// for the instances that began at them. One may be above Version.
+	Looks []int `yaml:"looks,omitempty" json:"looks,omitempty"`
+	// Migrations (`migrate @from(a) @to(b)`) are the registered moves of an
+	// instance between versions.
+	Migrations []Migration `yaml:"migrations,omitempty" json:"migrations,omitempty"`
 	// Deadlines (`deadline <name> after <d> while <field> in (...)`, on a
 	// @loop aggregate) are waits loom keeps itself: started when the
 	// state enters one of the values, ended when it leaves, told to the
@@ -543,6 +553,12 @@ type Reactor struct {
 	// before the event parks to dead letters. Nil keeps today's fixed
 	// attempts-then-park. Processes only.
 	Retry *Retry `yaml:"retry,omitempty" json:"retry,omitempty"`
+	// Version (@v) is the version that new deliveries of a process begin at.
+	// 0 is a process that declares no version — see Aggregate.Version.
+	Version int `yaml:"version,omitempty" json:"version,omitempty"`
+	// Carried (`react @v(n) { ... }`) are the reactions of the other versions
+	// that the build carries, for the deliveries that began at them.
+	Carried []*Reaction `yaml:"react,omitempty" json:"react,omitempty"`
 }
 
 // Retry is a process's durable retry policy. Min and MaxBackoff are Go
@@ -599,6 +615,8 @@ type Deadline struct {
 	After  string   `yaml:"after" json:"after"`
 	Field  string   `yaml:"field" json:"field"`
 	Values []string `yaml:"values" json:"values"`
+	// In (@in) names the loop's versions that it belongs to; none is all.
+	In []int `yaml:"in,omitempty" json:"in,omitempty"`
 }
 
 // Duration parses After, as a schedule's interval is parsed (30s, 5m,
@@ -618,6 +636,8 @@ type Agent struct {
 	Name     string `yaml:"name" json:"name"`
 	Kind     string `yaml:"kind" json:"kind"`
 	Deadline string `yaml:"deadline" json:"deadline"`
+	// In (@in) names the loop's versions that it belongs to; none is all.
+	In []int `yaml:"in,omitempty" json:"in,omitempty"`
 }
 
 // Duration parses Deadline (30s, 5m, 1h, 1d).
@@ -883,6 +903,11 @@ func (s *Schema) Sort() {
 		}
 		sort.Slice(a.Uploads, func(i, j int) bool { return a.Uploads[i].Name < a.Uploads[j].Name })
 		sort.Slice(a.Resources, func(i, j int) bool { return a.Resources[i].Name < a.Resources[j].Name })
+		sort.Ints(a.Looks)
+		sort.Slice(a.Migrations, func(i, j int) bool {
+			x, y := a.Migrations[i], a.Migrations[j]
+			return x.From < y.From || x.From == y.From && x.To < y.To
+		})
 	}
 	sort.Slice(s.Schedules, func(i, j int) bool { return s.Schedules[i].Name < s.Schedules[j].Name })
 	sort.Slice(s.Settings, func(i, j int) bool { return s.Settings[i].Name < s.Settings[j].Name })
@@ -952,6 +977,12 @@ func (s *Schema) Sort() {
 		sort.Slice(r.Subscriptions, func(i, j int) bool { return r.Subscriptions[i].Event < r.Subscriptions[j].Event })
 		sort.Strings(r.Effects)
 		sort.Strings(r.Idempotent)
+		sort.Slice(r.Carried, func(i, j int) bool { return r.Carried[i].Version < r.Carried[j].Version })
+		for _, c := range r.Carried {
+			sort.Slice(c.Subscriptions, func(i, j int) bool { return c.Subscriptions[i].Event < c.Subscriptions[j].Event })
+			sort.Strings(c.Effects)
+			sort.Strings(c.Idempotent)
+		}
 	}
 	for _, p := range s.Projections {
 		sort.Slice(p.Subscriptions, func(i, j int) bool { return p.Subscriptions[i].Event < p.Subscriptions[j].Event })
@@ -1095,6 +1126,9 @@ func (s *Schema) Validate() error {
 		if err := a.validateResources(); err != nil {
 			fail("aggregate %s: %v", a.Name, err)
 		}
+		if err := a.validateVersions(); err != nil {
+			fail("aggregate %s: %v", a.Name, err)
+		}
 		checkFieldAllow("aggregate", a.Name, a.State, true)
 		for _, c := range a.Commands {
 			checkFieldAllow("command", c.Name, c.Payload, false)
@@ -1224,7 +1258,44 @@ func (s *Schema) Validate() error {
 		checkUploads(r.Name, r.Commands, r.Uploads)
 	}
 
+	// all looks are methods of one Look: Item at @v(2) and an ItemV2 without a
+	// version would both be LookItemV2
+	looks := map[string]string{}
+	for _, a := range s.Aggregates {
+		if !a.Loop {
+			continue
+		}
+		versions := []int{0}
+		if a.Version != 0 {
+			versions = a.Versions()
+		}
+		for _, v := range versions {
+			name := a.LookMethod(v)
+			if other, taken := looks[name]; taken {
+				fail("aggregates %s and %s both generate the method %s of Look: rename one, or declare @v on both", other, a.Name, name)
+			}
+			looks[name] = a.Name
+		}
+	}
+
+	// a reaction has one method for each event, and a fold or a key one case
+	checkOnce := func(name string, events []string) {
+		seen := map[string]bool{}
+		for _, e := range events {
+			if seen[e] {
+				fail("%s subscribes to event %s twice", name, e)
+			}
+			seen[e] = true
+		}
+	}
+	eventsOf := func(subs []*Subscription) (events []string) {
+		for _, sub := range subs {
+			events = append(events, sub.Event)
+		}
+		return events
+	}
 	for _, p := range s.Policies {
+		checkOnce("policy "+p.Name, eventsOf(p.Subscriptions))
 		if len(p.Effects) > 0 {
 			fail("policy %s declares effects — policies run in the producing transaction; external calls belong in a process", p.Name)
 		}
@@ -1233,6 +1304,9 @@ func (s *Schema) Validate() error {
 		}
 		if p.From != "" {
 			fail("policy %s declares @from(%s) — a policy runs inside the producing transaction and has no start position; only a process does", p.Name, p.From)
+		}
+		if p.Version != 0 || len(p.Carried) > 0 {
+			fail("policy %s declares a version — a policy runs inside the producing transaction and leaves no unfinished work; only a process has versions", p.Name)
 		}
 		for _, sub := range p.Subscriptions {
 			evt := s.FindEvent(sub.Event)
@@ -1250,6 +1324,41 @@ func (s *Schema) Validate() error {
 			}
 		}
 	}
+	// what a process does with its events at one version. A carried one gets no
+	// new events, only the deliveries it has not finished, so a retired event is
+	// no mistake there: dropping it would leave them without a handler.
+	checkReaction := func(name string, carried bool, subs []*Subscription, effects, idempotent []string) {
+		checkOnce(name, eventsOf(subs))
+		seenEffects := map[string]bool{}
+		for _, e := range effects {
+			if seenEffects[e] {
+				fail("%s declares effect %s twice", name, e)
+			}
+			seenEffects[e] = true
+		}
+		for _, e := range idempotent {
+			if !seenEffects[e] {
+				fail("%s marks undeclared effect %s @idempotent", name, e)
+			}
+		}
+		for _, sub := range subs {
+			evt := s.FindEvent(sub.Event)
+			if evt == nil {
+				fail("%s subscribes to undeclared event %s", name, sub.Event)
+			} else if evt.Retired && !carried {
+				fail("%s subscribes to @retired event %s — a retired event is never produced again, so the subscription can never fire", name, sub.Event)
+			} else if evt.Service != "" && !evt.Publish {
+				// foreign events are only reachable if the owner publishes;
+				// the consuming side records them as published contracts.
+				evt.Publish = true
+			}
+			for _, d := range sub.Dispatches {
+				if !commandExists(d) {
+					fail("%s dispatches undeclared command %s", name, d)
+				}
+			}
+		}
+	}
 	for _, p := range s.Processes {
 		if p.From != "" && p.From != FromHead && p.From != FromOrigin {
 			fail("process %s: @from(%s) is not a start position — use @from(head) (the default: react to what happens after the deploy) or @from(origin) (replay the whole log)", p.Name, p.From)
@@ -1259,34 +1368,12 @@ func (s *Schema) Validate() error {
 				fail("process %s: %v", p.Name, err)
 			}
 		}
-		seenEffects := map[string]bool{}
-		for _, e := range p.Effects {
-			if seenEffects[e] {
-				fail("process %s declares effect %s twice", p.Name, e)
-			}
-			seenEffects[e] = true
+		if err := p.validateVersions(); err != nil {
+			fail("process %s: %v", p.Name, err)
 		}
-		for _, e := range p.Idempotent {
-			if !seenEffects[e] {
-				fail("process %s marks undeclared effect %s @idempotent", p.Name, e)
-			}
-		}
-		for _, sub := range p.Subscriptions {
-			evt := s.FindEvent(sub.Event)
-			if evt == nil {
-				fail("process %s subscribes to undeclared event %s", p.Name, sub.Event)
-			} else if evt.Retired {
-				fail("process %s subscribes to @retired event %s — a retired event is never produced again, so the subscription can never fire", p.Name, sub.Event)
-			} else if evt.Service != "" && !evt.Publish {
-				// foreign events are only reachable if the owner publishes;
-				// the consuming side records them as published contracts.
-				evt.Publish = true
-			}
-			for _, d := range sub.Dispatches {
-				if !commandExists(d) {
-					fail("process %s dispatches undeclared command %s", p.Name, d)
-				}
-			}
+		checkReaction("process "+p.Name, false, p.Subscriptions, p.Effects, p.Idempotent)
+		for _, c := range p.Carried {
+			checkReaction(fmt.Sprintf("process %s react @v(%d)", p.Name, c.Version), true, c.Subscriptions, c.Effects, c.Idempotent)
 		}
 	}
 	// upcast coverage: each hop must sit below the current version, and the
@@ -1560,6 +1647,13 @@ func (s *Schema) Validate() error {
 		if s.FindEntity(p.Entity) == nil {
 			fail("projection %s projects into undeclared entity %s", p.Name, p.Entity)
 		}
+		var cases []string // of the switch that a fold or a key makes
+		for _, sub := range p.Subscriptions {
+			if p.Fold || sub.Key != "" {
+				cases = append(cases, sub.Event)
+			}
+		}
+		checkOnce("projection "+p.Name, cases)
 		for _, sub := range p.Subscriptions {
 			evt := s.FindEvent(sub.Event)
 			if evt == nil {
