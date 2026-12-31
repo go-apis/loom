@@ -263,7 +263,7 @@ func TestProductGapG18(t *testing.T) {
 			before := one(t, c)
 			react = func(context.Context) error { return nil }
 			w05Exec(t, c, `UPDATE loom_timers SET fire_at=now() - interval '1 second'`)
-			if at, err := c.fireOwnRetry(t.Context(), retryKey(p.Name, &Event{Service: c.reg.Service, GlobalSeq: seq})); err != nil || !at.IsZero() {
+			if at, err := c.fireOwnRetry(t.Context(), retryKey(p.Name, &Event{Service: c.reg.Service, GlobalSeq: seq}), c.inTx); err != nil || !at.IsZero() {
 				t.Fatalf("retry is due at %s: %v", at, err)
 			}
 			superseded(t, before, one(t, c))

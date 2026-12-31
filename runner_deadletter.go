@@ -21,8 +21,12 @@ func (c *Client) park(ctx context.Context, runner string, evt *Event, cause erro
 // parkOn is park on a given connection or transaction, with the attempts
 // the runner actually made. The letter keeps ctx's span for OnDeadLetter.
 func (c *Client) parkOn(ctx context.Context, q dbConn, runner string, evt *Event, cause error, attempts int) error {
-	raw := c.sealedEnvelope(ctx, q, evt)
-	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", evt.Type, "error", cause)
+	return c.parkEnvelope(ctx, q, runner, evt.Type, c.sealedEnvelope(ctx, q, evt), cause, attempts)
+}
+
+// parkEnvelope is parkOn for an event that is sealed already.
+func (c *Client) parkEnvelope(ctx context.Context, q dbConn, runner, eventType string, raw []byte, cause error, attempts int) error {
+	c.log.ErrorContext(ctx, "parking event to dead letters", "runner", runner, "type", eventType, "error", cause)
 	c.tel.count(ctx, c.tel.parked, 1, attribute.String("loom.runner", runner))
 	failureData, err := workflowFailureJSON(reactionWorkflowFailure(cause))
 	if err != nil {
@@ -56,17 +60,83 @@ func (c *Client) sealedEnvelope(ctx context.Context, q querier, evt *Event) []by
 	return raw
 }
 
-// openEnvelope decodes a sealedEnvelope back into a typed event.
+// undecodedEnvelope is a sealedEnvelope whose payload this build could not
+// decode: Undecoded has its bytes in place of Data.
+type undecodedEnvelope struct {
+	*Event
+	Undecoded json.RawMessage `json:"undecoded"`
+}
+
+// parkUndecoded parks an event with the payload that this build could not
+// decode, for a build that can to redrive. The build does not know which of its
+// fields are @pii either, so with Config.Keys all of it is sealed. A failure to
+// seal fails the parking: without its payload the event would be lost.
+func (c *Client) parkUndecoded(ctx context.Context, tx Tx, runner string, evt *Event, data []byte, cause error) error {
+	payload, err := json.Marshal(data) // base64: the bytes need not be JSON
+	if err != nil {
+		return err
+	}
+	if c.keys != nil {
+		doc, err := json.Marshal(map[string]json.RawMessage{"undecoded": payload})
+		if err != nil {
+			return err
+		}
+		if doc, err = c.encryptFields(ctx, tx, evt.Namespace, evt.AggregateID, doc, []string{"undecoded"}); err != nil {
+			return err
+		}
+		var sealed undecodedEnvelope
+		if err := json.Unmarshal(doc, &sealed); err != nil {
+			return err
+		}
+		payload = sealed.Undecoded
+	}
+	raw, err := json.Marshal(undecodedEnvelope{Event: evt, Undecoded: payload})
+	if err != nil {
+		return err
+	}
+	return c.parkEnvelope(ctx, tx, runner, evt.Type, raw, cause, processRetries)
+}
+
+// openUndecoded answers the payload that parkUndecoded kept.
+func (c *Client) openUndecoded(ctx context.Context, q querier, evt *Event, payload json.RawMessage) ([]byte, error) {
+	doc, err := json.Marshal(map[string]json.RawMessage{"undecoded": payload})
+	if err != nil {
+		return nil, err
+	}
+	if doc, err = c.decryptFields(ctx, q, evt.Namespace, evt.AggregateID, doc, []string{"undecoded"}); err != nil {
+		return nil, err
+	}
+	var opened struct {
+		Undecoded []byte `json:"undecoded"`
+	}
+	if err := json.Unmarshal(doc, &opened); err != nil {
+		return nil, err
+	}
+	if opened.Undecoded == nil {
+		return nil, fmt.Errorf("loom: the payload of %s was shredded", evt.Type)
+	}
+	return opened.Undecoded, nil
+}
+
+// openEnvelope decodes a sealedEnvelope, or an undecodedEnvelope, back into a
+// typed event.
 func (c *Client) openEnvelope(ctx context.Context, q querier, raw []byte) (*Event, error) {
 	var parked struct {
 		Event
-		Data json.RawMessage `json:"data"`
+		Data      json.RawMessage `json:"data"`
+		Undecoded json.RawMessage `json:"undecoded"`
 	}
 	if err := json.Unmarshal(raw, &parked); err != nil {
 		return nil, err
 	}
 	evt := parked.Event
-	data, err := c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data)
+	var data []byte
+	var err error
+	if parked.Undecoded != nil {
+		data, err = c.openUndecoded(ctx, q, &evt, parked.Undecoded)
+	} else {
+		data, err = c.decryptEventData(ctx, q, evt.Namespace, evt.AggregateID, evt.Type, parked.Data)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -264,6 +334,16 @@ func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte,
 	if err != nil {
 		return err
 	}
+	if evt.Service != c.reg.Service && evt.GlobalSeq == 0 && len(p.Effects) > 0 {
+		var parked undecodedEnvelope
+		if err := json.Unmarshal(raw, &parked); err != nil {
+			return err
+		}
+		if parked.Undecoded != nil {
+			// the journal would answer it with another such event's effects
+			return fmt.Errorf("loom: %s from %s has no sequence to journal the effects of process %s by", evt.Type, evt.Service, p.Name)
+		}
+	}
 	slots := c.processSlots[p.Name]
 	if !slots.try() {
 		if !wait {
@@ -281,8 +361,9 @@ func (c *Client) redriveProcess(ctx context.Context, process string, raw []byte,
 	if err := c.retireEffects(ctx, c.db, es); err != nil {
 		return err
 	}
-	// foreign events parked instead of being marked processed; mark now so a
-	// later redelivery no-ops
+	// a foreign event is marked processed as it is parked (settleReceipt), but
+	// one that an older build parked is not; mark now so a later redelivery
+	// no-ops
 	if evt.Service != c.reg.Service {
 		return c.markProcessed(ctx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq))
 	}

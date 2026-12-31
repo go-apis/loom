@@ -629,6 +629,17 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ### Fixed
 
+- A process's dead letter commits in one transaction with the checkpoint that passes the event. A crash between the two parked the event a second time after the restart. A foreign
+  event's letter commits with its dedup receipt, so **a bus redelivery of a parked foreign event now does
+  nothing: redrive the letter instead**. Before, it reacted again and could park again. A foreign event the
+  build cannot decode is parked once too, now with its payload (sealed if `Config.Keys` is set), so a build that can
+  decode it redrives that letter. The letter of a durable retry whose event cannot be opened has the runner
+  `process:<name>` instead of `retry`, and can be redriven as well. A retry whose claim was lost or cancelled, or whose
+  event was parked meanwhile, parks nothing ([guide](README.md#effects-calling-the-outside-world)).
+- Taking a process out of `Config.ProcessConcurrency` no longer delivers again what it had finished past its
+  checkpoint, which could park an event twice. A durable retry of a local event fires only once the process's
+  checkpoint is past the event. One that outlives the `@retry` or the effects of its process still owns the event,
+  which was reacted to beside it and could be parked twice.
 - A failed `Client.RedriveDeadLetter` (and `POST /dead_letters/{id}/redrive`) updates the letter's error and
   `Failure` to the latest failure, as a redrive by `Config.RedriveLadder` does. They stayed those it was parked
   with. A held or `Persistent` failure takes the letter off the ladder and is reported to `OnDeadLetter`, if the

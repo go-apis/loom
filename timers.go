@@ -228,7 +228,9 @@ type dueTimer struct {
 //     transaction at all around a reaction. The checkpoint read, the
 //     dedup check, markProcessed and the checkpoint write are single
 //     statements before or after react; react and its Dispatch run with
-//     nothing open.
+//     nothing open. A failure is settled after react, in a short transaction
+//     that writes the dead letter or the retry with the checkpoint or the
+//     receipt (settle).
 //   - relay (relay.go drainBatch): the exception. It holds its claim
 //     transaction (relay advisory lock, FOR UPDATE on its outbox rows)
 //     across bus.Publish, which is not a command dispatch and takes no
@@ -400,7 +402,7 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 			return err
 		}
 	}
-	if err := c.deleteClaimed(ctx, tx, d); err != nil {
+	if _, err := c.deleteClaimed(ctx, tx, d); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -408,13 +410,18 @@ func (c *Client) fireClaimed(ctx context.Context, d dueTimer) error {
 
 // deleteClaimed deletes a fired timer only if it is still the row the
 // claim leased: a same-key re-arm (writeTimer's upsert) changed fire_at
-// and command, and is the next firing — not this one's to clear.
-func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) error {
-	_, err := q.Exec(ctx, `
+// and command, and is the next firing — not this one's to clear. It reports
+// whether it was. The commands are compared as text: SQLite keeps one that was
+// inserted as a string apart from the same bytes.
+func (c *Client) deleteClaimed(ctx context.Context, q executor, d dueTimer) (bool, error) {
+	tag, err := q.Exec(ctx, `
 		DELETE FROM loom_timers
-		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
+		WHERE service=$1 AND key=$2 AND fire_at=$3 AND CAST(command AS text)=CAST($4 AS text)`,
 		c.reg.Service, d.key, d.leasedAt, d.cmd)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // releaseTimers hands claims back unfired (the runner is stopping, or a

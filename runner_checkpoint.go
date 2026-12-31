@@ -2,6 +2,8 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 )
@@ -80,6 +82,12 @@ type runnerPos struct {
 	seq       int64 // how far the runner has got
 	persisted int64 // what the row holds, as this runner last wrote or read it
 	exists    bool  // the row exists
+
+	// of a process: what a concurrent run of it finished past the row
+	// (processStep)
+	looked bool         // the two below are as the row has them
+	ahead  string       // the row's ahead
+	past   *flightAhead // what ahead tells; nil when it is empty or void
 }
 
 func newRunnerPos(runner string, rw *runnerWake) *runnerPos {
@@ -106,7 +114,7 @@ func (p *runnerPos) dirty() bool { return p.known && p.exists && p.seq != p.pers
 // last knew (or a runner that knew none) moves the position to it.
 func (p *runnerPos) adopt(seq int64, exists bool) {
 	if !p.known || seq != p.persisted || exists != p.exists {
-		p.seq = seq
+		p.seq, p.looked = seq, false
 	}
 	p.persisted, p.exists, p.known = seq, exists, true
 }
@@ -165,6 +173,63 @@ func (c *Client) passed(ctx context.Context, pos *runnerPos, to int64) (bool, er
 	if !pos.exists {
 		return c.persist(ctx, c.db, pos, to)
 	}
+	return true, nil
+}
+
+// lookAhead reads what a concurrent run of a process finished past the row,
+// once for each time that the row is read.
+func (c *Client) lookAhead(ctx context.Context, pos *runnerPos) error {
+	if pos.looked {
+		return nil
+	}
+	var seq int64
+	var ahead string
+	err := c.db.QueryRow(ctx, `
+		SELECT global_seq, ahead FROM loom_checkpoints WHERE service=$1 AND runner=$2`,
+		c.reg.Service, pos.runner).Scan(&seq, &ahead)
+	if err != nil && !errors.Is(err, ErrNoRows) {
+		return err
+	}
+	pos.looked, pos.ahead, pos.past = true, ahead, readAhead(ahead, pos.persisted)
+	return nil
+}
+
+// persistProcess is persist for a process that takes the log in order. What a
+// concurrent run finished past seq is kept with the row until the process is
+// past all of it, so that no restart on the way delivers it again. record, if
+// any, is committed with the write.
+func (c *Client) persistProcess(ctx context.Context, pos *runnerPos, seq int64, record func(Tx) error) (bool, error) {
+	var past *flightAhead
+	ahead := ""
+	if pos.past != nil && seq < pos.past.Upto {
+		past = &flightAhead{From: seq, Upto: pos.past.Upto, Open: pos.past.Open}
+		raw, err := json.Marshal(past)
+		if err != nil {
+			return false, err
+		}
+		ahead = string(raw)
+	}
+	write := func(q executor) (bool, error) {
+		return passCheckpointAhead(ctx, q, c.reg.Service, pos.runner, pos.persisted, seq, pos.ahead, ahead)
+	}
+	var moved bool
+	var err error
+	if record == nil {
+		moved, err = write(c.db)
+	} else {
+		err = c.inTx(ctx, func(tx Tx) (err error) {
+			if moved, err = write(tx); err != nil || !moved {
+				return err
+			}
+			return record(tx)
+		})
+	}
+	if err != nil || !moved {
+		pos.forget() // after an error too: the commit may have got through
+		return false, err
+	}
+	pos.wrote(seq)
+	pos.ahead, pos.past = ahead, past
 	return true, nil
 }
 

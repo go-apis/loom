@@ -32,10 +32,13 @@ import (
 // Parity with runner_checkpoint.go: the row still only holds a sequence S
 // such that every subscribed event at or before S was handled, which here is
 // just short of the oldest unfinished event. What was finished past S is
-// kept beside it (flightAhead), so that a restart neither skips the
+// kept beside it (flightAhead), and an event that is parked is recorded there
+// in the transaction that writes its dead letter (parkItem), so that a restart neither skips the
 // unfinished events nor delivers the finished ones again. That record counts
 // only for the S it was written with: whoever moves the row, a rewind
-// included, voids it.
+// included, voids it. The process itself does not, once it is no longer
+// concurrent: it passes over what is finished, and keeps the record until it is
+// past it (persistProcess).
 //
 // An instance is held up for as long as its oldest event is, and its events
 // may pile up without end. Only the first of them are held; past those the
@@ -179,6 +182,22 @@ type flightOpen struct {
 	Seq int64 `json:"seq"`
 }
 
+// readAhead reads a row's ahead for the row's sequence: nil when it is empty
+// or void.
+func readAhead(raw string, at int64) *flightAhead {
+	var past flightAhead
+	if raw == "" || json.Unmarshal([]byte(raw), &past) != nil || past.From != at {
+		return nil
+	}
+	return &past
+}
+
+// finished reports whether an event past the row's sequence is finished.
+func (a *flightAhead) finished(key instanceKey, seq int64) bool {
+	return a != nil && seq <= a.Upto &&
+		!slices.ContainsFunc(a.Open, func(o flightOpen) bool { return o.instanceKey == key && seq >= o.Seq })
+}
+
 // processFlight is what one concurrent process has under way.
 type processFlight struct {
 	c     *Client
@@ -276,8 +295,7 @@ func (f *processFlight) restart(ctx context.Context, seq int64, ahead string) er
 	f.queues, f.open, f.unsaved = map[instanceKey]*flightQueue{}, nil, false
 	f.ahead = ahead
 	if ahead != "" {
-		var past flightAhead
-		if err := json.Unmarshal([]byte(ahead), &past); err != nil || past.From != seq {
+		if past := readAhead(ahead, seq); past == nil {
 			f.unsaved = true // void: clear it, so that it cannot come to count again
 		} else {
 			f.upto, f.told = past.Upto, past.Upto
@@ -420,9 +438,10 @@ func (f *processFlight) done() int64 {
 	return done
 }
 
-// save writes the row: how far everything is finished, and what is past it.
-func (f *processFlight) save(ctx context.Context) error {
-	to, ahead := f.done(), ""
+// row is what the row should hold: how far everything is finished, and what is
+// past it.
+func (f *processFlight) row() (to int64, ahead string, err error) {
+	to = f.done()
 	if f.upto > to {
 		past := flightAhead{From: to, Upto: f.upto, Open: []flightOpen{}}
 		note := func(key instanceKey, seq int64) {
@@ -442,9 +461,18 @@ func (f *processFlight) save(ctx context.Context) error {
 		slices.SortFunc(past.Open, func(a, b flightOpen) int { return cmp.Compare(a.Seq, b.Seq) })
 		raw, err := json.Marshal(past)
 		if err != nil {
-			return err
+			return 0, "", err
 		}
 		ahead = string(raw)
+	}
+	return to, ahead, nil
+}
+
+// save writes the row.
+func (f *processFlight) save(ctx context.Context) error {
+	to, ahead, err := f.row()
+	if err != nil {
+		return err
 	}
 	f.unsaved = true
 	moved, err := passCheckpointAhead(ctx, f.c.db, f.c.reg.Service, f.pos.runner, f.pos.persisted, to, f.ahead, ahead)
@@ -495,14 +523,18 @@ func (f *processFlight) launch(ctx context.Context) {
 func (f *processFlight) run(ctx context.Context, key instanceKey, it *flightItem) {
 	defer f.slots.give()
 	defer f.c.procSteps.Add(-1)
-	wait, err := f.deliver(ctx, it)
+	wait, err := f.deliver(ctx, key, it)
 
 	f.pos.mu.Lock()
 	defer f.pos.mu.Unlock()
 	delete(f.busy, key)
 	q := f.queues[key]
 	if q == nil || len(q.items) == 0 || q.items[0] != it {
-		return // the flight started over meanwhile, and delivers it again if it must
+		return // it was parked, or the flight started over meanwhile and delivers it again if it must
+	}
+	if errors.Is(err, errCheckpointMoved) {
+		f.wake() // the next step reads the row
+		return
 	}
 	if err != nil {
 		it.failures++
@@ -514,23 +546,70 @@ func (f *processFlight) run(ctx context.Context, key instanceKey, it *flightItem
 		time.AfterFunc(wait, f.wake)
 		return
 	}
+	f.finish(key, q)
+	if it.stray {
+		return
+	}
+	if err := f.save(ctx); err != nil {
+		f.report(err)
+	}
+}
+
+// finish takes an instance's oldest event off its queue.
+func (f *processFlight) finish(key instanceKey, q *flightQueue) {
+	if it := q.items[0]; !it.stray {
+		f.upto = max(f.upto, it.seq)
+	}
 	q.items = q.items[1:]
 	if len(q.items) == 0 && q.more.seq == 0 {
 		delete(f.queues, key)
 	}
+}
+
+// parkItem settles an event that runs by finishing it, and writing the row
+// without it. If that fails the event is unfinished as before, and the next
+// step reads the row: the commit may have got through all the same.
+func (f *processFlight) parkItem(key instanceKey, it *flightItem) settle {
 	if it.stray {
-		return
+		return f.c.inTx // the row is past it
 	}
-	f.upto = max(f.upto, it.seq)
-	if err := f.save(ctx); err != nil {
-		f.report(err)
+	return func(ctx context.Context, record func(Tx) error) error {
+		f.pos.mu.Lock()
+		defer f.pos.mu.Unlock()
+		q := f.queues[key]
+		if q == nil || len(q.items) == 0 || q.items[0] != it {
+			return errCheckpointMoved // the flight started over
+		}
+		items, upto := q.items, f.upto
+		f.finish(key, q)
+		to, ahead, err := f.row()
+		if err == nil {
+			err = f.c.inTx(ctx, func(tx Tx) error {
+				moved, err := passCheckpointAhead(ctx, tx, f.c.reg.Service, f.pos.runner, f.pos.persisted, to, f.ahead, ahead)
+				if err != nil {
+					return err
+				}
+				if !moved {
+					return errCheckpointMoved
+				}
+				return record(tx)
+			})
+		}
+		if err != nil {
+			q.items, f.queues[key], f.upto = items, q, upto
+			f.pos.forget()
+			return err
+		}
+		f.pos.wrote(to)
+		f.ahead, f.unsaved = ahead, false
+		return nil
 	}
 }
 
 // deliver hands the event to the process, or fires its durable retry. The
 // event is finished when it answers no wait and no error: it was reacted to
 // or parked. A wait is for a durable retry that is not due.
-func (f *processFlight) deliver(ctx context.Context, it *flightItem) (wait time.Duration, err error) {
+func (f *processFlight) deliver(ctx context.Context, key instanceKey, it *flightItem) (wait time.Duration, err error) {
 	ctx, end := f.c.tel.span(ctx, "loom.process.step",
 		attribute.String("loom.runner", f.pos.runner), attribute.Int("loom.events", 1))
 	start := nowUTC()
@@ -540,6 +619,7 @@ func (f *processFlight) deliver(ctx context.Context, it *flightItem) (wait time.
 		end(err)
 		f.c.tel.step(ctx, f.pos.runner, 1, start, err)
 	}()
+	park := f.parkItem(key, it)
 	if !it.retrying {
 		evt := it.evt
 		if _, epoch := f.c.fan.readPosition(); epoch != it.epoch {
@@ -553,11 +633,11 @@ func (f *processFlight) deliver(ctx context.Context, it *flightItem) (wait time.
 			}
 			evt = events[0]
 		}
-		if err := f.c.deliverLocal(ctx, f.pos.runner, f.p, evt); err != nil {
+		if err := f.c.deliverLocal(ctx, f.pos.runner, f.p, evt, park, f.c.inTx); err != nil {
 			return 0, err
 		}
 	}
-	till, err := f.c.fireOwnRetry(ctx, retryKey(f.p.Name, &Event{Service: f.c.reg.Service, GlobalSeq: it.seq}))
+	till, err := f.c.fireOwnRetry(ctx, retryKey(f.p.Name, &Event{Service: f.c.reg.Service, GlobalSeq: it.seq}), park)
 	if err != nil || till.IsZero() {
 		return 0, err
 	}

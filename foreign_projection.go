@@ -73,21 +73,8 @@ func (c *Client) ingestProjection(ctx context.Context, def *EventDef, env *Envel
 		return err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO loom_dedup(service,process,event_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, c.reg.Service, ProjectionInbox, key)
-	if err != nil || tag.RowsAffected() == 0 {
+	if claimed, err := c.claimReceipt(ctx, tx, ProjectionInbox, key); err != nil || !claimed {
 		return err
-	}
-	// A concurrent winner could have committed AND been compacted
-	// between the fast check and our INSERT. The unique key now belongs
-	// to this transaction: no compactor can move our uncommitted receipt.
-	// Check the permanent guard with a fresh snapshot and roll back if set.
-	source, block, mask := receiptBit(key)
-	if mask != 0 {
-		var compacted bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM loom_dedup_blocks
- WHERE service=$1 AND process=$2 AND source=$3 AND block=$4 AND (mask & $5::bigint)<>0)`, c.reg.Service, ProjectionInbox, source, block, mask).Scan(&compacted); err != nil || compacted {
-			return err
-		}
 	}
 	if err := c.appendEvents(ctx, tx, []*Event{evt}); err != nil {
 		return err

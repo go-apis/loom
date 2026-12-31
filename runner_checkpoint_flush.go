@@ -37,7 +37,9 @@ func (c *Client) runCheckpointFlusher(ctx context.Context) {
 // runner's row back, in one statement. Each write moves the row only
 // from where the runner last left it; a row that holds something else
 // (moved under the runner, here or on another instance) has the runner
-// read it again on its next step.
+// read it again on its next step. Nor does it move a row that a concurrent
+// process keeps something in (flightAhead): an instance that led before could
+// void that from here.
 func (c *Client) flushCheckpoints(ctx context.Context) error {
 	c.posMu.Lock()
 	all := slices.Clone(c.positions)
@@ -93,14 +95,14 @@ func (c *Client) flushCheckpoints(ctx context.Context) error {
 				SELECT * FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS v(runner, from_seq, to_seq)
 			), l AS (
 				SELECT c.runner FROM loom_checkpoints c JOIN v ON v.runner = c.runner AND c.global_seq = v.from_seq
-				WHERE c.service = $1
+				WHERE c.service = $1 AND c.ahead = ''
 				ORDER BY c.runner
 				FOR UPDATE OF c SKIP LOCKED
 			), u AS (
 				UPDATE loom_checkpoints c SET global_seq = v.to_seq, updated_at = now(),
-					failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = ''
+					failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
 				FROM v, l
-				WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq
+				WHERE c.service = $1 AND c.runner = v.runner AND l.runner = v.runner AND c.global_seq = v.from_seq AND c.ahead = ''
 				RETURNING c.runner, c.global_seq
 			)
 			SELECT c.runner, coalesce(u.global_seq, c.global_seq)
@@ -152,8 +154,8 @@ func (c *Client) flushCheckpointsSQLite(ctx context.Context, runners []string, f
 	for i, r := range runners {
 		if _, err := c.db.Exec(ctx, `
 			UPDATE loom_checkpoints SET global_seq = $4, updated_at = now(),
-				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL, ahead = ''
-			WHERE service = $1 AND runner = $2 AND global_seq = $3`,
+				failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL
+			WHERE service = $1 AND runner = $2 AND global_seq = $3 AND ahead = ''`,
 			c.reg.Service, r, froms[i], tos[i]); err != nil {
 			return nil, err
 		}

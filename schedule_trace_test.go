@@ -420,7 +420,7 @@ func TestProductGapG19(t *testing.T) {
 					f := &processFlight{c: c, p: p, local: p.Events, pos: newRunnerPos("process:"+p.Name, nil)}
 					_, epoch := c.fan.readPosition()
 					go func() {
-						_, err := f.deliver(t.Context(), &flightItem{seq: evts[0].GlobalSeq, evt: evts[0], epoch: epoch})
+						_, err := f.deliver(t.Context(), instanceKey{}, &flightItem{seq: evts[0].GlobalSeq, evt: evts[0], epoch: epoch})
 						ended <- err
 					}()
 				} else {

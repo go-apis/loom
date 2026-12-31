@@ -36,7 +36,8 @@ import (
 //
 // A process that Config.ProcessConcurrency names fires the retries of its own
 // service's events itself, because they hold up their instance
-// (process_flight.go). The timer runner fires all others.
+// (process_flight.go). The timer runner fires all others, once the process is
+// past the event (retryEarly).
 
 // retryTimerType marks a loom_timers row as a durable retry rather than a
 // scheduled command. No command type can carry a ':'.
@@ -55,6 +56,14 @@ type retryRecord struct {
 	Event         json.RawMessage  `json:"event"`
 }
 
+// attempts is how often the event was reacted to before the retry fires.
+func (r *retryRecord) attempts() int {
+	if r.TotalAttempts != nil {
+		return *r.TotalAttempts
+	}
+	return processRetries + r.Attempts // older @retry rows assumed three immediate attempts
+}
+
 // retryKey keys a durable retry by (process, event): a redelivery or a
 // duplicate firing lands on the same row instead of arming a second retry.
 func retryKey(process string, evt *Event) string {
@@ -68,13 +77,15 @@ func (r *RetryPolicy) backoff(n int) time.Duration {
 }
 
 // exhausted handles a reaction that cannot proceed: park it, or arm a
-// durable retry for an active submission lease or @retry policy.
-func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int) error {
+// durable retry for an active submission lease or @retry policy. park and arm
+// commit the one or the other.
+func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, evt *Event, cause error, attempts int, park, arm settle) error {
+	letter := func(tx Tx) error { return c.parkOn(ctx, tx, runner, evt, cause, attempts) }
 	at, pending := submissionRetryAt(cause)
 	requested, classified := workflowRetryAt(cause)
 	switch {
 	case IsPersistent(cause):
-		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
+		return park(ctx, letter)
 	case pending:
 		c.log.InfoContext(ctx, "waiting for effect submission lease", "runner", runner, "type", evt.Type, "until", at)
 	case p.Retry == nil || (classified && (requested.IsZero() || p.Retry.Max <= 0)):
@@ -82,7 +93,7 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 			// loud, and once: there is nothing to look again with
 			cause = fmt.Errorf("process %s answered NotYet and declares no @retry to look again with: %w", p.Name, cause)
 		}
-		return c.parkOn(ctx, c.db, runner, evt, cause, attempts)
+		return park(ctx, letter)
 	case IsNotYet(cause):
 		at = c.workflowNow().Add(p.Retry.backoff(1))
 		c.log.InfoContext(ctx, "reaction not ready; looking again later", "runner", runner, "type", evt.Type, "reason", cause.Error())
@@ -98,20 +109,21 @@ func (c *Client) exhausted(ctx context.Context, runner string, p *ReactorDef, ev
 	if err != nil {
 		return err
 	}
-	// DO NOTHING: an existing row is the same retry, further along
-	_, err = c.db.Exec(ctx, `
-		INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at)
-		VALUES ($1,$2,$3,$4,$5,'{}',$6)
-		ON CONFLICT (service, key) DO NOTHING`,
-		c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec, at)
-	return err
+	return arm(ctx, func(tx Tx) error {
+		// DO NOTHING: an existing row is the same retry, further along
+		_, err := tx.Exec(ctx, `
+			INSERT INTO loom_timers (service, namespace, key, command_type, command, meta, fire_at)
+			VALUES ($1,$2,$3,$4,$5,'{}',$6)
+			ON CONFLICT (service, key) DO NOTHING`,
+			c.reg.Service, evt.Namespace, retryKey(p.Name, evt), retryTimerType, rec, at)
+		return err
+	})
 }
 
-// retryPending reports whether a durable retry already owns evt for p.
+// retryPending reports whether a durable retry already owns evt for p. It looks
+// even when p could arm none now: an earlier build may have, with a @retry or
+// an effect that is gone since.
 func (c *Client) retryPending(ctx context.Context, p *ReactorDef, evt *Event) (bool, error) {
-	if p.Retry == nil && len(p.Effects) == 0 {
-		return false, nil
-	}
 	var one int
 	err := c.db.QueryRow(ctx, `SELECT 1 FROM loom_timers WHERE service=$1 AND key=$2`,
 		c.reg.Service, retryKey(p.Name, evt)).Scan(&one)
@@ -185,8 +197,9 @@ func (c *Client) localRetries(ctx context.Context, p *ReactorDef) ([]localRetry,
 }
 
 // fireOwnRetry fires a concurrent process's durable retry if it is due, and
-// answers when to look at it again: zero once there is none left.
-func (c *Client) fireOwnRetry(ctx context.Context, key string) (time.Time, error) {
+// answers when to look at it again: zero once there is none left. park commits
+// the dead letter of one that failed for good.
+func (c *Client) fireOwnRetry(ctx context.Context, key string, park settle) (time.Time, error) {
 	for fired := false; ; fired = true {
 		d := dueTimer{key: key, cmdType: retryTimerType}
 		var due bool
@@ -212,7 +225,7 @@ func (c *Client) fireOwnRetry(ctx context.Context, key string) (time.Time, error
 		if tag.RowsAffected() == 0 {
 			continue // somebody else has it
 		}
-		if err := c.fireRetry(ctx, d); err != nil {
+		if err := c.fireRetry(ctx, d, park); err != nil {
 			c.releaseTimers([]dueTimer{d})
 			return d.dueAt, err
 		}
@@ -220,39 +233,103 @@ func (c *Client) fireOwnRetry(ctx context.Context, key string) (time.Time, error
 }
 
 // fireRetryInSlot is fireRetry for the timer runner. It does not wait for a
-// slot of the process, which would hold up every other timer: without one the
-// retry is put off by a second.
+// slot of the process, which would hold up every other timer: without one, or
+// before its turn (retryEarly), the retry is put off by a second.
 func (c *Client) fireRetryInSlot(ctx context.Context, d dueTimer) error {
 	var rec retryRecord
 	_ = json.Unmarshal(d.cmd, &rec) // fireRetry parks what cannot be read
+	early, err := c.retryEarly(ctx, d, rec)
+	if err != nil {
+		return err
+	}
 	slots := c.processSlots[rec.Process]
-	if !slots.try() {
+	if early || !slots.try() {
 		d.dueAt = nowUTC().Add(time.Second)
 		c.releaseTimers([]dueTimer{d})
 		return nil
 	}
 	defer slots.give()
-	return c.fireRetry(ctx, d)
+	return c.fireRetry(ctx, d, c.inTx) // the checkpoint is past the event
+}
+
+// retryEarly reports whether the process has yet to pass the event of a local
+// retry. That is so between the arming and the checkpoint, for one that a
+// concurrent run left behind, or after a rewind. The row is what keeps the process from reacting to the event when it
+// gets there, so it must not be settled and gone before.
+func (c *Client) retryEarly(ctx context.Context, d dueTimer, rec retryRecord) (bool, error) {
+	process, source := retriedEvent(d.key)
+	raw, ours := strings.CutPrefix(source, c.reg.Service+":")
+	seq, err := strconv.ParseInt(raw, 10, 64)
+	p := c.process(process)
+	if !ours || err != nil || p == nil {
+		return false, nil
+	}
+	if local, _ := c.splitSubscriptions(p); len(local) == 0 {
+		return false, nil // it does not read the log
+	}
+	var at int64
+	var ahead string
+	err = c.db.QueryRow(ctx, `
+		SELECT global_seq, ahead FROM loom_checkpoints WHERE service=$1 AND runner=$2`,
+		c.reg.Service, "process:"+process).Scan(&at, &ahead)
+	if errors.Is(err, ErrNoRows) {
+		return true, nil // it has passed nothing yet
+	}
+	if err != nil || at >= seq {
+		return false, err
+	}
+	var evt Event
+	if json.Unmarshal(rec.Event, &evt) != nil {
+		return true, nil
+	}
+	return !readAhead(ahead, at).finished(instanceKey{evt.Namespace, evt.AggregateType, evt.AggregateID}, seq), nil
 }
 
 // fireRetry delivers the retry row that was leased and committed.
 // The reaction runs outside a transaction. Afterwards a short transaction
 // clears a successful delivery, re-arms a lease wait or a retry with
 // backoff, or parks the failed delivery and clears the row. Timer writes
-// are conditional on the row still being the version the claim leased.
-func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
+// are conditional on the row still being the version the claim leased, and
+// so is the dead letter, which park commits.
+func (c *Client) fireRetry(ctx context.Context, d dueTimer, park settle) (retErr error) {
 	var rec retryRecord
 	if err := json.Unmarshal(d.cmd, &rec); err != nil {
-		return c.parkRetryRaw(ctx, d, d.cmd, "unreadable retry record: "+err.Error())
+		process, _ := retriedEvent(d.key)
+		return c.parkRetryRaw(ctx, d, d.cmd, "unreadable retry record: "+err.Error(), process, park)
 	}
 	runner := "process:" + rec.Process
 	p := c.process(rec.Process)
 	if p == nil {
-		return c.parkRetryRaw(ctx, d, rec.Event, "retry for unknown process "+rec.Process)
+		return c.parkRetryRaw(ctx, d, rec.Event, "retry for unknown process "+rec.Process, rec.Process, park)
 	}
 	evt, err := c.openEnvelope(ctx, c.db, rec.Event)
+	if err != nil && !json.Valid(rec.Event) {
+		return c.parkRetryRaw(ctx, d, rec.Event, err.Error(), p.Name, park)
+	}
 	if err != nil {
-		return c.parkRetryRaw(ctx, d, rec.Event, err.Error())
+		// a build that can open it can redrive it
+		c.log.ErrorContext(ctx, "parking unfireable durable retry", "key", d.key, "error", err)
+		return c.parkClaimed(ctx, d, p.Name, park, func(tx Tx) error {
+			var head struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(rec.Event, &head)
+			return c.parkEnvelope(ctx, tx, runner, head.Type, rec.Event, err, rec.attempts())
+		})
+	}
+	if evt.Service != c.reg.Service && evt.GlobalSeq != 0 {
+		// a build that did not look for the retry may have settled the event
+		_, source := retriedEvent(d.key)
+		done, err := c.alreadyProcessed(ctx, p.Name, source)
+		if err != nil {
+			return err
+		}
+		if done {
+			return c.inTx(ctx, func(tx Tx) error {
+				_, err := c.deleteClaimed(ctx, tx, d)
+				return err
+			})
+		}
 	}
 	ctx, end := c.tel.span(ctx, "loom.retry.fire",
 		attribute.String("loom.runner", runner), attribute.String("loom.event", evt.Type),
@@ -265,30 +342,21 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	}
 	es, attempts, cause := c.reactWithRetry(ctx, p, evt, limit)
 
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
 	if cause == nil {
-		if err := c.retireEffects(ctx, tx, es); err != nil {
-			return err
-		}
-		if evt.Service != c.reg.Service {
-			if err := c.markProcessedOn(ctx, tx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq)); err != nil {
+		return c.inTx(ctx, func(tx Tx) error {
+			if err := c.retireEffects(ctx, tx, es); err != nil {
 				return err
 			}
-		}
-		if err := c.deleteClaimed(ctx, tx, d); err != nil {
+			if evt.Service != c.reg.Service {
+				if err := c.markProcessedOn(ctx, tx, p.Name, fmt.Sprintf("%s:%d", evt.Service, evt.GlobalSeq)); err != nil {
+					return err
+				}
+			}
+			_, err := c.deleteClaimed(ctx, tx, d)
 			return err
-		}
-		return tx.Commit(ctx)
+		})
 	}
-	total := processRetries + rec.Attempts // older @retry rows assumed three immediate attempts
-	if rec.TotalAttempts != nil {
-		total = *rec.TotalAttempts
-	}
-	total += attempts
+	total := rec.attempts() + attempts
 	rec.TotalAttempts = &total
 	rec.LastError = cause.Error()
 	rec.Failure = reactionWorkflowFailure(cause)
@@ -296,7 +364,7 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	at, pending := submissionRetryAt(cause)
 	rec.LeaseWait = pending && !IsPersistent(cause)
 	if rec.LeaseWait {
-		return c.rearmRetry(ctx, tx, d, rec, at)
+		return c.rearmRetry(ctx, d, rec, at)
 	}
 	rec.Attempts++
 	// a policy removed or tightened since the row was armed still ends
@@ -304,13 +372,9 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 		if IsNotYet(cause) {
 			cause = fmt.Errorf("still not ready after looking %d more times: %w", rec.Attempts, cause)
 		}
-		if err := c.parkOn(ctx, tx, runner, evt, cause, total); err != nil {
-			return err
-		}
-		if err := c.deleteClaimed(ctx, tx, d); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
+		return c.parkClaimed(ctx, d, p.Name, park, func(tx Tx) error {
+			return c.parkOn(ctx, tx, runner, evt, cause, total)
+		})
 	}
 	if IsNotYet(cause) {
 		c.log.InfoContext(ctx, "reaction still not ready; looking again later", "runner", runner, "type", evt.Type,
@@ -323,46 +387,76 @@ func (c *Client) fireRetry(ctx context.Context, d dueTimer) (retErr error) {
 	if classified && requested.After(at) {
 		at = requested
 	}
-	return c.rearmRetry(ctx, tx, d, rec, at)
+	return c.rearmRetry(ctx, d, rec, at)
 }
 
-// rearmRetry moves this claim to its next deadline and commits the write.
-func (c *Client) rearmRetry(ctx context.Context, tx Tx, d dueTimer, rec retryRecord, at time.Time) error {
+// parkClaimed has park commit a retry's dead letter, which letter writes, with
+// the end of the retry: the claimed row, and a foreign event's receipt for a
+// process. A row that is no longer this claim's was fired by somebody else, or
+// cancelled, so there is nothing to park. Nor is there once the event has its
+// receipt.
+func (c *Client) parkClaimed(ctx context.Context, d dueTimer, process string, park settle, letter func(Tx) error) error {
+	err := park(ctx, func(tx Tx) error {
+		if ours, err := c.deleteClaimed(ctx, tx, d); err != nil {
+			return err
+		} else if !ours {
+			return errRetryTaken
+		}
+		if _, source := retriedEvent(d.key); source != "" && !strings.HasPrefix(source, c.reg.Service+":") {
+			if claimed, err := c.claimReceipt(ctx, tx, process, source); err != nil || !claimed {
+				return err
+			}
+		}
+		return letter(tx)
+	})
+	if errors.Is(err, errRetryTaken) {
+		c.log.WarnContext(ctx, "durable retry failed, but its claim is gone; not parking", "key", d.key)
+		return nil
+	}
+	return err
+}
+
+var errRetryTaken = errors.New("loom: the durable retry is no longer this claim's")
+
+// retriedEvent is what retryKey made a key of: the process, and the event as
+// its receipt has it ("{service}:{seq}").
+func retriedEvent(key string) (process, source string) {
+	key = strings.TrimPrefix(key, retryTimerType+":process:")
+	i := strings.LastIndexByte(key, '/')
+	if i < 0 {
+		return key, ""
+	}
+	return key[:i], key[i+1:]
+}
+
+// rearmRetry moves this claim to its next deadline.
+func (c *Client) rearmRetry(ctx context.Context, d dueTimer, rec retryRecord, at time.Time) error {
 	next, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
+	_, err = c.db.Exec(ctx, `
 		UPDATE loom_timers SET command=$5, fire_at=$6
 		WHERE service=$1 AND key=$2 AND fire_at=$3 AND command=$4`,
-		c.reg.Service, d.key, d.leasedAt, d.cmd, next, at); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+		c.reg.Service, d.key, d.leasedAt, d.cmd, next, at)
+	return err
 }
 
 // parkRetryRaw parks a retry row that cannot be re-fired at all, so it is
-// loud in dead letters rather than failing the timer batch forever.
-func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, cause string) error {
+// loud in dead letters rather than failing the timer batch forever. process is
+// whose receipt a foreign event gets.
+func (c *Client) parkRetryRaw(ctx context.Context, d dueTimer, envelope []byte, cause, process string, park settle) error {
 	if !json.Valid(envelope) {
 		envelope, _ = json.Marshal(map[string]string{"retry_key": d.key})
 	}
 	ctx, end := c.tel.span(ctx, "loom.retry.fire", attribute.String("loom.timer", d.key))
 	defer end(errors.New(cause))
 	c.log.ErrorContext(ctx, "parking unfireable durable retry", "key", d.key, "error", cause)
-	tx, err := c.db.Begin(ctx)
-	if err != nil {
+	return c.parkClaimed(ctx, d, process, park, func(tx Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, trace)
+			VALUES ($1,'retry',$2,$3,0,$4)`,
+			c.reg.Service, envelope, cause, storedTrace(ctx))
 		return err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO loom_dead_letters (service, runner, envelope, error, attempts, trace)
-		VALUES ($1,'retry',$2,$3,0,$4)`,
-		c.reg.Service, envelope, cause, storedTrace(ctx)); err != nil {
-		return err
-	}
-	if err := c.deleteClaimed(ctx, tx, d); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	})
 }

@@ -374,7 +374,13 @@ generated switches, folds from generated assignments.
   log lock, so nothing subscribed can appear behind what it answered
   (the same argument `readLog` rests on). A crash redelivers at most the
   one event whose reaction finished without its write, as it always
-  did. The write that passes a run moves the checkpoint only from where
+  did. A reaction that failed for good leaves no such gap: the dead letter
+  commits in one transaction with the checkpoint that passes the event
+  (`settle`, `runner_process.go`), so a restart finds both or neither. If the
+  checkpoint was moved meanwhile neither is written, and the step reads
+  again. A durable retry is armed before the checkpoint is written: a restart
+  in between finds its row, which owns the event whether or not the process
+  still declares `@retry` (`retryPending`). The write that passes a run moves the checkpoint only from where
   the step left it (`passCheckpoint`): a step that has lost its place —
   an operator's reset, a second leader after a forced hand-over — passes
   nothing and reads again. Since ADR 0019 the write after a handled
@@ -391,7 +397,11 @@ generated switches, folds from generated assignments.
     where each unfinished instance goes on, in the same guarded write. A
     restart delivers what is open and not the rest. The record names the sequence it was
     written at and is void at any other, so a rewind redelivers everything.
-  - An event is finished once it was reacted to or parked. One that waits
+    A process that is no longer named honours it too: it takes the log in
+    order, passes over what is finished, and carries the record along until it
+    is past it (`persistProcess`). So the setting can change at any restart.
+  - An event is finished once it was reacted to or parked. Its dead letter
+    commits in one transaction with that write of the row. One that waits
     for a durable retry (`@retry`, or an effect's submission lease) holds up
     its instance, and the checkpoint, but takes no slot. The process fires
     those retries itself, in their turn; the timer runner leaves the rows
@@ -811,6 +821,17 @@ generated switches, folds from generated assignments.
 - **Processes**: local events from the log; foreign events from the bus
   with consumer-side dedup (`loom_dedup`). Retries with backoff, then loud
   parking to `loom_dead_letters`. Silent drops are structurally impossible.
+  A dead letter commits with what ends the delivery: the checkpoint, a
+  foreign event's receipt, or the retry row. So one delivery leaves one
+  letter, however often it is interrupted or repeated, and a parked foreign
+  event comes back by a redrive, not by the bus. One that this build cannot
+  decode is no exception: its letter keeps the payload's bytes (`undecoded`,
+  base64, sealed whole under `Config.Keys` because the build does not know
+  what in it is `@pii`), and a build that can decode it redrives it. So does
+  the letter of a durable retry whose event the build cannot open. An event
+  without a sequence has a hash of its content for a receipt too
+  (`receiptKeys`); if it was undecodable, a process with effects cannot
+  redrive it, having nothing to journal them by.
 - **Durable retries** (`@retry(max, min..max)`, `retry.go`): the fixed
   in-process attempts (three, 100/200ms between attempts) cover a blip, not an outage
   of minutes. A process declaring `@retry` does not park when they run
@@ -829,11 +850,16 @@ generated switches, folds from generated assignments.
   `loom_dedup`); failure re-arms it with the next backoff; the `max`-th
   failure parks the event to `loom_dead_letters` in park's shape
   (actual immediate and durable attempts, runner `process:<name>`) and
-  deletes the row in the same transaction. Keying by (process, event) makes it converge: arming
+  deletes the row in the same transaction, which writes no letter if the row
+  is no longer the version claimed. Keying by (process, event) makes it converge: arming
   inserts `ON CONFLICT DO NOTHING`, and a redelivery of an event a retry
   row already owns (a checkpoint rewound by a crash, a bus redelivery) is
   skipped rather than reacted to twice. Retry rows fire on any instance,
   like timers, not only the process leader — the lease is the election.
+  A local event's waits until the process's checkpoint is past the event
+  (`retryEarly`), which it soon is unless the process stopped in between, a
+  concurrent run left the retry behind or the checkpoint was rewound: until then the row is what keeps the process
+  from reacting to the event when it gets there.
   The exception is a process named in `Config.ProcessConcurrency`: its
   leader fires the retries of local events, because they hold up their
   instance. **Visible while it waits**: between the immediate attempts

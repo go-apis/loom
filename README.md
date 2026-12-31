@@ -966,7 +966,10 @@ operator settles it (`POST /effects/resolve` with what actually happened)
 and redrives (`POST /dead_letters/{id}/redrive`) — or both at once, with
 `"redrive": true` on the resolve. A redrive that fails keeps the letter,
 which then shows the latest error and classification. At-most-once, with loud ambiguity instead
-of silent duplicates. Undeclared effect keys are runtime errors — a typo
+of silent duplicates. The dead letter commits together with the process's
+progress past the event, so a crash leaves both or neither and one delivery is
+parked once. That holds for foreign events too: a parked one counts as
+processed, so redrive it; the bus delivering it again does nothing. Undeclared effect keys are runtime errors — a typo
 must not mint a fresh journal identity.
 
 `Client.QueryDeadLetters` lists parked deliveries by ascending ID.
