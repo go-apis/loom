@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -274,6 +275,120 @@ func TestMultiKeys(t *testing.T) {
 		_, _, err := s.fresh().Load(ctx, "Person", "default", before)
 		if err == nil || errors.Is(err, ErrKeysUnavailable) || strings.Count(err.Error(), "message authentication failed") != 2 {
 			t.Errorf("without the old key: %v", err)
+		}
+	})
+}
+
+// TestMultiKeysPanicKeepsTheLetter: an error of a wrapper that panics when it is asked what it is says nothing of the data key. The other wrappers are
+// asked. If none opens it, a dead letter is left as it is, with a private value that rests unsealed in it, until its key can be had.
+func TestMultiKeysPanicKeepsTheLetter(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		s := replacedClient(t, store, 100)
+		ctx := operator(t.Context(), "ada")
+		owner := s.keys.KeyWrapper
+		refuses := scripted(t, "x")
+		const plain = "Ada of " + trapped
+		// parked is a letter with two private values, one sealed and one that rests as it is.
+		parked := func(t *testing.T) (stream uuid.UUID, letter int64) {
+			evt := s.told(uuid.New(), trapped)
+			s.ok(s.park(ctx, "process:react", evt, errors.New("refused for "+trapped)))
+			pagingExec(t, s.db, `UPDATE loom_dead_letters SET envelope=$1`, fmt.Sprintf(
+				`{"service":"other","namespace":"default","aggregate_id":%q,"global_seq":%d,"type":"Told","schema_version":1,"data":{"tin":%q,"name":"Ada"}}`,
+				evt.AggregateID, evt.GlobalSeq, plain))
+			return evt.AggregateID, openLetters(t, s.Client)[0]
+		}
+		dismissed := func(t *testing.T, stream uuid.UUID, letter int64) {
+			t.Helper()
+			out, err := s.DismissDeadLetter(ctx, letter, "x")
+			if err != nil || out.Error != "refused for "+trapped && out.Error != "refused for [protected]" {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			opened, err := s.openEnvelope(ctx, s.db, out.Envelope, envelopeSealed(out.Envelope, sealedWhen{}))
+			if err != nil || opened.Data.(*tinTold).Tin != plain || strings.Contains(string(out.Envelope), trapped) {
+				t.Errorf("the record of %s lost a private value: %s, %v", stream, out.Envelope, err)
+			}
+		}
+		for _, method := range []string{"Is", "As", "Error", "Unwrap"} {
+			for _, itself := range []bool{false, true} {
+				moody := &scriptedKeys{KeyWrapper: refuses.KeyWrapper, err: &moodyError{panics: method, itself: itself}}
+				t.Run(moody.err.(*moodyError).name(), func(t *testing.T) {
+					s.t, s.keys.KeyWrapper = t, owner
+					stream, letter := parked(t)
+					for name, keys := range map[string]KeyWrapper{
+						"it is the first":  MultiKeys(moody, refuses),
+						"it is the last":   MultiKeys(refuses, moody),
+						"it is the only":   MultiKeys(moody),
+						"it is in another": MultiKeys(MultiKeys(refuses, moody), refuses),
+					} {
+						s.keys.KeyWrapper = keys
+						before := s.everything()
+						_, err := s.fresh().DismissDeadLetter(ctx, letter, "x")
+						if err == nil || !errors.Is(err, ErrKeysUnavailable) || strings.Contains(err.Error(), "no key opens") {
+							t.Errorf("%s: dismissed with %v", name, err)
+						}
+						if s.everything() != before {
+							t.Fatalf("%s: the store was changed", name)
+						}
+						if _, _, err := s.fresh().Load(ctx, "Person", "default", stream); !errors.Is(err, ErrKeysUnavailable) {
+							t.Errorf("%s: read with %v", name, err)
+						}
+					}
+					for name, keys := range map[string]KeyWrapper{
+						"the next":            MultiKeys(moody, owner),
+						"one after that":      MultiKeys(moody, refuses, owner),
+						"one after another":   MultiKeys(MultiKeys(moody, refuses), owner),
+						"one in another":      MultiKeys(moody, MultiKeys(refuses, owner)),
+						"the one ahead of it": MultiKeys(owner, moody),
+					} {
+						s.keys.KeyWrapper = keys
+						if state, _, err := s.fresh().Load(ctx, "Person", "default", stream); err != nil || state.(*tinState).Tins != trapped {
+							t.Errorf("%s has the key: %+v, %v", name, state, err)
+						}
+					}
+					// It can answer for some time first, and panic at any later question.
+					for from := 2; from <= 12; from++ {
+						for name, keys := range map[string]func(KeyWrapper) KeyWrapper{
+							"it is the first":  func(late KeyWrapper) KeyWrapper { return MultiKeys(late, refuses) },
+							"it is the last":   func(late KeyWrapper) KeyWrapper { return MultiKeys(refuses, late) },
+							"it is in another": func(late KeyWrapper) KeyWrapper { return MultiKeys(MultiKeys(refuses, late), refuses) },
+						} {
+							of := &moodyError{panics: method, itself: itself, from: from}
+							s.keys.KeyWrapper = keys(&scriptedKeys{KeyWrapper: refuses.KeyWrapper, err: of})
+							before := s.everything()
+							_, err := s.fresh().DismissDeadLetter(ctx, letter, "x")
+							if err == nil || s.everything() != before {
+								t.Fatalf("%s, %s: dismissed with %v", of.name(), name, err)
+							}
+							// What the caller gets has a text from before the last question.
+							if strings.Contains(err.Error(), "no key opens") || of.calls >= from && !errors.Is(err, ErrKeysUnavailable) {
+								t.Errorf("%s, %s: after %d calls the dismissal says %v", of.name(), name, of.calls, err)
+							}
+
+							of.calls = 0
+							_, err = s.keys.Unwrap(ctx, []byte(s.keyRow(stream)))
+							for range from + 1 {
+								for _, target := range []error{io.EOF, ErrKeysUnavailable} { // the first may be the question that it panics at
+									is := errors.Is(err, target)
+									if panicked := of.calls >= from; is != (panicked && target == ErrKeysUnavailable) {
+										t.Errorf("%s, %s: after %d calls errors.Is for %v: %t", of.name(), name, of.calls, target, is)
+									}
+								}
+								var other *refusalError
+								if errors.As(err, &other) || strings.Contains(err.Error(), "no key opens") {
+									t.Errorf("%s, %s: after %d calls: %v", of.name(), name, of.calls, err)
+								}
+							}
+							if method != "Error" && of.calls < from { // its text is asked for once
+								t.Errorf("%s, %s: it has not panicked", of.name(), name)
+							}
+						}
+					}
+					s.keys.KeyWrapper = MultiKeys(moody, owner)
+					s.fresh()
+					dismissed(t, stream, letter)
+					s.keys.KeyWrapper = owner
+				})
+			}
 		}
 	})
 }

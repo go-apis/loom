@@ -318,7 +318,16 @@ func testCancellation(l *lab) {
 	l.mustRun(worker.process) // it ignores SIGTERM
 	l.wantAlive(d, h, loom.ResourceRunning, "", nil)
 
-	// The deadline of a stop leaves time for SIGKILL.
+	// The deadline of a stop leaves time for SIGKILL. Stop waits for half of it, so it is short. A busy
+	// host can take most of it to read the process table a few times, so only the group's one process
+	// is looked up. The stops without a deadline read the whole table.
+	d.groupMembers = func(group int) ([]process, bool, error) {
+		p, found, err := lookupProcess(group)
+		if !found || err != nil {
+			return nil, err == nil, err
+		}
+		return []process{p}, true, nil
+	}
 	short, cancel = context.WithTimeout(l.Context(), 4*time.Second)
 	defer cancel()
 	if err := d.Stop(short, h); err != nil {

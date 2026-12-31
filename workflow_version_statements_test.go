@@ -322,8 +322,12 @@ func TestDeliveryStatements(t *testing.T) {
 						if from == "log" {
 							r.pay()
 						}
-						counted := &countedStorage{Storage: r.db}
-						whole := r.through(counted)
+						// Counted below the simulated clock, which stands still here. A client whose store is not
+						// on that clock takes the real time, and then the sweep once a minute (sweepAttemptsDue)
+						// comes a second time if that minute passes, or if the computer's clock is set back.
+						simulated := r.db.(*workflowTestStorage)
+						counted := &countedStorage{Storage: simulated.store}
+						whole := r.through(&workflowTestStorage{workflowTestSQL{counted, simulated.clock, simulated.sqlite}, counted})
 						if from == "log" {
 							r.step()
 						} else if err := r.deliver(seq+1, on); err != nil {

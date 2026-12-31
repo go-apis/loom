@@ -61,7 +61,7 @@ loom rewrap --db "$DSN" --from-kms "$OLD" --to-kms "$NEW" --dry-run  # must say:
 
 `--from-local` and `--to-local` take a local master key in hex, and `--sqlite FILE` a SQLite file. The services go on meanwhile: they read, and make new streams.
 If the last dry run finds data keys under the old key, an instance of before step 3 has made them. Find it, stop it, and do step 4 again. A second run changes only what
-came since the first. [What a rewrap does](../../README.md#what-a-rewrap-does) has the rest, also when one fails.
+came since the first. A run goes over the data keys once: one that is made or replaced meanwhile, by a shred and new data, may be left for the next run. [What a rewrap does](../../README.md#what-a-rewrap-does) has the rest, also when one fails.
 
 ### Step 5: the new key alone
 
@@ -84,8 +84,14 @@ Each step can be taken back by the deploy of the step before it. **Go back one s
 To be back **at the old key alone** after step 3 or later. The rewrap moves the data keys of all services in the database, so if several share it, each of them takes every step:
 
 1. Go back step by step to the deploy of step 2, with the old key first.
-2. When no instance of any of them is left that wraps with the new key, or that has the new key alone, rewrap the other way: `loom rewrap --from-kms "$NEW" --to-kms "$OLD"`, then with `--dry-run`. That
-   must find 0 "under the old key", which here is the one after `--from`, the new one.
+2. When no instance of any of them is left that wraps with the new key, or that has the new key alone, rewrap the other way. The last dry run must find 0 "under the old key", which here
+   is the one after `--from`, the new one:
+
+   ```sh
+   loom rewrap --db "$DSN" --from-kms "$NEW" --to-kms "$OLD"
+   loom rewrap --db "$DSN" --from-kms "$NEW" --to-kms "$OLD" --dry-run  # must say: under the old key 0
+   ```
+
 3. Deploy with the old key alone.
 
 ## What the calls to KMS cost
@@ -107,8 +113,9 @@ long between them. If the old key is in a far region, the call there takes the l
 | `--dry-run` | 1: Decrypt (old) | 2: Decrypt (old, refused), Decrypt (new) |
 | `loom rewrap` | 2: Decrypt (old), Encrypt (new) | 2: Decrypt (old, refused), Decrypt (new) |
 
-A run adds 1 Decrypt with the new key to check that it opens what it has wrapped. Hence **a whole step 4 with N data keys, all under the old key, takes 5N + 1 calls**: N for the
-first dry run, 2N + 1 for the rewrap, and 2N for the last dry run. A rewrap makes one call after the other, so it takes about 2N times
+A `loom rewrap` that wraps at least one data key adds 1 Decrypt with the new key, to check that it opens what it has wrapped. A dry run, or a run that finds all on the new key already, does not. Hence **a whole step 4 with N data keys, all under the old key, takes 5N + 1 calls**: N for the
+first dry run, 2N + 1 for the rewrap, and 2N for the last dry run. **Each data key that is on the new key before step 4 takes 6 calls**, 2 in each of the three, as do those
+that the services made since step 3. A rewrap makes one call after the other, so it takes about 2N times
 as long as one call.
 
 For money, Cloud KMS asked $0.03 for 10,000 operations with a symmetric key on 30 December 2026 ([prices](https://cloud.google.com/kms/pricing)). With 100,000 data
@@ -120,4 +127,4 @@ a rewrap stops, keeps what is done, and can run again.
 
 `TestKeyMove` in [`key_move_test.go`](../../internal/e2e/key_move_test.go) does this on PostgreSQL and SQLite, with local keys: each step and each way back
 with an instance of either side at the same time, a rewrap while instances read and write, what happens without step 2 and with a rewrap alone, and the
-numbers of calls above. No test calls a real KMS.
+numbers of calls above. `TestKeyMoveCommands` in [`rewrap_test.go`](../../cmd/loom/rewrap_test.go) runs each `loom rewrap` that is printed here. No test calls a real KMS.

@@ -6,8 +6,10 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"path/filepath"
+	"syscall"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -52,7 +54,8 @@ const rewrapPage = 500
 // It asks From first. What that opens is wrapped with To. What it refuses and To opens as its own is
 // passed over and not written, so a second run changes only what came since the first. A failure that passes
 // (ErrKeysUnavailable, the end of a context) is no refusal, and ends the run. So each key costs a call to From, and
-// then a Wrap or an Unwrap of To. Before the first key is stored To has to open what it has wrapped, which is one call more.
+// then a Wrap or an Unwrap of To. A dry run asks To only for what From refuses. Before the first key is stored To has to open what it has
+// wrapped, which is one call more for a run that wraps any.
 //
 // It reads the keys in pages, in the order of their primary key, and goes over them once, up to the last one that was
 // there when it began. It holds no connection while it asks a wrapper. A key that is made or replaced behind the page during the run
@@ -63,7 +66,7 @@ const rewrapPage = 500
 // It writes only over the key that it read. A stream that was shredded meanwhile stays so, and a key made since is left alone.
 //
 // It stops at the first failure. The error says the service, the namespace and the ID of the stream, and at which step it was. It never
-// has the text of what a wrapper answered, or the store when it was given a key, since that can have a key in it. It says only whether
+// has the text of what a wrapper or the store answered, since that can have a key in it, or a part of the connection string. It says only whether
 // the failure passes, and the code of the store. errors.Is and errors.As find the error itself: look at its text before you print it. The report has what was done until then, and that stays: run it again to go on. If the
 // context ended while a key was stored, that one may be done too.
 func RewrapKeys(ctx context.Context, cfg RewrapConfig) (RewrapReport, error) {
@@ -78,7 +81,7 @@ func RewrapKeys(ctx context.Context, cfg RewrapConfig) (RewrapReport, error) {
 	}
 	file, err := filepath.Abs(sqliteFile(sqliteDSN(cfg.SQLitePath)))
 	if err != nil {
-		return RewrapReport{}, fmt.Errorf("loom: rewrap: %w", err)
+		return RewrapReport{}, failedAt("loom: rewrap: the path of the SQLite file is not valid", err)
 	}
 	mode := "mode=rw" // which makes no file
 	if cfg.DryRun {
@@ -86,7 +89,7 @@ func RewrapKeys(ctx context.Context, cfg RewrapConfig) (RewrapReport, error) {
 	}
 	db, err := openSQLite((&url.URL{Scheme: "file", Path: file, RawQuery: mode}).String())
 	if err != nil {
-		return RewrapReport{}, fmt.Errorf("loom: rewrap: %w", err)
+		return RewrapReport{}, failedAt("loom: rewrap: open the SQLite file: "+storeSaid(err), err)
 	}
 	defer db.Close()
 	return rewrapKeys(ctx, &sqliteStorage{db: db}, cfg, rewrapPage)
@@ -115,13 +118,13 @@ func rewrapKeys(ctx context.Context, db dbConn, cfg RewrapConfig, page int) (Rew
 		return m.report, nil
 	}
 	if err != nil {
-		return m.report, fmt.Errorf("loom: rewrap: read the keys: %w", err)
+		return m.report, failedAt("loom: rewrap: read the keys: "+storeSaid(err), err)
 	}
 	var after *rewrapStream
 	for {
 		keys, err := keyPage(ctx, db, after, last, page)
 		if err != nil {
-			return m.report, fmt.Errorf("loom: rewrap: read the keys: %w", err)
+			return m.report, failedAt("loom: rewrap: read the keys: "+storeSaid(err), err)
 		}
 		for _, k := range keys {
 			if err := m.move(ctx, k); err != nil {
@@ -171,12 +174,14 @@ func (m *keyMove) move(ctx context.Context, k storedKey) error {
 	// A wrapper may work in what it is given, and use its answer again.
 	wrapped, err := m.To.Wrap(ctx, bytes.Clone(dek))
 	if err != nil {
+		err = answered(err)
 		return failedAt("wrap with the new key: "+keySaid(err), err)
 	}
 	wrapped = bytes.Clone(wrapped)
 	if !m.proven { // for example without the right to decrypt, no service could read what this stores
 		opened, err := m.To.Unwrap(ownKeyOnly(ctx), bytes.Clone(wrapped))
 		if err != nil {
+			err = answered(err)
 			return failedAt("the new key does not open what it has just wrapped: "+keySaid(err), err)
 		}
 		if subtle.ConstantTimeCompare(opened, dek) != 1 {
@@ -207,6 +212,7 @@ func (m *keyMove) open(ctx context.Context, wrapped []byte) ([]byte, error) {
 	if old == nil {
 		return bytes.Clone(dek), notEmpty(dek)
 	}
+	old = answered(old)
 	if ended := ctx.Err(); ended != nil {
 		old = errors.Join(old, ended)
 	}
@@ -217,11 +223,12 @@ func (m *keyMove) open(ctx context.Context, wrapped []byte) ([]byte, error) {
 	if err == nil {
 		return nil, notEmpty(dek)
 	}
-	if !passes(err) && ctx.Err() == nil {
+	if err = answered(err); !passes(err) && ctx.Err() == nil {
 		// An older key of a MultiKeys may have it, which is no more to be kept than that of From.
 		if dek, err = m.To.Unwrap(ctx, bytes.Clone(wrapped)); err == nil {
 			return bytes.Clone(dek), notEmpty(dek)
 		}
+		err = answered(err)
 	}
 	return nil, failedAt("neither key opens it: the old one: "+keySaid(old)+"; the new one: "+keySaid(err), old, err)
 }
@@ -237,7 +244,7 @@ func failedAt(text string, causes ...error) error { return &rewrapError{text, ca
 func (e *rewrapError) Error() string   { return e.text }
 func (e *rewrapError) Unwrap() []error { return e.causes }
 
-// keySaid tells what kind of failure a wrapper answered, without its text.
+// keySaid tells what kind of failure a wrapper answered, without its text. Give it what answered made of that.
 func keySaid(err error) string {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -250,10 +257,12 @@ func keySaid(err error) string {
 	return "it refuses (its text is withheld, as it may have a key)"
 }
 
-// storeSaid is keySaid for a store that was given a key.
+// storeSaid is keySaid for a store. It can repeat a key that it was given, and its driver the connection string or the path.
 func storeSaid(err error) string {
 	var pg *pgconn.PgError
 	var lite *modernsqlite.Error
+	var dns *net.DNSError
+	var system syscall.Errno
 	switch {
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		return keySaid(err)
@@ -261,8 +270,12 @@ func storeSaid(err error) string {
 		return "the store refuses with SQLSTATE " + pg.Code
 	case errors.As(err, &lite):
 		return fmt.Sprintf("the store refuses with SQLite code %d", lite.Code())
+	case errors.As(err, &dns):
+		return "the name of the store's host cannot be resolved"
+	case errors.As(err, &system): // a text of a fixed list
+		return "the store cannot be reached: " + system.Error()
 	}
-	return "the store failed (its text is withheld, as it may have a key)"
+	return "the store failed (its text is withheld, as it may have a key or a part of the connection string)"
 }
 
 // notEmpty keeps a wrapper that answers nothing, and no error, from passing for a key under the new master.

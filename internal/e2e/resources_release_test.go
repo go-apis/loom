@@ -193,7 +193,9 @@ func TestRestartStopsThenStartsTheNextAttempt(t *testing.T) {
 		if second.Outside == first.Outside {
 			t.Fatalf("both are %s", first.Outside)
 		}
-		if got := h.backend.log(); got != "start stop start" {
+		// The sweep that a controller begins with may list the instances just before the first start,
+		// and read the attempts just after it. Then it has that one probed, once.
+		if got := h.backend.log(); got != "start stop start" && got != "start alive stop start" {
 			t.Fatalf("calls: %s", got)
 		}
 		h.backend.mu.Lock()
