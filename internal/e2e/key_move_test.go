@@ -426,6 +426,14 @@ func moveCosts(m *keyMove) {
 	asks("the rewrap", calls{0, n, 0}, calls{n, 1, 0}, func() { m.rewrap(m.old, m.new, false, loom.RewrapReport{Rewrapped: n}) })
 	asks("the last dry run", calls{0, n, n}, calls{0, n, 0}, func() { m.rewrap(m.old, m.new, true, loom.RewrapReport{OnTarget: n}) })
 	asks("a rewrap of what is done", calls{0, n, n}, calls{0, n, 0}, func() { m.rewrap(m.old, m.new, false, loom.RewrapReport{OnTarget: n}) })
+	// The whole of step 4: 5 for each that it moves, 6 for each that was done, and 1.
+	m.oldAlone().makes()
+	m.oldAlone().makes()
+	asks("step 4 with 2 to move and n done", calls{0, 3 * (n + 2), 3*n + 2}, calls{2, 3*n + 3, 0}, func() {
+		m.rewrap(m.old, m.new, true, loom.RewrapReport{UnderOld: 2, OnTarget: n})
+		m.rewrap(m.old, m.new, false, loom.RewrapReport{Rewrapped: 2, OnTarget: n})
+		m.rewrap(m.old, m.new, true, loom.RewrapReport{OnTarget: n + 2})
+	})
 	asks("a stream of the new key, the old one first", calls{0, 1, 1}, calls{0, 1, 0}, read(m.oldFirst))
 	asks("a stream of the new key, the new one first", calls{}, calls{0, 1, 0}, read(m.newFirst))
 	asks("a stream of the new key, and that alone", calls{}, calls{0, 1, 0}, read(m.newAlone))

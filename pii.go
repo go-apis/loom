@@ -754,13 +754,13 @@ func (r *rewrap) look(ctx context.Context, db *pgxpool.Pool, turn bool) error {
 			// asked, and to opens keys of both. Wrapped once more it is right in each case.
 			known, again := r.to.Unwrap(ctx, bytes.Clone(k.wrapped))
 			if again != nil {
-				return fmt.Errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", k.service, k.namespace, k.id, err)
+				return errorf("loom: rewrap %s/%s/%s: unwrap with old keys: %w", k.service, k.namespace, k.id, err)
 			}
 			dek = known
 		}
 		w, err := r.to.Wrap(ctx, dek)
 		if err != nil {
-			return fmt.Errorf("loom: rewrap %s/%s/%s: wrap with new keys: %w", k.service, k.namespace, k.id, err)
+			return errorf("loom: rewrap %s/%s/%s: wrap with new keys: %w", k.service, k.namespace, k.id, err)
 		}
 		w = bytes.Clone(w)
 		// Only over the key that was read: a Shred may have erased it since, and

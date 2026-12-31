@@ -1331,7 +1331,8 @@ wrote, nor could any after a rollback.
 
 After step 3, the old key alone is safe again only once a rewrap the other way has moved the data keys back.
 
-**What it costs in calls to KMS**: step 4 takes 5 for each data key, 2 of them for the rewrap itself. From step 3 until a data key is moved, each instance that opens it
+**What it costs in calls to KMS**: step 4 with its two dry runs takes 5 for each data key that it moves and 6 for each that is on the new key already, 2 of them for the rewrap itself, and
+1 more for a run that moves any. From step 3 until a data key is moved, each instance that opens it
 makes 2 calls instead of 1. The [runbook](docs/notes/key-move.md) has the details of each step, of the way back and of the cost.
 
 ### What a rewrap does
@@ -1346,14 +1347,15 @@ counts those under the old key.
   without an error does not say that nothing needs the old master. The last dry run of [step 4](#move-to-another-master) does.
 - **It stops at the first failure**, names the service, the namespace and the ID of the stream, and keeps what is done. If a key service cannot answer, that is a
   failure too, and never taken for the wrong key.
-- **It never prints a key.** The text of an error of a `KeyWrapper` can have one, and Loom cannot recognise it, so the error of a run leaves that text out. It says the step
-  that failed, whether the failure passes, and the code of the store. The command adds the status of Cloud KMS, such as `PermissionDenied`. In a program `errors.Is` and `errors.As` find the
+- **It never prints a key.** The text of an error of a `KeyWrapper` can have one, and Loom cannot recognise it, so the error of a run leaves that text out. Nor does it have the text of the database driver, which can repeat the connection string. It says the step
+  that failed, whether the failure passes, and the code of the store or why it cannot be reached. The command adds the status of Cloud KMS, such as `PermissionDenied`. In a program `errors.Is` and `errors.As` find the
   original error: look at its text before you print it. The error of `loom.Rewrap` still has that text, as in earlier releases.
 - **It writes only over the key that it read.** A stream that was shredded meanwhile stays shredded, and a newer key is not overwritten.
 - **Give it wrappers that open the keys of one master each**, `LocalKeys` or `gkms.Keys`, and not the `MultiKeys` of the service. A key that both open
   counts as under the old one. With a `MultiKeys` as `From` each run would wrap every key again, and no dry run would get to 0. As `To`
   it does no harm: what only an older key of it opens is not on the target. With `To` as a wrapper of your own that opens keys of several masters, those that `From` refuses count as moved.
-- Each key costs a call to the old key and then one to the new. Before it stores the first one, a run checks that the new key opens what it has wrapped.
+- **Calls for each data key**: a rewrap makes 2, one to the old key and then one to the new. A dry run makes 1 for one under the old key, and 2 for one that is on the new key already.
+  A rewrap that wraps any makes 1 more: before it stores the first one, it checks that the new key opens what it has wrapped.
 
 `loom.Rewrap` is for PostgreSQL only and has no dry run. It wraps every key again each time and remembers each until it ends, so its memory grows with their number. For
 that it goes over the keys until it has wrapped every one of them itself, also if streams are shredded and written again meanwhile. If it ends without an error when
@@ -1376,6 +1378,8 @@ keys, err := gkms.NewMulti(ctx, names[0], names[1:]...)
 - **A failure that passes does not**: the key service is unavailable or too slow, a quota is used up, the context has ended. It is
   returned as it is, so `errors.Is(err, loom.ErrKeysUnavailable)`, or the error of the context, says that a later try can
   succeed. While one KMS is down, a data key of a wrapper after it does not open either, unless it is cached.
+- **An error that panics when it is asked what it is** is no refusal either. The next wrapper is asked, and if none opens the data key the error is
+  `loom.ErrKeysUnavailable`, so that nothing is taken for erased.
 - **A `KeyWrapper` of your own** tells the two apart by adding `loom.ErrKeysUnavailable` to an error that passes:
   `fmt.Errorf("mykms: %w: %w", loom.ErrKeysUnavailable, err)`. One that does not still works, but its outage reads like a refusal.
 - Each data key of an older master costs a refused call to every wrapper before it, once per stream and process.

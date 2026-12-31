@@ -609,3 +609,56 @@ func rewrapStores(t *testing.T, store e2e.ResourceStore) {
 		t.Errorf("a file was made: %v", err)
 	}
 }
+
+// TestRewrapPanicIsNoRefusal: what a rewrap asks of the errors of its wrappers is asked in a guard, and one that panics ends the run like an outage.
+func TestRewrapPanicIsNoRefusal(t *testing.T) {
+	e2e.ResourceStores(t, func(t *testing.T, store e2e.ResourceStore) {
+		m := moving(t, store, 2)
+		before := m.rows()
+		third := testMaster(t, "t")
+		for _, method := range []string{"Is", "As", "Error", "Unwrap", unguarded} {
+			for at := range 20 { // at once, or from a later question on, each also with itself
+				moody := &moodyError{panics: method, itself: at%2 == 1, from: at / 2}
+				for name, sides := range map[string][2]KeyWrapper{
+					"the old key":           {answers{KeyWrapper: m.old, unwrap: moody}, m.new},
+					"the new key":           {third, answers{KeyWrapper: m.new, unwrap: moody}},
+					"the new key wraps":     {m.old, answers{KeyWrapper: m.new, wrap: moody}},
+					"the new key, its own":  {m.old, answers{KeyWrapper: m.new, unwrap: moody}},
+					"the first of the new":  {third, MultiKeys(answers{KeyWrapper: m.new, unwrap: moody}, third)},
+					"the second of the old": {MultiKeys(third, answers{KeyWrapper: m.old, unwrap: moody}), third},
+				} {
+					moody.calls = 0
+					got, err := m.run(sides[0], sides[1], false)
+					if err == nil || got != (RewrapReport{Failed: 1}) || strings.Contains(err.Error(), "refused by") {
+						t.Errorf("%s, %s: %+v, %v", name, moody.name(), got, err)
+						continue
+					}
+					// Until it panics it answers, and refuses. That one method never does without a guard.
+					if panicked := method != unguarded && moody.calls >= max(moody.from, 1); panicked && !errors.Is(err, ErrKeysUnavailable) {
+						t.Errorf("%s, %s: %v", name, moody.name(), err)
+					}
+				}
+				// The new key opens them: only an old key that has refused without a panic has the run go on to it.
+				moody.calls = 0
+				got, err := m.run(answers{KeyWrapper: third, unwrap: moody}, m.old, false)
+				if panicked := method != unguarded && moody.calls >= max(moody.from, 1); panicked {
+					if err == nil || got.Failed != 1 || !errors.Is(err, ErrKeysUnavailable) {
+						t.Errorf("the new key opens, %s: %+v, %v", moody.name(), got, err)
+					}
+				} else if err != nil || got != (RewrapReport{OnTarget: 2}) {
+					t.Errorf("the new key opens, %s, which did not panic: %+v, %v", moody.name(), got, err)
+				}
+				if store.DB != nil && method != unguarded && at < 2 {
+					for _, sides := range [][2]KeyWrapper{{answers{KeyWrapper: m.old, unwrap: moody}, m.new}, {m.old, answers{KeyWrapper: m.new, wrap: moody}}} {
+						if n, err := Rewrap(t.Context(), store.DB, sides[0], sides[1]); err == nil || n != 0 {
+							t.Errorf("Rewrap, %s: %d, %v", moody.name(), n, err)
+						}
+					}
+				}
+			}
+		}
+		if !maps.Equal(m.rows(), before) {
+			t.Error("a key was written")
+		}
+	})
+}
