@@ -370,8 +370,8 @@ In this order, for the service that goes back: here `orders`, so put its name in
 ### Fixed
 
 - **A list that is stored as `null` where the type promises one is served as an empty list**, over GraphQL and MCP: a required list of a nested type, and a list in a
-  list. A Go slice without a value is stored as `null`. GraphQL answered `Cannot return null for non-nullable field` and left out the object around the list, or all that holds
-  it, and MCP refused the read. `v0.203.1` has this repair for the required list, and the releases from `v0.204.0` to `v0.227.0` do not.
+  list, also in the rows of a series. A Go slice without a value is stored as `null`. GraphQL answered `Cannot return null for non-nullable field` and gave `null` for the
+  nearest thing around the list that may be null, and MCP refused the read. `v0.203.1` has this repair for the required list, and the releases from `v0.204.0` to `v0.227.0` do not.
 - **A dispatch that is rolled back no longer costs an event type its release floor.** If one dispatch appended a new
   event type twice and then failed, or was only planned, the client took the floor as recorded and never wrote it, so
   an older build could start on events that it does not know. This was so since `v0.101.0`. A client now remembers a floor

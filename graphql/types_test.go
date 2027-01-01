@@ -255,6 +255,8 @@ type sampleWithList struct {
 	Rows  [][]string       `json:"rows"`
 }
 
+func (*sampleWithList) LoomSeries() string { return "SamplePoint" }
+
 type sampleListNested struct {
 	Label   string     `json:"label"`
 	Suburbs []string   `json:"suburbs"`
@@ -270,9 +272,14 @@ func TestNestedNullListServesEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	point, err := b.seriesObjectFor(&loom.SeriesDef{Name: "SamplePoint", New: func() loom.SeriesRow { return &sampleWithList{} }})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var doc map[string]any
 	schema, err := gql.NewSchema(gql.SchemaConfig{Query: gql.NewObject(gql.ObjectConfig{Name: "Query", Fields: gql.Fields{
-		"row": {Type: obj, Resolve: func(gql.ResolveParams) (any, error) { return doc, nil }},
+		"row":   {Type: obj, Resolve: func(gql.ResolveParams) (any, error) { return doc, nil }},
+		"point": {Type: point, Resolve: func(gql.ResolveParams) (any, error) { return doc, nil }},
 	}})})
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +298,7 @@ func TestNestedNullListServesEmpty(t *testing.T) {
 			if err := json.Unmarshal([]byte(c.stored), &doc); err != nil {
 				t.Fatal(err)
 			}
-			res := gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { label suburbs bands other } rows } }"})
+			res := gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { label suburbs bands other } rows } point { place { label suburbs bands other } rows } }"})
 			if c.want == "" {
 				res = gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { suburbs } } }"})
 				if len(res.Errors) == 0 {
@@ -302,7 +309,7 @@ func TestNestedNullListServesEmpty(t *testing.T) {
 			if len(res.Errors) > 0 {
 				t.Fatalf("errors: %v", res.Errors)
 			}
-			if got, _ := json.Marshal(res.Data); string(got) != `{"row":`+c.want+`}` {
+			if got, _ := json.Marshal(res.Data); string(got) != `{"point":`+c.want+`,"row":`+c.want+`}` {
 				t.Fatalf("got %s, want %s", got, c.want)
 			}
 			if after, _ := json.Marshal(doc); !jsonEqual(t, string(after), c.stored) {
