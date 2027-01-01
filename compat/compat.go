@@ -48,11 +48,9 @@ func Compare(old, next []*schema.Schema) (Report, error) {
 		return Report{}, fmt.Errorf("candidate: %w", err)
 	}
 	r := Report{Changes: []Change{}}
-	ids := maps.Clone(a.decls)
-	maps.Copy(ids, b.decls)
-	for id := range ids {
+	emitter := func(id string) finding {
 		var impact []string
-		emit := func(path string, level Severity, rule, before, after string) {
+		return func(path string, level Severity, rule, before, after string) {
 			if impact == nil {
 				nodes := map[string]bool{}
 				a.downstream(id, nodes)
@@ -68,6 +66,11 @@ func Compare(old, next []*schema.Schema) (Report, error) {
 				r.Breaking = true
 			}
 		}
+	}
+	ids := maps.Clone(a.decls)
+	maps.Copy(ids, b.decls)
+	for id := range ids {
+		emit := emitter(id)
 		x, had := a.decls[id]
 		y, has := b.decls[id]
 		switch {
@@ -78,6 +81,13 @@ func Compare(old, next []*schema.Schema) (Report, error) {
 		default:
 			compareDeclaration(x, y, emit)
 		}
+	}
+	workflows := maps.Clone(a.workflows)
+	maps.Copy(workflows, b.workflows)
+	for id := range workflows {
+		x, had := a.workflows[id]
+		y, has := b.workflows[id]
+		compareWorkflow(x, y, had, has, emitter(id))
 	}
 	slices.SortFunc(r.Changes, func(x, y Change) int {
 		return cmp.Or(
@@ -107,6 +117,9 @@ func compareDeclaration(x, y declaration, emit finding) {
 		} else {
 			emit("", Additive, "event_reactivated", "", "")
 		}
+	}
+	if x.ledger != nil && y.ledger != nil {
+		compareLedger(x.ledger, y.ledger, emit)
 	}
 	diffSet(x.values, y.values, "enum_value", emit)
 	diffSet(x.emits, y.emits, "emission", emit)

@@ -48,6 +48,9 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 	scope := "service=$1 AND namespace=$2 AND global_seq>$3 AND global_seq<=$4"
 	args := []any{c.reg.Service, r.Namespace, int64(0), r.Sequence}
 	if r.Aggregate != "" {
+		if err := c.reg.notForLedgers("history", r.Aggregate, hasNoState); err != nil {
+			return HistoricalState{}, err
+		}
 		a := c.reg.aggregateDef(r.Aggregate)
 		if a == nil || a.NewState == nil {
 			return HistoricalState{}, fmt.Errorf("loom: unknown aggregate %q", r.Aggregate)
@@ -110,7 +113,7 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 		}
 		for _, event := range events {
 			args[2] = event.GlobalSeq
-			event, err = reader.decodeEvent(event)
+			event, err = reader.decodeEvent(ctx, event)
 			if err != nil {
 				return HistoricalState{}, err
 			}
@@ -149,7 +152,7 @@ func (c *Client) InspectHistory(ctx context.Context, r HistoryRequest) (Historic
 func (c *Client) historyReader() *Client {
 	reader := &Client{
 		reg: c.reg, pool: c.pool, keys: c.keys, archiveStore: c.archiveStore,
-		deks: make(map[string][]byte), keyHomes: make(map[string]string),
+		deks: make(map[string]*dataKey), keyHomes: make(map[string]string),
 	}
 	if limit := c.ArchiveCacheStats().Limit; limit > 0 {
 		reader.archiveCache.init(limit, 0)
@@ -171,7 +174,7 @@ func (c *Client) beginHistory(ctx context.Context) (Tx, error) {
 	}
 	tx, err := store.(*sqliteStorage).db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, translateSQLiteErr(err)
 	}
 	return &sqliteTx{tx: tx, state: &sqliteTxState{}}, nil
 }
@@ -205,6 +208,9 @@ func (c *Client) checkProjectionHistory(ctx context.Context, q querier, ns strin
 	var aggregates []string
 	for _, a := range c.reg.Aggregates {
 		aggregates = append(aggregates, a.Name)
+	}
+	for _, l := range c.reg.Ledgers { // each step of a transfer has the next version
+		aggregates = append(aggregates, l.Name)
 	}
 	owners, names := c.typeIn("aggregate_type", 4, aggregates)
 	subscribed, types := c.typeIn("type", 5, p.Events)

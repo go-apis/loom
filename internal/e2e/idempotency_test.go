@@ -46,7 +46,7 @@ func TestAnIdempotencyKeyRunsACommandOnce(t *testing.T) {
 		}
 		return len(log)
 	}
-	// PostLedgerEntry appends: twice is two entries, the case a key is for
+	// a key is for a command that does its work again when it is repeated
 	raise := func(id uuid.UUID) *billinggen.RaiseInvoice {
 		return &billinggen.RaiseInvoice{CommandBase: loom.CommandBase{AggregateID: id, Namespace: "acme"}, CustomerId: uuid.New(), AmountCents: 100, Currency: "USD"}
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/go-apis/loom"
+	"github.com/go-apis/loom/internal/panics"
 	"github.com/go-apis/loom/mesh"
 )
 
@@ -144,6 +145,10 @@ func (s *LoopScenario) Instance(aggregate, namespace string, id uuid.UUID) *Loop
 	for _, a := range s.reg.Aggregates {
 		if a.Name == aggregate {
 			s.def, s.ns, s.id = a, namespace, id
+			// a new instance: what is declared @in another version is not its
+			def := *a
+			def.Look = s.look // the registry need not have one wired
+			s.def = def.ForVersion(max(a.Version, 1))
 			return s
 		}
 	}
@@ -454,7 +459,7 @@ func (s *LoopScenario) lookAt(now time.Time, clockDriven bool) *LoopScenario {
 func (s *LoopScenario) call(ctx context.Context) (cmds []loom.Command, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			cmds, err = nil, fmt.Errorf("loomtest: the look panicked: %v", r)
+			cmds, err = nil, fmt.Errorf("loomtest: the look panicked: %s", panics.Text(r))
 		}
 	}()
 	return s.look(ctx)

@@ -70,7 +70,7 @@ func TestArchitectureRuntime(t *testing.T) {
 func TestArchitectureIndependentPackages(t *testing.T) {
 	// These implementation packages do not own runtime state or use each
 	// other. Keep their imports limited to the standard library.
-	for _, name := range []string{"postgres", "sqlite", "retry", "telemetry", "resourceid"} {
+	for _, name := range []string{"postgres", "sqlite", "retry", "telemetry", "resourceid", "panics"} {
 		path := module + "/internal/" + name
 		deps := list(t, "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", path)
 		if len(deps) != 1 || deps[0] != path {
@@ -117,12 +117,14 @@ func TestWorkflowT01ClaimantOpenerBoundary(t *testing.T) {
 }
 
 // Only tests may open a client on a simulated clock: no source of any package
-// that a service can import names the opener, or the field it sets.
+// that a service can import names the opener, or the field it sets. A replay
+// runs on one, cannot be started, and is opened by loomtest alone.
 func TestSimulatedClockStaysInTests(t *testing.T) {
 	allowed := map[string]bool{
 		module + "/internal/faultschedule/claimant.go": true, // declares it
 		module + "/clock.go":                           true, // runnerClock, unexported
 		module + "/workflow_test_client.go":            true, // registers it
+		module + "/replay_run.go":                      true, // a replay's client
 	}
 	for _, path := range list(t, "-f", `{{range .GoFiles}}{{$.ImportPath}}/{{.}}{{"\n"}}{{end}}`, "./...") {
 		if allowed[path] {
@@ -132,7 +134,11 @@ func TestSimulatedClockStaysInTests(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"OpenController", "RegisterControllerOpener", "newSimulatedClient", "runnerClock{"} {
+		names := []string{"OpenController", "RegisterControllerOpener", "newSimulatedClient", "runnerClock{", "newReplayClient"}
+		if path != module+"/loomtest/replay.go" {
+			names = append(names, "replay.Open[", "replay.Open(")
+		}
+		for _, name := range names {
 			if strings.Contains(string(source), name) {
 				t.Errorf("%s uses %s outside the tests", path, name)
 			}

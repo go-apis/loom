@@ -16,6 +16,6 @@ func NewRegistry() *loom.Registry {
 	impl.Invoice(&Invoice{})
 	impl.Payee(&Payee{})
 	impl.Contact(&Contact{})
-	impl.LedgerEntry(&LedgerEntry{})
+	impl.PaymentTerms(&PaymentTerms{})
 	return loomgen.NewRegistry(impl)
 }

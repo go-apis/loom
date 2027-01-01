@@ -128,11 +128,15 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
 
 ## P1 — workflow evolution, messaging and operations
 
-- [ ] **W09 — Workflow definition versioning and migration** (G01, T04). Record
+- [x] **W09 — Workflow definition versioning and migration** (G01, T04a). Record
   the decision version with the frozen plan. Resume a pre-upgrade fixture on
   compatible code, or require a versioned migration with an audit trail. Compare
   next commands, deadlines and repair IDs on upgrade and rollback. If no handler
   is compatible, hold visibly rather than silently changing the plan.
+  [ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)
+  has the design, accepted on 2026-12-26. V01–V10 are built, and V10 is T04b.
+  See the [guide](workflow-versions.md) and the
+  [acceptance](../measurements/workflow-versions/README.md).
 - [ ] **W10 — Signals and authorised start on signal** (W04). Route a durable
   observation to a running instance. Only explicitly authorised signal types
   may create an instance atomically with its first observation. Race two initial
@@ -155,19 +159,26 @@ Build on [loops and waits](../adr/0012-a-loop-is-declared-per-aggregate-and-a-wa
   with controlled time, competing claimants, restart points and dropped, delayed,
   duplicated or reordered messages. Print the seed and trace; replay a failing
   schedule with the same outcome. Run the existing single-stage cases first.
-- [ ] **T02 — Group and provider conformance** (G04, T01). Exercise crash before
+- [x] **T02 — Group and provider conformance** (G04, T01). Exercise crash before
   send, accepted-but-unacknowledged, stuck job, lost finish, conflicting finish,
   old lease, version skew and feed replay. Test multiple groups on both stores.
   Count expected vs executed cases. Assert no orphan, duplicate decision or
   cross-namespace effect. Keep real provider compatibility tests separate.
-- [ ] **T03 — Workflow scale baseline** (G05, T01). Measure 5/20/100 children,
+- [x] **T03 — Workflow scale baseline** (G05, T01). Measure 5/20/100 children,
   10,000 active instances, duplicate bursts, competing PostgreSQL workers,
   backlog drain after restart and status reads. Compare with the single-turn
   baseline. Report throughput, p50/p95/p99 wake latency, allocations, database
   writes per transition and oldest due age. Assert final counts before timing claims.
-- [ ] **T04 — Replay without live effects** (W05, T01). Extend [fork and compare](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md)
-  with explicit isolation for unrecorded calls. Compare policy revisions on the
-  same permitted fixture and prove zero live submits, notifications or deployments.
+- [x] **T04a — Isolated replay** (W05, T01). The first part of T04, before W09.
+  Extend [fork and compare](../adr/0018-a-run-is-forked-and-re-run-from-a-step.md)
+  with explicit isolation for unrecorded calls. Load a recorded instance into an
+  empty store and prove zero live submits, notifications or deployments.
+  See [replay a captured instance](instance-replay.md).
+- [x] **T04b — Compare policy revisions** (T04a, W09). The rest of T04, which is
+  done with it. Replay a finished operation with another policy revision on the
+  same permitted fixture. List each child whose next command differs, and
+  dispatch nothing. See
+  [compare two policy revisions](instance-replay.md#compare-two-policy-revisions).
 
 ## P2 — recurring workflows
 
@@ -284,3 +295,11 @@ G05: [#291 — implementation, tests and review](https://github.com/go-apis/loom
 
 <!-- shipped:T01 -->
 T01: [#295 — implementation, tests and review](https://github.com/go-apis/loom/pull/295).
+
+<!-- shipped:T02 -->
+T02: [#297 — implementation, tests and review](https://github.com/go-apis/loom/pull/297).
+
+<!-- shipped:T03 -->
+T03: [results](../measurements/workflow-scale.md), [tests](../../workflow_t03_test.go) and
+[benchmarks](../../workflow_t03_bench_test.go), with a plan of 300 children. Its target is met:
+p95 from a dependency finishing to the next child starting, when a slot is free, is under 1 s on PostgreSQL.

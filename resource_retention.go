@@ -101,11 +101,9 @@ func (c *Client) resourceArchived(ctx context.Context, tx Tx, key ResourceKey) (
 // anything or is ending, whatever installation or schema it was opened under.
 // Otherwise it archives the attempts. It runs first in the deletion's
 // transaction: the instance's lock keeps a look from opening another attempt
-// until that commits. A store without the tables has nothing to refuse for.
+// until that commits. A store without the tables has nothing to refuse for, and
+// the caller has asked whether they are there.
 func (c *Client) deleteStreamResources(ctx context.Context, tx Tx, namespace string, id uuid.UUID) error {
-	if kept, err := resourcesKept(ctx, tx); err != nil || !kept {
-		return err
-	}
 	for _, a := range c.reg.Aggregates {
 		if len(a.Resources) == 0 {
 			continue

@@ -58,14 +58,21 @@ var errArchiveBlockChecksum = errors.New("loom: archive block size or checksum m
 func (c *Client) readBlock(ctx context.Context, id [32]byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
 	defer cancel()
-	r, err := c.archiveStore.Open(ctx, blockKey(id))
+	// cachedBlock calls this in a goroutine of its own, where no caller could catch a panic.
+	block, err := shielded(ctx, c.log, "the ArchiveStore", func() ([]byte, error) {
+		r, err := c.archiveStore.Open(ctx, blockKey(id))
+		if err != nil {
+			return nil, errorf("loom: read archive block: %w", err)
+		}
+		defer r.Close()
+		block, err := io.ReadAll(io.LimitReader(r, maxBlock+1))
+		if err != nil {
+			return nil, errorf("loom: download archive block: %w", err)
+		}
+		return block, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("loom: read archive block: %w", err)
-	}
-	defer r.Close()
-	block, err := io.ReadAll(io.LimitReader(r, maxBlock+1))
-	if err != nil {
-		return nil, fmt.Errorf("loom: download archive block: %w", err)
+		return nil, err
 	}
 	if len(block) > maxBlock || sha256.Sum256(block) != id {
 		return nil, errArchiveBlockChecksum
@@ -143,6 +150,15 @@ func (c *Client) openArchivePacked(seq int64, ref archiveRef, sealed []byte) ([]
 // by PreviewRetention. No hot or restored event is eligible. Each block
 // is verified independently. A retry skips all committed references.
 func (c *Client) OffloadArchives(ctx context.Context, aggregate string) (int, error) {
+	ctx, leave, err := c.enter(ctx, "offload archives")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+	return c.offloadArchives(ctx, aggregate)
+}
+
+func (c *Client) offloadArchives(ctx context.Context, aggregate string) (int, error) {
 	if c.retentionDryRun {
 		return 0, errors.New("loom: retention is in dry-run mode")
 	}

@@ -58,3 +58,104 @@ The Context section describes hand-edits to `registry_gen.go` to fix collisions.
 As of v0.95.0 (ADR 0008 amendment, 2026-11-19), `registry_gen.go` is no longer
 written, and the suffix logic is built into the generator itself. No hand-edits
 are needed.
+
+## Amendment 2026-12-28 — each declaration has a binding method of its own
+
+The rule covered an aggregate or a record that holds the name, and nothing
+else that can. `Impl` has the field `Look` when the schema has a `@loop`, and
+`Upcasts` and `CommandUpcasts` when it has upcasts, and Go allows no method
+beside a field of the same name. Two reactors can export to one name
+(`process x` and `projection x`), and the name with its kind can be taken as well
+(`process look` and `aggregate LookProcess` beside a `@loop`).
+
+- One function (`names`, gen/names.go) chooses the name of each binding method
+  with all others in view. The kind is appended when a field, an owner or a
+  reactor declared before it holds the name, and then a number if that is taken
+  too: `LookProcess2`. An owner with the name of a field gets its kind likewise
+  (`UpcastsAggregate`).
+- The interface keeps the declared name: a policy and a process make
+  `<Name>Reactions`, a projection makes `<Name>Folds`. Two that would make the
+  same one are [refused](#pairs-that-are-refused).
+- The stub's type takes the new name only if its package has the old one. With
+  `layout: folders` each kind is a package, so `processes.Item` and
+  `projections.Item` stay. In the flat layout all stubs are one package. There it
+  takes the new name beside another reactor, a field or an owner with commands
+  (`FleetStallProcess`).
+- Each stub has a file of its own. It is the declared name in lower case, as
+  always, unless a file before it has that name: that of another stub in the
+  package, or in the flat layout `registry.go` or the file of a field of `Impl`.
+  Then it is the name of the type (`fleetstallprocess.go`), or the declared name
+  and a number (`shiporder_2.go`). A wire file is named after it. `loom generate`
+  leaves the files that a service has, and writes a stub only if nothing declares
+  its type.
+- The runner keeps the declared name. A schema that compiled before keeps every
+  name.
+
+### Pairs that are refused
+
+`loom generate` never deletes the code of a declaration that is removed from the schema. If another
+declaration then takes the name that the removed one had, that code is bound to it. It
+compiles if both react to the same events, and the wrong business action runs, with no error. So
+`loom generate` refuses two reactors of which one would take a name of the other
+once that is gone:
+
+- two processes, two policies, or a process and a policy with one exported name: `shipOrder` and
+  `ship_order`, or `policy x` and `process x`. Likewise two `@fold` projections;
+- two of which one has the name that the other gets with its kind: `process lookProcess` beside
+  `process look` and a `@loop`, `process itemProcess` beside `process item` and `aggregate Item`;
+- in the flat layout, a process and a policy of one name beside a record or an aggregate without
+  commands that has the name too: `policy bare`, `process bare` and `record Bare`. One type implements the
+  record and the policy there, and the process would take it over.
+
+A process and a policy of one name are fine beside an aggregate with commands or a field of `Impl` of that name
+(`policy item` and `process item` beside `aggregate Item`): each has a name of its own, which stays when the other goes.
+
+The error names both. Rename one. `v0.223.0` generated two methods or two interfaces of one name for each of these, in every
+layout, so no service that compiled has such a pair. A projection's folds have another form than
+reactions, so `process x` and `projection x` are not mistaken for each other. Nor are names
+that differ in case only, as `shipOrder` and `shiporder`: they are two names in Go too.
+
+### Names and types that Go refuses
+
+The check proves a schema, not that Go accepts every name and type in it. Where the
+schema language allows something that Go does not, `loom generate` writes Go that
+`go build` refuses: two names that become one, a file name that Go ignores, a field
+whose name begins with a digit once its underscore is gone, or a type that holds
+itself without a list or an optional. That shows when the service is built, not
+while it runs, with the one exception below. It is the same in v0.223.0. Change the
+name or the type in the schema.
+
+The items below are examples. Any other case of this kind belongs to the same limit.
+What this release fixed does not: the names that the rules above separate, a process
+that has only carried reactions, and the other forms that a version makes possible.
+
+- Two names of a schema that become the same Go name, whether of a type, a field, a
+  method, a function, a constant or a file, or a name that becomes one that Loom
+  generates itself:
+  - two events such as `Item_Opened` and `ItemOpened`, or two such commands, that
+    both have an upcast: each upcast gets the method `ItemOpenedFromV1`;
+  - two processes, two policies or two `@fold` projections of one name. They would
+    be one to the runner, with one checkpoint, so they get no names that make them
+    two;
+  - two declarations that make one type, as an aggregate and an entity `Item`, or
+    one with the name of a type that Loom generates, as `Impl` or `ItemHandlers`;
+  - two fields such as `a_b` and `aB`, two such values of an enum, or a field with
+    the name of a generated method, as `fold` in a state;
+  - a process, a policy or a `@fold` projection `newRegistry` in the flat layout.
+    Its stub and the function `NewRegistry` have one name, and only one of the two
+    is written. If that is the stub, the package may compile, but has no
+    `NewRegistry`.
+- A name that Go does not take or does not export: a field `_2fa`, which becomes
+  `2fa`; an aggregate, a record or a command in lower case, and an event in lower
+  case that a reactor names.
+- A name whose file Go ignores: one that ends in `_test`, or in an operating system
+  or a processor that the build is not for (`_windows`, `_arm64`).
+- A type that holds itself, directly or through another type: `type Node { next: Node }`,
+  also with `Node!`. `Node?` and `[Node]` compile.
+
+**The exception: a declaration whose name starts with an underscore can be missing
+from a service that builds.** Go ignores each file that is named after an aggregate, a
+record, a policy, a process, a projection or a schedule such as `_notify`. With a wire
+folder, or if `registry.go` was there before the declaration, nothing else names it.
+Then the service builds and starts without it, and Loom reports no error: the process
+never runs. Do not start these names with an underscore.

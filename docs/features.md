@@ -49,6 +49,39 @@ schedule clientSweep every 1m -> SweepClients @in(platform)
 A cache each instance keeps in its own memory is not this: each instance
 must refresh its own, and its ticker stays.
 
+### Timers side by side
+
+**Since** the next release (`Config.TimerConcurrency`)
+
+**Do not wait, inside an open transaction, for something that a timer or a process has to do first**, in a handler, a
+reaction or any other code. This holds for every setting, also for one timer at a time: the store cannot see such a wait, and it can
+last for ever. For example, the transaction holds the row of a timer that another timer cancels too, and that one then takes the only slot. Or it cancels
+more than 500 earlier timers of one instance and waits for a later one. `v0.223.0` got through both, so look for such code
+before you upgrade. Commit first, then wait ([why, and what to do](cloud-run.md#waits-inside-a-transaction)).
+
+One client fires one timer at a time, on every pool and on both stores: due commands, schedules,
+`Client.Every` functions and `@retry` reactions together. Set `Config.TimerConcurrency` above 1 to fire that many
+side by side. A call that hangs then delays none of the others while a slot is
+free. Functions and reactions that run at once must guard what they share. Commands to the same aggregate instance keep their due order, and instances take
+turns, so a large backlog of one delays no other for long. On SQLite, what
+a killed process was firing is fired again at the next process's first poll.
+
+Makes unnecessary: a goroutine started inside an `Every` function so that a slow
+sweep does not hold up the rest (it outlives the tick, and `Close` does not wait
+for it); a second service for the slow ones.
+
+```go
+loom.New(loom.Config{DB: pool, Registry: reg, TimerConcurrency: 4})
+```
+
+`Start` lowers it, with a warning, on a pool that is too small for it
+([connections](cloud-run.md#postgres-connections),
+[measurements](measurements/timers.md)).
+
+**What it costs:** a service on PostgreSQL with nothing set fires timers about 6 to 7 percent slower than `v0.223.0`, 0.03 to
+0.05 ms for each, and about 9 percent slower on a pool of 4 beside 8 processes. Each claim now checks that no earlier timer of the
+same instance is still to fire ([measurements](measurements/timers.md#one-at-a-time-by-default)).
+
 ## Instances that wait or must be watched
 
 ### `@loop` aggregates, waits and approvals
@@ -137,7 +170,8 @@ command's `@v`, and a stored command behind the current version is lifted
 through its declared `upcast X @from(n)` hops (the `CommandUpcasts` stub)
 before the handler sees it. `Migrate` refuses, naming the command and the
 stored rows, while one holds a version no hop brings forward. Rows stored
-before the version existed read as v1.
+before the version existed read as v1. A hop must keep `aggregate_id` and
+`namespace`: a timer waits in the order of the instance that its stored form names.
 
 Makes unnecessary: keeping a command's fields additive forever because a
 timer might still hold the old shape; draining timers and waits before a
@@ -381,6 +415,54 @@ returns `loom.NotYet("what it waits for")` and is retried the same way.
 Makes unnecessary: retry loops with sleeps inside a reaction; a backoff
 ladder kept as fields on an aggregate; a timer armed to look again.
 
+### Versions of loops, plans and deliveries
+
+**Since** unreleased · **adopt rule** none yet
+
+`@v(n)` on a `@loop` aggregate or a process declares its version. A loop instance keeps
+the version that it began with, and an operation plan that of the look that froze
+it. Rows from before have none, which means 1. The first release that declares a
+version writes a [release floor](../README.md#execution-semantics-there-are-exactly-three), so that an
+older build that states a release refuses to start. A build with no release is not
+protected. An instance is looked at by the look of its version. One that no look of
+the build fits is [held](notes/workflow-recovery.md#an-instance-that-no-handler-fits) until a build
+that has it is deployed, or an operator [migrates](notes/workflow-recovery.md#migrating-an-instance-to-another-version)
+the instance, and `loom workflow versions` counts the open work at each version.
+A delivery to a process keeps the version it began with through a retry, a crash, a dead letter and
+a redrive, so an effect in doubt is settled under the name that it was begun with. One that no
+reaction of the build fits becomes a [dead letter](notes/workflow-recovery.md#a-delivery-that-no-handler-fits).
+Declare `@v(1)` on a process one deploy before `@v(2)`.
+A look can say which children of a plan this build can run (`OperationAdvance.Supports`). One that it
+cannot [holds the operation](notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)
+before anything of it is advanced. An operator can [move an open operation's policy](notes/workflow-recovery.md#migrating-the-policy-of-an-operation)
+to another revision with a registered function. That leaves a record, and the frozen plan as it was. The first one
+also leaves a release floor, so that a Loom from before such migrations refuses to start, if both builds state a release.
+Roll a version out in two deploys, so that a rollback holds nothing
+([guide](notes/workflow-versions.md),
+[ADR 0022](adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+
+Makes unnecessary: a version field kept on an aggregate to know which rules it
+began under.
+
+### The reactions that wait, and why
+
+**Since** unreleased · **adopt rule** none yet
+
+`Client.Retries`, `GET /retries`, the console's Issues tab and
+`loom workflow retries` list the reactions that wait to run again: process,
+event and position, aggregate instance, attempts made and allowed, the last
+`NotYet` reason or error, and the next time, or that it runs now. The list is
+paged, and filtered by namespace, process and aggregate instance.
+`loom workflow inspect` shows those of its instance.
+
+A reason is shown to operators, as errors are. The event's payload is never
+listed. The values of its `@pii` fields that Loom recognises in the reason are
+replaced, but a search cannot recognise every form, so do not write personal data
+into one ([what it looks for](../README.md#seeing-why-a-reaction-waits)).
+
+Makes unnecessary: a status field or a log line that says what a reaction
+waits for; a query on `loom_timers`.
+
 ### Background-work hooks and the redrive ladder
 
 **Since** unreleased · **adopt rule** none yet
@@ -394,6 +476,20 @@ of delays first; `loom.Persistent(err)` dead-letters a reaction at once.
 Makes unnecessary: a job that polls `/dead_letters` and redrives them by
 hand; a settle sweep over unsettled effects; an alert on runner lag
 built outside the service.
+
+### Dismissing a dead letter
+
+**Since** unreleased · **adopt rule** none yet
+
+`Client.DismissDeadLetter(ctx, id, reason)`, `POST /dead_letters/{id}/dismiss`
+and the console take a dead letter that nobody will redrive off the list, the
+depth gauge, the redrive ladder and `OnDeadLetter`. `DismissedDeadLetters` and
+`GET /dead_letters/dismissed` list who did it, when and why, until `Reset`. A
+delivery from another service counts as handled from then on; an effect in doubt
+stays in doubt ([rules](../README.md#dismissing-a-dead-letter)).
+
+Makes unnecessary: a `DELETE` on `loom_dead_letters`; a list of letters to
+ignore; an alert threshold above the letters nobody will redrive.
 
 ## Values people change
 
@@ -426,11 +522,81 @@ Makes unnecessary: hand-written `for cursor != ""` loops over a list read.
 **Since** v0.8.0 · **adopt rule** none yet
 
 A field marked `@pii` is encrypted at rest under a key per stream;
-shredding the stream's key makes the data unreadable everywhere, the log
-included, and every instance drops its cached key.
+shredding the stream's key makes the sealed data unreadable everywhere, the log
+included, and every instance drops its cached key. A text, such as an error, is not
+sealed ([what a shred does not reach](notes/shredded-streams.md#what-a-shred-does-not-reach)).
+A service can go to another key-encryption key while it runs, in five steps ([runbook](notes/key-move.md)).
 
 Makes unnecessary: a key-encryption package of the service's own; erasing
 personal data by rewriting events.
+
+### Ledgers: `ledger`, `account` and `transfer`
+
+**Since** unreleased · **adopt rule** `hand-kept-balance`
+
+A service that counts money, credits or stock declares a `ledger`: its unit, its
+accounts, and the transfers that move an amount from one account to
+another ([ADR 0023](adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)).
+Loom generates a type for each account, a command for each transfer and for each later
+step, and the events of the steps. A transfer writes its event, its two entries and both balances
+in one transaction, once for each `TransferID`, and takes no account below its `min`. A pending transfer
+settles or fails, and a settled one comes back, all of it or in parts. These steps report what has happened, so no minimum refuses one:
+`Client.OverdrawnAccounts` lists who has less than they must keep. `Client.Balance`, `Client.BalanceAt` and `Client.Statement` read an account now, at a date
+(also as it was known at an earlier position of the log) and step by step. In a handler or a policy, `loom.Balance` and `loom.Transfer` read in the
+transaction that is under way. A transfer with a `timeout` that is still
+pending after that time, counted from when it was recorded, fails with the reason `timed_out`. One without waits for ever:
+`Client.PendingTransfers` lists those older than a given age, and the gauge `loom.ledger.pending` counts them.
+
+A `total … by year("<zone>")` keeps what came into each account in a calendar year. What comes back later is taken off in the year in which
+it was counted. `Client.Total` and `Client.Totals` read it, also as it was known when a form was filed, and `Client.TotalChanges` lists what has changed a year since.
+`loom ledger rebuild` fills a total that is declared after transfers were posted ([more](../README.md#yearly-totals)).
+
+REST, GraphQL and MCP serve balances, statements, totals and transfers. `@role` and `@allow` on an account say who may read it, and on a transfer who may post
+one: without them, its command is closed to callers from outside. Amounts travel as strings of digits, and a refusal has a code ([more](../README.md#serving-a-ledger)).
+
+`loom ledger verify` proves every entry, balance and total against the log while the service runs, and fails if anything differs. `loom ledger rebuild` writes what differs again, and until an
+account is right nothing new is taken from it if it has a `min`. If a step in the log is not what Loom would have written, it leaves that ledger alone ([more](../README.md#proving-the-balances)).
+The console, `loom ledger balances`, `pending` and `overdrawn` show an operator what the accounts have, what waits and what is below its minimum.
+
+**When to use it.** A `ledger` is for an amount that goes from one place to another: payments, credits, stock. An `aggregate` is for something that goes through steps with
+rules, such as an invoice. A `record` is for one value that somebody sets and of which only the newest counts, such as how long a customer has to pay. They work together: the
+aggregate decides, and a policy posts the transfer in the same transaction ([more](notes/ledgers.md#a-ledger-a-record-or-an-aggregate)).
+
+**Old balances come in with their dates.** Declare the ledger without a `min`, and let a policy post the amount of each event that changes the old balance, with a `TransferID` that comes from the event and the event's date as
+`At`. Then post the old events through the same function: they may overlap with the policy, and the import may stop and begin again. Compare both balances of every account until they agree, and only then declare the `min`
+([how](notes/ledgers.md#move-a-balance-that-you-keep-today)). If the history is gone, post one transfer for each account with the date on which its balance was right
+([how](notes/ledgers.md#old-balances-without-their-history)).
+
+**An overdrawn account** has less than its `min` because something came back after it was spent, or because the `min` is newer. Nothing new goes out of it until it has enough. Wait for what comes in, or post a transfer that
+covers it. Never correct a balance by hand ([more](notes/ledgers.md#an-overdrawn-account)).
+
+**A transfer that stays pending** needs an answer from outside: ask the bank or the provider, and settle or fail it with what they say. Do not fail it because it is old, since the money may still arrive. To pay again, post a new
+transfer that `Replaces` it once it failed or came back ([more](notes/ledgers.md#a-transfer-that-waits)).
+
+**Limits.** A ledger does not settle a part of a transfer, exchange units, close a month, move an amount between more than two accounts in one transfer, or transfer between namespaces. It has no totals for a month or for a year that does not
+start in January, and does not spread the balance of one account over several rows ([more](notes/ledgers.md#limits)).
+
+Makes unnecessary: a balance as a number in a `record` or an aggregate; code that
+changes the other side of a transfer; a list of the transfers that were counted already; a job that looks for
+payments that got stuck; a resolver that turns a balance into text; a table of balances for each day; a yearly sum for a tax form in a table or a materialized view of the service; a script that adds up the entries at night and compares them with the balances.
+
+```
+// before: one number, changed by hand
+record Wallet {
+  state { balance: int }
+  command Spend { amount: int! } -> WalletSpent
+}
+```
+
+```
+// after: what leaves one account arrives in another
+ledger Credits {
+  unit credit
+  account customer(id: uuid) { min: 0 }
+  account sales
+  transfer Unlock { from customer, to sales  instant }
+}
+```
 
 ### Forks: re-run an instance from a step
 
@@ -450,6 +616,34 @@ All access only, on the gateway and MCP.
 Makes unnecessary: hand SQL or a redrive to retry a failed run after a
 fix; waiting for new runs to try changed look or agent code; recorded
 fixtures kept by hand for an eval.
+
+### Replay a captured instance (a trial)
+
+**Since** unreleased · **adopt rule** none yet
+
+**This is a trial. It may change, and it does not do everything yet.** Use it for debugging, in a store of its own, never in one that
+holds real data. These do not hold yet ([what you see, and what to do instead](notes/instance-replay.md#what-does-not-hold-yet)):
+
+- After the newest events of the store were deleted, a process can pass over new events in silence.
+- Instances that share a data key, such as a stream and its fork, do not load together.
+- A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+- On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+- The release of a resource that never started can stay undone, and then its replacement does not start.
+- Items of a batch can stay pending if the store fails twice in a row.
+
+`Client.CaptureFixture` reads what the store holds of one workflow
+instance, and `Client.LoadFixture` writes it into an empty store of either kind.
+`loomtest.OpenReplay` runs a build on it from the time of the capture. Every
+live call that goes through Loom is refused and counted, and a settled effect
+returns its recorded result. Two records of what a build did can be compared. A
+fixture can hold customer data, and Loom cannot stop a callback that opens its
+own connection ([guide](notes/instance-replay.md)).
+`Client.CompareOperationPolicy` replays a finished operation under another policy
+revision and lists each child whose commands would differ, with both
+([guide](notes/instance-replay.md#compare-two-policy-revisions)).
+
+Makes unnecessary: a copy of production to try a build on; switching off
+providers by hand before a re-run.
 
 ### Signed export
 
@@ -513,3 +707,18 @@ leaves it, so a deploy never runs two builds' processes at once.
 
 Makes unnecessary: a leader lease of the service's own, and code that
 terminates older leaders by hand.
+
+### Closing a client: `Client.Close`
+
+**Since** unreleased · **adopt rule** none
+
+`client.Close(ctx)` cancels what `Start` runs and returns once all of it has
+ended, and every call that writes, such as a redrive, that is under way. New
+ones get `loom.ErrClosed`. Then it closes the SQLite file and gives up the controller lock. If
+`ctx` ends first, the error names what still runs, and nothing is given up.
+A pool passed as `Config.DB` stays yours to close.
+
+Makes unnecessary: a sleep between canceling the context and closing the pool
+or exiting; counting reactions in flight; copying the `-wal` file along with a
+stopped SQLite store. [Shutdown and backup](notes/shutdown.md) has the order for
+both.

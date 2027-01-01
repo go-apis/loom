@@ -142,6 +142,11 @@ func (l Looking) Approval(name string) (ApprovalRecord, bool) {
 // AskApproval asks for an approval for an instance of a @loop
 // aggregate, from outside a look.
 func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, a Approval) error {
+	ctx, leave, err := c.enter(ctx, "ask approval")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if err := a.check(); err != nil {
 		return err
 	}
@@ -149,6 +154,9 @@ func (c *Client) AskApproval(ctx context.Context, aggregate, namespace string, i
 		return fmt.Errorf("loom: %s declares no @loop: an approval belongs to a loop", aggregate)
 	}
 	a.Deadline = a.Deadline.UTC()
+	if err := c.keepVersionFloor(ctx); err != nil {
+		return err
+	}
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -200,6 +208,11 @@ type ApprovalAnswer struct {
 // refused: the deadline's action stands. On an answer the approval's
 // wait ends and its instance is looked at at once.
 func (c *Client) AnswerApproval(ctx context.Context, aggregate, namespace string, id uuid.UUID, name string, answer ApprovalAnswer) (*ApprovalRecord, error) {
+	ctx, leave, err := c.enter(ctx, "answer approval")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return nil, err

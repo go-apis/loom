@@ -80,6 +80,7 @@ type runnerPos struct {
 	seq       int64 // how far the runner has got
 	persisted int64 // what the row holds, as this runner last wrote or read it
 	exists    bool  // the row exists
+	touched   int64 // the event that another leader of a process has come to, as the flusher last read it
 }
 
 func newRunnerPos(runner string, rw *runnerWake) *runnerPos {
@@ -171,7 +172,12 @@ func (c *Client) passed(ctx context.Context, pos *runnerPos, to int64) (bool, er
 // persist writes the row at seq, from where this runner last left it
 // (passCheckpoint). A miss or an error forgets the position.
 func (c *Client) persist(ctx context.Context, q executor, pos *runnerPos, seq int64) (bool, error) {
-	moved, err := passCheckpoint(ctx, q, c.reg.Service, pos.runner, pos.persisted, seq)
+	return c.persistBy(ctx, q, pos, seq, passCheckpoint)
+}
+
+func (c *Client) persistBy(ctx context.Context, q executor, pos *runnerPos, seq int64,
+	pass func(ctx context.Context, q executor, service, runner string, from, to int64) (bool, error)) (bool, error) {
+	moved, err := pass(ctx, q, c.reg.Service, pos.runner, pos.persisted, seq)
 	if err != nil || !moved {
 		pos.forget()
 		return false, err

@@ -124,7 +124,7 @@ func runnerCheckpoint(t *testing.T, ctx context.Context, pool *pgxpool.Pool, run
 }
 
 // lastPaid is the sequence of the newest InvoicePaid: paying an invoice
-// also posts its ledger entry (the postLedger policy), so it is not the
+// also posts it to the ledger (the postLedger policy), so it is not the
 // log's head.
 func lastPaid(t *testing.T, ctx context.Context, pool *pgxpool.Pool) int64 {
 	t.Helper()

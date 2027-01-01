@@ -44,6 +44,8 @@ type builder struct {
 	services []*loom.Client
 	// planned is every @plan command, by command name (plan.go).
 	planned map[string]plannedOp
+	// ledgerOut is nil without a ledger (ledgers.go).
+	ledgerOut *ledgerTypes
 }
 
 // gated records root fields' gates for probes.
@@ -118,6 +120,11 @@ func (b *builder) registerDocs(reg *loom.Registry) {
 	}
 	for _, e := range reg.Enums {
 		add(e.Name, e.Doc, nil)
+	}
+	for _, l := range reg.Ledgers {
+		for _, t := range l.Transfers {
+			add(t.Command, t.Doc, t.FieldDocs)
+		}
 	}
 }
 
@@ -281,6 +288,9 @@ func (b *builder) service(cli *loom.Client) error {
 		})); err != nil {
 			return err
 		}
+	}
+	if err := b.ledgers(cli); err != nil {
+		return err
 	}
 	return b.seriesService(cli)
 }

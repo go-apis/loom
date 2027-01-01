@@ -1,0 +1,981 @@
+{
+	"format": 1,
+	"service": "replay",
+	"instances": [
+		{
+			"aggregate": "Release",
+			"namespace": "north",
+			"id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02"
+		},
+		{
+			"aggregate": "Step",
+			"namespace": "north",
+			"id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a03"
+		}
+	],
+	"at": "2026-03-02T09:05:00Z",
+	"head": 12,
+	"tables": {
+		"loom_agents": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"ask": {
+					"blob": "{\"tenant\":\"north\",\"subject\":{\"type\":\"\",\"id\":\"\"},\"refs\":{\"change\":\"A\"}}"
+				},
+				"asked_at": "2026-03-02T09:00:00.008Z",
+				"attempt": 1,
+				"deadline": "2026-03-03T09:00:00.008Z",
+				"ended_at": null,
+				"job_id": "job-1",
+				"kind": "review",
+				"name": "review",
+				"namespace": "north",
+				"offer_attempts": 1,
+				"offer_failure": null,
+				"offer_retry_at": null,
+				"offer_uncertain": 0,
+				"outcome": null,
+				"service": "replay",
+				"status": "requested",
+				"timing": null
+			}
+		],
+		"loom_approvals": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"answered_at": null,
+				"answered_by": "",
+				"asked_at": "2026-03-02T09:00:00.008Z",
+				"at_deadline": "expire",
+				"deadline": "2026-03-04T09:00:00Z",
+				"name": "ship",
+				"namespace": "north",
+				"reason": "",
+				"role": "reviewer",
+				"service": "replay",
+				"status": "open",
+				"what": "Ship the release"
+			}
+		],
+		"loom_batch_items": [
+			{
+				"batch_id": "e7110f36-0395-4df7-9e85-5ab063de69d2",
+				"claimed_at": null,
+				"command": {
+					"blob": "{\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:1Dmf3hYTSiEL8cNDAxJX3GAID4WsN4eBVBK+knUX\",\"kind\":\"batched\",\"namespace\":\"north\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"\"}"
+				},
+				"command_type": "Note",
+				"command_version": 1,
+				"error": "",
+				"seq": 0,
+				"service": "replay",
+				"status": "pending"
+			}
+		],
+		"loom_batches": [
+			{
+				"created_at": "2026-03-02T09:00:00.9Z",
+				"done": 0,
+				"failed": 0,
+				"id": "e7110f36-0395-4df7-9e85-5ab063de69d2",
+				"namespace": "north",
+				"service": "replay",
+				"status": "running",
+				"total": 2,
+				"updated_at": "2026-03-02T09:00:00.9Z"
+			}
+		],
+		"loom_checkpoints": [
+			{
+				"attempts": 0,
+				"failing_seq": 0,
+				"global_seq": 11,
+				"lag_notified_at": null,
+				"last_error": "",
+				"runner": "process:announcing",
+				"service": "replay",
+				"stalled_since": null,
+				"updated_at": "2026-03-02T09:00:00.85Z"
+			},
+			{
+				"attempts": 0,
+				"failing_seq": 0,
+				"global_seq": 7,
+				"lag_notified_at": null,
+				"last_error": "",
+				"runner": "process:auditing",
+				"service": "replay",
+				"stalled_since": null,
+				"updated_at": "2026-03-02T09:00:00.25Z"
+			},
+			{
+				"attempts": 0,
+				"failing_seq": 0,
+				"global_seq": 11,
+				"lag_notified_at": null,
+				"last_error": "",
+				"runner": "process:charging",
+				"service": "replay",
+				"stalled_since": null,
+				"updated_at": "2026-03-02T09:00:00.85Z"
+			},
+			{
+				"attempts": 0,
+				"failing_seq": 0,
+				"global_seq": 11,
+				"lag_notified_at": null,
+				"last_error": "",
+				"runner": "process:invoicing",
+				"service": "replay",
+				"stalled_since": null,
+				"updated_at": "2026-03-02T09:00:00.75Z"
+			}
+		],
+		"loom_dead_letters": [
+			{
+				"attempts": 2,
+				"envelope": {
+					"blob": "{\"global_seq\":11,\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":9,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.75Z\",\"meta\":{\"correlation_id\":\"e3026a8e-2907-428c-828d-fa5a60a018f1\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:Zk6i1f5b9c1aGwyeg/MVpmjM1H0m4yQ4oV6d10I4\",\"kind\":\"candidate\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"B\"}}"
+				},
+				"error": "loom: effect process:announcing/replay:11 announce is in doubt (an earlier attempt may have executed the call) — resolve it, then redrive",
+				"id": 1,
+				"notified_at": null,
+				"parked_at": "2026-03-02T09:00:00.85Z",
+				"redrive_at": null,
+				"redrives": 0,
+				"runner": "process:announcing",
+				"service": "replay",
+				"workflow_failure": {
+					"blob": "{\"class\":\"dependency\",\"code\":\"effect_acceptance_unknown\",\"remedy\":\"reconcile the provider response or resolve the effect with verified evidence\",\"owner\":\"operators\"}"
+				}
+			}
+		],
+		"loom_effects": [
+			{
+				"attempts": 1,
+				"doubt_notified_at": null,
+				"error": "provider could not establish acceptance",
+				"in_doubt_at": "2026-03-02T09:00:00.75Z",
+				"intent": "{\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"payload\":{\"candidate\":\"B\"}}",
+				"key": "announce",
+				"provider_key": "a2bcd2e2564a6ab7a5df5cb3570e112699827acad7f8b3ed884bfc268c3bb61e",
+				"result": null,
+				"scope": "process:announcing/replay:11",
+				"service": "replay",
+				"settled_at": null,
+				"started_at": "2026-03-02T09:00:00.75Z",
+				"status": "running",
+				"submit_until": null
+			},
+			{
+				"attempts": 1,
+				"doubt_notified_at": null,
+				"error": "",
+				"in_doubt_at": null,
+				"intent": null,
+				"key": "audit",
+				"provider_key": null,
+				"result": null,
+				"scope": "process:auditing/replay:8",
+				"service": "replay",
+				"settled_at": null,
+				"started_at": "2026-03-02T09:00:00.501Z",
+				"status": "running",
+				"submit_until": null
+			},
+			{
+				"attempts": 1,
+				"doubt_notified_at": null,
+				"error": "",
+				"in_doubt_at": null,
+				"intent": null,
+				"key": "hold",
+				"provider_key": null,
+				"result": {
+					"blob": "{\"receipt\":\"h-1\"}"
+				},
+				"scope": "process:auditing/replay:8",
+				"service": "replay",
+				"settled_at": "2026-03-02T09:00:00.501Z",
+				"started_at": "2026-03-02T09:00:00.501Z",
+				"status": "done",
+				"submit_until": null
+			},
+			{
+				"attempts": 1,
+				"doubt_notified_at": null,
+				"error": "",
+				"in_doubt_at": null,
+				"intent": null,
+				"key": "charge",
+				"provider_key": null,
+				"result": {
+					"blob": "{\"receipt\":\"r-1\"}"
+				},
+				"scope": "process:charging/replay:1",
+				"service": "replay",
+				"settled_at": "2026-03-02T09:00:00Z",
+				"started_at": "2026-03-02T09:00:00Z",
+				"status": "done",
+				"submit_until": null
+			}
+		],
+		"loom_events": [
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00Z",
+				"causation_id": "",
+				"command": "Note",
+				"correlation_id": "c303aacf-a0c3-44e1-801e-58555204a82e",
+				"data": {
+					"blob": "{\"at\":\"2026-03-02T09:00:00Z\",\"customer\":\"pii:v1:wfh43tVUtYCqpkyVVU0B9NPAHLQIodXYG2PMbb9wXuVwu0Onir2BLfc=\",\"kind\":\"opened\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"\"}"
+				},
+				"global_seq": 1,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 1
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00Z",
+				"causation_id": "evt:replay:1",
+				"command": "Note",
+				"correlation_id": "c303aacf-a0c3-44e1-801e-58555204a82e",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:J22hG769rdiaBvHKoT2+1vYMGMlJm1aQZFZw0mkf\",\"kind\":\"charged\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"r-1\"}"
+				},
+				"global_seq": 3,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 2
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.008Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "ce513ffd-3c02-4e5a-b9b4-7be54cd1cbe0",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:OHd1MGssB25GorJ+A0Q0qcNDHTp9lvRNFsGuMQs2\",\"kind\":\"check-start\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"A/compile\"}"
+				},
+				"global_seq": 4,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 3
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.008Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "ce513ffd-3c02-4e5a-b9b4-7be54cd1cbe0",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:9JFq094+dbOXJ9EQYYMBa6JrEDR29orSb/dxaOCR\",\"kind\":\"check-start\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"A/unit\"}"
+				},
+				"global_seq": 5,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 4
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.25Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "b4f5b02e-8798-4069-aaed-798863a7e49f",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:h7le6QeuXKj37N31mw9Ft/7KbtNXd6TGsT7P3k+e\",\"kind\":\"check-start\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"A/soak\"}"
+				},
+				"global_seq": 7,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 5
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.501Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "2a1843da-2a44-4dd7-a413-f43177004438",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:Fi1pL+qEMRvjXpznAWjPudkLVTwBqjgM30ZfBwOr\",\"kind\":\"repair\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"F1\"}"
+				},
+				"global_seq": 8,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 6
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.75Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "e3026a8e-2907-428c-828d-fa5a60a018f1",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:xBd89laLXJWdxsvDrwiU5g8YjpBDKB/yuD9YYMmB\",\"kind\":\"check-start\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"B/compile\"}"
+				},
+				"global_seq": 9,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 7
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.75Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "e3026a8e-2907-428c-828d-fa5a60a018f1",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:fx+0QGasXy213//v2TemUZJwUMGbh8gwC8gisXi1\",\"kind\":\"check-start\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"B/unit\"}"
+				},
+				"global_seq": 10,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 8
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.75Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "Note",
+				"correlation_id": "e3026a8e-2907-428c-828d-fa5a60a018f1",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:5/f7jUceXYSDt+IBFXKweleUPCh4upAJ3tj7HQJc\",\"kind\":\"candidate\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"B\"}"
+				},
+				"global_seq": 11,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 9
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"at": "2026-03-02T09:00:00.9Z",
+				"causation_id": "",
+				"command": "Note",
+				"correlation_id": "7ab84d1f-6651-43e7-b404-c931e53200f4",
+				"data": {
+					"blob": "{\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:6DUqsLfIEVPnXSC+wkSGFCfzyOOQWyxcKSMhcz7q\",\"kind\":\"visited\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"\"}"
+				},
+				"global_seq": 12,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "Noted",
+				"version": 10
+			},
+			{
+				"actor": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a03",
+				"aggregate_type": "Step",
+				"at": "2026-03-02T09:00:00.008Z",
+				"causation_id": "loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"command": "NoteStep",
+				"correlation_id": "ce513ffd-3c02-4e5a-b9b4-7be54cd1cbe0",
+				"data": {
+					"blob": "{\"kind\":\"opened\",\"text\":\"\",\"customer\":\"\",\"release\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"at\":\"2026-03-02T09:00:00Z\"}"
+				},
+				"global_seq": 6,
+				"namespace": "north",
+				"schema_version": 1,
+				"service": "replay",
+				"type": "StepNoted",
+				"version": 1
+			}
+		],
+		"loom_keys": [
+			{
+				"created_at": "2026-03-02T09:00:00Z",
+				"namespace": "north",
+				"service": "replay",
+				"stream_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"wrapped_dek": {
+					"base64": "hZfw60/irvm1bchLrdIz7s4ed4+eKh8UNhed1q3h7/3zTpa+xoxNxGZZjsWKPaOWk7L/0iT37DKm8ZYB"
+				}
+			}
+		],
+		"loom_loop_due": [
+			{
+				"acting": 1,
+				"acting_sent": "2544de2a383983041b48becdf4b29457",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"child_notes": {
+					"blob": "[]"
+				},
+				"deadlines_fired": {
+					"blob": "[]"
+				},
+				"event_at": "2026-03-02T09:00:00.9Z",
+				"event_observed_at": "2026-03-02T09:00:00.75Z",
+				"event_version": 11,
+				"failures": 0,
+				"handoff_contention": null,
+				"last_error": "",
+				"lease_worker": null,
+				"lease_worker_until": null,
+				"leased_until": null,
+				"looked_at": "2026-03-02T09:00:00.75Z",
+				"namespace": "north",
+				"next_look": "2026-03-02T09:00:00.8Z",
+				"outside_at": "2026-03-02T09:00:00.9Z",
+				"outside_observed_at": "2026-03-02T09:00:00.55Z",
+				"outside_version": 4,
+				"parent_id": null,
+				"parent_type": null,
+				"parked": 0,
+				"restarted_at": null,
+				"restarted_by": "",
+				"service": "replay",
+				"waits": {
+					"blob": "[{\"name\":\"agent:review\",\"owner\":\"mesh\",\"deadline\":\"2026-03-03T09:00:00.008Z\"},{\"name\":\"approval:ship\",\"owner\":\"role:reviewer\",\"deadline\":\"2026-03-04T09:00:00Z\"},{\"name\":\"customer\",\"owner\":\"sales\",\"deadline\":\"2026-03-05T09:00:00Z\"},{\"name\":\"loom.operation:B\",\"owner\":\"ci\",\"deadline\":\"2026-03-06T09:00:00Z\"}]"
+				},
+				"wake_version": 3,
+				"workflow_failure": null,
+				"workflow_retry_at": null
+			},
+			{
+				"acting": 0,
+				"acting_sent": "",
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a03",
+				"aggregate_type": "Step",
+				"child_notes": {
+					"blob": "[]"
+				},
+				"deadlines_fired": {
+					"blob": "[]"
+				},
+				"event_at": "2026-03-02T09:00:00.008Z",
+				"event_observed_at": "2026-03-02T09:00:00.008Z",
+				"event_version": 0,
+				"failures": 0,
+				"handoff_contention": null,
+				"last_error": "",
+				"lease_worker": null,
+				"lease_worker_until": null,
+				"leased_until": null,
+				"looked_at": "2026-03-02T09:00:00.25Z",
+				"namespace": "north",
+				"next_look": "2026-03-02T09:01:00.25Z",
+				"outside_at": "2026-03-02T09:00:00.008Z",
+				"outside_observed_at": "2026-03-02T09:00:00.008Z",
+				"outside_version": 0,
+				"parent_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"parent_type": "Release",
+				"parked": 0,
+				"restarted_at": null,
+				"restarted_by": "",
+				"service": "replay",
+				"waits": {
+					"blob": "[{\"name\":\"bake\",\"owner\":\"ci\",\"deadline\":\"2026-03-04T21:00:00Z\"}]"
+				},
+				"wake_version": 0,
+				"workflow_failure": null,
+				"workflow_retry_at": null
+			}
+		],
+		"loom_operation_history": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"dispatch\":{\"max_concurrent\":2,\"max_attempts\":2,\"owner\":\"ci\"},\"children\":[{\"id\":\"compile\",\"status\":\"running\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1},{\"id\":\"unit\",\"status\":\"running\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1},{\"id\":\"soak\",\"status\":\"queued\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":0}]}"
+				},
+				"namespace": "north",
+				"operation_id": "A",
+				"recorded_at": "2026-03-02T09:00:00.008Z",
+				"revision": 1,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"children\":[{\"id\":\"compile\",\"status\":\"succeeded\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"result\":{\"ok\":true}}}]}"
+				},
+				"namespace": "north",
+				"operation_id": "A",
+				"recorded_at": "2026-03-02T09:00:00.05Z",
+				"revision": 2,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"children\":[{\"id\":\"soak\",\"status\":\"running\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1}]}"
+				},
+				"namespace": "north",
+				"operation_id": "A",
+				"recorded_at": "2026-03-02T09:00:00.25Z",
+				"revision": 3,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"children\":[{\"id\":\"unit\",\"status\":\"failed\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"failure\":{\"class\":\"work\",\"code\":\"unit_failed\",\"remedy\":\"repair the candidate\"}}}]}"
+				},
+				"namespace": "north",
+				"operation_id": "A",
+				"recorded_at": "2026-03-02T09:00:00.3Z",
+				"revision": 4,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"children\":[{\"id\":\"soak\",\"status\":\"succeeded\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"result\":{\"ok\":true}}}]}"
+				},
+				"namespace": "north",
+				"operation_id": "A",
+				"recorded_at": "2026-03-02T09:00:00.3Z",
+				"revision": 5,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"joined\":true}"
+				},
+				"namespace": "north",
+				"operation_id": "A",
+				"recorded_at": "2026-03-02T09:00:00.501Z",
+				"revision": 6,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"dispatch\":{\"max_concurrent\":2,\"max_attempts\":2,\"owner\":\"ci\"},\"children\":[{\"id\":\"compile\",\"status\":\"running\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1},{\"id\":\"unit\",\"status\":\"running\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1},{\"id\":\"soak\",\"status\":\"queued\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":0}]}"
+				},
+				"namespace": "north",
+				"operation_id": "B",
+				"recorded_at": "2026-03-02T09:00:00.75Z",
+				"revision": 1,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"children\":[{\"id\":\"soak\",\"status\":\"queued\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":0}],\"controls\":{\"soak\":\"paused\"}}"
+				},
+				"namespace": "north",
+				"operation_id": "B",
+				"recorded_at": "2026-03-02T09:00:00.8Z",
+				"revision": 2,
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"delta": {
+					"blob": "{\"children\":[{\"id\":\"compile\",\"status\":\"succeeded\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"result\":{\"ok\":true}}}]}"
+				},
+				"namespace": "north",
+				"operation_id": "B",
+				"recorded_at": "2026-03-02T09:00:00.8Z",
+				"revision": 3,
+				"service": "replay"
+			}
+		],
+		"loom_operation_interventions": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"namespace": "north",
+				"operation_id": "B",
+				"record": {
+					"blob": "{\"action\":\"pause\",\"actor\":\"operator\",\"reason\":\"the rig is in use\",\"expected_version\":1,\"version\":2,\"at\":\"2026-03-02T09:00:00.8Z\",\"before\":{\"id\":\"soak\",\"status\":\"queued\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":0},\"after\":{\"id\":\"soak\",\"status\":\"queued\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":0,\"control\":\"paused\"}}"
+				},
+				"revision": 2,
+				"service": "replay"
+			}
+		],
+		"loom_operation_plans": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"namespace": "north",
+				"operation_id": "A",
+				"plan": {
+					"blob": "{\"id\":\"A\",\"version\":1,\"input_digest\":\"sha256:A\",\"policy_revision\":\"p1\",\"policy\":{\"gate\":\"all\"},\"deadline\":\"2026-03-06T09:00:00Z\",\"groups\":[{\"id\":\"checks\",\"heading\":\"Checks\",\"deadline\":\"2026-03-06T09:00:00Z\",\"children\":[{\"id\":\"compile\",\"heading\":\"compile\",\"requirement\":\"required\",\"deadline\":\"2026-03-06T09:00:00Z\"},{\"id\":\"unit\",\"heading\":\"unit\",\"requirement\":\"required\",\"deadline\":\"2026-03-06T09:00:00Z\"},{\"id\":\"soak\",\"heading\":\"soak\",\"requirement\":\"required\",\"deadline\":\"2026-03-06T09:00:00Z\"}]}]}"
+				},
+				"service": "replay"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"namespace": "north",
+				"operation_id": "B",
+				"plan": {
+					"blob": "{\"id\":\"B\",\"version\":1,\"input_digest\":\"sha256:B\",\"policy_revision\":\"p1\",\"policy\":{\"gate\":\"all\"},\"deadline\":\"2026-03-06T09:00:00Z\",\"groups\":[{\"id\":\"checks\",\"heading\":\"Checks\",\"deadline\":\"2026-03-06T09:00:00Z\",\"children\":[{\"id\":\"compile\",\"heading\":\"compile\",\"requirement\":\"required\",\"deadline\":\"2026-03-06T09:00:00Z\"},{\"id\":\"unit\",\"heading\":\"unit\",\"requirement\":\"required\",\"deadline\":\"2026-03-06T09:00:00Z\"},{\"id\":\"soak\",\"heading\":\"soak\",\"requirement\":\"required\",\"deadline\":\"2026-03-06T09:00:00Z\"}]}]}"
+				},
+				"service": "replay"
+			}
+		],
+		"loom_operation_repairs": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"input_digest": "sha256:A",
+				"namespace": "north",
+				"replacement_digest": "sha256:B",
+				"service": "replay",
+				"state": {
+					"blob": "{\"operation_id\":\"A\",\"input_digest\":\"sha256:A\",\"findings\":[{\"id\":\"F1\",\"evidence_ref\":\"log:unit/1\"}],\"replacement_id\":\"B\",\"replacement_digest\":\"sha256:B\"}"
+				}
+			}
+		],
+		"loom_operation_runs": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"joined": true,
+				"namespace": "north",
+				"operation_id": "A",
+				"revision": 6,
+				"service": "replay",
+				"state": {
+					"blob": "{\"dispatch\":{\"max_concurrent\":2,\"max_attempts\":2,\"owner\":\"ci\"},\"joined\":true,\"children\":[{\"id\":\"compile\",\"status\":\"succeeded\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"result\":{\"ok\":true}}},{\"id\":\"unit\",\"status\":\"failed\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"failure\":{\"class\":\"work\",\"code\":\"unit_failed\",\"remedy\":\"repair the candidate\"}}},{\"id\":\"soak\",\"status\":\"succeeded\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"result\":{\"ok\":true}}}]}"
+				}
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"joined": false,
+				"namespace": "north",
+				"operation_id": "B",
+				"revision": 3,
+				"service": "replay",
+				"state": {
+					"blob": "{\"dispatch\":{\"max_concurrent\":2,\"max_attempts\":2,\"owner\":\"ci\"},\"joined\":false,\"children\":[{\"id\":\"compile\",\"status\":\"succeeded\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1,\"finish\":{\"result\":{\"ok\":true}}},{\"id\":\"unit\",\"status\":\"running\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":1},{\"id\":\"soak\",\"status\":\"queued\",\"deadline\":\"2026-03-06T09:00:00Z\",\"attempt\":0}],\"controls\":{\"soak\":\"paused\"}}"
+				}
+			}
+		],
+		"loom_outbox": [
+			{
+				"created_at": "2026-03-02T09:00:00Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":1,\"global_seq\":1,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00Z\",\"meta\":{\"correlation_id\":\"c303aacf-a0c3-44e1-801e-58555204a82e\"},\"data\":{\"kind\":\"opened\",\"text\":\"\",\"customer\":\"Ada Example\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"2026-03-02T09:00:00Z\"}}"
+				},
+				"id": 1,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.001Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":2,\"global_seq\":3,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00Z\",\"meta\":{\"correlation_id\":\"c303aacf-a0c3-44e1-801e-58555204a82e\",\"causation_id\":\"evt:replay:1\"},\"data\":{\"kind\":\"charged\",\"text\":\"r-1\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 3,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.001Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.008Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":3,\"global_seq\":4,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.008Z\",\"meta\":{\"correlation_id\":\"ce513ffd-3c02-4e5a-b9b4-7be54cd1cbe0\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"check-start\",\"text\":\"A/compile\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 4,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.009Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.008Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":4,\"global_seq\":5,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.008Z\",\"meta\":{\"correlation_id\":\"ce513ffd-3c02-4e5a-b9b4-7be54cd1cbe0\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"check-start\",\"text\":\"A/unit\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 5,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.009Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.25Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":5,\"global_seq\":7,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.25Z\",\"meta\":{\"correlation_id\":\"b4f5b02e-8798-4069-aaed-798863a7e49f\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"check-start\",\"text\":\"A/soak\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 6,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.253Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.501Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":6,\"global_seq\":8,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.501Z\",\"meta\":{\"correlation_id\":\"2a1843da-2a44-4dd7-a413-f43177004438\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"repair\",\"text\":\"F1\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 7,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.502Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.75Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":7,\"global_seq\":9,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.75Z\",\"meta\":{\"correlation_id\":\"e3026a8e-2907-428c-828d-fa5a60a018f1\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"check-start\",\"text\":\"B/compile\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 8,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.751Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.75Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":8,\"global_seq\":10,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.75Z\",\"meta\":{\"correlation_id\":\"e3026a8e-2907-428c-828d-fa5a60a018f1\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"check-start\",\"text\":\"B/unit\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 9,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.751Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.75Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":9,\"global_seq\":11,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.75Z\",\"meta\":{\"correlation_id\":\"e3026a8e-2907-428c-828d-fa5a60a018f1\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"},\"data\":{\"kind\":\"candidate\",\"text\":\"B\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 10,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": "2026-03-02T09:00:00.751Z",
+				"service": "replay"
+			},
+			{
+				"created_at": "2026-03-02T09:00:00.9Z",
+				"envelope": {
+					"blob": "{\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":10,\"global_seq\":12,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00.9Z\",\"meta\":{\"correlation_id\":\"7ab84d1f-6651-43e7-b404-c931e53200f4\"},\"data\":{\"kind\":\"visited\",\"text\":\"\",\"customer\":\"\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"at\":\"0001-01-01T00:00:00Z\"}}"
+				},
+				"id": 11,
+				"ordering_key": "replay/north/Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"published_at": null,
+				"service": "replay"
+			}
+		],
+		"loom_plans": [
+			{
+				"command": {
+					"blob": "{\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:at8sQ6r/euoxwYuvDQoZGFmrZyQz70pk2V2dPRqt\",\"kind\":\"planned\",\"namespace\":\"north\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"\"}"
+				},
+				"command_type": "Note",
+				"command_version": 1,
+				"created_at": "2026-03-02T09:00:00.9Z",
+				"expires_at": "2026-03-03T09:00:00.9Z",
+				"id": "16fdff9b-f22a-40f6-bd29-48995488b795",
+				"meta": {
+					"blob": "{}"
+				},
+				"namespace": "north",
+				"service": "replay",
+				"target_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"version": 10
+			}
+		],
+		"loom_resource_bindings": [
+			{
+				"bound_at": "2026-03-02T09:00:00Z",
+				"host_id": "",
+				"incarnation": "54da923d-7422-4616-838c-2d13443b9612",
+				"installation": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a01",
+				"revision": 2,
+				"service": "replay",
+				"trusted": true,
+				"trusted_at": "2026-03-02T09:00:00Z"
+			}
+		],
+		"loom_resource_instances": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"ending_generation": 0,
+				"installation": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a01",
+				"last_seq": 1,
+				"namespace": "north",
+				"service": "replay"
+			}
+		],
+		"loom_resource_owners": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"barred": false,
+				"barrier_generation": 0,
+				"installation": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a01",
+				"last_attempt": 1,
+				"name": "preview",
+				"namespace": "north",
+				"service": "replay"
+			}
+		],
+		"loom_resources": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"attempt": 1,
+				"barrier_generation": 0,
+				"claim_epoch": 4,
+				"claim_id": null,
+				"claimed_by": null,
+				"desired": "hold",
+				"driver": "fake",
+				"ended_at": null,
+				"error": "",
+				"first_start_at": "2026-03-02T09:00:00.011Z",
+				"first_stop_at": null,
+				"handle": "1",
+				"incarnation": "54da923d-7422-4616-838c-2d13443b9612",
+				"installation": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a01",
+				"last": "{\"state\":\"running\"}",
+				"lease_until": null,
+				"name": "preview",
+				"namespace": "north",
+				"notes": "[]",
+				"observation_rev": 5,
+				"observed_at": "2026-03-02T09:00:00.018Z",
+				"opened_at": "2026-03-02T09:00:00.008Z",
+				"outside": "loom-preview-9832038bd6d88c9d9bbb427ae205374c75b9c5799a4f65f058be679ebe977beb",
+				"owner_digest": "9832038bd6d88c9d9bbb427ae205374c75b9c5799a4f65f058be679ebe977beb",
+				"retry_at": "2026-03-02T09:01:00.018Z",
+				"seq": 1,
+				"service": "replay",
+				"spec": "{\"template\":\"preview\"}",
+				"spec_digest": "4159e00020f634903419eac86e617ddaf6b76cfcb7e75a3c7a36b91492f0e413",
+				"start_tries": 1,
+				"started_at": "2026-03-02T09:00:00.011Z",
+				"status": "running",
+				"stop_tries": 0,
+				"uncertain_start": false
+			}
+		],
+		"loom_settings": [
+			{
+				"actor": "",
+				"name": "freeze",
+				"namespace": "north",
+				"reason": "a release is under way",
+				"service": "replay",
+				"updated_at": "2026-03-02T09:00:00Z",
+				"value": {
+					"blob": "true"
+				}
+			}
+		],
+		"loom_snapshots": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"namespace": "north",
+				"service": "replay",
+				"state": {
+					"blob": "{\"candidate\":\"B\",\"customer\":\"pii:v1:JhBNw4G8fda9hMPrRoIh7gu2w1UwonTCkYfP0/nDZaREsGTV1f7ACpY=\",\"kinds\":[\"opened\",\"charged\",\"check-start\",\"check-start\",\"check-start\",\"repair\",\"check-start\",\"check-start\",\"candidate\",\"visited\"],\"opened\":\"2026-03-02T09:00:00Z\",\"release\":\"00000000-0000-0000-0000-000000000000\"}"
+				},
+				"version": 10
+			}
+		],
+		"loom_timers": [
+			{
+				"command": {
+					"blob": "{\"process\":\"invoicing\",\"attempts\":0,\"total_attempts\":1,\"last_error\":\"not yet: the invoice needs a delivered release\",\"event\":{\"global_seq\":1,\"service\":\"replay\",\"namespace\":\"north\",\"aggregate_type\":\"Release\",\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"version\":1,\"type\":\"Noted\",\"schema_version\":1,\"at\":\"2026-03-02T09:00:00Z\",\"meta\":{\"correlation_id\":\"c303aacf-a0c3-44e1-801e-58555204a82e\"},\"data\":{\"at\":\"2026-03-02T09:00:00Z\",\"customer\":\"pii:v1:JeFpnHFaeIodJcSJ0nCi+Wp4iJxTz0ILMZBXnP3sEaAGXcf0xiUHWnQ=\",\"kind\":\"opened\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"\"}}}"
+				},
+				"command_type": "loom:retry",
+				"command_version": 1,
+				"created_at": "2026-03-02T09:00:00Z",
+				"fire_at": "2026-03-02T15:00:00Z",
+				"key": "loom:retry:process:invoicing/replay:1",
+				"meta": "{}",
+				"namespace": "north",
+				"service": "replay"
+			},
+			{
+				"command": {
+					"blob": "{\"aggregate_id\":\"5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\",\"at\":\"0001-01-01T00:00:00Z\",\"customer\":\"pii:v1:qJG0MgHaNl3PMHnocSKZCx5O+AltyCZ48XQig9LuOuv7u5SSuDjtcxg=\",\"kind\":\"reminded\",\"namespace\":\"north\",\"release\":\"00000000-0000-0000-0000-000000000000\",\"text\":\"the customer has not answered\"}"
+				},
+				"command_type": "Note",
+				"command_version": 1,
+				"created_at": "2026-03-02T09:00:00.008Z",
+				"fire_at": "2026-03-03T21:00:00Z",
+				"key": "Note/north/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"meta": {
+					"blob": "{\"correlation_id\":\"ce513ffd-3c02-4e5a-b9b4-7be54cd1cbe0\",\"causation_id\":\"loop:Release/5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02\"}"
+				},
+				"namespace": "north",
+				"service": "replay"
+			}
+		],
+		"loom_workflow_inbox": [
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"cursor": 1,
+				"delivery_id": "d-1",
+				"handled": true,
+				"namespace": "north",
+				"payload": {
+					"blob": "{\"id\":\"B\"}"
+				},
+				"service": "replay",
+				"source": "candidate"
+			},
+			{
+				"aggregate_id": "5f0e8a34-6c1b-4a55-9d2b-0d6b2f6f1a02",
+				"aggregate_type": "Release",
+				"cursor": 2,
+				"delivery_id": "d-2",
+				"handled": false,
+				"namespace": "north",
+				"payload": {
+					"blob": "{\"question\":\"when?\"}"
+				},
+				"service": "replay",
+				"source": "question"
+			}
+		]
+	}
+}

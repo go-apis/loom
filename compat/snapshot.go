@@ -1,6 +1,8 @@
 package compat
 
 import (
+	"strings"
+
 	"github.com/go-apis/loom/depgraph"
 	"github.com/go-apis/loom/schema"
 )
@@ -11,10 +13,13 @@ type declaration struct {
 	values             []string
 	emits              []string
 	published, retired bool
+	ledger             *schema.Ledger
 }
 
 type snapshot struct {
 	decls map[string]declaration
+	// @loop aggregates and processes, by declaration ID
+	workflows map[string]workflow
 	// Outgoing service graph edges plus definition-to-use edges for named references.
 	next map[string][]string
 }
@@ -24,7 +29,7 @@ func index(services []*schema.Schema) (snapshot, error) {
 	if err != nil {
 		return snapshot{}, err
 	}
-	idx := snapshot{decls: map[string]declaration{}, next: map[string][]string{}}
+	idx := snapshot{decls: map[string]declaration{}, workflows: map[string]workflow{}, next: map[string][]string{}}
 	for _, e := range g.Edges {
 		idx.next[e.From] = append(idx.next[e.From], e.To)
 	}
@@ -59,10 +64,27 @@ func index(services []*schema.Schema) (snapshot, error) {
 		for _, a := range s.Aggregates {
 			add("aggregate", a.Name, declaration{doc: a.Doc, payload: a.State})
 			commands(a.Name, a.Commands)
+			if a.Loop {
+				idx.workflows["aggregate "+s.Service+"."+a.Name] = loopWorkflow(a)
+			}
+		}
+		for _, p := range s.Processes {
+			id := "process " + s.Service + "." + p.Name
+			idx.workflows[id] = processWorkflow(p)
+			// the graph has a node for each event of a process
+			for _, n := range g.Nodes {
+				if strings.HasPrefix(n.ID, id+" on ") {
+					idx.next[id] = append(idx.next[id], n.ID)
+				}
+			}
 		}
 		for _, r := range s.Records {
 			add("record", r.Name, declaration{doc: r.Doc, payload: r.State})
 			commands(r.Name, r.Commands)
+		}
+		for _, l := range s.Ledgers {
+			add("ledger", l.Name, declaration{doc: l.Doc, ledger: l})
+			commands(l.Name, l.Commands())
 		}
 		for _, e := range s.Entities {
 			add("entity", e.Name, declaration{doc: e.Doc, payload: e.State})

@@ -40,8 +40,7 @@ BEGIN DELETE FROM loom_event_archive WHERE seq=OLD.global_seq; END;`
 
 func (c *Client) migrateArchive(ctx context.Context) error {
 	if c.pool != nil {
-		_, err := c.db.Exec(ctx, pgArchiveDDL)
-		return err
+		return c.migratePostgresDDL(ctx, pgArchiveDDL)
 	}
 	var exists bool
 	if err := c.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('loom_events') WHERE name='archive_state')`).Scan(&exists); err != nil {

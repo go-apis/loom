@@ -1,0 +1,19 @@
+# Every step of the picture once, beside a minimum and a total, in the new year of New York.
+instant Cash Take
+min Cash hand 0
+total Cash earned on hand settled America/New_York Give,Take
+2031-12-31T20:00:00Z c0 post eu Cash t1 Give maker1 hand1 100 "USD" note="a" memo=""
+2031-12-31T20:00:01Z c0 post eu Cash t2 Put hand1 box 1 "USD"
+2032-01-01T04:59:59Z c0 settle eu Cash t1
+2032-01-01T05:00:00Z c0 post eu Cash t2 Put hand1 box 60 "USD" at=2031-12-31T19:00:00-05:00
+2032-01-01T05:00:01Z c0 return eu Cash t1 r1 30 reason="R01"
+2032-01-01T05:00:02Z c0 return eu Cash t1 r1 30 reason="R01"
+2032-01-01T05:00:03Z c0 return eu Cash t1 r2 80 reason="R01"
+2032-01-01T05:00:04Z c0 return eu Cash t1 r2 70 reason="R02"
+2032-01-01T05:00:05Z c0 fail eu Cash t2 reason="no"
+2032-01-01T05:00:06Z c0 post eu Cash t3 Give maker1 hand1 100 "USD" replaces=t1 + settle eu Cash t3
+2032-01-01T05:00:07Z c0 post eu Cash t4 Give maker1 hand1 100 "USD" replaces=t1
+2032-01-01T05:00:08Z c0 post eu Cash t5 Take box hand2 7 "USD"
+2032-01-01T05:00:09Z c0 read statement ns=eu ledger=Cash account=hand1 limit=20
+2032-01-01T05:00:09Z c0 read changes ns=eu ledger=Cash account=hand1 total=earned year=2031 limit=20
+2032-01-01T05:00:09Z c0 read rebuild

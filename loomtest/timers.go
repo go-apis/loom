@@ -168,6 +168,9 @@ func (s *TimerScenario) fireDue(now time.Time) {
 // the reader's state and folds what it emits back in.
 func (s *TimerScenario) apply(cmd loom.Command, at time.Time) ([]any, error) {
 	ns, id := cmd.CommandTarget()
+	if ledgers, ok := s.reader.Ledgers.(*LedgerScenario); ok && ledgers.book.Takes(cmd) {
+		return ledgers.book.Dispatch(cmd)
+	}
 	ctx := loom.WithStateReader(context.Background(), s.reader)
 	for _, agg := range s.reg.Aggregates {
 		for _, def := range agg.Commands {

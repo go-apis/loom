@@ -74,6 +74,11 @@ const replayBatch = 500
 // idempotent at the far end — replays safely. One that does not (it
 // sends an email) will do it again: narrow the replay to what needs it.
 func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayOptions) (*ReplayResult, error) {
+	ctx, leave, err := c.enter(ctx, "replay process")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	var p *ReactorDef
 	for _, def := range c.reg.Processes {
 		if def.Name == process {
@@ -83,7 +88,7 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 	if p == nil {
 		return nil, fmt.Errorf("loom: no process is named %q", process)
 	}
-	local, _ := c.splitSubscriptions(p)
+	local, _ := c.splitEvents(p.Events) // a new pass, at the current version
 	types := local
 	if len(opts.Types) > 0 {
 		types = nil
@@ -110,13 +115,18 @@ func (c *Client) ReplayProcess(ctx context.Context, process string, opts ReplayO
 		if len(events) == 0 {
 			return res, nil
 		}
+		if !opts.DryRun {
+			if err := c.looksAgain(ctx, c.db); err != nil {
+				return res, err
+			}
+		}
 		for _, evt := range events {
 			after = evt.GlobalSeq
 			res.Events++
 			if opts.DryRun {
 				continue
 			}
-			decoded, err := c.decodeEvent(evt)
+			decoded, err := c.decodeEvent(ctx, evt)
 			if err != nil {
 				return res, err
 			}

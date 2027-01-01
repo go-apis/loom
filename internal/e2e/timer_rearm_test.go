@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ func cancelTimerKey(id uuid.UUID) string { return "CancelOrder/default/" + id.St
 // timerOrders starts orders with the auto-cancel timer shortened and
 // extra reactors added, the harness pool
 // handed to them so a reactor can probe the database mid-dispatch.
-func timerOrders(t *testing.T, ctx context.Context, extra func(reg *loom.Registry, pool *pgxpool.Pool)) (*pgxpool.Pool, *loom.Client) {
+func timerOrders(t *testing.T, ctx context.Context, extra func(reg *loom.Registry, pool *pgxpool.Pool), set ...func(*loom.Config)) (*pgxpool.Pool, *loom.Client) {
 	t.Helper()
 	old := orders.AutoCancelAfter
 	orders.AutoCancelAfter = 200 * time.Millisecond
@@ -39,7 +40,11 @@ func timerOrders(t *testing.T, ctx context.Context, extra func(reg *loom.Registr
 	if extra != nil {
 		extra(reg, pool)
 	}
-	cli, err := loom.New(loom.Config{DB: pool, Registry: reg, Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")})
+	cfg := loom.Config{DB: pool, Registry: reg, Blobs: loom.NewDirBlobStore(t.TempDir(), "http://blobs.local")}
+	for _, set := range set {
+		set(&cfg)
+	}
+	cli, err := loom.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,5 +240,45 @@ func TestTimerClaimCommittedBeforeDispatch(t *testing.T) {
 	// the row was there, leased (pushed out), not deleted before the fire
 	if time.Until(leased) < time.Minute {
 		t.Fatalf("claimed row's fire_at %v is not a lease", leased)
+	}
+}
+
+// TestGeneratedTimersDoNotWaitForOtherInstances: the store can tell from a generated command
+// which instance it is for, so the timers of two instances fire at the same time.
+func TestGeneratedTimersDoNotWaitForOtherInstances(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var fires atomic.Int32
+	both := make(chan struct{})
+	_, cli := timerOrders(t, ctx, func(reg *loom.Registry, _ *pgxpool.Pool) {
+		for _, agg := range reg.Aggregates {
+			for _, def := range agg.Commands {
+				if def.Name != "CancelOrder" {
+					continue
+				}
+				handle := def.Handle
+				def.Handle = func(ctx context.Context, state loom.AggregateState, cmd loom.Command) ([]any, error) {
+					if fires.Add(1) == 2 {
+						close(both)
+					}
+					select {
+					case <-both:
+					case <-time.After(10 * time.Second):
+						t.Error("the timer of another instance waits for this one")
+					}
+					return handle(ctx, state, cmd)
+				}
+			}
+		}
+	}, func(cfg *loom.Config) {
+		cfg.TimerConcurrency = 2
+	})
+	placeUnpaidOrder(t, ctx, cli)
+	placeUnpaidOrder(t, ctx, cli)
+	select {
+	case <-both:
+	case <-ctx.Done():
+		t.Fatal("the timers did not fire")
 	}
 }

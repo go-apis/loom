@@ -165,12 +165,37 @@ func (b *builder) dependencies(s *schema.Schema, services map[string]bool) error
 			return err
 		}
 	}
+	for _, l := range s.Ledgers {
+		if err := addCommands(l.Name, l.Commands(), b.node("ledger", s.Service, l.Name)); err != nil {
+			return err
+		}
+		accounts := map[string]string{}
+		for _, a := range l.Accounts {
+			accounts[a.Name] = b.node("account", s.Service, l.Name+"."+a.Name)
+		}
+		for _, t := range l.Transfers {
+			b.edge(commands[t.Command()], "takes from", accounts[t.From])
+			b.edge(commands[t.Command()], "pays into", accounts[t.To])
+		}
+		for _, t := range l.Totals {
+			id := b.node("total", s.Service, l.Name+"."+t.Name)
+			for _, name := range t.Transfers {
+				b.edge(commands[l.Transfer(name).Command()], "counts in", id)
+			}
+		}
+	}
 	reactors := func(kind string, rs []*schema.Reactor) {
 		for _, r := range rs {
 			if len(r.Subscriptions) == 0 {
 				b.node(kind, s.Service, r.Name)
 			}
-			for _, sub := range r.Subscriptions {
+			// a version that a process carries still dispatches, so its edges
+			// join those of the current one
+			subs := slices.Clone(r.Subscriptions)
+			for _, c := range r.Carried {
+				subs = append(subs, c.Subscriptions...)
+			}
+			for _, sub := range subs {
 				event := b.nodes[events[sub.Event]]
 				id := b.node(kind, s.Service, r.Name+" on "+event.Service+"."+sub.Event)
 				b.edge(event.ID, "triggers", id)

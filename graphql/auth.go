@@ -83,8 +83,42 @@ type accessKey struct{}
 // WithAccess attaches an Access to the context — for deployments that
 // authenticate in their own middleware instead of the Auth hook. A
 // context Access takes precedence over Config.Auth.
+//
+// It holds for the ledgers of a service on every surface that gets the context, so also on the
+// service's own HTTPHandler (loom.WithLedgerGate).
 func WithAccess(ctx context.Context, a Access) context.Context {
-	return context.WithValue(ctx, accessKey{}, a)
+	return loom.WithLedgerGate(context.WithValue(ctx, accessKey{}, a), decideLedger)
+}
+
+// decideLedger asks for the runtime what a caller may do with a ledger, as for any other operation.
+func decideLedger(ctx context.Context, ask loom.LedgerAsk) error {
+	namespaces := []string{ask.Namespace}
+	if ask.Namespace == AllNamespaces {
+		// a @role is held in a namespace. The caller needs it in each that Auth names, and by
+		// the grant for all the others, which has no name
+		if a, ok := AccessFrom(ctx); ok && len(a.Roles) > 0 {
+			namespaces = append(namespaces, "")
+			for namespace := range a.Roles {
+				if namespace != AllNamespaces {
+					namespaces = append(namespaces, namespace)
+				}
+			}
+		}
+	}
+	for _, namespace := range namespaces {
+		ask.Namespace = namespace
+		if err := decideLedgerIn(ctx, ask); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decideLedgerIn(ctx context.Context, ask loom.LedgerAsk) error {
+	return decide(ctx, Decision{
+		Kind: ask.Kind, Field: ask.Field, Namespace: ask.Namespace, Args: ask.Args, Fields: ask.Fields, Roles: ask.Roles, Rules: ask.Rules,
+		Target: func() (map[string]any, error) { return ask.Target, nil },
+	})
 }
 
 // AccessFrom returns the context's Access. ok is false when none is set
@@ -287,7 +321,7 @@ func baseline(d Decision) error {
 type policyKey struct{}
 
 func withPolicy(ctx context.Context, p Policy) context.Context {
-	return context.WithValue(ctx, policyKey{}, p)
+	return loom.WithLedgerGate(context.WithValue(ctx, policyKey{}, p), decideLedger)
 }
 
 func policyFrom(ctx context.Context) Policy {
@@ -305,7 +339,8 @@ func decide(ctx context.Context, d Decision) error {
 	return DefaultPolicy(d)
 }
 
-// Protect wraps a handler (Files, Streams) with the same Auth the
+// Protect wraps a handler (Files, Streams, or the HTTPHandler of a service, whose ledgers it
+// then guards) with the same Auth the
 // gateway uses: unauthenticated requests get 401, everything else runs
 // with the Access on its context, which Files and Streams enforce.
 func Protect(auth Auth, h http.Handler) http.Handler {

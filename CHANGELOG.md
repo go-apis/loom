@@ -12,24 +12,761 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
 
 ## [Unreleased]
 
+### Before you upgrade
+
+From `v0.223.0`, in this order. If several services share the database, each goes through these steps with its own build, and `orders` stands for its name. What
+concerns all of them says so.
+
+1. **Check the size of the pool (PostgreSQL).** `Start` now refuses one that is too small. **A `MaxConns` of 5 is always enough for it, or 5 + `StepConcurrency` if you set
+   that.** This is for each client: if several share a pool, add them up. Some can do with less, and a busy one needs more ([the exact rule](docs/cloud-run.md#postgres-connections)).
+2. **Build with this release and run `loom generate`**, in one change. Do not declare a version (`@v`) yet ([why](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+
+   **First look for code that waits, inside an open transaction, for something that a timer or a process has to do**, in a handler, a reaction or anywhere
+   else, and commit before the wait ([why, and what to do](docs/cloud-run.md#waits-inside-a-transaction)). This holds for every setting, also for one timer
+   at a time: the store cannot see such a wait, and it can last for ever. `v0.223.0` got through these two on PostgreSQL, and this release does not:
+   - The transaction holds the row of a timer that another timer cancels too. That one then takes the only slot and waits for the row, and what
+     the transaction waits for never fires.
+   - The transaction cancels more than 500 earlier timers of one instance, and waits for a later one.
+
+   See also what `Start` refuses now, under [Changed](#changed).
+3. **Rehearse steps 4 to 6 on a copy of production size, and choose a quiet time (PostgreSQL).** On these tables `Migrate` builds five indexes, and the writes
+   of all services on the database to a table wait until its own are done. Only the first service that migrates builds them ([more](docs/notes/migrations.md#beside-a-running-service)):
+
+   | Table | New indexes |
+   | --- | --- |
+   | `loom_timers` | `loom_timers_order`, `loom_timers_claimed`, `loom_timers_lane` |
+   | `loom_loop_due` | `loom_loop_due_held` |
+   | `loom_batches` | `loom_batches_running` |
+4. **Back up the database, which holds all its services, and run `Migrate` of the new build** of each service that you upgrade. On PostgreSQL `v0.223.0` can go on serving meanwhile. On SQLite stop every
+   service that uses the file before [the backup](docs/notes/shutdown.md#back-up-a-sqlite-store): `v0.223.0` has no `Client.Close`, so cancel the context of `Start` and wait until the process has ended. Then
+   `migrate verify` of the new build has to pass, for each service that you upgrade. For a service that stays on `v0.223.0`, `migrate verify` and `migrate apply` fail from now on
+   ([take them out of its deploy](#if-you-go-back-to-v02230), step 3).
+5. **Give the role that serves its rights on the new tables (PostgreSQL)**, if it is not the role that migrates. All services use these tables, so do it for the role of each
+   that you upgrade:
+
+   ```sql
+   GRANT SELECT, INSERT, UPDATE, DELETE ON loom_delivery_versions, loom_delivery_attempts,
+     loom_operation_migrations, loom_workflow_audit, loom_dismissed_letters TO serving_role;
+   ```
+6. **Check the streams of each aggregate with `@snapshot`.** This release folds a stream from its events where `v0.223.0` loaded its snapshot, and can so
+   come upon an event that is missing or cannot be read. Run [`backfill-snapshots`](docs/notes/snapshot-backfill.md) of the new build, which
+   sees to the streams of its own service only:
+
+   ```sh
+   ./orders-ops backfill-snapshots --apply > backfill.jsonl
+   tail -n 1 backfill.jsonl | jq .done
+   jq -c '.batch[]? | select(.outcome == "failed")' backfill.jsonl
+   ```
+
+   - `.done` is not `true`: run it again from the start, without `--after`. An interrupted run does not list every stream that failed.
+   - A stream failed as `unreadable`: load it with `Client.Load` of the new build. If that works, it loads as in `v0.223.0`: keep its row in `loom_snapshots`.
+   - That load fails, or the `reason` is another one: do [what the reason asks for](docs/notes/snapshot-backfill.md#streams-that-get-none) before you start the new build.
+
+   This does not find [a snapshot whose events are all missing](docs/notes/snapshot-backfill.md#what-it-does-not-find), nor a stream that is shredded and gets `@pii` data
+   again, which [`v0.223.0` may not be able to read after you go back](docs/notes/shredded-streams.md#going-back-to-v02230).
+7. **Start the new build.** On PostgreSQL it can run beside `v0.223.0`, with a higher generation if you use them. Dismiss no dead letter of the
+   service until its last `v0.223.0` has stopped.
+
+### Before you use a ledger
+
+Nothing here concerns a service that declares none, but for its rights in a database that it shares with one that does (step 3): from `v0.225.1` it has nothing to migrate and sends
+no more statements, except [in a few cases](#what-a-service-without-a-ledger-pays). From `v0.225.1` (from `v0.223.0`, first
+do all [above](#before-you-upgrade)), in this order:
+
+1. **Build with this release and run `loom generate`**, without a ledger yet, and give the build a [`Config.Release`](docs/adr/0013-an-event-type-has-a-release-floor.md) if it has none.
+   Deploy it. Go back to this build only until the first transfer is posted.
+2. **Declare the ledger, run `loom generate`, and give the build a higher `Config.Release`.** Let nothing post yet, no policy, process or timer either, or follow step 4 closely.
+   Bring no other new event type and no first `@v` with it: each of these can keep you from going back to the build of step 1 by itself.
+   Think about the unit, the scale and the rule of each total now ([why](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)). The first transfer of a ledger fixes its unit and its scale. Until then `Migrate` of a build that declares others changes them,
+   if its `Config.Release` is not lower than that of the build that wrote them. The rule of a total is fixed earlier, as soon as `Migrate` has written it (step 3): for another rule declare a total with another name.
+3. **Run `Migrate` of that build**, or `loom migrate apply --confirm` of your deployment command, and then `verify`. It adds seven tables, and three more with a total, builds no index on a table that is
+   there, and may run beside `v0.225.1`. If the role that serves is not the one that migrates, give it its rights (PostgreSQL; the last line only with a total):
+
+   ```sql
+   GRANT SELECT, INSERT, UPDATE, DELETE ON loom_ledgers, loom_ledger_accounts, loom_ledger_transfers, loom_ledger_entries,
+     loom_ledger_balances, loom_ledger_pending, loom_ledger_batch_refusals TO serving_role;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON loom_ledger_total_rules, loom_ledger_total_steps, loom_ledger_totals TO serving_role;
+   ```
+
+   **If other services on this release use the same PostgreSQL database with roles of their own, let those roles read three of the tables**, directly after this `Migrate`. Without that their `/stats` and `DeleteStream`, and behind
+   `graphql.Protect` also lists such as `/events`, fail with `permission denied`, since they look there whether they have a ledger:
+
+   ```sql
+   GRANT SELECT ON loom_ledgers, loom_ledger_accounts, loom_ledger_pending TO other_role;
+   ```
+4. **Replace every instance before the first transfer is posted, or put into a timer, a plan or a batch.** A `v0.225.1` that already runs goes on, whatever is posted. It
+   does not know the commands of the ledger: a timer or an item of a batch that it takes fails there. The dead letter of such a timer can be redriven in the new build.
+5. **Open the ledger to those who should have it.** Its commands and accounts are closed to callers from outside until the schema says `@role` or `@allow`. Behind `graphql.Protect` the lists that go by no
+   account, such as `/events` and `/dead_letters`, are then only for a caller who may read every account.
+
+Until the first transfer is posted, the ledger does not keep you from going back to `v0.225.1` or to the build of step 1: their `Migrate` and `Start` work on this store. First cancel what you have put into timers for the ledger, as they
+do not know its commands. After it, go back only to a build that has the ledger.
+
+#### Which build starts after the first transfer
+
+- **Each build that posts to a ledger states a `Config.Release`**, a later one a higher number.
+- **If every build has a number:** For a ledger, `Start` refuses every build with a lower number than the build that posted to that ledger first, whichever of its four events that was.
+  A later build that takes the first settlement, failure or return does not raise that number. For every other event type, `Start` refuses every build with a lower number than the build that wrote that type first.
+  Of all these numbers of the service the highest counts.
+- **If a build without a number has ever posted, `Start` gives no such guarantee, in either direction.** So state a number before the first transfer, and run `Migrate` before each deployment, or `loom migrate apply --confirm` of your
+  deployment command. Both refuse a build that does not declare every event type in the log: do not deploy that one. `Client.Migrate` returns an error that names the missing types. The command prints only
+  `migrate: application migration failed; inspect again before retrying`, for this as for other failures, and names none.
+
+[ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule) has how the number of a ledger is found.
+
+To move balances that you keep today, follow the [guide](docs/notes/ledgers.md#move-a-balance-that-you-keep-today).
+
+### What a service without a ledger pays
+
+It sends the statements of `v0.225.1` and no more, also for the first request that a process gets, and if another service has a ledger in the same store. The exceptions are an `HTTPHandler` behind `graphql.Protect`,
+a `Reset`, and the [first use of an event type](#the-first-use-of-an-event-type). What it answers is the same too, but for [what looks like a ledger's](#what-this-build-does-not-declare-and-looks-like-a-ledgers).
+
+Behind `graphql.Protect` a request may have to know who may read. Another build may add a ledger to the service at any moment, as in a rollout. Without a look into the store, this one would then show its amounts to a caller who may not read them. So these ask in one statement whether the service has a ledger. It is
+the same number for each request, the first of a process too, and whether another service of the store has a ledger or not. Only a resolve on SQLite may differ, at the [moment in which the store gets its first ledger](#a-resolve-on-sqlite-while-the-store-gets-its-first-ledger):
+
+| A request behind `graphql.Protect` | Statements more | Why |
+|---|---|---|
+| A read that goes by no account: `/events`, `/stats`, `/dead_letters`, `/timers`, `/batches` and the like | 1 | It asks after it has read, and before it answers. What was known before may be out of date, and would show a ledger that has come since |
+| A stream of these | 1, when it begins | The same. After that it asks only when a step of a ledger comes, or [what looks like one](#what-this-build-does-not-declare-and-looks-like-a-ledgers) |
+| A write that goes by no account: a redrive, a dismissal, `/batches`, `/shred`, `/reset` and the like | 2 | It asks before it begins, or a caller could dismiss what is a ledger's. It asks again before it commits, since a ledger may have come meanwhile ([below](#a-write-that-is-refused-has-done-nothing)) |
+| `/effects/resolve`, if it settles the effect | 1 | It asks before it begins. The second time is a part of the statement that settles the effect. If it settles none, it is 2, and 3 with the 409 [below](#a-resolve-on-sqlite-while-the-store-gets-its-first-ledger) |
+
+Each number in this section counts `BEGIN`, `COMMIT` and `ROLLBACK` too, those for `Reset` as well. In such a service no request has a transaction that it did not have in `v0.225.1`, but for a `Reset` that is made again (below).
+
+`/stats` is a read like the others: 1 more behind `Protect`, and without it the 4 statements of `v0.225.1`.
+
+`/ledgers/balances`, `/ledgers/pending` and `/ledgers/overdrawn` are new. They ask that once before they answer 404, behind `Protect` and without it. No other route asks.
+
+`Reset` empties the whole store, as before, and so the ledger of another service too. In such a store it asks once which tables have rows, and empties only those, which is less than one statement for each table: 24 for 47 on PostgreSQL in our test, and
+16 for 44 on SQLite. It is more than before in these cases:
+
+- **More than about 30 of Loom's tables have rows** (SQLite: about 35).
+- **Others write to the store meanwhile (PostgreSQL).** `Reset` needs a moment in which nobody does, so that no transfer is left without its balances. An attempt that waits longer than about 300 ms for one lets go of its locks and is made again
+  ([for how long](#how-long-a-reset-waits-on-postgresql)). Each such attempt sends 8 or 9 statements, and one for each projection of the service. So from about three of them on, about a second, it can be more than before, however few tables have rows. In our test it was 92 with
+  the log lock held for 3 seconds, and about 360 when it gave up after 15.
+- **Another service migrates the first ledger of the store, or a first yearly total, while `Reset` runs (PostgreSQL).** `Migrate` makes one table after the other. If one came since `Reset` looked which there are, `Reset` sees that before it commits, lets go of everything and is made again, with the statements of both attempts. So no balance is left without its transfer. `Reset` beside a `Migrate` that was stopped between two tables works as in any store with a ledger.
+
+#### A resolve on SQLite while the store gets its first ledger
+
+This is a known limit, also for a service without a ledger. All of this has to come together:
+
+- The store is SQLite, and `/effects/resolve` is called behind `graphql.Protect`.
+- No service has a ledger in the store yet. Then `Migrate` of any service makes the tables of the first one, after the request has asked whether there is a ledger and before its next statement, which settles the effect.
+- The effect could be settled: it is in doubt, and its submission lease, if it had one, has ended. One whose lease still runs is refused with the end of the lease, and one that is not in doubt with its status, as in `v0.225.1`.
+
+**What happens:** the request gets 409 with `nothing was done: an account or a namespace of a ledger was added meanwhile. Ask again`, although the ledger may be that of another service. `v0.225.1` would have settled the effect. The request sends 4 statements, where `v0.225.1` sent 1.
+
+**Nothing was done:** the effect is in doubt as before, and with `redrive` no letter was redriven.
+
+**What puts it right:** send the same request again. If the ledger is another service's, it works then. If it is one of this service, the caller now has to be one who may read it, as for the other writes of this kind.
+
+The reason is that SQLite refuses a statement that names a table which is not there. So the one that settles the effect can only see that there are tables of a ledger now, and not whose. It happens at most in that one moment of a store, as the tables stay. On PostgreSQL the statement sees whose ledger it is, and settles the effect.
+
+#### What this build does not declare and looks like a ledger's
+
+This is a known limit, also for a service without a ledger. While a new version is rolled out, or after a rollback, the store has steps and commands of a ledger that the running build does not declare. It tells them by their fields, so it takes these two for a ledger's as well:
+
+- **An event of this service whose aggregate type the build does not declare**, as after an aggregate or a record was taken out of the schema, and that has all of the fields `transfer`, `from`, `to`, `amount` and `counts_from`.
+- **A stored command whose name the build does not declare**, in a dead letter or a failed item of a batch, that has `namespace` and `transfer_id`, and no `aggregate_id` of another stream.
+
+**What a caller sees:** in what `HTTPHandler` answers, numbers in the fields `amount`, `returned` and `left` are text, `"5"` and not `5`. That is so in `/events`, `/events/stream`, the lists of dead letters and the failures of a batch, with `graphql.Protect` and without it.
+Behind `Protect`, `/events/stream` also sends one statement more for the first such event of each aggregate type and namespace between the same `from` and `to`. What is stored does not change, and `Client.QueryLog` and the other calls in Go answer it as it is.
+
+**What puts it right:** declare the aggregate, the record or the command again. Or have the reader take a number and text.
+
+An event of another service is never taken for a step, whatever fields it has. It is answered as in `v0.225.1`, and no stream asks for it. Only a dead letter whose event names no service, as a publisher that is no Loom may send it, counts as one of this service.
+
+#### The first use of an event type
+
+A client asks the store for the [release floor](docs/adr/0013-an-event-type-has-a-release-floor.md) of an event type when it first appends it. In two cases a call sends more for that than with `v0.225.1`:
+
+- **A plan before the first dispatch.** A plan no longer asks for the floor, so the first dispatch after it does: for a type whose floor is there already, a new client's plan and dispatch send 5 and 5 statements in our test, where they sent 7 and 3.
+- **A dispatch that is refused, or does not commit, before the first event of the type is in the log.** Each later dispatch that appends the type sends one statement for its floor until one has committed, while `v0.225.1` stopped asking after a dispatch
+  that appended the type twice, and then [never wrote the floor](#fixed).
+
+### A write that is refused has done nothing
+
+This is about `HTTPHandler` behind `graphql.Protect`, and the writes that go by no account. A 403 means that nothing was done, also if another build adds a ledger, or an account to one, while the request runs. The second look is in the
+transaction of the write, as the last thing before it commits (`Reset`: before it empties a store that has a ledger, when nobody else can write any more). `/effects/resolve` has only one statement, which looks and writes at once; in a service with a ledger it has a transaction now, behind `Protect`. A ledger that comes later has nothing in what was written.
+
+A caller who may read the new account too gets 409 with `nothing was done: an account or a namespace of a ledger was added meanwhile. Ask again`. In a service with a ledger that happens also if the first transfer of a new namespace is posted in between.
+On SQLite `/effects/resolve` can get this 409 also in a service without a ledger, because another service makes the first ledger of the store at that moment. Nothing was done then either, and the same request works when it is sent again
+([when it happens](#a-resolve-on-sqlite-while-the-store-gets-its-first-ledger)).
+
+These have several transactions, or change what is not in the store. They look once more before their first change, and not again. So a 403 or a 409 means the same there. If a ledger or an account comes after that look, the caller is not told: the write goes
+on to its end, and they get its usual answer, which has no amount of a ledger.
+
+| Write | When it looks for the second time |
+|---|---|
+| `/dead_letters/{id}/redrive` | When it has claimed the letter, before the command or the reaction runs. A refusal gives the claim back |
+| `/effects/resolve` with `redrive` | When it settles the effect. The letter that it then redrives is of the same delivery |
+| `/shred` with `Config.Blobs` | Before it deletes the files, which do not come back. A transfer has no files and no key |
+| `/streams/delete` | Before it commits the first stream that it deletes, also if there are several, or `rebuild`. The steps of a transfer are never deleted, whoever asks |
+| `/projections/{name}/rebuild?online=true` | Before it builds. It reads the log and changes only the projection's rows |
+| `/processes/{name}/replay` | Before the first reaction. In a service with a ledger, a process that reads its steps then reacts also to those that are posted while the replay runs, on a new account too |
+| `/retention/archive` | Before the first batch. The steps of a ledger are not archived |
+
+### How long a `Reset` waits on PostgreSQL
+
+**There is no limit for the whole call.** If you need one, give its context a deadline: that ends each of these waits, and nothing is changed.
+
+1. **First it waits, without a limit, as in `v0.225.1`**: for the running steps of the service's projections, and for whoever writes to `loom_entities`.
+2. **Then, in a store with a ledger, also that of another service, it tries to find a moment without writers.** If none comes for about `Config.LogLockWait` (15 seconds if you do not set it), it gives up with `loom.ErrResetBusy` and has changed nothing.
+   Stop what writes to the store, in every service that shares it, and reset again. This is new, also for a service without a ledger. `Config.LogLockWait` limits only this part. The time is counted from the start of the call, so after a long first wait there may be one attempt only, and each further attempt begins with the first
+   wait again.
+3. **A projection's table that you named yourself, without `loom_` in front, is emptied after that**, again as in `v0.225.1`: `Reset` waits without a limit for whoever has written to its rows.
+
+In a store without a ledger there is no second part, and `Reset` waits for the writers of each table without a limit, as before.
+
+### If you go back to `v0.223.0`
+
+In this order, for the service that goes back: here `orders`, so put its name into each query. Other services on the database can stay on the new release. The store is kept.
+
+1. **While the new build still runs**, [move back each operation](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation) of the service that you moved with `Client.MigrateOperation`,
+   and remove its floor `operation policy migrations` as described there.
+2. **Before you stop anything, look if the old build can start.** This lists the types of event that the service has stored, with
+   [the number that `Start` compares](docs/adr/0013-an-event-type-has-a-release-floor.md#the-rule):
+
+   ```sql
+   SELECT event_type, release FROM loom_event_floors WHERE service = 'orders' ORDER BY release DESC;
+   ```
+
+   - There is a row `workflow versions (@v)`: it is no event, and `v0.223.0` would run the work of every version with its one handler. Leave that row as it is, and [do not go back past the build that first declared a version](docs/notes/workflow-versions.md#the-first-version-of-a-service).
+   - The old build does not declare one of the others: do not go back to it.
+   - It declares all of these, but one has a higher release than the old build states (`Config.Release` or `LOOM_RELEASE`): its `Start` would refuse. Give
+     each such event type the release of the old build, here 41, by its name, and change no other row. If the old build states none, there is nothing to change.
+
+     ```sql
+     UPDATE loom_event_floors SET release = 41 WHERE service = 'orders' AND event_type = 'OrderPlaced';
+     ```
+   - **Keep the `@pii` declarations that you have added since `v0.223.0`, in the schema of the old build too**, with the same `Config.Keys`. The new build seals such a field, also in
+     the dead letter of a command that `v0.223.0` had scheduled before. With the declaration the old build reads the value. Without it, it takes the sealed text (`pii:v1:…`) for
+     the value of a string: a redrive gives that to your code, and removes the letter if your code accepts it. If you cannot keep one, redrive or dismiss the letters
+     with that field, let the retries, timers and batches with it end, and let each command plan with it (`loom_plans`) expire or run it, before you stop the new build. [That is not always enough](docs/notes/shredded-streams.md#a-field-that-is-pii-only-in-the-newer-build).
+3. **Take `migrate verify` and `migrate apply` of `v0.223.0` out of the deploy.** Both fail for every service on the database, because of 16 columns that this release has added to
+   the tables that all share (`extra column; Migrate does not remove it`). **Leave the columns in place**: services on this release use them, and so does the next upgrade:
+
+   | Table | Added columns |
+   | --- | --- |
+   | `loom_snapshots` | `shape`, `shape_version` |
+   | `loom_dedup` | `event`, `dismissed` |
+   | `loom_keys` | `minted_after` |
+   | `loom_loop_due` | `definition_version`, `version_hold` |
+   | `loom_operation_plans` | `definition_version`, `advanced_by` |
+   | `loom_operation_runs` | `advanced_by`, `policy_revision` |
+   | `loom_effects` | `definition_version`, `ended` |
+   | `loom_dead_letters` | `redrive_claim`, `redriving_until`, `retry_key` |
+4. **Stop the new build and start the old one**, with its generated code from `v0.223.0`, made from a schema with the `@pii` declarations of step 2:
+   - End the requests to the new build. Wait until this lists, as caught up, each projection of the old build and each of its processes that reacts to the
+     service's own events. `v0.223.0` [cannot read every event](docs/notes/shredded-streams.md#going-back-to-v02230) that they have yet to pass:
+
+     ```sql
+     SELECT runner, NOT EXISTS (SELECT 1 FROM loom_events e WHERE e.service = c.service AND e.global_seq > c.global_seq) AS caught_up
+     FROM loom_checkpoints c WHERE service = 'orders';
+     ```
+
+     If one is missing or stays behind, the log of the new build names it (`runner step failed`, `log reader failed` or `runner never checkpointed`):
+     correct that first. If the reason is `message authentication failed`,
+     [shred the stream that it names again](docs/notes/shredded-streams.md#when-it-is-too-close-to-tell), which also erases its new data. If the new build
+     does not declare the projection or process any more, deploy the new build with it once more, and let it catch up.
+
+     This check is not complete, since the service can still write by itself after it. If a projection or process of the old build logs
+     `message authentication failed`, start the new build again and let it catch up.
+   - Stop the new build and repeat step 2, since it could store another type until then. If the old build does not declare that one, start the new build again.
+   - Start the old build. On PostgreSQL it can also start before the new one stops, with a higher generation if you use them, but only if it declares every
+     type of event that the new one does. If its `Start` refuses, repeat step 2 while the new one serves.
+5. **Once the last instance of the service's new build has stopped**, end the [holds](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits) that it left, and no other
+   service's. This lists them:
+
+   ```sql
+   SELECT aggregate_type, namespace, aggregate_id FROM loom_loop_due
+   WHERE service = 'orders' AND version_hold IS NOT NULL AND parked AND workflow_failure->>'code' = 'no_workflow_handler';
+   ```
+
+   For each call `Client.EndWait` of the service's old build, for the wait `loom.looks-failing`. Then see to
+   [its streams that were shredded and written again](docs/notes/shredded-streams.md#going-back-to-v02230).
+6. To upgrade again, begin at step 4 of the upgrade.
+
 ### Withdrawn
 
 - `v0.222.0` is retracted in `go.mod`. It was tagged by mistake on an old design
   commit, and has neither held resources nor the changes of `v0.220.0`. Use
   `v0.223.0` or later. `v0.221.0` is not affected.
 
+### Verified
+
+- Both suites pass on PostgreSQL and SQLite, with and without `-race`, a store of `v0.223.0` migrates
+  on both, and both builds work on one PostgreSQL database at the same time. Dispatch and
+  snapshots cost what they did ([report](docs/measurements/release-candidate/README.md)). By default
+  timers on PostgreSQL are a little slower than in `v0.223.0` (under Changed). With `TimerConcurrency: 4`, a pool of 10 and no processes, timers
+  fire 1.9 times as fast as there, and 4.2 times with a 5 ms wait in each ([measurements](docs/measurements/timers.md)).
+
+- **A workflow that v0.223.0 left open goes on after the upgrade as it would have**, on a build with new
+  versions too, and after a rollback: the same commands, deadlines, effects with their keys, and repairs. A service that
+  declares no version runs as fast as in v0.223.0 ([report](docs/measurements/workflow-versions/README.md)). To deploy
+  a new version, follow the [guide](docs/notes/workflow-versions.md): two deploys, so that a rollback holds nothing.
+
+### Changed
+
+- A stream is loaded without the times of its events if no event has `@pii` data, which
+  alone needs them. That makes a long stream load faster.
+- **Due timers, schedules, `Client.Every` functions and `@retry` reactions still fire one at a time, for every client, on every pool and on both stores.
+  The new `Config.TimerConcurrency` fires them side by side**, if a service sets it above 1. Then one call that hangs no longer holds up all the
+  others. Functions and reactions that run at once must guard what they share. As many processes react at once as before, whatever it says. If it asks for more than the pool has room for
+  beside them, `Start` lowers it, and one warning says to what and which `MaxConns` would do ([the rule](docs/cloud-run.md#postgres-connections)). Reactions to another service's
+  events, redrives of `Config.RedriveLadder` and looks of loops are not in that count, so add 2 to `MaxConns` for each that can run at once
+  ([why](docs/cloud-run.md#what-reacts-outside-the-count)). If it is not set, `Start` logs that a slow timer delays the rest.
+- **A timer is claimed only once it can start**, so one that waits no longer uses up its lease and
+  is not fired twice for it. Commands to the same aggregate instance keep their due
+  order, also among several clients and when a key is armed again for another instance or namespace, and instances take turns.
+  While `v0.223.0` runs beside this release, that order holds only among the clients of this one. If a command type has a `CommandTarget` or JSON methods written by hand,
+  the timers of its whole aggregate fire one at a time, whatever `TimerConcurrency` says. On PostgreSQL a timer whose row another transaction
+  holds locked holds up later commands to the same instance for 30 seconds at most. Then they fire before it, as they do at once in `v0.223.0`, and one warning names its key.
+  That, and a timer whose key is armed again or cancelled after it was claimed, are among the [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md). Due rows are read a page at a time beside the fires. `Migrate` adds three indexes to
+  `loom_timers` for it, and keeps the old one ([timers](README.md#timers)).
+- **A service on PostgreSQL with nothing set fires timers about 6 to 7 percent slower than `v0.223.0`**, 0.03 to 0.05 ms for each, and about 9 percent slower
+  on a pool of 4 beside 8 processes. Each claim now checks that no earlier timer of the same instance is still to fire. For a timer that calls another service the share is smaller. With `TimerConcurrency: 4` and
+  20,000 or 100,000 due to as many instances they fire about twice as fast as in `v0.223.0`, and those to a single instance about 6% slower
+  ([measurements](docs/measurements/timers.md#one-at-a-time-by-default)).
+- **`Start` refuses a PostgreSQL pool in which timers and process steps could block each
+  other or a lease for ever**, for every client and not only with `Config.ResourceRunner`. With the
+  default settings the least `MaxConns` is 3 to 5 ([which](docs/cloud-run.md#postgres-connections)). The error names the number.
+- **`Start` warns of a pool on which handlers can stop each other.** With the default settings and processes, a pool of 4, 5 or 6 can stop for ever
+  under handlers that read through the client in their transaction, as in `v0.223.0`. The warning names the
+  `MaxConns` that ends this, 7 at most for a client that keeps two connections ([limits of a small pool](docs/cloud-run.md#limits-of-a-small-pool)).
+
+- On SQLite, timers, schedules, `Client.Every` functions and `@retry` reactions that a
+  killed process was firing are fired again at the next process's first poll, at their
+  old place in the order. They waited up to 5 minutes before. A timer that a living
+  client still fires is no longer taken when its 5 minutes are over, by another process
+  or by another client of the same one. Loom locks a file for each timer that fires, in
+  a new directory `<database>-timers` beside the database, and **fires no timer if it
+  cannot**, so every process that opens the file needs to read and write there. If the rights of such a file
+  keep another user's process from reading it, that process goes by the 5 minutes alone, as before, and logs it. If you already have a
+  folder of that name, Loom puts its files beside yours, logs a warning, and leaves yours alone
+  ([what it does](docs/notes/shutdown.md#back-up-a-sqlite-store)). `Migrate` adds the small table
+  `loom_timer_files` on SQLite, and no timer fires there without it. Rows that an older release claimed fire when their lease ends, as they
+  would have. PostgreSQL keeps its lease ([timers](README.md#timers)).
+- **A snapshot is loaded only if it was saved with the present shape of the state**: the
+  names and types of its fields, and which are sealed. An old one left an added field
+  empty, although events before it held the value. Any other snapshot is ignored, the
+  stream is folded from its events, and the next due write replaces the snapshot.
+  **Snapshots from before this release have no shape and are not loaded**, but for [one case](#before-you-upgrade). So after the upgrade each stream of an aggregate with `@snapshot`
+  folds from its first event until its next due snapshot: 8 to 11 ms for 1,000 events,
+  0.5 to 0.8 s for 100,000 ([measurements](docs/measurements/snapshot-shape.md)).
+  An older build may go on writing beside it.
+  `loom generate` adds `AggregateDef.StateShape`. Code generated before compiles and runs,
+  and is checked by the Go type of its state. A fold that changes while the state's
+  fields stay the same is **not** detected ([guide](docs/notes/snapshot-shape.md)).
+- One redrive of a dead letter runs at a time. A second one is refused with
+  `loom.ErrDeadLetterRedriving` (HTTP 409); both ran before. After a process died in a
+  redrive its letter is free again within 2 minutes.
+- A foreign event that cannot be decoded is looked up among the handled deliveries
+  first, so it does not park again once its dead letter was dismissed, for as long as the
+  receipt of that is there: once `CompactDedup` has packed it, it parks again, as before. The receipt of
+  another event with its number does not count, nor one that does not say of which event it is,
+  as after the dismissal of a letter that `v0.223.0` parked.
+
+### Fixed
+
+- **A dispatch that is rolled back no longer costs an event type its release floor.** If one dispatch appended a new
+  event type twice and then failed, or was only planned, the client took the floor as recorded and never wrote it, so
+  an older build could start on events that it does not know. This was so since `v0.101.0`. A client now remembers a floor
+  that it wrote once that transaction has committed, and one that another wrote as soon as it meets it. A plan writes none
+  ([ADR 0013](docs/adr/0013-an-event-type-has-a-release-floor.md)).
+- A plan notes every outside call that a reaction makes side by side, as with `loom.Once` in goroutines. Before, it could miss some of
+  them, and the race detector reported it.
+- **A panic in a timer's work no longer ends the process**, which then came to the same timer again at its next start. The command is parked as a dead letter with the
+  panic as its reason (in a service with `@pii` fields the Go type of the panic, as its text can quote a value: the log has it), a schedule or a `Client.Every` function has its next tick, a batch's command is a failed item, and a reaction that panics in a `@retry` has used one
+  attempt. If that was the last one, `Config.RedriveLadder` leaves its dead letter to an operator ([what counts](docs/adr/0002-no-transaction-across-a-dispatch.md)).
+- **An ordinary timer is never taken for a durable retry.** If `WithKey` gave it the key that the retry of an event would have (`loom:retry:process:...`), a process with
+  `@retry` or effects passed that event without reacting. And a retry that found its key taken was not armed, and the event was lost. Now the process reacts, and an event
+  whose retry cannot be armed becomes a dead letter that names the key, also if the retry of another event with the same source and number has it ([more](docs/adr/0002-no-transaction-across-a-dispatch.md#durable-retry-rows)).
+- **An instance that lost the process lease while it waited starts no reaction.** It could wait for its turn beside other processes, or
+  between two attempts, and then react to an event that the next leader reacts to as well. The same goes for what `Config.RedriveLadder` redrives.
+- **An event from the bus that cannot be decoded keeps its envelope in its dead letter**, with its schema version and data and all else but the trace, so a redrive decodes it as it came. The
+  letter had only the type, the service and the number, and a redrive had the reaction see an empty event. One that came without data stays parked. If the letter cannot
+  hold something, as data that is not JSON, its field `unkept` says what, and a redrive is refused with that. It has the Go type of the data and not the text of the
+  encoder's error, which can quote a value. After a rollback `v0.223.0` reads a letter without data as it reads its own, with `data: null`.
+- **On SQLite, `DeleteStream` and `ResolveEffectRedrive` no longer fail with `malformed JSON`** because some event of the service, or some dead letter, has more than 1,000 levels of lists and
+  objects. On PostgreSQL, `DeadLetters` and `Config.OnDeadLetter` no longer fail because of a letter with more than 10,000 ([what is left](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)).
+- **An event without data never comes to an upcast.** One that fills in defaults made up an event of it, and one that expects data could panic. The event is
+  parked now, as without upcasts.
+- **An upcast runs once on an event that is retried or redriven.** A durable `@retry` and a dead letter stored the data as upcast with the version from before, so the
+  next attempt upcast it again, and one that does not leave its own result alone changed the data. What `v0.223.0` stored that way is still upcast once more
+  ([limits](README.md#storage-schema-v2)).
+- **A stream that was shredded and then got new `@pii` data can be read and dispatched to.** The new data
+  made a new key, and the older events failed under it (`message authentication failed`). `v0.223.0` hid this
+  while a snapshot from after the shred existed. What was sealed before
+  the shred now reads as the zero value and what came after it opens, in every read and rebuild, also for
+  streams that `v0.223.0` shredded. A rebuild keeps the newer values, and dead letters of such a stream can be
+  dismissed. Damaged data and a missing key still fail, unless there is
+  [a snapshot of `v0.223.0` that hides them](docs/notes/snapshot-shape.md#snapshots-from-before-this-change), as there. `Migrate` adds the column `minted_after` to
+  `loom_keys` ([how it is told, and when it cannot be](docs/notes/shredded-streams.md)).
+- **`Rewrap` and `loom rewrap` no longer bring back a key that was shredded while they ran.** If the stream had new
+  `@pii` data by then, the old key replaced the new one: the erased values opened again, and the new ones
+  could not be read any more. Now neither writes an older key over it. `Rewrap` looks again and wraps the new key too. The command no longer uses `Rewrap` ([what each does](README.md#what-a-rewrap-does)): it goes over the keys once,
+  and leaves a key that was replaced meanwhile for its next run. `v0.223.0` and older releases do this: do not run
+  `Rewrap` or `loom rewrap` there while streams are being shredded.
+- **When `Rewrap` answers without an error, no key needs the old master, as of its last look.** A stream that was shredded and written again
+  while it ran could keep a key under the old one, and retiring that made the new data unreadable. It now looks again
+  until it has wrapped every key itself, 30 times at most. Then it answers an error. Several at once take turns, and one that has waited a minute for its turn answers an error too: run it again. An instance that still wraps with the old master can make
+  a key right after, so the README says [when it is safe to retire it](README.md#move-to-another-master).
+- **Loom replaces the `@pii` values that it recognises in the error of a dead letter**, of a failed batch item and of a halted projection, in the reason of a retry
+  and in the texts of the `WorkflowFailure` of a reaction (not of a look), by `[protected]`, before it stores the text. A `Shred` cannot reach a text. Loom looks for
+  [the usual forms](docs/notes/shredded-streams.md#which-forms-loom-looks-for) of the event's or the command's values, also in a list and as the key of a map. A search cannot recognise every form, so
+  a text can still hold a value, also after a `Shred`, as every text in `v0.223.0` can: do not write personal data into a reason or an error. What is sealed as data is not affected.
+  When a letter is dismissed or a halted event is skipped, its texts are looked through again, and all withheld if the values cannot be read any more. `RedriveDeadLetter`, the log and traces still give the whole
+  error ([what a shred does not reach](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
+- **Loom replaces the text of the decoder where it recognises it in what it stores of an event with `@pii` fields that cannot be decoded**, since that can quote a value. What it puts there names the type of the event and the Go type of
+  the decoder's error, or [less](docs/notes/shredded-streams.md#what-is-stored-after-a-shred), and no field or value. It does not
+  recognise every such text: [these](docs/notes/shredded-streams.md#what-the-decoder-says-of-an-event) are stored as they came.
+  Of an event without `@pii` fields the decoder's text is stored as in `v0.223.0`, but for the `@pii` values of the point above, and for what an event with such fields, which failed beside it, says too: [the whole text or a part of it](docs/notes/shredded-streams.md#what-the-decoder-says-of-an-event). A caller still gets the decoder's error, and `errors.As` finds it. A command that has no such value itself could fail with it, and the value was stored with the failure.
+- After the store's clock steps back, a held resource that a look was busy with at that moment is probed or stopped a
+  second later. It waited another minute each time, in `v0.223.0` too.
+- `Rewrap` can run again after one that stopped halfway, and beside another. It failed at the first key that was
+  wrapped already.
+- The `log reader failed` error names the event and the stream that does not open. It stops all projections and
+  processes of the service, and did not say which stream was to be repaired.
+- **`Migrate` beside a running service on PostgreSQL no longer fails with a deadlock** (SQLSTATE 40P01). It tries
+  the step again by itself, up to 10 times, so a deploy need not repeat the call. It also locks one table
+  at a time now, and leaves out what is there already, so that it no longer brings the service's dispatches into
+  deadlocks: 23% of them before in a busy test, and none after ([measurements](docs/measurements/migrate-deadlocks.md)).
+  Loom's own schema is therefore no longer applied in one transaction. If `Migrate` is stopped, the next call
+  completes it. Loom does not repeat a dispatch that ends in a deadlock.
+- A service that stops no longer leaves a timer claimed that it did not fire. On PostgreSQL that one, and what waits behind
+  it for the same instance, then waited for the end of the claim, up to 5 minutes. `v0.223.0` could leave a whole batch.
+  A timer whose command has committed is now removed also if the service stops at that moment. On SQLite a stop in the middle
+  of the commit itself can still have the command run once more, as before.
+- **After `Client.Close`, or once the context of `Start` has ended, no `Client.Every` function, look, `@retry` reaction or stored command starts.**
+  One that was running and then returns without an error is recorded, however long the store takes for that, and does not run again because of the
+  stop. Nor does a process repeat the commands that it returned for an event: its checkpoint is written also after the stop, and on
+  PostgreSQL it keeps the lead of the processes until then, for at most 30 seconds, so that no other instance repeats them meanwhile. A process or a connection that dies
+  before that is still a crash, after which they are repeated ([limits](docs/adr/0002-no-transaction-across-a-dispatch.md)).
+  `Close` waits for it for as long as its context allows. `v0.223.0` repeated it later. One that returns an error after the stop still runs again, since the stop may have caused it.
+- `GET /timers` and the open work of a workflow show a timer in the namespace of its present command, also if its key was first
+  armed for another one.
+- A timer whose key is armed again for the very microsecond at which the lease of its claim ends, with a command that reads the same,
+  is no longer lost. In `v0.223.0` the end of the earlier firing removed it.
+- **A batch now completes when the service was stopped in the middle of a chunk.** `v0.223.0` looked for
+  completion only at the end of a chunk, so such a batch could stay `running` for ever with every item done. The last item
+  now completes its batch in its own transaction. Batches that an older build left like that are
+  completed after the upgrade, also those that a `v0.223.0` still running beside this release leaves.
+  `Migrate` adds an index to `loom_batches` for it.
+- **A batch on SQLite now runs all of its commands, and completes.** In `v0.223.0` no item could be marked done
+  there: each poll dispatched the first command of a chunk again and then failed, and the others never ran. Such a
+  batch goes on within about 2 minutes of the upgrade, and its first command runs once more. As on PostgreSQL, each command runs at
+  least once: again if the service stops after it and before its outcome is recorded.
+- **`loom generate` writes Go that compiles for a process, a policy, a `@fold` projection without an `on`, and for an
+  aggregate or a record without a command.** The schema was accepted, and the build failed.
+- **A process, a policy or a `@fold` projection may have a name that is taken**: `look`, `upcasts` or `commandUpcasts`
+  in a schema with a `@loop` or an `upcast`, for a projection that of a process or a policy, and in the flat layout that of an aggregate or a
+  record. The generated Go did not compile. The method that binds it now ends in its kind, as `impl.LookProcess(…)`,
+  and in a number if that is taken too. No name changes in code that compiled.
+- **A panic with a value that panics too when it is asked for its text no longer ends the process.** A look, a migration, a schedule, a hook and the work of a timer fail with the
+  Go type of such a value.
+- **A `KeyWrapper` or an `ArchiveStore` that panics no longer ends the process** when Loom seals or reads a value: the work that needed it fails, as if it had answered an error, with the
+  Go type of the panic. The log has its text and the stack. [What is still not caught](docs/notes/shredded-streams.md).
+- **A new `@pii` value that itself begins with `pii:v1:` is sealed.** It was taken for a sealed one, so it rested in plain text, and the stream could not be read any more.
+- **A new dead letter or retry no longer has a `@pii` field in plain text because its key could not be had.** Without the key nothing is written, and the event comes again. What an encoder of yours
+  writes under another name than the field's is still not sealed ([more](docs/notes/shredded-streams.md#in-a-dead-letter)).
+- **An error whose text has a zero byte or invalid UTF-8 no longer keeps a failure from being recorded** on PostgreSQL, which refused it: the command of a batch, a timer or a retry then ran again and again.
+- **A `@pii` field that an encoder writes twice, and last as `null`, is no longer written to SQLite in plain text.** The first value was. A timer, a process letter or a retry that `v0.223.0` wrote so can keep it, also in
+  the dead letter and the dismissal that this release makes of it ([the limit](docs/notes/shredded-streams.md#what-a-shred-does-not-reach)).
+- **An error of your own type that panics when it is asked what it is no longer keeps Loom from recording a failure**: that of a timer, a schedule, a batch's command, a retry, a reaction, a stored event, a fold, a look or a migration,
+  also if the error panics with itself. What a call returns still holds your error itself.
+- **`loom generate` refuses two reactors whose names are too alike**: `process shipOrder` beside `process ship_order`, a policy and a process of one name, or
+  `process lookProcess` beside `process look` and a `@loop`. After one of the two was removed from the schema, its code could have run as the other. The Go that
+  `v0.223.0` generated for such a pair did not compile. Rename one ([which pairs](docs/adr/0006-a-reactor-named-after-an-aggregate.md#pairs-that-are-refused)).
+- **Two implementations no longer get one file.** `process shipOrder` beside `process shiporder`, and in the flat layout
+  a `process registry` or an aggregate and a reactor whose names differ only in case, wrote one file over the other, and
+  the generated Go did not compile. The second one now has a file of its own, as `shiporder_2.go`. No other file
+  changes its name.
+- **A null in a list of an enum, `[Method?]`, no longer panics** in the generated `Validate` of a command. It is no value to check.
+  Run `loom generate` again if a command has such a list; no other generated code changes.
+- **A known limit**, as in `v0.223.0`: the check of the schema does not prove that Go accepts every name and type in it.
+  Two processes of one name, or a type that holds itself, pass the check, and `go build` refuses the generated Go. A
+  declaration whose name starts with an underscore can be missing from a service that builds
+  ([the limit](docs/adr/0006-a-reactor-named-after-an-aggregate.md#names-and-types-that-go-refuses)).
+- An event that a process, a policy, a `@fold` projection or one with a `key(…)` names twice is now an error of the
+  schema. The code for it never compiled.
+
 ### Added
 
+- **`ledger` in the schema** ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)), for money, credits or
+  stock: a unit, accounts, and transfers that move an amount from one account to another. `loom generate`
+  writes `<ledger>_ledger_gen.go` with a type for each account, a command for each transfer, the commands
+  to settle, fail and return one, and four events that processes, policies and projections can
+  subscribe to. `loom graph`, `loom compat`, `loom check` and the agent skill know ledgers, and `loom adopt` finds a
+  balance kept by hand (`hand-kept-balance`). The `fields` of a transfer hold ids, text, whole numbers, booleans, dates, enums and lists of
+  these; anything else is refused with its file and line. A schema without a ledger generates the same files as before.
+- **Transfers of a ledger are posted**, on PostgreSQL and SQLite. The event, an entry for each of the two accounts and both
+  balances are written in one transaction, together with what else the dispatch or the policy does. The same `TransferID` again does
+  nothing, and with other content it is a `*loom.TransferMismatchError`. A transfer that would take an account below its
+  `min` is a `*loom.InsufficientError`, and one that would take a balance past half of 64 bits, or all that moved through an
+  account past 64 bits, a `*loom.LedgerRangeError`. `DeleteStream` refuses the id of a transfer with `loom.ErrTransferStays`, which the API
+  answers with 409. **Run `Migrate` first**: it adds seven tables for a service that declares a ledger, and
+  writes each ledger's unit, scale and minimums, which every build then obeys. Once a transfer is posted, `Migrate` and `Start`
+  refuse a build that declares another unit or scale. `Reset` empties the ledgers and keeps what they declare.
+- **A transfer settles, fails and comes back** with `Settle<Ledger>`, `Fail<Ledger>` and `Return<Ledger>`. Each step is an event, two
+  entries and both balances in one transaction. A step that the transfer cannot take from where it is, and a return of more than is left, is a
+  `*loom.TransferStateError`. The same step again does nothing, also after later steps, and one that was reported in another way is a
+  `*loom.TransferMismatchError`, which now says the `Step` and the `ReturnID`. No minimum refuses a step: `Client.OverdrawnAccounts` lists the accounts that have less
+  than theirs. `At` may lie before the step that came earlier. The event keeps it, and `counts_from` says from when it counts.
+  `Replaces` has to name a transfer of the same ledger and namespace that failed or came back in full. A transfer has one live replacement: while that one is pending, or has settled and not come back in full,
+  a second one is a `*loom.TransferReplacedError` (`TRANSFER_REPLACED` outside, status 409).
+- **A transfer does not wait unseen.** One with a `timeout` that is still pending fails with the reason `timed_out` (`loom.ReasonTimedOut`), once, that long after Loom
+  recorded it, whatever its `At` says. A settle that comes first wins. The timeout is a timer that is stored with the transfer, so it outlives a restart. Without a `timeout` a
+  transfer waits for ever: `Client.PendingTransfers` lists those older than a given age, page by page, and the gauge `loom.ledger.pending` counts them by ledger and
+  transfer.
+- **Timers with commands of one transfer keep their due order**, its timeout among them, also with `Config.TimerConcurrency` above 1 and across instances: a settle fires after the post that is due
+  earlier. The [known limits](docs/adr/0002-no-transaction-across-a-dispatch.md) of that order for the commands of an aggregate hold here too. Those of different transfers do not wait for each other, nor do those of two ledgers. A timer stores a command that you schedule for a transfer with an `aggregate_id` beside its `transfer_id`, with the same value, and so does its dead letter. The timeout, which only Loom makes, has the id of its transfer as `aggregate_id` alone.
+- **A command that a ledger refuses in a timer becomes a dead letter with the code of the refusal** (`DeadLetter.Failure.Code`, such as `INSUFFICIENT`), and the ladder redrives it like any other. If a command with `@pii` fields led to
+  the refusal, by a policy that posts, their values are replaced by `[protected]` in its text and in `BatchFailure.Details` too.
+- **Balances and statements of a ledger are read** with `Client.Balance`, `Client.BalanceAt` and `Client.Statement`. `BalanceAt` counts the steps that
+  count from a date or before, as far as they are known now, or with `RecordedBy` as they were known at a position in the log. A statement has the steps of an account in the
+  order in which they were recorded, page by page, each with its dates. A handler or a policy reads a balance and a transfer with `loom.Balance` and
+  `loom.Transfer` in the transaction that is under way, and `Client.Transfer` does it from outside. A fake `StateReader` needs the methods of the new
+  `loom.LedgerReader` only if the handler under test reads a ledger.
+- **A ledger keeps yearly totals**: `total earnings on payee by year("America/New_York") { pending Pay }` says what came into each account in a
+  calendar year of that zone. Each step changes them in its own transaction, by adding in the database. What fails or comes back is taken off in the year in which the
+  transfer was counted. Read them with `Client.Total`, `Client.Totals` (one year page by page, also from a smallest net or for a list of accounts) and
+  `loom.Total` in a handler or a policy. `RecordedBy` gives a total as it was known at a position in the log, and `Client.TotalChanges` the steps that changed a year since. A new transfer
+  that would take what a year counts past 64 bits is a `*loom.LedgerRangeError` with the `Total`. **Run `Migrate` first**: it adds three tables
+  for a service that declares a total, and every build then keeps the total, also one whose schema does not declare it. Until it has made all three,
+  `loom ledger verify` and `loom ledger rebuild` of a ledger that is in use may end with an error that names the missing table: run them again after `Migrate`. Transfers are posted meanwhile. The rule of a total never changes: `Migrate` and
+  `Start` refuse a build that declares another one under the same name. Loom carries the time zones itself, so each process gives the same year. They add about 0.4 MB to a binary.
+- **`loom ledger rebuild`**, and `Client.RebuildLedgers`, fill a total that was declared after transfers were posted. Until then, reading it is a
+  `*loom.TotalNotFilledError`. It takes one account at a time while transfers go on, and goes on where it was when it is stopped and run again.
+- **`loom ledger verify` proves the balances**, as does `Client.VerifyLedgers`: it compares the log, each entry, each balance and each yearly total in one snapshot, and checks that the balances of each unit add
+  up to zero and that no transfer has two live replacements. It only reads, beside a busy service too, keeps one page in memory however many units an account has, prints each difference and ends with an error (`loom.ErrLedgerDiffers`) if there is any, also if an entry is wrong and the balance is right.
+- **`loom ledger rebuild` repairs what differs**: entries, the list of what is pending, balances and yearly totals, from the log and while transfers go on. It runs only on request. It first holds each account that differs: until the
+  balance of one with a `min` is right, a new transfer out of it is a `*loom.AccountHeldError` (`ACCOUNT_HELD` outside, status 409). Stopped at any moment, it leaves them held, and the next run goes on. Entries whose step is gone
+  from the log stay, and their accounts stay held, unless you say `--drop-lost`, which takes only those of a transfer of which the log has no event at all. A step in the log is sound only if it is what Loom itself would have written, and agrees with the other steps of its transfer. If one step of a ledger is not, or is missing, nothing is written in that ledger and no account of it is let go until the log is restored, also with `--drop-lost`.
+  `Migrate` keeps each form in which a transfer was ever declared, with the values of its enums (`loom_ledger_transfers`), so the command line judges a step as the service does. Run it before a build that changes a transfer posts.
+  Neither command goes by `loom_ledgers.totals`: both look at the rules and totals that are there, report a flag that is wrong, and a rebuild sets it right.
+  It also finds and repairs values that SQLite keeps and Loom never writes, such as an id in capitals. A run that ends while another one still holds accounts ends with an error.
+- **REST, GraphQL and MCP serve the ledgers**: balance, statement, yearly total and transfer. `@role` and `@allow` on an account say who may read it, and a
+  transfer is shown to who may read both of its accounts. A caller who may not read an account gets the same answer whatever it has, also in an error, and also if they may read the other account of the transfer.
+  Behind `graphql.Protect`, the service's own `HTTPHandler` obeys the same rules, and gives what goes by no account, such as `/events`, only to a caller who may read
+  all of them, in every namespace, and no role is enough while the store has an account that the build does not declare, also if it declares no ledger. A custom surface gets all of this from `Client.LedgerGateway`.
+- **The commands of a ledger are closed to callers from outside unless the schema opens them** with `@role` or `@allow` on the transfer, or with `settle @role(…)`,
+  `fail @role(…)` and `return @role(…)`. A refusal has a code there: `INSUFFICIENT`, `TRANSFER_STATE`, `TRANSFER_MISMATCH`, `TRANSFER_REPLACED`, `LEDGER_RANGE`, `TOTAL_NOT_FILLED`, `ACCOUNT_HELD`,
+  `TRANSFER_NOT_FOUND` or `TRANSFER_REFUSED`, also in the failures of a batch (`BatchFailure.Code`) and in the answer to `POST /batches`. Amounts and balances are strings of digits on every surface, and an amount that is sent as a number is refused.
+- **`loomtest.Ledgers` holds ledgers in memory**: it posts and steps transfers, and reads balances, statements, totals and transfers with no database, by the rules and with the errors of the
+  runtime. `loomtest.Reader` has a field `Ledgers` for handlers that read one.
+- **The rest of Loom knows ledgers.** `Reset` of a PostgreSQL store with a ledger needs a moment in which nobody writes, so that no transfer is left without its balances, and may give up
+  ([how long it waits](#how-long-a-reset-waits-on-postgresql)). Archiving, restoring, forking, capturing, snapshots, history and a projection rebuild refuse the name of a ledger plainly. A replay of an
+  instance runs in a store with a ledger that was only migrated.
+- **You can go back from a ledger until the first transfer, and after it to a build that has the ledger, if [its number](#which-build-starts-after-the-first-transfer) is not too low.** `v0.223.0` and `v0.225.1` work beside the migration, and again after a rollback, until the first transfer is posted.
+  See to it that [no other build is deployed after that](#which-build-starts-after-the-first-transfer).
+  What a ledger costs next to an aggregate that keeps a balance, and
+  how its laws were tested, is in the [measurements](docs/measurements/ledger.md).
+- **A [guide to ledgers](docs/notes/ledgers.md)** says when to use a ledger, a record or an aggregate, how to bring in balances that a service keeps today, with their dates, what to do with an overdrawn account or a
+  transfer that waits, and what a ledger does not do. Its examples run on both stores: billing, whose payments wait, settle and come back and which keeps no `LedgerEntry` record any more, a credits service that moves to a ledger, and
+  payouts through providers.
+- **The console has a Ledgers tab** for a service with a ledger: balances, what is pending, and accounts below their minimum. `/ledgers/balances`, `/ledgers/pending` and
+  `/ledgers/overdrawn` answer the same, as do `loom ledger balances`, `pending` and `overdrawn`, and `/stats` has `ledger_pending`. `Client.AccountBalances` pages through
+  what every account has. Each line has the `scale` that the store keeps, so the amounts of a ledger that the build does not declare are shown right too.
+- **A service can open data keys with more than one master key**, to move from one to another while it runs. `loom.MultiKeys(primary, older...)`
+  wraps with the primary and opens with each in order, whatever kind they are, and `gkms.NewMulti` does it for names of Cloud KMS
+  keys. A refusal goes on to the next one. A failure that passes, such as an outage or a quota, is returned as it is, with the new `loom.ErrKeysUnavailable`,
+  which a `KeyWrapper` of your own can add too ([how](README.md#more-than-one-master)). `gkms.Keys` now adds it to such errors, and the status of
+  Cloud KMS is still in them. An error that panics when it is asked what it is is no refusal: the other keys are asked, and if none opens the data key a dead letter stays as it is. In a replay the `LocalKeys` among several still answer.
+- **`loom rewrap` can run again, only count, and work on a SQLite file**, with `--dry-run` and `--sqlite FILE`. It passes over a data key that is
+  under the new master already, reads the keys in pages, and reports how many it has rewrapped, were done already, were gone meanwhile, or failed. It stops at the first
+  failure and names the stream. The new `loom.RewrapKeys` does this for a program. It goes over the keys once, so a key that is made or replaced
+  meanwhile may be left for the next run, and [a dry run tells when the old master can go](README.md#what-a-rewrap-does). The
+  command no longer uses `loom.Rewrap`, which works as above and looks again for such keys on PostgreSQL. It now refuses an argument that is not a flag, and its errors repeat no value that it was given.
+  Nor do they repeat the text of a `KeyWrapper` or of the database driver, which can have a key or a part of the connection string: they say the step that failed, the status of
+  Cloud KMS, and the code of the store or why it cannot be reached.
+- **A [runbook](docs/notes/key-move.md) says how to go to another key-encryption key without downtime**: five steps, how to go back from each, and what the calls to KMS
+  cost. A rewrap alone is not safe while services run, and the README, `loom rewrap --help` and the comment on `Rewrap` now say so and give the same steps.
+  A test walks through them on both stores, there and back, with instances of two steps at the same time.
+- **Moving events or instances between workflow versions is not ready for production.** That is `@v`, `migrate`,
+  `Client.MigrateWorkflow` and `Client.RedriveDeadLetterAs` below. Do not declare a version in a service yet: the
+  [known limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits) are to be closed first. A service without `@v` is
+  not affected.
+- A `@loop` aggregate and a process can declare their version in the schema: `@v(2)`, with
+  `look @v(1)` or `react @v(1) { ... }` for another version that the build carries, `migrate
+  @from(1) @to(2)`, and `@in(2)` on a deadline, agent or resource. Generated methods then name
+  their version (`LookItemV2`), and `loom compat` reports a removed version, a changed
+  declaration that a carried version uses, and a first `@v` above 1. Without `@v` the
+  generated code is the same as before
+  ([ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+- Loom looks at a loop instance with the look of the version that it began with. **An instance that no
+  look of the build fits is held**, and no other look runs: a park with the code
+  `no_workflow_handler`, the owner `operators`, a review time and the next action
+  `resolve_version`, which names its version, those that the build carries and the remedy. Events,
+  answers, finishes and messages are still recorded. The hold ends by itself, with the
+  earlier failure count, within 30 seconds after a build that carries the version becomes the newest (slow looks
+  can add a minute). That build needs no `@v` and no restart, also if the build it replaced was still
+  holding instances: with generations, that one holds none once a newer one is alive. **After a rollback to
+  `v0.223.0` or older, end each hold yourself** with `Client.EndWait`: that release does not know them, and leaves the instances parked. `Client.EndWait`
+  answers `loom.ErrWorkflowHeld`, and `RestartChild` leaves it held. `Child.Version` tells a parent the
+  version of a child. `loom workflow versions` and `Client.WorkflowVersions` count the open
+  work at each version, so that you know when a build may drop one. Dead letters, waiting retries and cut off
+  calls from before versions count at version 1, also in a service that declares none
+  ([guide](docs/notes/workflow-recovery.md#an-instance-that-no-handler-fits)).
+- A delivery to a process that declares `@v` keeps its version through a retry, a crash, a dead
+  letter and a redrive. An effect in doubt is settled by the version that began it, under the
+  same key, so it is not submitted again when a newer version renames it. **A delivery that no reaction
+  of the build fits becomes a dead letter** with the code `no_workflow_handler`, also when the
+  build no longer subscribes to the event: redrive it on a build that has the version. Each
+  delivery of such a process costs one insert and one delete more, one from the bus a read too, and one that
+  dispatches by itself another of each. A process without `@v` sends no statement more for an event, with these exceptions: two if its reaction to
+  another service's event calls `Dispatch` and does not return its commands, five or six for the first event after a takeover, one or two for each that was in
+  the log by then, one before each further try of a reaction that failed, and some for an event that is parked or retried
+  ([costs](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)). **Declare `@v(1)` one deploy before `@v(2)`**: a delivery from before
+  versions that left no effect, retry or dead letter runs at the current one
+  ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
+  A delivery that was held because its process is gone, and then dismissed, stays finished when
+  a later build has the process again. A dead letter names the version too (`delivery_version` in its
+  envelope).
+- **A retry or a dead letter of an event that its process no longer subscribes to is kept**, also in a service without `@v`. Before, the
+  reaction answered nothing, that counted as a success, and the retry or the letter was gone. Now the retry becomes a dead letter with the code
+  `no_workflow_handler`, and `RedriveDeadLetter` refuses. Such a letter leaves `Config.RedriveLadder`: only an operator redrives it. Subscribe again and redrive it, or dismiss it
+  ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
+- **One event no longer runs twice because several attempts at it meet**: the log runner, a redrive, a `@retry` and
+  the bus. Redriving a dead letter whose delivery has finished meanwhile now runs nothing and only removes the letter, also for a
+  process without `@v`, and a process does not run an event again that a redrive or a retry finished
+  before the checkpoint had passed it. An attempt whose delivery was finished, dismissed, moved to another version or passed by another leader while it ran
+  gets the new `loom.ErrDeliveryLost` from its next `loom.Once`, `loom.OnceReconciled` or `Dispatch`. **Return it like any
+  error**: nothing is parked or retried for it. `RedriveDeadLetterAs` refuses to move an event of the service's own log for a
+  minute after a process without `@v` has parked it, or an instance that had taken over less than a minute before, and says when to try again. A canceled retry (`CancelTimer`) that is running gets it too. A `v0.223.0` beside this release does not take part, and runs such an event
+  again as before
+  ([rules](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#one-attempt-at-a-delivery-acts)). `Migrate` adds the columns `event` and `dismissed` to `loom_dedup`: a receipt says which event it is of, so two dead letters
+  of different events that another service sent under one number still run once each.
+  A receipt from before this release does not say it, and ends no dead letter, no retry and no attempt that the bus has begun: those run, and what fails is parked, as in `v0.223.0`.
+  A dead letter or a retry that says no time or no aggregate ID, as a letter of `v0.223.0` can and one of a publisher that is no Loom, runs each time, as in `v0.223.0`: dismiss each that must not.
+- **`ForkStream` keeps the version of the effects that it copies**, and the reaction to the copied event runs
+  at that version, not at the current one. Before, a version that renames an effect did not find
+  the recorded one, and made the call again. An effect without a version counts as version 1. If the build
+  has no reaction of the version, the copy becomes a dead letter with the code `no_workflow_handler`
+  ([rules](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#corrections-found-in-review)).
+- **An operation with a child that this build cannot run is held**, where a look failed until it was parked.
+  Say so in the new `OperationAdvance.Supports`, which each look asks about every unfinished child
+  before it advances anything, or return `loom.UnsupportedChild(reason)` from the command builder.
+  `OperationTurn.Held`, `OperationView`, `RebuildOperationView` and `loom workflow inspect --operation`
+  give the child, the reason, the owner and a date. Finishes are still accepted, and the first build that
+  supports every child goes on. Deadlines run on meanwhile. The operations of an instance that no handler
+  fits show that hold as well. `Wait` has a new field `Reason`
+  ([guide](docs/notes/workflow-recovery.md#an-operation-with-a-child-that-the-build-cannot-run)).
+- **An operator can move one loop instance to another version, with a record**: `Client.MigrateWorkflow`, or
+  `workflow migrate` in the application's operator binary (`cli/workflow`). It runs the
+  `migrate @from(1) @to(2)` of the schema under the instance's lease. That must name every open wait, approval,
+  agent request, resource and operation (`loom.KeepOpen`, `StopWaiting`, `WaitFor`, `Release`), and one that it leaves out is a
+  refusal that names it. The commands, waits, version, end of a hold and record commit together. It takes the
+  token of the inspection that was reviewed (`Client.InspectWorkflow`, `loom workflow inspect --open`), refuses it after any later event, and
+  `--dry-run` prints the record and rolls back. `Client.WorkflowRecords` reads the records, with the refusals.
+  **Migrate down on the newer build before you roll back**
+  ([guide](docs/notes/workflow-recovery.md#migrating-an-instance-to-another-version)).
+- A dead letter can be redriven as another version of its process: `Client.RedriveDeadLetterAs` or `workflow
+  redrive`. That is recorded, and refused while an effect is in doubt
+  ([guide](docs/notes/workflow-recovery.md#a-delivery-that-no-handler-fits)).
+- **The policy of an open operation can be migrated, with a record.** Register the function in
+  `Config.OperationMigrations` and call `Client.MigrateOperation` with an actor (`loom.WithMeta`), a reason
+  and the run version that was reviewed. `DryRun` answers the new policy and writes nothing.
+  The frozen plan and its children stay as they are. Looks read the policy in use with
+  `loom.LoadOperationPolicy`, and list the revisions that they read besides the frozen one in
+  `OperationAdvance.PolicyRevisions`: **a build that does not list the revision in use holds the operation**
+  with the code `policy_revision`. So after a rollback, deploy the newer build again, or migrate back to
+  the frozen revision, which needs no function. `Client.OperationMigrations` reads the
+  records. `OperationView.PolicyRevision` and `loom workflow inspect --operation` show the revision in use,
+  and each attempt the one that it began with. **An older Loom ignores a migration** and uses the
+  frozen policy, so the first migration writes a release floor in its transaction, also in a service without `@v`: an older Loom
+  that states a release then refuses to start. Before you roll back past this release, migrate back and
+  lift the floor. A build with no release is not protected
+  ([guide](docs/notes/workflow-recovery.md#migrating-the-policy-of-an-operation)).
+- **Instances of a `@loop` that the build no longer has are held too**, also in a service without
+  versions. Before, they were rescheduled every minute unseen. On PostgreSQL this
+  needs a generation. Without one they are still rescheduled, and logged.
+- The store records versions. A loop instance keeps the version that was current when its
+  row was created, and an operation plan that of the look that froze it, also before its first run and after
+  `LookDone`: an instance that begins again goes on at the version of a plan that it left open. `loom workflow versions` counts such a plan. No version means 1,
+  as for all rows from before. `Migrate` adds eight nullable columns, to `loom_loop_due`,
+  `loom_operation_plans`, `loom_operation_runs` and `loom_effects`, one partial index and four empty tables:
+  `loom_delivery_versions`, `loom_delivery_attempts`, `loom_operation_migrations` and `loom_workflow_audit`. A service that
+  declares no version sends no more statements than before, but for the cases named above.
+  **The first release that declares a version cannot be rolled back past**: it writes a floor, and an
+  older build that states a release refuses to start with a `*loom.FloorError`. A build
+  with no release (`Config.Release` or `LOOM_RELEASE`) is not protected
+  ([README](README.md#execution-semantics-there-are-exactly-three),
+  [ADR 0022](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+- **A trial, which may change:** replay a captured workflow instance with no live call. Use it for debugging, in a store of its own, never in one that holds
+  real data. These do not hold yet ([what you see, and what to do instead](docs/notes/instance-replay.md#what-does-not-hold-yet)):
+  - After the newest events of the store were deleted, a process can pass over new events in silence.
+  - Instances that share a data key, such as a stream and its fork, do not load together.
+  - A new dead letter can get the ID of a dismissed one, and then cannot be dismissed.
+  - On PostgreSQL, an erased field of a stream that was shredded under `v0.223.0` or older can fail to open.
+  - The release of a resource that never started can stay undone, and then its replacement does not start.
+  - Items of a batch can stay pending if the store fails twice in a row.
+
+  `Client.CaptureFixture` reads one
+  instance, `Client.LoadFixture` writes it into an empty store of either kind, and
+  `loomtest.OpenReplay` runs a build on it. Effects, Mesh, resource drivers, the bus and hooks
+  are refused and counted, a settled effect returns its recorded result, and two records can be
+  compared. **A fixture can hold customer data**, and Loom cannot stop a callback that opens
+  its own connection ([guide](docs/notes/instance-replay.md)). A store that has any Loom data is
+  refused before the replay writes or creates anything in it.
+- Try a policy revision on a finished operation. `Client.CompareOperationPolicy` replays its recorded
+  history under a revision that `Config.OperationMigrations` leads to, and lists each child whose
+  commands would differ, with both commands. It dispatches and writes nothing, on the service's client or on a
+  replayed fixture, which is a trial ([guide](docs/notes/instance-replay.md#compare-two-policy-revisions)).
+- `Client.BackfillSnapshots` and the command `backfill-snapshots`
+  (`cli/snapshots`, mounted in the application's operator binary) find the streams
+  whose snapshot is missing, too old or of another shape: after `@snapshot` was
+  added to long streams, after the state changed, and after this upgrade. They print the
+  plan with counts, and save the snapshots only with `Apply` (`--apply`). `Rebuild`
+  (`--rebuild`) replaces current ones too, after a fold changed. They work in batches
+  beside running dispatches, without the append lock, keep any newer
+  snapshot, and can be interrupted and repeated. A stream that cannot be folded is
+  reported and passed over. No change of the schema
+  ([guide](docs/notes/snapshot-backfill.md)).
+- `Client.DismissDeadLetter(ctx, id, reason)` takes a dead letter that nobody will
+  redrive off the list, `loom.dead_letters.depth`, the redrive ladder and
+  `OnDeadLetter`. `Client.DismissedDeadLetters` lists the records: the letter, who
+  dismissed it, when and why. They are kept until `Reset`. `POST
+  /dead_letters/{id}/dismiss` and `GET /dead_letters/dismissed` serve it with the
+  access of a redrive, and so does the console. A running redrive is never
+  dismissed. A delivery from another service is marked as handled. That ends only the very event, and no other one with its number. If a letter does not say which event it has, as one of `v0.223.0` can and one of a retry that could not be read, its dismissal marks none, and the
+  event runs if the bus brings it again. That of such a retry ends no attempt either. Otherwise **nothing starts the reaction to a dismissed delivery again**, also not a retry that waits or another letter of it, unless the delivery is
+  another service's and that retry or letter says no time or no aggregate ID, as one of `v0.223.0` can: such a one still runs, so cancel or dismiss it too. The same goes for each of them if the dismissed letter is such a one. An attempt
+  that is running gets `loom.ErrDeliveryLost` from what it does next, but not one from the bus if the dismissed letter does not say which event it has. Another letter of it leaves the redrive ladder at its next turn. If the event is one of the service's own, that letter stays and `OnDeadLetter` is told; if it is another service's, the letter is removed, as of a delivery that was settled, unless it says no time or no aggregate ID: then that letter keeps its turns. A redrive that lost its claim on
+  the letter changes nothing any more ([limits](docs/adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md#known-limits)). **An effect in doubt is
+  not settled**: the answer names it. `Migrate` adds the table
+  `loom_dismissed_letters` and three columns to `loom_dead_letters`. An older release
+  does not claim a letter that it redrives, and runs what was dismissed if a retry or its process comes to it, so finish the deploy before you
+  dismiss one ([usage](README.md#dismissing-a-dead-letter)).
+- `Client.Retries` lists the process reactions that wait to run again, and why: the
+  last `loom.NotYet` reason or error, the attempts made and allowed, and the next
+  time, or that it is being run now. It is paged and filtered by namespace, process
+  and aggregate instance. `GET /retries` serves it beside `/dead_letters`, the
+  console's Issues tab shows it, and `loom workflow retries` and `loom workflow
+  inspect` print it. **A reason is shown to operators, as errors are**: put no secret
+  in one. Event payloads are never listed, and values of the event's `@pii` fields
+  are replaced in the reason when it is stored. A reason that an older release stored
+  for an event with `@pii` fields is withheld until the next attempt. While an older
+  release runs beside this one on PostgreSQL, a reaction that it runs shows as due in 5 minutes.
+  No change of the schema ([usage](README.md#seeing-why-a-reaction-waits)).
+- `Client.Close(ctx)` stops a client's background work, waits until all of it has
+  ended, closes the SQLite file that Loom opened, and then gives up the controller
+  lock of a local resource driver. If `ctx` ends first it returns a
+  `*loom.CloseError` that names what still runs, keeps the store and the lock, and
+  can be called again. It waits for calls under way too, such as `RedriveDeadLetter`,
+  so whatever they do outside is recorded. Every call that writes then returns
+  `loom.ErrClosed` and writes nothing, on both stores
+  ([all of them](docs/notes/shutdown.md#what-a-closed-client-refuses)), and so does a
+  `Start` that was under way when `Close` was called. A pool
+  in `Config.DB` is never closed. Services that only cancel the context of `Start`
+  behave as before. See [shutdown and backup](docs/notes/shutdown.md).
 - Storage for held resources ([spec](specs/loom-held-resources.md)):
   `Client.Migrate` adds `loom_resources` and seven `loom_resource_*` tables on
   PostgreSQL and SQLite. A service that declares resources must call
   `BindResources` and then `TrustResources` before it can hold any, and
   `ResetResourceTrust` after a restore. `Start` refuses an unbound store or
   one bound to another installation or host. Services without resources need
-  no change in their code. On PostgreSQL, a serving role that is not the one
-  that migrates needs the same rights on these tables as on Loom's others, also
-  in a service without resources: grant them right after `Migrate`, or `Start`
-  fails with `permission denied`. On a store that `Migrate` has not given these tables yet
+  no change in their code. On a store that `Migrate` has not given these tables yet
   `DeleteStream`, `PreviewDeleteStream` and `ArchiveEvents` work as before.
 - A look can call `loom.Hold`, `loom.Restart` and `loom.Release`, and reads
   `Looking.Resources`, `Looking.Resource(name)` and `Looking.ResourceNotes`.
@@ -99,9 +836,8 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   one that knew at `Start`. It matters if a first rollout is taken back while the old
   replicas go on. A service that never has resources pays one indexed query a minute
   ([guide](docs/notes/held-resources.md#turn-it-on)).
-- `Start` of a client with `Config.ResourceRunner` refuses a PostgreSQL pool that is not
-  larger than the connections this client may keep, and names the smallest `MaxConns`
-  that works. It hung without a word before. Other clients start as before
+- `Start` counts the connection that a leading resource runner keeps, and refuses a
+  PostgreSQL pool that has no room for it
   ([connections](docs/notes/held-resources.md#connections)).
 - A leading resource runner that finds held attempts of a driver it does not register
   gives up the lead for two polls, so that one with the driver can take it. If none
@@ -193,6 +929,11 @@ file starts at v0.54.0. For earlier releases, see the git history and tags.
   change. The loop gets a note and a look when its resource exits, is gone,
   becomes `unknown` because a probe failed, or recovers. A failed probe keeps
   the last confirmed state and never starts anything.
+- [Workflow scale benchmarks](docs/notes/workflow-recovery.md#workflow-scale-baseline)
+  measure single turns, grouped operations, duplicate delivery, restart drain,
+  status reads and a plan of 300 children on SQLite and PostgreSQL. In that plan a child
+  started within 0.44 s (p95) of its last dependency on PostgreSQL when a slot was free
+  ([results](docs/measurements/workflow-scale.md)). Tests and docs only.
 - [Incremental projection reads](docs/notes/projection-paging.md) support
   eligible public `@table` entities on SQLite and PostgreSQL. Enable each
   scope after normal migration and read it through the Go API with the

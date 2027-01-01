@@ -220,6 +220,11 @@ func (c *Client) shredPrefix(namespace string, streamID uuid.UUID) string {
 // client; nothing further happens until storage reports the object
 // finalized.
 func (c *Client) CreateUpload(ctx context.Context, req UploadRequest) (*Upload, error) {
+	ctx, leave, err := c.enter(ctx, "create upload")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	def := c.reg.uploadDef(req.Upload)
 	if def == nil {
 		return nil, fmt.Errorf("loom: unknown upload %q", req.Upload)
@@ -278,6 +283,11 @@ func (c *Client) CreateUpload(ctx context.Context, req UploadRequest) (*Upload, 
 // expected (Pub/Sub redelivers); dispatches dedup on the object key like
 // foreign-event deliveries do.
 func (c *Client) FinalizeUpload(ctx context.Context, key string) error {
+	ctx, leave, err := c.enter(ctx, "finalize upload")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	upload, namespace, streamID, err := c.parseUploadKey(key)
 	if err != nil {
 		return err

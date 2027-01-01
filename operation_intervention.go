@@ -17,11 +17,17 @@ var ErrOperationVersionConflict = errors.New("loom: operation run version change
 var ErrOperationInterventionInactive = errors.New("loom: operation child cannot accept intervention")
 
 // OperationControlledRun includes the version and active controls on a
-// committed operation run. Controls are keyed by child ID.
+// committed operation run. Controls are keyed by child ID. Hold is set while a
+// build that cannot carry on with the operation holds it. PolicyRevision is the
+// policy revision in use if a migration changed it (Client.MigrateOperation), or
+// empty for that of the frozen plan.
 type OperationControlledRun struct {
 	OperationRun
 	Version  int64                            `json:"version,omitempty"`
 	Controls map[string]OperationChildControl `json:"controls,omitempty"`
+	Hold     *OperationHold                   `json:"hold,omitempty"`
+
+	PolicyRevision string `json:"policy_revision,omitempty"`
 }
 
 // OperationChildControl describes an active dispatch hold or pending stop.
@@ -88,6 +94,11 @@ type OperationInterventionChild struct {
 // The caller authenticates the actor and authorizes the action and parent in
 // its namespace. This API makes no provider calls.
 func (c *Client) InterveneOperationChild(ctx context.Context, parent ChildRef, operationID, childID string, action OperationIntervention) (OperationInterventionRecord, error) {
+	ctx, leave, err := c.enter(ctx, "intervene operation child")
+	if err != nil {
+		return OperationInterventionRecord{}, err
+	}
+	defer leave()
 	var record OperationInterventionRecord
 	if !operationPlanKey(operationID) || !operationPlanKey(childID) || !operationPlanKey(action.Actor) ||
 		!operationPlanKey(action.Reason) || action.ExpectedVersion < 1 {
@@ -149,11 +160,13 @@ func (c *Client) InterveneOperationChild(ctx context.Context, parent ChildRef, o
 		run.Controls[childID] = after.Control
 	}
 
+	run.dateHold()
 	raw, err := json.Marshal(run)
 	if err != nil {
 		return record, err
 	}
-	change := operationHistoryDelta{Close: run.Close, Joined: run.Joined, Children: []OperationChildRun{after.OperationChildRun}}
+	change := run.delta()
+	change.Children = []OperationChildRun{after.OperationChildRun}
 	if before.Control != after.Control {
 		change.setControl(childID, after.Control)
 	}

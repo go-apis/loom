@@ -202,8 +202,15 @@ type fence struct {
 
 func newFence(t *testing.T, store e2e.ResourceStore) *fence {
 	t.Helper()
+	return newFenceOn(t, store, func(t testing.TB, cfg Config) *Client { return openResourceTest(t, cfg) })
+}
+
+// newFenceOn is a fence whose controllers are opened by open, for a clock of
+// the test's own.
+func newFenceOn(t *testing.T, store e2e.ResourceStore, open func(testing.TB, Config) *Client) *fence {
+	t.Helper()
 	f := &fence{backend: &fenceBackend{live: map[string]ResourceHandle{}}, in: newResourceTestInstance()}
-	client := func() *Client { return openResourceTest(t, resourceTestConfig(store, f.backend)) }
+	client := func() *Client { return open(t, resourceTestConfig(store, f.backend)) }
 	f.Client, f.other = client(), client()
 	if b, ok, err := f.ResourceBinding(t.Context()); err != nil || !ok || !b.Trusted {
 		provisionResources(t, f.Client)
@@ -211,7 +218,7 @@ func newFence(t *testing.T, store e2e.ResourceStore) *fence {
 	f.store = &fenceStore{Storage: f.db}
 	f.db = f.store
 	execResource(t, f.Client, `INSERT INTO loom_loop_due (service, aggregate_type, namespace, aggregate_id, next_look, event_version)
-		VALUES ('Lease',$1,$2,$3,$4,0)`, f.in.aggregate, f.in.namespace, f.in.id, time.Now().Add(time.Hour))
+		VALUES ('Lease',$1,$2,$3,$4,0)`, f.in.aggregate, f.in.namespace, f.in.id, f.clock.Now().Add(time.Hour))
 	f.a = openResource(t, f.Client, f.in, "pod")
 	return f
 }

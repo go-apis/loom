@@ -13,6 +13,7 @@ import (
 var ErrOperationHistoryGap = errors.New("loom: operation history has a revision gap")
 
 // Each changed run revision records only the children changed by that write.
+// Close, Joined and Hold are what they are at the revision, changed or not.
 // A row without recorded_at is a snapshot at a revision that lacked history.
 type operationHistoryDelta struct {
 	Dispatch *OperationDispatch               `json:"dispatch,omitempty"`
@@ -21,6 +22,14 @@ type operationHistoryDelta struct {
 	Children []OperationChildRun              `json:"children,omitempty"`
 	Evidence []string                         `json:"evidence,omitempty"`
 	Controls map[string]OperationChildControl `json:"controls,omitempty"`
+	Hold     *OperationHold                   `json:"hold,omitempty"`
+	// Policy is set on the revision of a policy migration only.
+	Policy *operationPolicyChange `json:"policy,omitempty"`
+}
+
+type operationPolicyChange struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // An empty value clears a control in the replayed run.
@@ -65,6 +74,12 @@ type operationChildHistory struct {
 }
 
 func (c *Client) readOperationHistory(ctx context.Context, parent ChildRef, id string, through int64) (operationHistory, error) {
+	return c.replayOperationHistory(ctx, parent, id, through, nil)
+}
+
+// replayOperationHistory calls each, unless it is nil, after every revision.
+// The rows are still open then, so it must not read the store.
+func (c *Client) replayOperationHistory(ctx context.Context, parent ChildRef, id string, through int64, each func(h *operationHistory, at time.Time)) (operationHistory, error) {
 	const scope = `service=$1 AND aggregate_type=$2 AND namespace=$3 AND aggregate_id=$4 AND operation_id=$5`
 	// A baseline is independently replayable. Pick it within the same
 	// statement and revision fence so a concurrent recovery can't move the
@@ -89,6 +104,9 @@ func (c *Client) readOperationHistory(ctx context.Context, parent ChildRef, id s
 		}
 		if err := history.apply(revision, at, raw); err != nil {
 			return operationHistory{}, fmt.Errorf("loom: operation %q history revision %d: %w", id, revision, err)
+		}
+		if each != nil && at != nil { // a baseline is no turn
+			each(&history, at.UTC())
 		}
 	}
 	return history, rows.Err()
@@ -146,7 +164,10 @@ func (h *operationHistory) apply(revision int64, at *time.Time, raw []byte) erro
 	if delta.Joined && !h.run.Joined {
 		h.timing.EndedAt = stamp
 	}
-	h.run.Joined, h.run.Close = delta.Joined, delta.Close
+	if delta.Policy != nil {
+		h.run.PolicyRevision = delta.Policy.To
+	}
+	h.run.Joined, h.run.Close, h.run.Hold = delta.Joined, delta.Close, delta.Hold
 	h.revision = revision
 	return nil
 }
@@ -175,7 +196,7 @@ func (h *operationChildHistory) apply(child OperationChildRun, at time.Time, evi
 		return
 	}
 	if len(h.attempts) == 0 || h.attempts[len(h.attempts)-1].Number != child.Attempt {
-		attempt := OperationAttemptView{Number: child.Attempt, Status: child.Status}
+		attempt := OperationAttemptView{Number: child.Attempt, Status: child.Status, PolicyRevision: child.PolicyRevision}
 		if child.Status == OperationRunning {
 			attempt.StartedAt = at
 			if child.Attempt == 1 {

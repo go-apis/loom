@@ -49,6 +49,11 @@ func (c *Client) apiResolveEffect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "resolved"})
 		return
 	}
+	r, leave, ok := c.apiEnter(w, r, "resolve effect")
+	if !ok {
+		return
+	}
+	defer leave()
 	// resolve first (409 if not in doubt), then redrive: a failed redrive
 	// leaves the resolve standing and the dead letter in place
 	if err := c.resolveEffect(r.Context(), body.Scope, body.Key, body.Result); err != nil {
@@ -57,7 +62,7 @@ func (c *Client) apiResolveEffect(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := c.redriveEffectLetter(r.Context(), body.Scope, body.Key)
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiFail(w, r, http.StatusInternalServerError, err)
 		return
 	}
 	out := map[string]any{"status": "resolved"}
@@ -74,6 +79,9 @@ func (c *Client) apiDeadLetters(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range letters {
+		letters[i].Envelope = c.reg.outsideEnvelope(letters[i].Envelope)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": orEmpty(letters)})
 }
 
@@ -83,8 +91,13 @@ func (c *Client) apiRedrive(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	if err := c.RedriveDeadLetter(r.Context(), id); err != nil {
-		apiError(w, http.StatusUnprocessableEntity, err.Error())
+	err = c.RedriveDeadLetter(r.Context(), id)
+	if errors.Is(err, ErrDeadLetterRedriving) || errors.Is(err, ErrDeadLetterDismissed) || errors.Is(err, ErrDeliveryLost) {
+		apiError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		apiFail(w, r, http.StatusUnprocessableEntity, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "redriven"})
@@ -209,6 +222,11 @@ func (c *Client) apiDeleteStreams(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "namespace and ids are required")
 		return
 	}
+	r, leave, ok := c.apiEnter(w, r, "delete stream")
+	if !ok {
+		return
+	}
+	defer leave()
 	remove, status := c.DeleteStream, "deleted"
 	if body.DryRun {
 		remove, status = c.PreviewDeleteStream, "previewed"
@@ -225,6 +243,10 @@ func (c *Client) apiDeleteStreams(w http.ResponseWriter, r *http.Request) {
 			if res == nil && len(body.IDs) > 0 && strings.Contains(err.Error(), "no such stream") {
 				notFound = append(notFound, id)
 				continue
+			}
+			if errors.Is(err, ErrTransferStays) {
+				apiError(w, http.StatusConflict, err.Error())
+				return
 			}
 			apiError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -285,9 +307,13 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 	}
 	var deadLetters, timers, effectsRunning, effectsFailed int64
 	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_dead_letters WHERE service=$1`, c.reg.Service).Scan(&deadLetters)
-	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FROM loom_timers WHERE service=$1`, c.reg.Service).Scan(&timers)
-	_ = c.db.QueryRow(r.Context(), `SELECT count(*) FILTER (WHERE status='running'), count(*) FILTER (WHERE status='failed') FROM loom_effects WHERE service=$1 AND status <> 'done'`, c.reg.Service).Scan(&effectsRunning, &effectsFailed)
-	writeJSON(w, http.StatusOK, map[string]any{
+	timers, _ = c.timersArmed(r.Context())
+	waiting, kept, err := c.ledgersPending(r.Context(), &effectsRunning, &effectsFailed)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	stats := map[string]any{
 		"service":            c.reg.Service,
 		"outbox_depth":       depth,
 		"outbox_oldest_secs": int64(age.Seconds()),
@@ -295,7 +321,11 @@ func (c *Client) apiStats(w http.ResponseWriter, r *http.Request) {
 		"timers_pending":     timers,
 		"effects_running":    effectsRunning,
 		"effects_failed":     effectsFailed,
-	})
+	}
+	if kept {
+		stats["ledger_pending"] = waiting
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 func (c *Client) apiRetention(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,12 @@
+# Law 8, past the bounds of the laws. What came back stays counted, so a year that counts two transfers of half of 64 bits has more than fits.
+# The stores refuse the second one. The ledger in memory took it, and gave a total below zero.
+instant Cash Give
+total Cash earned on hand pending UTC Give
+2031-01-01T08:00:00Z c0 post eu Cash t1 Give maker1 hand1 6 "USD"
+2031-01-01T08:00:01Z c0 return eu Cash t1 r1 6
+2031-01-01T08:00:02Z c0 post eu Cash t2 Give maker2 hand1 4611686018427387903 "USD"
+2031-01-01T08:00:03Z c0 return eu Cash t2 r1 4611686018427387903
+2031-01-01T08:00:04Z c0 post eu Cash t3 Give maker2 hand1 4611686018427387903 "USD"
+2031-01-01T08:00:05Z c0 read total ns=eu ledger=Cash account=hand1 unit="USD" total=earned year=2031
+2031-01-01T08:00:06Z c0 post eu Cash t4 Give maker1 hand2 5 "USD"
+2031-01-01T08:00:07Z c0 read total ns=eu ledger=Cash account=hand2 unit="USD" total=earned year=2031

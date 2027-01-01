@@ -149,9 +149,9 @@ type resourceBench struct {
 func benchStores(b *testing.B, bench func(*testing.B, func(testing.TB) e2e.ResourceStore)) {
 	if os.Getenv("LOOM_TEST_STORE") != "sqlite" {
 		b.Run("postgres", func(b *testing.B) {
-			conn, err := pgx.Connect(b.Context(), os.Getenv("LOOM_TEST_PG"))
+			conn, err := pgx.Connect(b.Context(), testPG())
 			if err != nil {
-				b.Fatalf("resource benchmarks need a live PostgreSQL server at LOOM_TEST_PG: %v", err)
+				b.Fatalf("resource benchmarks need a live PostgreSQL server, at LOOM_TEST_PG or the default address: %v", err)
 			}
 			_ = conn.Close(b.Context())
 			bench(b, func(t testing.TB) e2e.ResourceStore { return e2e.ResourceStore{DB: checkpointPG(t, nil)} })

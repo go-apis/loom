@@ -21,7 +21,17 @@ import (
 // partition of a @retain series, from colliding in the catalog, so the
 // instances of a rollout, or a test suite's packages on one DSN, wait
 // their turn on a lock held for the whole migration.
+//
+// It may run beside a service on PostgreSQL. A step that ends in a deadlock
+// (SQLSTATE 40P01) is tried again under the same lock, up to 10 times with a
+// growing wait that ends with ctx. After the last try the error gives their
+// number and unwraps to the *pgconn.PgError. Any other error returns at once.
 func (c *Client) Migrate(ctx context.Context) error {
+	ctx, leave, err := c.enter(ctx, "migrate")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if _, fixture := c.db.(*workflowTestStorage); fixture {
 		// Schema defaults and database functions keep the store's native clock.
 		ctx = context.WithValue(ctx, workflowMigrationKey{}, true)
@@ -31,21 +41,50 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	schema := postgres.DDL
-	if c.pool == nil {
-		schema = sqlitedialect.DDL
+	if c.pool != nil {
+		ddl := postgres.DDL + dedupDDL + shredEpochDDL
+		if len(c.reg.Ledgers) > 0 {
+			ddl += postgres.LedgerDDL
+		}
+		if c.reg.declaresTotals() {
+			ddl += postgres.LedgerTotalDDL
+		}
+		if err := c.migratePostgresDDL(ctx, ddl); err != nil {
+			return err
+		}
+	} else {
+		schema := sqlitedialect.DDL
 		if c.sqliteListIndexes {
 			schema += sqlitedialect.ListIndexDDL
 		}
+		if len(c.reg.Ledgers) > 0 {
+			schema += sqlitedialect.LedgerDDL
+		}
+		if c.reg.declaresTotals() {
+			schema += sqlitedialect.LedgerTotalDDL
+		}
+		if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
+			return err
+		}
 	}
-	if _, err := c.db.Exec(ctx, schema+dedupDDL+shredEpochDDL); err != nil {
+	// each step retries its own deadlocks: as a whole where that is safe, and
+	// in smaller parts where it is not, or where a part takes long
+	whole := func(step func(context.Context) error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			return c.retryDeadlock(ctx, func() error { return step(ctx) })
+		}
+	}
+	if err := whole(c.migrateOperationHistory)(ctx); err != nil {
 		return err
 	}
-	if err := c.migrateOperationHistory(ctx); err != nil {
+	if err := whole(c.migrateLedgers)(ctx); err != nil {
 		return err
 	}
 	if c.pool == nil {
 		for _, col := range []struct{ table, name, ddl string }{
+			{"loom_snapshots", "shape", sqlitedialect.SnapshotShapeColumnDDL},
+			{"loom_snapshots", "shape_version", sqlitedialect.SnapshotShapeVersionColumnDDL},
+			{"loom_keys", "minted_after", sqlitedialect.KeyMintedAfterColumnDDL},
 			{"loom_loop_due", "lease_worker", sqlitedialect.LoopWorkerColumnDDL},
 			{"loom_loop_due", "lease_worker_until", sqlitedialect.LoopWorkerUntilColumnDDL},
 			{"loom_loop_due", "wake_version", sqlitedialect.LoopWakeColumnDDL},
@@ -56,7 +95,12 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_loop_due", "workflow_failure", sqlitedialect.LoopFailureColumnDDL},
 			{"loom_loop_due", "workflow_retry_at", sqlitedialect.LoopRetryAtColumnDDL},
 			{"loom_loop_due", "handoff_contention", sqlitedialect.LoopContentionColumnDDL},
+			{"loom_dedup", "event", sqlitedialect.DedupEventColumnDDL},
+			{"loom_dedup", "dismissed", sqlitedialect.DedupDismissedColumnDDL},
 			{"loom_dead_letters", "workflow_failure", sqlitedialect.DeadLetterFailureColumnDDL},
+			{"loom_dead_letters", "redrive_claim", sqlitedialect.DeadLetterClaimColumnDDL},
+			{"loom_dead_letters", "redriving_until", sqlitedialect.DeadLetterRedrivingColumnDDL},
+			{"loom_dead_letters", "retry_key", sqlitedialect.DeadLetterRetryKeyColumnDDL},
 			{"loom_agents", "offer_attempts", sqlitedialect.AgentOfferAttemptsColumnDDL},
 			{"loom_agents", "offer_uncertain", sqlitedialect.AgentOfferUncertainColumnDDL},
 			{"loom_agents", "offer_failure", sqlitedialect.AgentOfferFailureColumnDDL},
@@ -65,39 +109,41 @@ func (c *Client) Migrate(ctx context.Context) error {
 			{"loom_effects", "provider_key", sqlitedialect.EffectProviderKeyDDL},
 			{"loom_effects", "intent", sqlitedialect.EffectIntentDDL},
 			{"loom_effects", "submit_until", sqlitedialect.EffectSubmitUntilDDL},
+			{"loom_loop_due", "definition_version", sqlitedialect.LoopVersionColumnDDL},
+			{"loom_loop_due", "version_hold", sqlitedialect.LoopHoldColumnDDL},
+			{"loom_operation_plans", "definition_version", sqlitedialect.PlanVersionColumnDDL},
+			{"loom_operation_plans", "advanced_by", sqlitedialect.PlanAdvancedByColumnDDL},
+			{"loom_operation_runs", "advanced_by", sqlitedialect.RunAdvancedByColumnDDL},
+			{"loom_operation_runs", "policy_revision", sqlitedialect.RunPolicyColumnDDL},
+			{"loom_effects", "definition_version", sqlitedialect.EffectVersionColumnDDL},
+			{"loom_effects", "ended", sqlitedialect.EffectEndedColumnDDL},
 		} {
 			if err := c.migrateSQLiteColumn(ctx, col.table, col.name, col.ddl); err != nil {
 				return err
 			}
 		}
+		if _, err := c.db.Exec(ctx, sqlitedialect.LoopHeldIndexDDL); err != nil {
+			return err
+		}
 	}
-	if err := c.migrateArchive(ctx); err != nil {
-		return err
+	for _, step := range []func(context.Context) error{
+		c.migrateArchive,
+		whole(c.seedFloors),
+		c.migrateTables,
+		c.migrateEntityReuse,
+		// CREATE INDEX CONCURRENTLY refuses a transaction: declared @table
+		// indexes go after the table DDL, each on its own connection
+		c.migrateIndexes,
+		c.dropRetiredIndexes,
+		whole(c.migrateSeries),
+		whole(c.checkStoredCommands),
+		whole(c.checkLogTypes),
+	} {
+		if err := step(ctx); err != nil {
+			return err
+		}
 	}
-	if err := c.seedFloors(ctx); err != nil {
-		return err
-	}
-	if err := c.migrateTables(ctx); err != nil {
-		return err
-	}
-	if err := c.migrateEntityReuse(ctx); err != nil {
-		return err
-	}
-	// CREATE INDEX CONCURRENTLY refuses a transaction: declared @table
-	// indexes go after the table DDL, each on its own connection
-	if err := c.migrateIndexes(ctx); err != nil {
-		return err
-	}
-	if err := c.dropRetiredIndexes(ctx); err != nil {
-		return err
-	}
-	if err := c.migrateSeries(ctx); err != nil {
-		return err
-	}
-	if err := c.checkStoredCommands(ctx); err != nil {
-		return err
-	}
-	return c.checkLogTypes(ctx)
+	return nil
 }
 
 func (c *Client) migrateSQLiteColumn(ctx context.Context, table, name, ddl string) error {

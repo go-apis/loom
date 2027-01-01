@@ -45,8 +45,9 @@ const shredEpochDDL = `CREATE TABLE IF NOT EXISTS loom_shred_epochs (
  service text PRIMARY KEY, epoch bigint NOT NULL
 );`
 
-// Remember erased streams throughout this attempt. A fold's zero values
-// must not mint a new key that would make older ciphertext undecodable.
+// Remember streams without a key throughout this attempt. A fold's zero values
+// need none, and must not mint one. Values from after a shred have the key that
+// was made for them, and are kept under it.
 type rebuildRedactions struct{}
 
 func rebuildRedacted(ctx context.Context, ns string, id uuid.UUID) bool {
@@ -102,6 +103,11 @@ const (
 // failure, leaves the live view and checkpoint untouched and removes
 // the shadow rows. Rebuild's contract is unchanged.
 func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *RebuildOnlineOptions) error {
+	ctx, leave, err := c.enter(ctx, "rebuild online")
+	if err != nil {
+		return err
+	}
+	defer leave()
 	var def *ProjectionDef
 	for _, p := range c.reg.Projections {
 		if p.Name == projection {
@@ -109,6 +115,9 @@ func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *Reb
 		}
 	}
 	if def == nil {
+		if err := c.reg.notForLedgers("rebuild", projection, rebuildsItself); err != nil {
+			return err
+		}
 		return fmt.Errorf("loom: unknown projection %s", projection)
 	}
 	var o RebuildOnlineOptions
@@ -120,6 +129,9 @@ func (c *Client) RebuildOnline(ctx context.Context, projection string, opts *Reb
 	}
 	if o.MaxRestarts <= 0 {
 		o.MaxRestarts = 3
+	}
+	if err := c.looksAgain(ctx, c.db); err != nil {
+		return err
 	}
 	if err := c.cleanStaleRebuilds(ctx, def); err != nil {
 		return err
@@ -282,14 +294,16 @@ func (b *onlineBuild) stage(ctx context.Context) (int, error) {
 // foldBatch reads and folds one batch into the shadow inside tx,
 // answering the events read and the last seq.
 func (b *onlineBuild) foldBatch(ctx context.Context, tx Tx) (int, int64, error) {
-	events, err := b.c.readLog(ctx, tx, b.seq, b.opts.BatchSize)
+	events, err := b.c.readLogFor(ctx, tx, b.seq, b.opts.BatchSize)
 	if err != nil {
 		return 0, b.seq, err
 	}
 	if len(events) == 0 {
 		return 0, b.seq, nil
 	}
-	if _, err := b.c.foldEventsAs(ctx, tx, b.def, events, b.shadow); err != nil {
+	if _, err := b.c.foldEventsAs(ctx, tx, b.def, events, b.shadow); err == errKeyReplaced {
+		return 0, b.seq, errShredChanged
+	} else if err != nil {
 		return 0, b.seq, fmt.Errorf("loom: online rebuild of %s: %w", b.def.Name, err)
 	}
 	return len(events), events[len(events)-1].GlobalSeq, nil

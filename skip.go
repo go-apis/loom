@@ -1,6 +1,9 @@
 package loom
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // A process reads the whole log but reacts to a few types of event. It
 // used to write its checkpoint after every event it read, its own or
@@ -121,16 +124,27 @@ func (w processWalk) walk(ctx context.Context, seq int64, events []*Event, full 
 // snapshot does not see is later than every one it does, exactly as for
 // readLog: nothing subscribed can turn up behind the answer.
 func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subscribed []string) (int64, error) {
+	return c.ignoredUntil(ctx, q, after, subscribed, "")
+}
+
+// ignoredBeforeFork is ignoredAhead for a process. The run ends before a fork's
+// copy of an event too, whatever its type: a delivery of it may be open that the
+// process has yet to learn of (resumeForks).
+func (c *Client) ignoredBeforeFork(ctx context.Context, q querier, after int64, subscribed []string) (int64, error) {
+	return c.ignoredUntil(ctx, q, after, subscribed, ` OR causation_id LIKE '`+forkCause+`%'`)
+}
+
+func (c *Client) ignoredUntil(ctx context.Context, q querier, after int64, subscribed []string, or string) (int64, error) {
 	in, subscribedArg := c.typeIn("type", 3, subscribed)
 	var to int64
 	err := q.QueryRow(ctx, `
 		WITH w AS (
-			SELECT global_seq, type FROM loom_events
+			SELECT global_seq, type, causation_id FROM loom_events
 			WHERE service=$1 AND global_seq > $2
 			ORDER BY global_seq ASC
 			LIMIT $4
 		), n AS (
-			SELECT min(global_seq) AS seq FROM w WHERE `+in+`
+			SELECT min(global_seq) AS seq FROM w WHERE `+in+or+`
 		)
 		SELECT coalesce(max(w.global_seq), $2::bigint)
 		FROM w, n
@@ -147,18 +161,43 @@ func (c *Client) ignoredAhead(ctx context.Context, q querier, after int64, subsc
 // Any write through here means the runner got past where it was, so it
 // clears a projection's stall.
 func passCheckpoint(ctx context.Context, q executor, service, runner string, from, to int64) (bool, error) {
+	return passCheckpointIf(ctx, q, service, runner, from, to, "")
+}
+
+// passUntouched is passCheckpoint for a process that has reacted to the event at to
+// with success. It misses if another leader has come to that event meanwhile or to a later one, or left
+// a dead letter or a retry of it (Client.touchCheckpoint). It asks that of the row that it
+// writes, so it waits for one that is just doing so, and costs nothing.
+func passUntouched(ctx context.Context, q executor, service, runner string, from, to int64) (bool, error) {
+	return passCheckpointIf(ctx, q, service, runner, from, to, " AND %sfailing_seq < $3")
+}
+
+// keepsTouch is the failing_seq of a process whose checkpoint moves to a sequence: the mark
+// of another leader that has come further (Client.touchCheckpoint).
+func keepsTouch(row, to string) string {
+	return "CASE WHEN " + row + "failing_seq > " + to + " THEN " + row + "failing_seq ELSE 0 END"
+}
+
+func passCheckpointIf(ctx context.Context, q executor, service, runner string, from, to int64, and string) (bool, error) {
+	on := func(row string) string { return strings.ReplaceAll(and, "%s", row) }
+	touched := func(row string) string {
+		if !strings.HasPrefix(runner, "process:") {
+			return "0"
+		}
+		return keepsTouch(row, "$3")
+	}
 	const cleared = `global_seq = $3, updated_at = now(),
-			failing_seq = 0, attempts = 0, last_error = '', stalled_since = NULL`
+			attempts = 0, last_error = '', stalled_since = NULL, failing_seq = `
 	sql := `
-		UPDATE loom_checkpoints SET ` + cleared + `
-		WHERE service=$1 AND runner=$2 AND global_seq = $4`
+		UPDATE loom_checkpoints SET ` + cleared + touched("") + `
+		WHERE service=$1 AND runner=$2 AND global_seq = $4` + on("")
 	if from == 0 {
 		// a runner that has not checkpointed yet has no row to move
 		sql = `
 		INSERT INTO loom_checkpoints AS c (service, runner, global_seq, updated_at)
 		VALUES ($1,$2,$3, now())
-		ON CONFLICT (service, runner) DO UPDATE SET ` + cleared + `
-		WHERE c.global_seq = $4`
+		ON CONFLICT (service, runner) DO UPDATE SET ` + cleared + touched("c.") + `
+		WHERE c.global_seq = $4` + on("c.")
 	}
 	tag, err := q.Exec(ctx, sql, service, runner, to, from)
 	if err != nil {

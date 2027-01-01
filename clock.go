@@ -9,7 +9,8 @@ import (
 
 // runnerClock is the time that the loop runner, the resource runner and the
 // election act on. Its zero value, which every client from New has, is real
-// time. Only newSimulatedClient sets another, for this module's own tests.
+// time. Only newSimulatedClient sets another, for this module's own tests and for
+// replays.
 //
 // Waits for the database or for another transaction are not on it: they take
 // real time whatever the clock says. The store's times are those of
@@ -90,4 +91,13 @@ func (k runnerClock) Idle(ctx context.Context) {
 	if k.simulated != nil {
 		k.simulated.Park(ctx, false)
 	}
+}
+
+// Waits is Idle for a wait that ends before the goroutine's next tick, or that no
+// tick follows. The returned function says that it goes on.
+func (k runnerClock) Waits(ctx context.Context) (goesOn func()) {
+	if k.simulated != nil {
+		return k.simulated.Park(ctx, false)
+	}
+	return func() {}
 }

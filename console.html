@@ -151,6 +151,7 @@ tr.click.on td { background:var(--accent-soft); }
     <button data-tab="health">Health</button>
     <button data-tab="issues">Issues</button>
     <button data-tab="resources">Resources</button>
+    <button data-tab="ledgers" id="lgTab" hidden>Ledgers</button>
     <button data-tab="perf">Performance</button>
     <button data-tab="retention">Retention</button>
   </nav>
@@ -230,6 +231,10 @@ tr.click.on td { background:var(--accent-soft); }
     <h2>Delivery receipts</h2><div id="receiptStats" class="flow"></div>
     <h2>Effects in doubt / failed</h2><div id="effects"></div>
     <h2>Dead letters</h2><div id="deadLetters"></div>
+    <h2>Dismissed dead letters <span class="flow">— nobody will redrive them; the record is kept until the store is reset</span></h2><div id="dismissed"></div>
+    <p><button class="act" id="dsFirst" hidden>first page</button> <button class="act" id="dsNext" hidden>next page</button></p>
+    <h2>Waiting reactions <span class="flow">— to run again, and what the last attempt said</span></h2><div id="retries"></div>
+    <p><button class="act" id="rtFirst" hidden>first page</button> <button class="act" id="rtNext" hidden>next page</button></p>
     <h2>Timers</h2><div id="timers"></div>
     <h2 class="bad">Danger zone</h2>
     <div class="danger">
@@ -266,6 +271,15 @@ tr.click.on td { background:var(--accent-soft); }
     <div id="rsRows"></div>
     <p class="note">Read only. To release, resolve or reauthorize a resource, or to compare the drivers' inventories with the store,
       use the <span class="mono">resources</span> command of the service's operator binary. Specs, backend identities and driver errors are never shown.</p>
+  </section>
+
+  <section id="ledgers">
+    <div class="filters" style="margin-top:16px"><button class="act" id="lgGo">Refresh</button><span class="flow" id="lgMessage" role="status"></span></div>
+    <h2>Overdrawn <span class="flow">— less available than the minimum. No new transfer takes from these</span></h2><div id="lgOverdrawn"></div>
+    <h2>Pending <span class="flow">— transfers that have neither settled nor failed, the oldest first</span></h2><div id="lgPending"></div>
+    <h2>Balances <span class="flow">— every account that a transfer has named, a line for each unit</span></h2><div id="lgBalances"></div>
+    <p class="note">Read only. Whoever has the operator command of the service gets the same lists from
+      <span class="mono">loom ledger balances</span>, <span class="mono">pending</span> and <span class="mono">overdrawn</span>.</p>
   </section>
 
   <section id="retention">
@@ -354,6 +368,8 @@ async function loadOverview() {
     ["effects failed", s.effects_failed, s.effects_failed > 0 ? "warn" : ""],
     ["timers pending", s.timers_pending, ""],
   ];
+  if (s.ledger_pending != null) cards.push(["transfers pending", s.ledger_pending, ""]);
+  $("lgTab").hidden = s.ledger_pending == null;
   $("statCards").innerHTML = cards.map(([k,v,c]) =>
     `<div class="card ${c}"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
 
@@ -698,25 +714,82 @@ async function loadIssues() {
     "nothing unsettled");
 
   const dl = await get("dead_letters");
-  $("deadLetters").innerHTML = table(["id","runner","error","attempts","parked","",""],
+  $("deadLetters").innerHTML = table(["id","runner","error","attempts","parked","","",""],
     (dl.items||[]).map(d => `<tr><td class="mono">${d.id}</td><td class="mono">${esc(d.runner)}</td>
       <td>${esc(String(d.error).slice(0,140))}</td><td class="mono">${d.attempts}</td>
       <td>${ago(d.parked_at)}</td>
       <td><button class="act" onclick="showEnvelope(${d.id})">envelope</button></td>
-      <td><button class="act" onclick="redrive(${d.id})">redrive</button></td></tr>`),
+      <td><button class="act" onclick="redrive(${d.id})">redrive</button></td>
+      <td><button class="act" onclick="dismissLetter(${d.id})">dismiss…</button></td></tr>`),
     "nothing parked");
   window._letters = dl.items || [];
+
+  await loadDismissed();
+  await loadRetries();
 
   const tm = await get("timers");
   $("timers").innerHTML = table(["key","namespace","command","fires",""],
     (tm.items||[]).map(t => `<tr><td class="mono">${esc(t.key)}</td><td>${esc(t.namespace)}</td>
-      <td class="mono">${esc(t.command_type)}</td><td>${new Date(t.fire_at).toLocaleString()}</td>
-      <td>${t.overdue?'<span class="bad">overdue</span>':""}</td></tr>`),
+      <td class="mono">${esc(t.command_type)}</td><td>${t.command_type === "loom:retry" ? "see waiting reactions" : new Date(t.fire_at).toLocaleString()}</td>
+      <td>${t.overdue && t.command_type !== "loom:retry"?'<span class="bad">overdue</span>':""}</td></tr>`),
     "no pending timers");
 }
+let dismissedAfter = "";
+async function loadDismissed() {
+  const ds = await get("dead_letters/dismissed?" + new URLSearchParams({after: dismissedAfter}));
+  $("dismissed").innerHTML = table(["id","runner","error","dismissed","by","reason",""],
+    (ds.items||[]).map(d => `<tr><td class="mono">${d.id}</td><td class="mono">${esc(d.runner)}</td>
+      <td title="${esc(d.error)}">${esc(String(d.error).slice(0,140))}</td><td>${ago(d.dismissed_at)}</td>
+      <td>${esc(d.dismissed_by)}</td><td>${esc(d.reason)}</td>
+      <td><button class="act" onclick="showEnvelope(${d.id})">envelope</button></td></tr>`),
+    dismissedAfter ? "none left on this page" : "nothing dismissed");
+  window._dismissed = ds.items || [];
+  $("dsFirst").hidden = !dismissedAfter;
+  $("dsNext").hidden = !ds.next;
+  $("dsNext").onclick = () => { dismissedAfter = ds.next; loadDismissed(); };
+}
+$("dsFirst").onclick = () => { dismissedAfter = ""; loadDismissed(); };
+let retriesAfter = "";
+async function loadRetries() {
+  const rt = await get("retries?" + new URLSearchParams({after: retriesAfter}));
+  $("retries").innerHTML = table(["process","event","aggregate","attempts","last answer","next"],
+    (rt.items||[]).map(x => `<tr><td class="mono">${esc(x.process)}</td>
+      <td class="mono">${esc(x.event)}<br><span class="flow">${esc(x.service)}:${x.position}</span></td>
+      <td class="mono" title="${esc(x.id)}">${esc(x.namespace)} · ${esc(x.aggregate)}/${esc(String(x.id).slice(0,8))}…</td>
+      <td class="mono">${x.max_attempts ? x.attempts + "/" + x.max_attempts : x.total_attempts + " in all"}</td>
+      <td title="${esc(x.reason)}">${x.lease_wait ? '<span class="tag">effect lease</span> ' : x.not_yet ? '<span class="tag">not yet</span> ' : '<span class="bad">error</span> '}${esc(String(x.reason).slice(0,140))}</td>
+      <td>${x.running ? '<span class="ok">running</span>' : new Date(x.next_at).toLocaleString()}${
+        !x.running && Date.now() - new Date(x.next_at) > 60000 ? ' <span class="bad">overdue</span>' : ""}</td></tr>`),
+    retriesAfter ? "none left on this page" : "nothing waiting");
+  $("rtFirst").hidden = !retriesAfter;
+  $("rtNext").hidden = !rt.next;
+  $("rtNext").onclick = () => { retriesAfter = rt.next; loadRetries(); };
+}
+$("rtFirst").onclick = () => { retriesAfter = ""; loadRetries(); };
 window.redrive = async (id) => {
   try { await post("dead_letters/" + id + "/redrive"); loadIssues(); }
   catch (e) { alert("redrive failed: " + e.message); }
+};
+// The access control in front of the service says who it is. Only where that
+// names nobody does the console ask.
+let dismissActor = "";
+window.dismissLetter = async (id) => {
+  const reason = prompt("Dismiss dead letter " + id + " for good? It cannot be redriven afterwards. Say why (kept with the record, so name nobody):");
+  if (reason === null) return;
+  const ask = () => fetch("dead_letters/" + id + "/dismiss", {method: "POST", body: JSON.stringify({reason}),
+    headers: dismissActor ? {"X-Actor": dismissActor} : {}});
+  try {
+    let r = await ask(), out = await r.json().catch(() => ({}));
+    if (out.missing === "actor") {
+      dismissActor = (prompt("Who dismisses it? Your name is kept with the record:") || "").trim();
+      if (!dismissActor) return;
+      r = await ask(); out = await r.json().catch(() => ({}));
+    }
+    if (!r.ok) throw new Error(out.error || r.status);
+    if (out.already_dismissed) alert("already dismissed by " + out.dismissed_by + ": " + out.reason);
+    if (out.note) alert(out.note + "\n\n" + out.effects_in_doubt.map(e => e.scope + " " + e.key).join("\n"));
+    loadIssues();
+  } catch (e) { alert("dismiss failed: " + e.message); }
 };
 window.skipStalled = async (runner) => {
   if (!confirm("Park the event " + runner + " is stalled on to dead letters and move past it? The read model never sees it.")) return;
@@ -787,7 +860,7 @@ $("resetBtn").onclick = async () => {
   } catch (e) { alert("reset failed: " + e.message); }
 };
 window.showEnvelope = (id) => {
-  const d = (window._letters||[]).find(x => x.id === id);
+  const d = [...(window._letters||[]), ...(window._dismissed||[])].find(x => x.id === id);
   if (d) { alert(JSON.stringify(d.envelope, null, 2)); }
 };
 window.resolveEffect = async (scope, key, withResult) => {
@@ -1009,6 +1082,49 @@ async function loadResources() {
 }
 $("rsGo").onclick = loadResources;
 
+// --- ledgers ---
+// An amount is a string of digits, and stays one: a number would lose some of a large one. The scale comes with
+// each line, from the store: this build may not declare the ledger. Without one the digits are no amount of the unit.
+function money(digits, scale) {
+  if (!/^\d+$/.test(scale)) return digits + " smallest parts";
+  scale = Number(scale);
+  const [sign, n] = digits.startsWith("-") ? ["-", digits.slice(1)] : ["", digits];
+  if (!scale) return sign + n;
+  const all = n.padStart(scale + 1, "0");
+  return sign + all.slice(0, -scale) + "." + all.slice(-scale);
+}
+const ledgerPages = {}; // the query of the page that each list shows
+async function loadLedgers() {
+  try {
+    const amount = (line, digits, cls) => `<td class="mono ${cls || ""}" title="${esc(digits)} in the smallest part">${esc(money(digits, line.scale))}</td>`;
+    const account = a => `<b>${esc(a.ledger)}</b> ${esc(a.name)}${a.id ? `<div class="mono">${esc(a.id)}</div>` : ""}`;
+    const after = x => new URLSearchParams({after_namespace: x.namespace, after_ledger: x.account.ledger, after_account: x.account.name, after_id: x.account.id || "", after_unit: x.unit});
+    const list = async (id, path, headers, row, next, empty) => {
+      const items = (await get(`ledgers/${path}?limit=100&` + (ledgerPages[id] || ""))).items;
+      $(id).innerHTML = table(headers, items.map(row), ledgerPages[id] ? "no more" : empty) +
+        `<div class="filters" style="margin-top:8px">${ledgerPages[id] ? '<button class="act" data-go="first">First page</button>' : ""}${items.length === 100 ? '<button class="act" data-go="next">Next page</button>' : ""}</div>`;
+      $(id).querySelectorAll("button").forEach(b => b.onclick = () => {
+        ledgerPages[id] = b.dataset.go === "next" ? String(next(items.at(-1))) : "";
+        loadLedgers();
+      });
+    };
+    await list("lgOverdrawn", "overdrawn", ["account", "namespace", "unit", "available", "minimum", "balance"],
+      x => `<tr><td>${account(x.account)}</td><td>${esc(x.namespace)}</td><td>${esc(x.unit)}</td>${amount(x, x.available, "bad")}${amount(x, x.min)}${amount(x, x.balance)}</tr>`,
+      after, "no account is overdrawn");
+    await list("lgPending", "pending", ["transfer", "namespace", "from", "to", "amount", "unit", "recorded"],
+      x => `<tr><td><b>${esc(x.ledger)}</b> ${esc(x.name)}<div class="mono">${esc(x.id)}</div></td><td>${esc(x.namespace)}</td><td>${account(x.from)}</td><td>${account(x.to)}</td>${amount(x, x.amount)}<td>${esc(x.unit)}</td><td>${ago(x.recorded_at)}</td></tr>`,
+      x => new URLSearchParams({after: x.global_seq}), "nothing is pending");
+    await list("lgBalances", "balances", ["account", "namespace", "unit", "available", "balance", "pending in", "pending out"],
+      x => `<tr><td>${account(x.account)}</td><td>${esc(x.namespace)}</td><td>${esc(x.unit)}</td>${amount(x, x.available)}${amount(x, x.balance)}${amount(x, x.pending_in)}${amount(x, x.pending_out)}</tr>`,
+      after, "no transfer has been posted");
+    $("lgMessage").textContent = "as of " + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("lgMessage").textContent = "The ledgers could not be read";
+    for (const id of ["lgOverdrawn", "lgPending", "lgBalances"]) $(id).replaceChildren();
+  }
+}
+$("lgGo").onclick = loadLedgers;
+
 async function loadHealth() {
   try {
     const d = await get("health");
@@ -1039,6 +1155,7 @@ async function refresh() {
     if (tab === "health") await loadHealth();
     if (tab === "perf") await loadPerf();
     if (tab === "resources") await loadResources();
+    if (tab === "ledgers") await loadLedgers();
     if (tab === "retention") await loadRetention();
   } catch (e) {
     console.error(e);

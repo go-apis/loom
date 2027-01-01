@@ -149,56 +149,7 @@ func toSnake(name string) string {
 
 // exported converts snake_case / lowerCamel schema names to Go exported
 // identifiers.
-// implField is the Impl field a policy, process or @fold projection is
-// wired through: its exported name, unless an aggregate or a record of
-// the schema already holds that field — `aggregate FleetStall` beside
-// `process fleetStall` — when it is the name with its kind appended
-// (FleetStallProcess, FleetStallPolicy, FleetStallProjection), so the
-// two compile side by side. Only the Impl field and the generated calls
-// through it move: the reactor's Reactions or Folds interface, its stub
-// type and its runner name keep the declared name, so a reactor already
-// running is not renamed. A schema that avoids the collision never meets
-// this (ADR 0006).
-func (g *generator) implField(name string) string {
-	field := exported(name)
-	taken := false
-	for _, a := range g.s.Aggregates {
-		taken = taken || a.Name == field
-	}
-	for _, r := range g.s.Records {
-		taken = taken || r.Name == field
-	}
-	if !taken {
-		return field
-	}
-	for _, r := range g.s.Policies {
-		if r.Name == name {
-			return field + "Policy"
-		}
-	}
-	for _, r := range g.s.Processes {
-		if r.Name == name {
-			return field + "Process"
-		}
-	}
-	return field + "Projection"
-}
-
-func exported(name string) string {
-	parts := strings.Split(name, "_")
-	var b strings.Builder
-	for _, p := range parts {
-		if p == "" {
-			continue
-		}
-		if p == "id" {
-			b.WriteString("Id")
-			continue
-		}
-		b.WriteString(strings.ToUpper(p[:1]) + p[1:])
-	}
-	return b.String()
-}
+func exported(name string) string { return schema.GoName(name) }
 
 func identLower(s string) string {
 	return strings.ToLower(strings.ReplaceAll(s, "-", ""))

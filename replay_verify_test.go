@@ -35,7 +35,7 @@ func TestRoadmapReplaySnapshots(t *testing.T) {
 		appendNotes(t, c, []uuid.UUID{id}, 2, map[string]any{"email": "first"})
 		a := c.reg.Aggregates[0]
 		a.SnapshotEvery = 2
-		pagingExec(t, c.db, `INSERT INTO loom_snapshots(service,namespace,aggregate_type,aggregate_id,version,state) VALUES($1,'default','Note',$2,2,'{"email":"first","count":2}')`, c.reg.Service, id)
+		pagingExec(t, c.db, `INSERT INTO loom_snapshots(service,namespace,aggregate_type,aggregate_id,version,state,shape,shape_version) VALUES($1,'default','Note',$2,2,'{"email":"first","count":2}',$3,2)`, c.reg.Service, id, snapshotShape(a, a.NewState()))
 		appendNotes(t, c, []uuid.UUID{id}, 1, map[string]any{"email": "last"})
 		o.MaxEvents = 3
 		ob := oneReplay(t, c, o, ReplayVerified)
@@ -49,6 +49,8 @@ func TestRoadmapReplaySnapshots(t *testing.T) {
 		oneReplay(t, c, o, ReplayDrift) // a later assignment hides the drift at head
 		oneReplay(t, c, o, ReplayDrift) // verification left the snapshot alone
 		pagingExec(t, c.db, `UPDATE loom_snapshots SET version=4`)
+		oneReplay(t, c, o, ReplayOnly) // no load takes a snapshot whose shape is of another version
+		pagingExec(t, c.db, `UPDATE loom_snapshots SET shape_version=4`)
 		oneReplay(t, c, o, ReplayIncomplete)
 		a.SnapshotEvery = 0
 		oneReplay(t, c, o, ReplayOnly)
@@ -128,7 +130,7 @@ func TestRoadmapReplayRemotePrivacy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = c.writeSnapshot(ctx, tx, a, o.Namespace, id, data, 1); err != nil {
+		if err = c.writeSnapshot(ctx, tx, a, o.Namespace, id, data, 1, snapshotShape(a, a.NewState())); err != nil {
 			t.Fatal(err)
 		}
 		if err = tx.Commit(ctx); err != nil {
@@ -234,7 +236,7 @@ func TestRoadmapReplayStoredJSON(t *testing.T) {
 		a.SnapshotEvery = 1
 		id := uuid.New()
 		appendNotes(t, c, []uuid.UUID{id}, 1, nil)
-		pagingExec(t, c.db, `INSERT INTO loom_snapshots(service,namespace,aggregate_type,aggregate_id,version,state) VALUES($1,'default','Note',$2,1,'{"details":{"a":2,"z":9007199254740993}}')`, c.reg.Service, id)
+		pagingExec(t, c.db, `INSERT INTO loom_snapshots(service,namespace,aggregate_type,aggregate_id,version,state,shape,shape_version) VALUES($1,'default','Note',$2,1,'{"details":{"a":2,"z":9007199254740993}}',$3,1)`, c.reg.Service, id, snapshotShape(a, a.NewState()))
 		oneReplay(t, c, o, ReplayVerified)
 		pagingExec(t, c.db, `UPDATE loom_snapshots SET state='{"details":{"a":2,"z":9007199254740992}}'`)
 		oneReplay(t, c, o, ReplayDrift)

@@ -16,6 +16,8 @@ type Resource struct {
 	Driver       string `yaml:"driver" json:"driver"`
 	StartTimeout string `yaml:"start_timeout,omitempty" json:"start_timeout,omitempty"`
 	StopTimeout  string `yaml:"stop_timeout,omitempty" json:"stop_timeout,omitempty"`
+	// In (@in) names the loop's versions that it belongs to; none is all.
+	In []int `yaml:"in,omitempty" json:"in,omitempty"`
 }
 
 const (

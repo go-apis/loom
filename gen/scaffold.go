@@ -163,7 +163,11 @@ func loomRegisterAll(impl Impl, r *loom.Registry, partial bool) {
 	sort.Slice(r.Series, func(i, j int) bool { return r.Series[i].Name < r.Series[j].Name })
 	sort.Slice(r.Schedules, func(i, j int) bool { return r.Schedules[i].Name < r.Schedules[j].Name })
 	sort.Slice(r.Settings, func(i, j int) bool { return r.Settings[i].Name < r.Settings[j].Name })
-	sort.Slice(r.Tables, func(i, j int) bool { return r.Tables[i].Entity < r.Tables[j].Entity })
+`)
+	if len(g.s.Ledgers) > 0 {
+		b.WriteString("\tsort.Slice(r.Ledgers, func(i, j int) bool { return r.Ledgers[i].Name < r.Ledgers[j].Name })\n")
+	}
+	b.WriteString(`	sort.Slice(r.Tables, func(i, j int) bool { return r.Tables[i].Entity < r.Tables[j].Entity })
 	sort.Slice(r.Projections, func(i, j int) bool { return r.Projections[i].Name < r.Projections[j].Name })
 	sort.Slice(r.Joins, func(i, j int) bool {
 		if r.Joins[i].OnEntity != r.Joins[j].OnEntity {
@@ -242,7 +246,12 @@ func (g *generator) look() string {
 	b.WriteString("import (\n\t\"context\"\n\n\t\"github.com/go-apis/loom\"\n)\n\n")
 	b.WriteString("// Look drives the recurring look each @loop aggregate declares: loom\n// calls the aggregate's method on an interval and waits between calls —\n// the wait is built in — until it has commands to dispatch.\ntype Look interface {\n")
 	for _, a := range g.loopingAggregates() {
-		fmt.Fprintf(&b, "\t%s(ctx context.Context) (loom.Commands, error)\n", lookMethod(a))
+		for _, m := range lookMethods(a) {
+			if m.doc != "" {
+				fmt.Fprintf(&b, "\t// %s\n", m.doc)
+			}
+			fmt.Fprintf(&b, "\t%s(ctx context.Context) (loom.Commands, error)\n", m.name)
+		}
 	}
 	b.WriteString("}\n")
 	for _, a := range g.loopingAggregates() {
@@ -308,8 +317,6 @@ func (g *generator) upcastHops() []upcastHop {
 	}
 	return out
 }
-
-func lookMethod(a *schema.Aggregate) string { return "Look" + exported(a.Name) }
 
 // loopingAggregates lists every aggregate declaring @loop, in schema
 // order (schema order is name order — Sort runs before generation) —

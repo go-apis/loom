@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -66,6 +67,8 @@ type PlannedEvent struct {
 	// (Client.Reactions), each with what it decided when the plan ran
 	// it.
 	Reactions []PlannedReaction `json:"reactions"`
+
+	namespace string // of its stream, which may be another than that of the plan (LedgerPlan)
 }
 
 // ErrNoPlan is a plan id that names nothing runnable here: never made,
@@ -99,7 +102,12 @@ func (e *StalePlanError) Error() string {
 // everything its reactions read: what they decide at the run may differ
 // from what they decided here.
 func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Plan, error) {
-	if v, ok := cmd.(Validator); ok {
+	ctx, leave, err := c.enter(ctx, "plan")
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	if v, ok := c.reg.validator(cmd); ok {
 		if err := v.Validate(); err != nil {
 			return nil, fmt.Errorf("loom: %s: %w", cmd.LoomCommand(), err)
 		}
@@ -115,12 +123,14 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 	var (
 		events  []PlannedEvent
 		version int
-		err     error
 	)
 	// a writer that lands on the same stream mid-plan is a conflict, as
 	// for a dispatch: plan again against what it wrote
 	for attempt := 0; attempt <= c.retries; attempt++ {
-		events, version, err = c.planOnce(ctx, cmd)
+		err = c.withOneKey(ctx, func(ctx context.Context) (err error) {
+			events, version, err = c.planOnce(ctx, cmd)
+			return err
+		})
 		var conflict *ConflictError
 		if !errors.As(err, &conflict) {
 			break
@@ -131,7 +141,7 @@ func (c *Client) Plan(ctx context.Context, cmd Command, ttl time.Duration) (*Pla
 	}
 	plan := &Plan{ID: uuid.New(), Command: name, Namespace: ns, TargetID: id, Version: version, Events: events, ExpiresAt: nowUTC().Add(ttl)}
 
-	raw, err := json.Marshal(cmd)
+	raw, err := c.reg.storedJSON(cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -207,6 +217,9 @@ func (c *Client) targetVersion(ctx context.Context, q dbConn, cmd Command) (vers
 	}
 	rec, def := c.reg.recordForCommand(name)
 	if def == nil {
+		if l := c.reg.ledgerForCommand(name); l != nil {
+			return c.transferVersion(ctx, q, l, ns, id)
+		}
 		return 0, fmt.Errorf("loom: nothing handles command %s", name)
 	}
 	err = q.QueryRow(ctx, `
@@ -274,7 +287,7 @@ func (s *planScope) emitted(evt *Event, cmd Command, by string) *plannedEvent {
 		Aggregate: evt.AggregateType, AggregateID: evt.AggregateID,
 		Command: cmd.LoomCommand(), Cause: by,
 		Published: def != nil && def.Publish,
-		Reactions: s.run.c.Reactions(evt.Type),
+		Reactions: s.run.c.Reactions(evt.Type), namespace: evt.Namespace,
 	}}
 	s.run.events = append(s.run.events, e)
 	return e
@@ -367,15 +380,19 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 	}
 	undo := func() { _ = sp.Rollback(context.WithoutCancel(ctx)) }
 
-	effects := &plannedEffects{}
+	outer, _ := ctx.Value(effectScopeKey{}).(*effectScope)
+	es := &effectScope{c: c, p: p, plan: &plannedEffects{}, outer: outer}
 	rctx := withTxReader(ctx, c, sp)
-	rctx = context.WithValue(rctx, effectScopeKey{}, &effectScope{c: c, p: p, plan: effects})
+	rctx = context.WithValue(rctx, effectScopeKey{}, es)
 	cmds, err := p.React(rctx, e.evt)
+	es.mu.Lock()
+	reached := slices.Clone(es.plan.reached)
+	es.mu.Unlock()
 	switch {
-	case len(effects.reached) > 0:
+	case len(reached) > 0:
 		// whatever it answered, it answered without the call's result
 		undo()
-		pr.Outcome, pr.Calls = OutcomeCalls, effects.reached
+		pr.Outcome, pr.Calls = OutcomeCalls, reached
 		pr.Detail = "what it does next depends on what the call answers, and a plan does not make the call"
 		return
 	case err != nil:
@@ -385,7 +402,7 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 		case IsNotYet(err):
 			pr.Outcome, pr.Detail = OutcomeNotYet, err.Error()
 		default:
-			pr.Outcome, pr.Detail = OutcomeFails, err.Error()
+			pr.Outcome, pr.Detail, pr.err = OutcomeFails, err.Error(), err
 		}
 		return
 	}
@@ -407,6 +424,7 @@ func (r *planRun) process(ctx context.Context, tx Tx, deadline time.Time, e *pla
 		r.events = r.events[:before]
 		if !lost(err) {
 			pr.Outcome, pr.Detail = OutcomeFails, "what it dispatches is refused: "+err.Error()
+			pr.err = err
 		}
 		return
 	}
@@ -474,6 +492,12 @@ func (c *Client) PlannedCommand(ctx context.Context, namespace string, id uuid.U
 // planned against (StalePlanError otherwise), so what runs is what the
 // plan showed.
 func (c *Client) RunPlan(ctx context.Context, namespace string, id uuid.UUID) error {
+	ctx, leave, err := c.enter(ctx, "run plan")
+	if err != nil {
+		return err
+	}
+	defer leave()
+	ctx, _ = c.trackKeys(ctx) // of the command
 	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -519,22 +543,23 @@ func (c *Client) heldPlan(ctx context.Context, q dbConn, namespace string, id uu
 		raw, metaRaw []byte
 		version      int
 		expires      time.Time
+		created      time.Time
 		meta         Metadata
 	)
 	sql := `
-		SELECT command_type, command_version, command, meta, version, expires_at FROM loom_plans
+		SELECT command_type, command_version, command, meta, version, expires_at, created_at FROM loom_plans
 		WHERE service=$1 AND namespace=$2 AND id=$3`
 	if lock {
 		sql += ` FOR UPDATE`
 	}
-	err := q.QueryRow(ctx, sql, c.reg.Service, namespace, id).Scan(&cmdType, &cmdVersion, &raw, &metaRaw, &version, &expires)
+	err := q.QueryRow(ctx, sql, c.reg.Service, namespace, id).Scan(&cmdType, &cmdVersion, &raw, &metaRaw, &version, &expires, &created)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !nowUTC().Before(expires)) {
 		return nil, 0, meta, ErrNoPlan
 	}
 	if err != nil {
 		return nil, 0, meta, err
 	}
-	if raw, err = c.openCommand(ctx, q, cmdType, raw); err != nil {
+	if raw, err = c.openCommand(ctx, q, cmdType, raw, sealedWhen{at: created}); err != nil {
 		return nil, 0, meta, err
 	}
 	cmd, err := c.decodeStoredCommand(cmdType, cmdVersion, raw)

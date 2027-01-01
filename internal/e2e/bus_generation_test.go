@@ -41,7 +41,7 @@ func billingRegistry(raise billinggen.RaiseOnOrderReactions) *loom.Registry {
 	impl.Invoice(&billing.Invoice{})
 	impl.Payee(&billing.Payee{})
 	impl.Contact(&billing.Contact{})
-	impl.LedgerEntry(&billing.LedgerEntry{})
+	impl.PaymentTerms(&billing.PaymentTerms{})
 	return billinggen.NewRegistry(impl)
 }
 

@@ -1,0 +1,86 @@
+// A service that sells credits. It kept the balance of each customer in an
+// aggregate, and is getting a ledger beside it (docs/notes/ledgers.md)
+service credits
+
+/// What a customer has, and which entries were applied to it already. It decides:
+/// two commands of one dispatch see each other here.
+aggregate Customer @table {
+  state {
+    balance: int
+    applied: [uuid]
+  }
+
+  command Grant {
+    entry_id: uuid!
+    amount: int!
+  } -> CreditsGranted
+
+  command Spend {
+    entry_id: uuid!
+    price: int!
+  } -> CreditsSpent
+
+  /// Puts a mistake right: above zero into the balance, below zero out of it.
+  command Correct {
+    entry_id: uuid!
+    amount: int!
+  } -> CreditsCorrected
+
+  /// Takes a grant back, and never more than the customer has.
+  command ClawBack {
+    entry_id: uuid!
+    grant_id: uuid!
+    amount: int!
+  } -> CreditsClawedBack
+
+  // moved is what the event did to the balance: above zero into it, below zero out
+  // of it, and zero for an event that moved nothing
+  event CreditsGranted {
+    entry_id: uuid!
+    moved: int!
+    balance: int!
+    applied: [uuid]
+  }
+
+  event CreditsSpent {
+    entry_id: uuid!
+    moved: int!
+    balance: int!
+    applied: [uuid]
+  }
+
+  event CreditsCorrected {
+    entry_id: uuid!
+    moved: int!
+    balance: int!
+    applied: [uuid]
+  }
+
+  event CreditsClawedBack {
+    entry_id: uuid!
+    grant_id: uuid!
+    asked: int!
+    moved: int!
+    balance: int!
+    applied: [uuid]
+  }
+}
+
+ledger Credits {
+  unit credit
+
+  account customer(id: uuid) { min: 0 }
+  account sales
+
+  transfer CreditIn { from sales, to customer  instant }
+  transfer CreditOut { from customer, to sales  instant }
+  transfer Clawback { from customer, to sales  instant  fields { grant_id: uuid! } }
+}
+
+/// Each event that moves credits is posted in its own transaction.
+policy postCredits {
+  on CreditsGranted -> PostCreditIn
+  on CreditsSpent -> PostCreditOut
+  on CreditsCorrected -> PostCreditIn, PostCreditOut
+  on CreditsClawedBack -> PostClawback
+}

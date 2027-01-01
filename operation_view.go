@@ -33,6 +33,9 @@ func (t OperationWallTime) ElapsedAt(at time.Time) (time.Duration, bool) {
 // child progress at a run revision. HistoryComplete is false when replay
 // starts at a baseline taken after unrecorded writes. The operation interval
 // ends when the join commits and the start is unknown for baselined runs.
+// Hold says why nothing of the operation is advanced, if that is so.
+// PolicyRevision is the one in use: that of the plan, unless a migration
+// changed it (Client.OperationMigrations).
 type OperationView struct {
 	ID string `json:"id"`
 	OperationWallTime
@@ -42,7 +45,9 @@ type OperationView struct {
 	HistoryComplete bool                 `json:"history_complete"`
 	Owner           string               `json:"owner"`
 	Deadline        time.Time            `json:"deadline"`
+	PolicyRevision  string               `json:"policy_revision"`
 	Close           *OperationClose      `json:"close,omitempty"`
+	Hold            *OperationHold       `json:"hold,omitempty"`
 	Groups          []OperationGroupView `json:"groups"`
 }
 
@@ -76,6 +81,7 @@ type OperationChildView struct {
 // OperationAttemptView is the Loom disposition of a dispatched attempt. Its
 // interval begins at dispatch and can end before remote termination is known.
 // Evidence contains the opaque references submitted with an accepted finish.
+// PolicyRevision is the one it began under, or empty for that of the plan.
 type OperationAttemptView struct {
 	OperationWallTime
 	Number   int                  `json:"number"`
@@ -83,6 +89,8 @@ type OperationAttemptView struct {
 	Reason   string               `json:"reason,omitempty"`
 	Failure  *WorkflowFailure     `json:"failure,omitempty"`
 	Evidence []string             `json:"evidence,omitempty"`
+
+	PolicyRevision string `json:"policy_revision,omitempty"`
 }
 
 // OperationView reads the grouped view of a committed run, including after
@@ -106,9 +114,11 @@ func (c *Client) OperationView(ctx context.Context, parent ChildRef, operationID
 		return OperationView{}, false, fmt.Errorf("%w: operation %q recorded through revision %d, run is at %d",
 			ErrOperationHistoryGap, operationID, history.revision, revision)
 	}
-	if !reflect.DeepEqual(history.run.OperationRun, run.OperationRun) || !maps.Equal(history.run.Controls, run.Controls) {
+	if !reflect.DeepEqual(history.run.OperationRun, run.OperationRun) || !maps.Equal(history.run.Controls, run.Controls) || !reflect.DeepEqual(history.run.Hold, run.Hold) {
 		return OperationView{}, false, fmt.Errorf("loom: operation %q history does not match run revision %d", operationID, revision)
 	}
+	// A baseline of a state that an older Loom wrote lacks it.
+	history.run.PolicyRevision = run.PolicyRevision
 	return c.buildOperationView(ctx, parent, operationID, history)
 }
 
@@ -139,7 +149,8 @@ func (c *Client) buildOperationView(ctx context.Context, parent ChildRef, id str
 	}
 	view := OperationView{
 		ID: id, OperationWallTime: history.timing, Revision: history.revision, Verdict: outcome.Verdict,
-		Joined: run.Joined, HistoryComplete: history.complete, Owner: run.Dispatch.Owner, Deadline: plan.Deadline, Close: run.Close,
+		Joined: run.Joined, HistoryComplete: history.complete, Owner: run.Dispatch.Owner, Deadline: plan.Deadline,
+		PolicyRevision: run.policyInUse(plan), Close: run.Close, Hold: run.Hold,
 		Groups: make([]OperationGroupView, 0, len(plan.Groups)),
 	}
 	status := make(map[string]OperationChildStatus, len(run.Children))

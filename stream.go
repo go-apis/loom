@@ -81,7 +81,7 @@ func (c *Client) notifyLog() {
 		return
 	}
 	c.notifying = true
-	go c.runNotifier()
+	c.goWork(context.Background(), "log notifier", func(context.Context) { c.runNotifier() })
 }
 
 func (c *Client) runNotifier() {
@@ -338,6 +338,7 @@ func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return // a failed initial flush has already committed the headers
 	}
+	asked := map[ledgerSteps]bool{}
 	c.streamLoop(r.Context(), sse, func() error {
 		for {
 			q.AfterSeq = cursor
@@ -346,7 +347,13 @@ func (c *Client) apiEventsStream(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			for _, e := range entries {
-				if err := sse.event(strconv.FormatInt(e.GlobalSeq, 10), e.Type, e); err != nil {
+				if of, is := c.reg.stepsOf(e); is && !asked[of] {
+					if err := c.LedgerGateway().ReadsEvery(r.Context()); err != nil {
+						return err
+					}
+					asked[of] = true
+				}
+				if err := sse.event(strconv.FormatInt(e.GlobalSeq, 10), e.Type, c.reg.outsideEntry(e)); err != nil {
 					return err
 				}
 				cursor = e.GlobalSeq
@@ -424,7 +431,7 @@ func (c *Client) docStream(w http.ResponseWriter, r *http.Request, load func(ns 
 func (c *Client) clearKeyCache() {
 	c.dekMu.Lock()
 	c.dekEpoch++
-	c.deks = map[string][]byte{}
+	c.deks = map[string]*dataKey{}
 	c.keyHomes = map[string]string{}
 	c.dekMu.Unlock()
 }

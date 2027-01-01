@@ -1,0 +1,130 @@
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    919167 ns/op	   18681 B/op	     406 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    645395 ns/op	   15869 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4932657 ns/op	  119125 B/op	    2213 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    539132 ns/op	    8988 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   6819764 ns/op	   19342 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   7475380 ns/op	   21980 B/op	     494 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  19971928 ns/op	  165133 B/op	    3038 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	  10026355 ns/op	   11031 B/op	     243 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    905585 ns/op	   18850 B/op	     409 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    662951 ns/op	   15890 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4613004 ns/op	  118863 B/op	    2210 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    596444 ns/op	    9125 B/op	     149 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   7271841 ns/op	   19492 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6671964 ns/op	   21758 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  20618806 ns/op	  135938 B/op	    2869 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   9665644 ns/op	   10906 B/op	     244 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    925412 ns/op	   18789 B/op	     408 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    641533 ns/op	   15879 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4824760 ns/op	  119205 B/op	    2211 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    526678 ns/op	    9035 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   5990077 ns/op	   19549 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6106842 ns/op	   21712 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  19846693 ns/op	  174943 B/op	    3152 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   8752883 ns/op	   10856 B/op	     243 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    876069 ns/op	   18787 B/op	     408 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    660763 ns/op	   15887 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4591418 ns/op	  118898 B/op	    2210 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    497450 ns/op	    9108 B/op	     149 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   7288818 ns/op	   19780 B/op	     443 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6396519 ns/op	   21720 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  20042684 ns/op	  161870 B/op	    3034 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   9093844 ns/op	   10837 B/op	     243 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    925646 ns/op	   18846 B/op	     409 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    647721 ns/op	   15886 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4705051 ns/op	  119201 B/op	    2211 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    530503 ns/op	    9055 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   7197681 ns/op	   19675 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6204961 ns/op	   21774 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  18164043 ns/op	  145342 B/op	    2913 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   8482847 ns/op	   10845 B/op	     243 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    910804 ns/op	   18778 B/op	     408 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    631613 ns/op	   15856 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4665629 ns/op	  119059 B/op	    2211 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    513556 ns/op	    8989 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   7566413 ns/op	   19627 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   7616934 ns/op	   30979 B/op	     532 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  20289742 ns/op	  164024 B/op	    3072 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   9214602 ns/op	   10898 B/op	     244 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    894900 ns/op	   18792 B/op	     408 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    694864 ns/op	   15883 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4940994 ns/op	  118968 B/op	    2211 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    532416 ns/op	    9023 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   6067366 ns/op	   19851 B/op	     443 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6061719 ns/op	   21746 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  19565512 ns/op	  158742 B/op	    2951 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   8988330 ns/op	   10833 B/op	     243 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    939839 ns/op	   18817 B/op	     408 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    649850 ns/op	   15888 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4607986 ns/op	  119235 B/op	    2211 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    515201 ns/op	    9100 B/op	     149 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   6981694 ns/op	   19558 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6898436 ns/op	   21859 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  21907041 ns/op	  135160 B/op	    2867 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   9991967 ns/op	   10919 B/op	     244 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    899936 ns/op	   18876 B/op	     409 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    659484 ns/op	   15878 B/op	     295 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4681099 ns/op	  118834 B/op	    2210 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    481378 ns/op	    9046 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   6566734 ns/op	   19460 B/op	     442 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6797205 ns/op	   21796 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  20928516 ns/op	  162035 B/op	    3034 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   9714884 ns/op	   10849 B/op	     243 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/go-apis/loom
+cpu: Intel(R) Core(TM) i9-14900HX
+BenchmarkWorkflowVersionUndeclared/postgres/dispatch-twice-32         	     200	    941179 ns/op	   18819 B/op	     409 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/look-32                   	     200	    612817 ns/op	   15893 B/op	     296 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/operation-32              	     200	   4679641 ns/op	  119064 B/op	    2211 allocs/op
+BenchmarkWorkflowVersionUndeclared/postgres/reaction-with-an-effect-32         	     200	    508284 ns/op	    8998 B/op	     148 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/dispatch-twice-32                    	     200	   6494026 ns/op	   19533 B/op	     443 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/look-32                              	     200	   6993461 ns/op	   21893 B/op	     493 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/operation-32                         	     200	  21807183 ns/op	  167895 B/op	    2998 allocs/op
+BenchmarkWorkflowVersionUndeclared/sqlite/reaction-with-an-effect-32           	     200	   9201356 ns/op	   11013 B/op	     243 allocs/op
+PASS

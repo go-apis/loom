@@ -42,6 +42,9 @@ func TestAPlanNamesWhatReacts(t *testing.T) {
 	if err := ord.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := bill.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	said := func(reactions []loom.PlannedReaction) string {
 		var out []string
 		for _, r := range reactions {

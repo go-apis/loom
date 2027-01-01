@@ -1,0 +1,9 @@
+O12: "Verified +TestReplayFixtureRoundTrip +TestReplayRefusesLiveCalls (count=1)" exit 0 in 36s
+O13: "Verified TestWorkflowVersionSchema TestWorkflowVersionStubsNameTheirVersion TestCompatReportsADroppedWorkflowVersion (count=1)" exit 0 in 40s
+O14: "Verified +TestWorkflowVersionMigration +TestWorkflowVersionLegacyInstanceIsVersionOne +TestWorkflowVersionFloorRefusesAnOlderLoom +TestWorkflowVersionUndeclaredAddsNoStatements (count=1)" exit 0 in 37s
+O15: "Verified +TestAnIncompatibleWorkflowIsHeld +TestWorkflowVersionHoldIsReleasedByAFittingBuild +TestWorkflowVersionHoldKeepsInput +TestWorkflowVersionRemovedLoopIsHeld +TestWorkflowVersionParentAndChild +TestWorkflowVersionKeepsHeldResources TestWorkflowVersionElectionIsUnchanged (count=1)" exit 0 in 55s
+O16: "Verified +TestWorkflowVersionDeliveryKeepsItsVersion +TestWorkflowVersionEffectInDoubtIsNotRepeated +TestWorkflowVersionLegacyDelivery (count=1)" exit 0 in 81s
+O17: "Verified +TestWorkflowVersionOperationResumesOnACompatibleBuild +TestWorkflowVersionUnsupportedChildHoldsTheOperation +TestWorkflowVersionPersonAnswersAfterDeploys (count=1)" exit 0 in 59s
+O18: "Verified +TestWorkflowVersionPolicyMigrationIsRecorded +TestWorkflowVersionPolicyMigrationRacesALook +TestWorkflowVersionOperationRollback +TestWorkflowVersionRollbackAfterPolicyMigration (count=1)" exit 0 in 57s
+O19: "Verified +TestWorkflowVersionMigrationIsAudited +TestWorkflowVersionMigrationNamesWhatIsOpen +TestWorkflowVersionMigrationLosesItsLease (count=1)" exit 0 in 62s
+O20: "Verified +TestWorkflowVersionUpgrade +TestWorkflowVersionRollback (count=1)" exit 0 in 78s

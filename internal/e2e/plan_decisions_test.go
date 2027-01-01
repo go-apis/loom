@@ -88,6 +88,9 @@ func TestAPlanSaysWhatReactionsDecide(t *testing.T) {
 	if err := ord.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := bill.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	billing.Gateway.Reset()
 	t.Cleanup(billing.Gateway.Reset)
 
@@ -97,25 +100,25 @@ func TestAPlanSaysWhatReactionsDecide(t *testing.T) {
 	}
 	before := written(t, ctx, pool)
 
-	// paying an invoice: the policy posts the ledger entry in the same
+	// paying an invoice: the policy posts the payment to the ledger in the same
 	// transaction, and the process would capture the payment
 	paid, err := bill.Plan(ctx, &billinggen.MarkInvoicePaid{CommandBase: loom.CommandBase{AggregateID: invoice, Namespace: "acme"}}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "InvoicePaid by MarkInvoicePaid | policy postLedger decided run:PostLedgerEntry | process captureOnPaid calls gateway_capture | projection invoiceSummary\n" +
-		"LedgerEntryPosted by PostLedgerEntry from policy postLedger"
+	want := "InvoicePaid by MarkInvoicePaid | policy postLedger decided run:PostPayment | process captureOnPaid calls gateway_capture | projection invoiceSummary\n" +
+		"PaymentsPending by PostPayment from policy postLedger"
 	if got := told(paid.Events); got != want {
 		t.Errorf("paying the invoice:\n got %s\nwant %s", got, want)
 	}
 	post := paid.Events[0].Reactions[0].Commands[0]
 	if post.TargetID != invoice || post.Namespace != "acme" {
-		t.Errorf("the ledger entry is posted to %s/%s, want acme/%s", post.Namespace, post.TargetID, invoice)
+		t.Errorf("the payment is posted to %s/%s, want acme/%s", post.Namespace, post.TargetID, invoice)
 	}
-	if raw, _ := json.Marshal(post.Data); !strings.Contains(string(raw), `"amount_cents":4200`) {
-		t.Errorf("the ledger entry's command = %s, want the invoice's amount", raw)
+	if raw, _ := json.Marshal(post.Data); !strings.Contains(string(raw), `"amount":4200`) {
+		t.Errorf("the payment's command = %s, want the invoice's amount", raw)
 	}
-	if paid.Events[1].Aggregate != "LedgerEntry" || paid.Events[1].AggregateID != invoice {
+	if paid.Events[1].Aggregate != "Payments" || paid.Events[1].AggregateID != invoice {
 		t.Errorf("the ledger event is written to %s %s", paid.Events[1].Aggregate, paid.Events[1].AggregateID)
 	}
 	if n := billing.Gateway.CallsN(); n != 0 {
@@ -164,12 +167,31 @@ func TestAPlanSaysWhatReactionsDecide(t *testing.T) {
 	_ = tx.Rollback(ctx)
 
 	// the run does what the plan said: the invoice is paid and the
-	// ledger entry posted, in one transaction
+	// payment posted to the ledger, in one transaction
 	if err := bill.RunPlan(ctx, "acme", paid.ID); err != nil {
 		t.Fatal(err)
 	}
-	if entry, err := bill.Record(ctx, "LedgerEntry", "acme", invoice); err != nil || entry == nil {
-		t.Errorf("the ledger entry after the run: %+v %v", entry, err)
+	if posted, err := bill.Transfer(ctx, "Payments", "acme", invoice); err != nil || posted == nil || posted.Amount != 4200 || posted.State != loom.TransferPending {
+		t.Errorf("the payment in the ledger after the run: %+v %v", posted, err)
+	}
+
+	// a record's command is planned and run the same way
+	customer := uuid.New()
+	terms, err := bill.Plan(ctx, &billinggen.SetPaymentTerms{CommandBase: loom.CommandBase{AggregateID: customer, Namespace: "acme"}, Days: 30}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := told(terms.Events), "PaymentTermsSet by SetPaymentTerms"; got != want {
+		t.Errorf("setting the terms: got %s, want %s", got, want)
+	}
+	if rec, err := bill.Record(ctx, "PaymentTerms", "acme", customer); err != nil || rec != nil {
+		t.Errorf("planning wrote the record %+v, %v", rec, err)
+	}
+	if err := bill.RunPlan(ctx, "acme", terms.ID); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := bill.Record(ctx, "PaymentTerms", "acme", customer); err != nil || rec == nil || rec.(*billinggen.PaymentTerms).Days != 30 {
+		t.Errorf("the terms after the run: %+v %v", rec, err)
 	}
 }
 

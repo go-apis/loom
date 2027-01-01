@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -232,3 +233,43 @@ func TestWorkflowW04BScenarioRetriesPendingEvent(t *testing.T) {
 }
 
 var errBlip = errors.New("store blip")
+
+// TestLoopScenarioIsAtTheCurrentVersion: a scenario's instance is a new one, so
+// a deadline that is declared @in an older version is not its.
+func TestLoopScenarioIsAtTheCurrentVersion(t *testing.T) {
+	look, reader := struckAnvil(t)
+	reg := clock.NewRegistry()
+	holds := func(loom.AggregateState) bool { return true }
+	for _, a := range reg.Aggregates {
+		if a.Name == "Anvil" {
+			a.Version, a.Looks = 2, map[int]loom.LookFunc{1: look.LookAnvil, 2: look.LookAnvil}
+			a.Deadlines = []loom.DeadlineDef{{Name: "old", After: time.Minute, Holds: holds, Versions: []int{1}}, {Name: "new", After: time.Minute, Holds: holds, Versions: []int{2}}}
+		}
+	}
+	s := loomtest.Loop(t, reg, look.LookAnvil).Reading(reader).Instance("Anvil", "forge", look.anvil.AggregateID).LookedAt(noon)
+	names := []string{}
+	for _, w := range s.Look(noon.Add(time.Second)).State().Waits {
+		names = append(names, w.Name)
+	}
+	if !slices.Contains(names, "deadline:new") || slices.Contains(names, "deadline:old") {
+		t.Errorf("waits %v", names)
+	}
+}
+
+// selfishError panics with itself when it is asked for its text.
+type selfishError struct{}
+
+func (e *selfishError) Error() string { panic(e) }
+
+// A look that panics has failed, also if what it panics with has no text.
+func TestALookThatPanicsHasFailed(t *testing.T) {
+	for want, with := range map[string]any{
+		"the look panicked: the kiln cracked":         "the kiln cracked",
+		"the look panicked: a *loomtest_test.selfish": &selfishError{},
+	} {
+		loop := loomtest.Loop(t, clock.NewRegistry(), func(context.Context) ([]loom.Command, error) { panic(with) }).Look(noon)
+		if loop.Failures() != 1 || !strings.Contains(loop.State().LastError, want) {
+			t.Errorf("%d failures, the last with %q, want %q", loop.Failures(), loop.State().LastError, want)
+		}
+	}
+}

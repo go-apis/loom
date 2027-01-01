@@ -203,8 +203,8 @@ func TestRoadmapAdviceSnapshotTail(t *testing.T) {
 	c := cacheClient(t, cfg)
 	id := uuid.New()
 	appendNotes(t, c, []uuid.UUID{id}, 3, map[string]any{})
-	if _, err := c.db.Exec(t.Context(), `INSERT INTO loom_snapshots (service,namespace,aggregate_type,aggregate_id,version,state)
-	VALUES ($1,'default','Note',$2,2,'{"count":2}')`, cfg.Registry.Service, id); err != nil {
+	if _, err := c.db.Exec(t.Context(), `INSERT INTO loom_snapshots (service,namespace,aggregate_type,aggregate_id,version,state,shape,shape_version)
+	VALUES ($1,'default','Note',$2,2,'{"count":2}',$3,2)`, cfg.Registry.Service, id, snapshotShape(cfg.Registry.Aggregates[0], &onlineNoteState{})); err != nil {
 		t.Fatal(err)
 	}
 	state, v, err := c.Load(t.Context(), "Note", "default", id)

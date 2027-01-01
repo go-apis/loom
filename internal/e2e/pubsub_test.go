@@ -52,6 +52,9 @@ func TestPubSubBus(t *testing.T) {
 	if err := ordersCli.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := billingCli.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := ordersCli.Start(ctx, 100*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +170,9 @@ func TestPubSubPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := ordersCli.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := billingCli.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := ordersCli.Start(ctx, 100*time.Millisecond); err != nil {

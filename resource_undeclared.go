@@ -192,12 +192,12 @@ func (c *Client) reportUnregistered(ctx context.Context, missing heldByDriver) {
 func (c *Client) startResources(ctx context.Context, poll time.Duration, stands bool, reported heldByDriver, late bool) <-chan struct{} {
 	done := c.startResourceRunner(ctx)
 	if c.electsResourceRunner() {
-		c.clock.Go(ctx, func(ctx context.Context) { c.runElection(ctx, c.resourceLead(), poll) })
+		c.goClocked(ctx, "resource lease", func(ctx context.Context) { c.runElection(ctx, c.resourceLead(), poll) })
 	}
 	if !c.runsResources() && len(c.resourceDrivers) > 0 {
-		c.clock.Go(ctx, func(ctx context.Context) { c.watchUnworkedResources(ctx, stands) })
+		c.goClocked(ctx, "resource watch", func(ctx context.Context) { c.watchUnworkedResources(ctx, stands) })
 	}
-	c.clock.Go(ctx, func(ctx context.Context) { c.watchUnregisteredResources(ctx, stands, reported, late) })
+	c.goClocked(ctx, "resource watch", func(ctx context.Context) { c.watchUnregisteredResources(ctx, stands, reported, late) })
 	return done
 }
 

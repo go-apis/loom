@@ -45,7 +45,7 @@ func TestHandlerReadsRunOnTheTransaction(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				if _, err := loom.GetRecord(ctx, "LedgerEntry", evt.Namespace, evt.AggregateID); err != nil {
+				if _, err := loom.GetRecord(ctx, "PaymentTerms", evt.Namespace, evt.AggregateID); err != nil {
 					return nil, err
 				}
 				if _, err := loom.GetEntity(ctx, "PayeeDirectory", evt.Namespace, evt.AggregateID); err != nil {

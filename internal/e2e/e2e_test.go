@@ -50,6 +50,9 @@ func TestOrderBillingLoop(t *testing.T) {
 	if err := ordersCli.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := billingCli.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := ordersCli.Start(ctx, 100*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
@@ -132,17 +135,13 @@ func TestOrderBillingLoop(t *testing.T) {
 		t.Fatalf("expected invoice at version 2 after duplicate delivery, got %d", version)
 	}
 
-	// the ledger record was posted in the payment's transaction
-	rec, err := billingCli.Record(ctx, "LedgerEntry", "default", orderID)
+	// the payment was posted to the ledger in its transaction, and waits for the bank
+	posted, err := billingCli.Transfer(ctx, "Payments", "default", orderID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec == nil {
-		t.Fatal("ledger entry record missing")
-	}
-	ledger := rec.(*billinggen.LedgerEntry)
-	if ledger.AmountCents != 4000 || ledger.PostedAt.IsZero() {
-		t.Fatalf("ledger entry wrong: %+v", ledger)
+	if posted == nil || posted.Amount != 4000 || posted.State != loom.TransferPending {
+		t.Fatalf("the payment in the ledger: %+v", posted)
 	}
 
 	// shipping cancelled the auto-cancel timer

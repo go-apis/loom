@@ -49,7 +49,7 @@ func TestListenerRefreshesOnConnectAndDiscardsSessionOnCancel(t *testing.T) {
 	}
 	defer listener.Close()
 	c := backgroundClient(t, listener, &Registry{Service: "listen_cleanup"}, nil)
-	c.deks["ns/id"] = []byte("stale plaintext key")
+	c.deks["ns/id"] = &dataKey{dek: []byte("stale plaintext key")}
 	c.keyHomes["ns/id"] = "old-home"
 	c.fan.ingest([]*Event{fanEvent(1, "T")})
 	c.beatNudge = make(chan struct{}, 1)
@@ -131,7 +131,7 @@ func TestListenerReconnectRefreshesMissedNotifications(t *testing.T) {
 	// in which Postgres cannot retain a NOTIFY for this listener.
 	awaitBackground(t, ctx, "listener disconnect", func() bool { return listener.Stat().AcquiredConns() == 0 })
 	c.dekMu.Lock()
-	c.deks["ns/id"] = []byte("key shredded while disconnected")
+	c.deks["ns/id"] = &dataKey{dek: []byte("key shredded while disconnected")}
 	c.keyHomes["ns/id"] = "stale-home"
 	c.dekMu.Unlock()
 	c.fan.ingest([]*Event{fanEvent(1, "T")})
@@ -177,8 +177,10 @@ func TestStartFailureLaunchesNoWorkersAndCanRetry(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	for _, sql := range trace.take() {
-		// Start itself asks once whether the store has resources.
-		if !strings.Contains(strings.ToLower(sql), "max(global_seq)") && sql != `SELECT to_regclass('loom_resources') IS NOT NULL` {
+		// Start itself asks once whether the store has resources, and which
+		// deliveries are under way.
+		if !strings.Contains(strings.ToLower(sql), "max(global_seq)") && sql != `SELECT to_regclass('loom_resources') IS NOT NULL` &&
+			!strings.HasPrefix(sql, `SELECT process, event_key FROM loom_delivery_versions`) {
 			t.Errorf("worker ran despite startup failure: %s", sql)
 		}
 	}
@@ -347,7 +349,7 @@ func TestForeignReactionCanCheckpointDuringShutdownDrain(t *testing.T) {
 	life, stop := context.WithCancel(ctx)
 	defer stop()
 	entered, finish := make(chan struct{}), make(chan struct{})
-	p := &ReactorDef{Name: "react", React: func(ctx context.Context, _ *Event) ([]Command, error) {
+	p := &ReactorDef{Name: "react", Events: []string{"Remote"}, React: func(ctx context.Context, _ *Event) ([]Command, error) {
 		close(entered)
 		select {
 		case <-finish:

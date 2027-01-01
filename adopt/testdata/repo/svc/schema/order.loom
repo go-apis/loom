@@ -11,3 +11,19 @@ policy orderHoldTimer {
 policy auditTrail {
   on OrderPlaced -> RecordAudit
 }
+
+// credits counted by hand
+record Wallet {
+  state {
+    owner: string
+    credit_balance: int
+  }
+  command Spend { amount: int! } -> WalletSpent
+}
+
+// a number that a caller sends, and one that is text, are no balance kept here
+aggregate Statement {
+  command Import { balance: int! } -> StatementImported
+  state { balance: string }
+  command Correct { balance: int! } -> StatementImported
+}

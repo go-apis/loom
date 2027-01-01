@@ -57,7 +57,7 @@ func (c *Client) sweepRetention(ctx context.Context) error {
 		if c.archiveAge(a) == 0 {
 			continue
 		}
-		if _, err := c.ArchiveEvents(ctx, a.Name); err != nil {
+		if _, err := c.archiveEvents(ctx, a.Name); err != nil {
 			return err
 		}
 	}
@@ -69,12 +69,27 @@ func (c *Client) sweepRetention(ctx context.Context) error {
 // Under the same policy it archives the aggregate's settled resource attempts
 // (resource_retention.go), which are not in the count.
 func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, error) {
+	ctx, leave, err := c.enter(ctx, "archive events")
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+	return c.archiveEvents(ctx, aggregate)
+}
+
+func (c *Client) archiveEvents(ctx context.Context, aggregate string) (int, error) {
 	if c.retentionDryRun {
 		return 0, fmt.Errorf("loom: retention is in dry-run mode")
+	}
+	if err := c.reg.notForLedgers("archive", aggregate, keepsSteps); err != nil {
+		return 0, err
 	}
 	a := c.reg.aggregateDef(aggregate)
 	if a == nil || c.archiveAge(a) == 0 {
 		return 0, fmt.Errorf("loom: no archive policy for %q", aggregate)
+	}
+	if err := c.looksAgain(ctx, c.db); err != nil {
+		return 0, err
 	}
 	cutoff := c.workflowNow().Add(-c.archiveAge(a))
 	var after int64
@@ -89,7 +104,7 @@ func (c *Client) ArchiveEvents(ctx context.Context, aggregate string) (int, erro
 				return total, err
 			}
 			if c.archiveOffload {
-				_, err = c.OffloadArchives(ctx, aggregate)
+				_, err = c.offloadArchives(ctx, aggregate)
 			}
 			return total, err
 		}
@@ -178,6 +193,9 @@ func (c *Client) PreviewRetention(ctx context.Context) ([]RetentionPreview, erro
 // PreviewArchive reports inventory and eligibility for an exact aggregate and
 // namespace using its deployment policy. Like PreviewRetention, it only reads.
 func (c *Client) PreviewArchive(ctx context.Context, aggregate, namespace string, policy ArchivePolicy) (RetentionPreview, error) {
+	if err := c.reg.notForLedgers("archive", aggregate, keepsSteps); err != nil {
+		return RetentionPreview{}, err
+	}
 	now := nowUTC()
 	stats, err := c.retentionStats(ctx, now, " AND e.aggregate_type=$6 AND e.namespace=$7", []any{aggregate, namespace})
 	if err != nil {

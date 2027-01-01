@@ -92,11 +92,15 @@ func (t *telemetry) span(ctx context.Context, name string, attrs ...attribute.Ke
 }
 
 func endSpan(sp trace.Span, err error) {
-	if err != nil {
-		sp.RecordError(err)
-		sp.SetStatus(codes.Error, err.Error())
+	defer sp.End()
+	if err == nil {
+		return
 	}
-	sp.End()
+	// It can end after the last guard for the methods of a service's error.
+	if _, panicked := guarded(func() (any, error) { sp.RecordError(err); return nil, nil }); panicked != nil {
+		sp.RecordError(panicked)
+	}
+	sp.SetStatus(codes.Error, asked(err).Error())
 }
 
 func metaAttrs(meta Metadata) []attribute.KeyValue {
@@ -155,6 +159,11 @@ func (c *Client) registerGauges() {
 
 	svc := metric.WithAttributes(c.tel.service)
 	_, _ = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		ctx, leave, err := c.enter(ctx, "metrics")
+		if err != nil {
+			return nil
+		}
+		defer leave()
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 

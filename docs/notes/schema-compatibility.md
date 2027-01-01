@@ -73,6 +73,37 @@ by the old one, and flags removal of names that existing callers may use.
 | Make a field optional, allow null, publish or reactivate an event | Additive |
 | Edit a retained SDL doc comment on a compared declaration or field | Documentation |
 
+A ledger's commands and events are compared like any others. Of the ledger itself:
+
+| Change | Rule | Classification |
+| --- | --- | --- |
+| Change the unit or the scale: amounts would mean something else | `unit_changed`, `scale_changed` | Breaking |
+| Remove an account, or give it an id or take it away | `account_removed`, `account_id_changed` | Breaking |
+| Change the accounts of a transfer | `transfer_accounts_changed` | Breaking |
+| Add or raise a minimum | `minimum_raised` | Breaking |
+| Lower or remove a minimum | `minimum_lowered` | Additive |
+| Add an account | `account_added` | Additive |
+| Remove a yearly total | `total_removed` | Breaking |
+| Change the account, step, zone or transfers of a total: `Migrate` and `Start` refuse it. Declare another total | `total_changed` | Breaking |
+| Add a total. If transfers are posted already, it cannot be read until `loom ledger rebuild` has filled it | `total_added` | Additive |
+
+A `@loop` aggregate or a process with `@v` on either side is also compared version
+by version ([ADR 0022](../adr/0022-a-workflow-version-is-pinned-and-its-handlers-are-kept.md)).
+One that declares no version is at version 1, and is not reported while neither
+side declares one.
+
+| Change | Rule | Classification |
+| --- | --- | --- |
+| Drop a version that the baseline has | `workflow_version_removed` | Breaking |
+| Begin at a first `@v` above 1. Declare `@v(1)` one deploy earlier, so that no unfinished work is without a version | `first_version_above_one` | Breaking, or additive for a new loop or process |
+| Change or remove a deadline, agent, resource, subscription, dispatch, effect or `@retry` that a carried version uses, or add a deadline or `@retry` to one | `carried_version_changed` | Breaking |
+| Add an agent, resource, subscription, dispatch or effect to a carried version | `carried_version_changed` | Additive |
+
+The path of such a finding names the version, for example `@v(1) deadline stale`.
+A change to the version that is current in the candidate is not reported: to keep a
+version is to say that the change is compatible. So is a changed function body,
+which no schema shows.
+
 Presence (`!`) and nullability (`?`) are independent. A new command can
 require fields from day one. A missing payload block and an empty block have
 the same field set. Declaration order, source paths, ordinary comments and
@@ -91,8 +122,8 @@ contribute edges. Missing external services can leave the graph incomplete.
 The result concerns declared shapes. An additive enum value or newly nullable
 field may still require changes to an older reader consuming *new* data.
 Consumer-side `consume` blocks contribute graph edges. Their local payload
-copies are outside the owner comparison. Graph wiring alone, schema version
-numbers, aliases, upcasts, authorization, storage directives, indexes,
+copies are outside the owner comparison. Graph wiring alone, the schema versions
+of events and commands, aliases, upcasts, authorization, storage directives, indexes,
 schedules, settings, generated APIs and handler behavior are outside the rule
 set. A declared upcast does not waive a breaking finding. Review migrations,
 hand-written decoders and application rollout order separately.

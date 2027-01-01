@@ -3,6 +3,7 @@ package sdl
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,6 +55,9 @@ func ParseFiles(files []File) (*schema.Schema, error) {
 	if err := p.resolveUpcasts(); err != nil {
 		return nil, err
 	}
+	if err := p.checkLedgers(); err != nil {
+		return nil, err
+	}
 	p.out.Sort()
 	if err := p.out.Validate(); err != nil {
 		return nil, err
@@ -78,6 +82,12 @@ type parser struct {
 	// @allow reads them here, and every other site refuses the
 	// directive by its name in the map, as it does any unknown one.
 	allows []*schema.Rule
+	// repeated is, by name, where the last directives() call read a
+	// directive again. The map keeps the last one only, so a site that
+	// must not lose the others looks here.
+	repeated map[string]token
+	// ledgerParts is where each part of the ledgers is declared
+	ledgerParts map[schema.LedgerPart]token
 }
 
 func (p *parser) peek() token { return p.toks[p.pos] }
@@ -157,6 +167,8 @@ func (p *parser) schema() error {
 			err = p.aggregate()
 		case "record":
 			err = p.record()
+		case "ledger":
+			err = p.ledger()
 		case "entity":
 			err = p.entity()
 		case "series":
@@ -207,11 +219,18 @@ func (p *parser) laterService() error {
 
 func (p *parser) directives() (map[string][]string, error) {
 	out := map[string][]string{}
-	p.allows = nil
+	p.allows, p.repeated = nil, nil
 	for p.accept("@") {
+		at := p.peek()
 		name, err := p.ident()
 		if err != nil {
 			return nil, err
+		}
+		if _, ok := out[name]; ok {
+			if p.repeated == nil {
+				p.repeated = map[string]token{}
+			}
+			p.repeated[name] = at
 		}
 		if name == "allow" {
 			rule, err := p.allowRule()
@@ -392,14 +411,15 @@ func (p *parser) aggregate() error {
 	if err != nil {
 		return err
 	}
+	at := p.peek()
 	dirs, err := p.directives()
 	if err != nil {
 		return err
 	}
 	agg := &schema.Aggregate{Name: name, Doc: doc, ReadAllow: p.allows}
 	for d := range dirs {
-		if d != "snapshot" && d != "table" && d != "role" && d != "allow" && d != "loop" && d != "supervised_by" && d != "archive" {
-			return fmt.Errorf("aggregate %s: unknown directive @%s (aggregates take @snapshot, @table, @role, @loop, @supervised_by, @archive)", name, d)
+		if d != "snapshot" && d != "table" && d != "role" && d != "allow" && d != "loop" && d != "supervised_by" && d != "archive" && d != "v" {
+			return fmt.Errorf("aggregate %s: unknown directive @%s (aggregates take @snapshot, @table, @role, @loop, @v, @supervised_by, @archive)", name, d)
 		}
 	}
 	// @role on the block gates the aggregate's generated READS (get +
@@ -423,6 +443,14 @@ func (p *parser) aggregate() error {
 	if _, ok := dirs["loop"]; ok {
 		agg.Loop = true
 	}
+	if args, ok := dirs["v"]; ok {
+		if !agg.Loop {
+			return p.errf(at, "aggregate %s: @v belongs to a @loop aggregate: it is the version of its look", name)
+		}
+		if agg.Version, err = p.version(at, "aggregate "+name, "v", args); err != nil {
+			return err
+		}
+	}
 	if args, ok := dirs["archive"]; ok {
 		if len(args) != 1 {
 			return fmt.Errorf("aggregate %s: @archive wants one duration in whole days, e.g. @archive(90d)", name)
@@ -443,6 +471,18 @@ func (p *parser) aggregate() error {
 		agg.SupervisedBy = &schema.Supervisor{Parent: args[0], Field: args[1]}
 	}
 
+	// where each declaration about versions is, by its place in its list:
+	// they are checked once the block has said which versions there are
+	var checks []func() error
+	check := func(t token, f func(i int) error, i int) {
+		checks = append(checks, func() error {
+			if err := f(i); err != nil {
+				return p.errf(t, "aggregate %s: %v", name, err)
+			}
+			return nil
+		})
+	}
+	versioned := false
 	if err := p.expect("{"); err != nil {
 		return err
 	}
@@ -456,6 +496,27 @@ func (p *parser) aggregate() error {
 				return err
 			}
 			agg.State = pl
+		case "look", "migrate":
+			if !agg.Loop {
+				return p.errf(t, "aggregate %s: %s belongs to a @loop aggregate", name, t.text)
+			}
+			p.next()
+			versioned = true
+			if t.text == "look" {
+				vs, err := p.versions(t, "aggregate "+name+": look", "v")
+				if err != nil {
+					return err
+				}
+				agg.Looks = append(agg.Looks, vs[0])
+				check(t, agg.CheckLook, len(agg.Looks)-1)
+				continue
+			}
+			vs, err := p.versions(t, "aggregate "+name+": migrate", "from", "to")
+			if err != nil {
+				return err
+			}
+			agg.Migrations = append(agg.Migrations, schema.Migration{From: vs[0], To: vs[1]})
+			check(t, agg.CheckMigration, len(agg.Migrations)-1)
 		case "command":
 			cmd, err := p.command()
 			if err != nil {
@@ -484,6 +545,8 @@ func (p *parser) aggregate() error {
 				return err
 			}
 			agg.Deadlines = append(agg.Deadlines, dl)
+			versioned = versioned || len(dl.In) > 0
+			check(t, agg.CheckDeadline, len(agg.Deadlines)-1)
 		case "agent":
 			if !agg.Loop {
 				return p.errf(t, "aggregate %s: an agent belongs to a @loop aggregate: its look asks it and is told the answer", name)
@@ -503,6 +566,8 @@ func (p *parser) aggregate() error {
 				}
 			}
 			agg.Agents = append(agg.Agents, ag)
+			versioned = versioned || len(ag.In) > 0
+			check(t, func(int) error { return agg.CheckIn("agent "+ag.Name, ag.In) }, 0)
 		case "resource":
 			if !agg.Loop {
 				return p.errf(t, "aggregate %s: a resource belongs to a @loop aggregate", name)
@@ -522,8 +587,18 @@ func (p *parser) aggregate() error {
 				}
 			}
 			agg.Resources = append(agg.Resources, res)
+			versioned = versioned || len(res.In) > 0
+			check(t, func(int) error { return agg.CheckIn("resource "+res.Name, res.In) }, 0)
 		default:
 			return p.errf(t, "unexpected %q in aggregate %s", t.text, name)
+		}
+	}
+	if versioned && agg.Version == 0 {
+		agg.Version = 1 // without @v the version is 1
+	}
+	for _, c := range checks {
+		if err := c(); err != nil {
+			return err
 		}
 	}
 	if sup := agg.SupervisedBy; sup != nil {
@@ -598,7 +673,80 @@ func (p *parser) deadline(agg string) (*schema.Deadline, error) {
 	if len(dl.Values) == 0 {
 		return nil, p.errf(p.peek(), "aggregate %s: deadline %s: name at least one value it holds while", agg, name)
 	}
+	if dl.In, err = p.in("aggregate " + agg + ": deadline " + name); err != nil {
+		return nil, err
+	}
 	return dl, nil
+}
+
+// version reads the one version of a directive.
+func (p *parser) version(at token, what, dir string, args []string) (int, error) {
+	if t, ok := p.repeated[dir]; ok {
+		return 0, p.errf(t, "%s: @%s is given twice", what, dir)
+	}
+	if len(args) != 1 {
+		return 0, p.errf(at, "%s: @%s wants one version, e.g. @%s(2)", what, dir, dir)
+	}
+	v, err := schema.ParseVersion(args[0])
+	if err != nil {
+		return 0, p.errf(at, "%s: @%s: %v", what, dir, err)
+	}
+	return v, nil
+}
+
+// versions reads directives that must be exactly dirs, one version each, and
+// answers the versions in that order: `look @v(1)`, `migrate @from(1) @to(2)`.
+func (p *parser) versions(at token, what string, dirs ...string) ([]int, error) {
+	have, err := p.directives()
+	if err != nil {
+		return nil, err
+	}
+	for d := range have {
+		if !slices.Contains(dirs, d) {
+			return nil, p.errf(at, "%s: unknown directive @%s (it takes @%s)", what, d, strings.Join(dirs, ", @"))
+		}
+	}
+	out := make([]int, len(dirs))
+	for i, d := range dirs {
+		if out[i], err = p.version(at, what, d, have[d]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// in reads the optional `@in(1, 2)` after a loop's deadline, agent or
+// resource: the versions it belongs to.
+func (p *parser) in(what string) ([]int, error) {
+	at := p.peek()
+	dirs, err := p.directives()
+	if err != nil {
+		return nil, err
+	}
+	for d := range dirs {
+		if d != "in" {
+			return nil, p.errf(at, "%s: unknown directive @%s (it takes @in)", what, d)
+		}
+	}
+	args, ok := dirs["in"]
+	if !ok {
+		return nil, nil
+	}
+	if t, twice := p.repeated["in"]; twice {
+		return nil, p.errf(t, "%s: @in is given twice; name its versions in one, e.g. @in(1, 2)", what)
+	}
+	if len(args) == 0 {
+		return nil, p.errf(at, "%s: @in wants the versions it belongs to, e.g. @in(2)", what)
+	}
+	var out []int
+	for _, a := range args {
+		v, err := schema.ParseVersion(a)
+		if err != nil {
+			return nil, p.errf(at, "%s: @in: %v", what, err)
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 // agent parses `agent <name> { kind: "<kind>", deadline: <duration> }`:
@@ -647,6 +795,9 @@ func (p *parser) agent(agg string) (*schema.Agent, error) {
 	}
 	if ag.Deadline == "" {
 		return nil, p.errf(at, "aggregate %s: agent %s has no deadline: say how long the loop waits for it", agg, name)
+	}
+	if ag.In, err = p.in("aggregate " + agg + ": agent " + name); err != nil {
+		return nil, err
 	}
 	return ag, nil
 }
@@ -710,6 +861,10 @@ func (p *parser) resource(agg string) (schema.Resource, error) {
 	}
 	if r.Driver == "" {
 		return r, p.errf(at, "aggregate %s: resource %s requires a driver", agg, r.Name)
+	}
+	var err error
+	if r.In, err = p.in("aggregate " + agg + ": resource " + r.Name); err != nil {
+		return r, err
 	}
 	return r, nil
 }
@@ -1368,6 +1523,9 @@ func (p *parser) query(ent *schema.Entity) error {
 // re-arming an exhausted reaction as a timer up to 20 more times,
 // backing off between 5s and 5m, before it parks. A policy runs inside
 // the producing transaction and has neither.
+//
+// `process notify @v(2)` gives its version, and `react @v(1) { ... }` inside
+// it the reaction to the deliveries that began at another (ADR 0022).
 func (p *parser) reactor(into *[]*schema.Reactor, kind string) error {
 	p.next()
 	name, err := p.ident()
@@ -1381,8 +1539,16 @@ func (p *parser) reactor(into *[]*schema.Reactor, kind string) error {
 	}
 	r := &schema.Reactor{Name: name}
 	for d := range dirs {
-		if d != "from" && d != "retry" {
-			return p.errf(t, "%s %s: unknown directive @%s (a process takes @from, @retry)", kind, name, d)
+		if d != "from" && d != "retry" && d != "v" {
+			return p.errf(t, "%s %s: unknown directive @%s (a process takes @from, @retry, @v)", kind, name, d)
+		}
+	}
+	if args, ok := dirs["v"]; ok {
+		if kind != "process" {
+			return p.errf(t, "%s %s cannot declare @v — a %s runs inside the producing transaction and leaves no unfinished work", kind, name, kind)
+		}
+		if r.Version, err = p.version(t, "process "+name, "v", args); err != nil {
+			return err
 		}
 	}
 	if args, ok := dirs["retry"]; ok {
@@ -1418,46 +1584,96 @@ func (p *parser) reactor(into *[]*schema.Reactor, kind string) error {
 	if err := p.expect("{"); err != nil {
 		return err
 	}
+	var reacts []token
 	for !p.accept("}") {
-		if p.peek().text == "effect" {
-			t := p.next()
+		if t := p.peek(); t.text == "react" {
 			if kind != "process" {
-				return p.errf(t, "%s %s cannot declare effects — external calls belong in a process", kind, name)
+				return p.errf(t, "%s %s cannot declare react — only a process carries other versions", kind, name)
 			}
-			effect, err := p.ident()
+			c, err := p.react(name)
 			if err != nil {
 				return err
 			}
-			r.Effects = append(r.Effects, effect)
-			dirs, err := p.directives()
-			if err != nil {
-				return err
-			}
-			for d, args := range dirs {
-				if d != "idempotent" || len(args) > 0 {
-					return p.errf(t, "effect %s: unknown directive @%s (effects take @idempotent)", effect, d)
-				}
-				r.Idempotent = append(r.Idempotent, effect)
-			}
+			r.Carried = append(r.Carried, c)
+			reacts = append(reacts, t)
 			continue
 		}
-		if err := p.expect("on"); err != nil {
+		if err := p.reaction(kind, name, &r.Subscriptions, &r.Effects, &r.Idempotent); err != nil {
 			return err
 		}
-		evt, err := p.eventRef()
+	}
+	if len(reacts) > 0 && r.Version == 0 {
+		r.Version = 1 // without @v the version is 1
+	}
+	for i, t := range reacts {
+		if err := r.CheckReact(i); err != nil {
+			return p.errf(t, "process %s: %v", name, err)
+		}
+	}
+	*into = append(*into, r)
+	return nil
+}
+
+// react parses `react @v(1) { ... }`: what a process does with the deliveries
+// that began at another version.
+func (p *parser) react(process string) (*schema.Reaction, error) {
+	t := p.next()
+	vs, err := p.versions(t, "process "+process+": react", "v")
+	if err != nil {
+		return nil, err
+	}
+	c := &schema.Reaction{Version: vs[0]}
+	if err := p.expect("{"); err != nil {
+		return nil, err
+	}
+	for !p.accept("}") {
+		if err := p.reaction("process", process, &c.Subscriptions, &c.Effects, &c.Idempotent); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// reaction parses one line of a policy, a process or a react block: an
+// `on` or an `effect`.
+func (p *parser) reaction(kind, name string, subs *[]*schema.Subscription, effects, idempotent *[]string) error {
+	if p.peek().text == "effect" {
+		t := p.next()
+		if kind != "process" {
+			return p.errf(t, "%s %s cannot declare effects — external calls belong in a process", kind, name)
+		}
+		effect, err := p.ident()
 		if err != nil {
 			return err
 		}
-		sub := &schema.Subscription{Event: evt}
-		if p.accept("->") {
-			sub.Dispatches, err = p.identList()
-			if err != nil {
-				return err
-			}
+		*effects = append(*effects, effect)
+		dirs, err := p.directives()
+		if err != nil {
+			return err
 		}
-		r.Subscriptions = append(r.Subscriptions, sub)
+		for d, args := range dirs {
+			if d != "idempotent" || len(args) > 0 {
+				return p.errf(t, "effect %s: unknown directive @%s (effects take @idempotent)", effect, d)
+			}
+			*idempotent = append(*idempotent, effect)
+		}
+		return nil
 	}
-	*into = append(*into, r)
+	if err := p.expect("on"); err != nil {
+		return err
+	}
+	evt, err := p.eventRef()
+	if err != nil {
+		return err
+	}
+	sub := &schema.Subscription{Event: evt}
+	if p.accept("->") {
+		sub.Dispatches, err = p.identList()
+		if err != nil {
+			return err
+		}
+	}
+	*subs = append(*subs, sub)
 	return nil
 }
 

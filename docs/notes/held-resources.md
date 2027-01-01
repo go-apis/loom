@@ -265,7 +265,7 @@ that knew at `Start` does.
 | `ResourceDrivers` | Drivers by the name the schema uses. `New` refuses a missing one. It warns of one no resource names, which only serves [what is still held](#change-the-schema-a-driver-or-the-build) | required with resources |
 | `ResourceInstallationID` | A UUID that is this installation's alone and never changes | required with resources |
 | `ResourceRunner` | Lets this client call the drivers. At least one running client needs it ([which replicas](#which-replicas-need-resourcerunner)). Without any, intents are only recorded, and a loop that holds a started resource cannot end | off |
-| `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock | required with a local driver |
+| `ResourceStateDir` | Absolute, persistent directory on this host with the controller's lock, held until [`Client.Close`](shutdown.md) returns `nil` | required with a local driver |
 | `ResourceHostID` | This host's name, stable and unique | required with a local driver on PostgreSQL |
 | `ResourceSecretRefs` | Aliases that specs may name | none |
 | `ResourceFreshness` | How old an observation may be at a look before it is refreshed | `LoopSoon` (1s) |
@@ -357,16 +357,17 @@ On PostgreSQL a client keeps these connections of its pool, and works with the r
 | Kept | When |
 | --- | --- |
 | One to `LISTEN` | always |
-| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt` |
+| One for the process lease | while it leads the processes. It can if the service has a process of its own events, or the client has `RedriveLadder`, `OnDeadLetter`, `OnRunnerLag` or `OnEffectInDoubt`, or if an earlier build left an unfinished delivery of such an event |
 | One for the resource lease | while it leads the resource work. It can with `ResourceRunner` and no local driver in use |
 
-If a pool has no more than that, everything in the client waits for ever. So `Start`
-of a client with `ResourceRunner` refuses such a pool and names the smallest
-`MaxConns` that works: **4** for a runner that can hold both leases, **3** for one that
-can hold one of them. A runner whose service has no resources yet is counted as if it
-had. This is the least that works, not a good size, because all work then takes turns
-on one connection. The check knows of one client: if several share a pool, add up
-what each keeps. Other clients are not checked.
+If a pool has no more than that, everything in the client waits for ever. Each timer
+that fires and each process that reacts may hold one too. So `Start` refuses a pool without
+room for these, the timers and process steps that are set, and one more, and names the smallest
+`MaxConns` that works. With the default settings that is **5** for a runner that can hold both leases, and **4** for one that can hold
+one of them ([the count](../cloud-run.md#postgres-connections)). A runner whose service
+has no resources yet is counted as if it had. This is the least that works, not a good
+size, because all other work then takes turns on one connection. The check knows of one
+client: if several share a pool, add up what each needs.
 
 **If no runner is there,** a client without `ResourceRunner` logs
 `resource work is due and no client does it` as a warning, one to two minutes
@@ -883,7 +884,8 @@ everything started since the backup looks orphaned, `reconcile --trust` is
 [audit export](#audit-export) at hand. If the old store can still be read, export
 it once more before you replace it.
 
-1. Stop every controller of the service. Set `ResourceSweepCleanup` to false.
+1. Stop every controller of the service ([`Client.Close`](shutdown.md) says when one
+   has stopped). Set `ResourceSweepCleanup` to false.
    Wait until no start that they sent can still take effect. One that lands after
    `--trust` runs beside the attempt that its loop then opens, and is only
    reported as a suspected orphan.

@@ -1,0 +1,37 @@
+# The top-level tests that may take longer than 5 seconds on their own: the limit
+# in seconds, the package and the test. suite.sh warns of a test over its limit, and
+# fails over twice the limit. Each limit is 1.25 times the slowest run seen when this
+# list was made. Lower it when the test gets faster, and take the line out at 5
+# seconds. Never raise it to get a run without warnings: docs/notes/test-suites.md.
+24 ./internal/e2e TestAProcessPassesIgnoredEventsInOneWrite
+21 ./internal/e2e TestAHeldResourceWithoutALoopIsReported
+19 . TestALetterKeepsTheVersionOfItsDelivery
+18 ./internal/e2e TestWorkflowVersionUpgrade
+16 . TestTimersAndStepsShareThePool
+16 . TestWorkflowVersionsCountsOldLetters
+15 . TestDismissRacesARedrive
+15 . TestWorkflowVersionLegacyDelivery
+15 ./internal/e2e TestAHeldResourceWithALoopRaisesNoAlarm
+15 ./loomtest TestWorkflowG04Acceptance
+13 . TestAnOldBuildCannotLeaveAHold
+13 . TestResourceDueQueryPlan
+13 ./internal/e2e TestAWatchedExitWakesTheLoop
+12 . TestWorkflowVersionDeliveryKeepsItsVersion
+12 ./cli/resources TestResourceRunbook
+13 ./internal/e2e TestARenamedDriverIsNotSilent
+12 ./internal/e2e TestARunnerWithoutADriverYields
+11 ./internal/e2e TestWorkflowVersionElectionIsUnchanged
+10 ./gen TestEachDeclarationHasItsOwnBinding
+9 . TestResourceLaunchClaims
+9 ./internal/e2e TestMigrateGivesUpOnADeadlock
+9 ./internal/e2e TestSchedulesKeepTicking
+8 . TestResourceFaultSchedules
+8 . TestTwoLettersOfADeliveryMakeOneCall
+8 . TestWorkflowW05CrashWithLiveSubmissionLease
+8 ./internal/e2e TestACrashDuringStartWaitsForItsClaim
+8 ./internal/e2e TestWorkflowVersionRollback
+7 . TestAProvenRefusalSurvivesALostCommit
+7 ./gen TestEveryAcceptedReactorCompiles
+7 ./internal/e2e TestResourcesOnRealTime
+6 . TestResourceObservationLoss
+6 ./internal/e2e TestTheFirstCompleteSweepIsReported
