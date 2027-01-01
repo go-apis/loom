@@ -119,7 +119,7 @@ func (b *builder) objectFor(name string, sample any) (*gql.Object, error) {
 		// column added by migration is NULL for rows written before it
 		// existed — a NonNull here made those rows unreadable.
 		gqlFields[f.camel] = &gql.Field{Type: out, Description: b.docs[name+"."+f.snake],
-			Resolve: guarded(name, f.camel, b.fieldRules[name][f.snake], mapField(f.snake))}
+			Resolve: guarded(name, f.camel, b.fieldRules[name][f.snake], listField(f.snake, out, false))}
 	}
 	obj := gql.NewObject(gql.ObjectConfig{Name: name, Fields: gqlFields, Description: b.docs[name]})
 	b.types[name] = &typeEntry{obj: obj, fields: sig}
@@ -142,6 +142,53 @@ func mapField(key string) gql.FieldResolveFn {
 		}
 		return src[key], nil
 	}
+}
+
+// listField is mapField for a field of type t. A Go slice without a value is
+// stored as JSON null, so where the type promises a list, null is served as an
+// empty one: the field itself if it is required, and a list in a list always.
+// Served as null it was an error, and the object around it was lost. What is
+// stored in place of the object is no list, and stays that error.
+func listField(key string, t gql.Output, required bool) gql.FieldResolveFn {
+	depth := 0
+	for {
+		if n, ok := t.(*gql.NonNull); ok {
+			t = n.OfType
+		}
+		l, ok := t.(*gql.List)
+		if !ok {
+			break
+		}
+		t = l.OfType
+		depth++
+	}
+	if depth == 0 || depth == 1 && !required {
+		return mapField(key)
+	}
+	return func(p gql.ResolveParams) (any, error) {
+		src, _ := p.Source.(map[string]any)
+		if src == nil || src[key] == nil && !required {
+			return nil, nil
+		}
+		return fillLists(src[key], depth), nil
+	}
+}
+
+// fillLists puts an empty list for each null of v, a list of depth levels. It
+// changes nothing in place: a stored document may be shared.
+func fillLists(v any, depth int) any {
+	if v == nil {
+		return []any{}
+	}
+	items, ok := v.([]any)
+	if !ok || depth == 1 {
+		return v
+	}
+	out := make([]any, len(items))
+	for i, item := range items {
+		out[i] = fillLists(item, depth-1)
+	}
+	return out
 }
 
 // outputType maps a Go type to a GraphQL output, registering nested
@@ -216,10 +263,11 @@ func (b *builder) nestedObject(t reflect.Type) (*gql.Object, error) {
 		if err != nil {
 			return nil, err
 		}
+		resolve := listField(f.snake, out, !f.nullable)
 		if !f.nullable {
 			out = gql.NewNonNull(out)
 		}
-		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: mapField(f.snake), Description: b.docs[name+"."+f.snake]}
+		gqlFields[f.camel] = &gql.Field{Type: out, Resolve: resolve, Description: b.docs[name+"."+f.snake]}
 	}
 	obj := gql.NewObject(gql.ObjectConfig{Name: name, Fields: gqlFields, Description: b.docs[name]})
 	b.types[name] = &typeEntry{obj: obj, fields: sig}
