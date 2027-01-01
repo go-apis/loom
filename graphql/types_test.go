@@ -2,6 +2,7 @@ package graphql
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -251,15 +252,18 @@ func TestNestedInputWithoutTypeDefKeepsPointerRule(t *testing.T) {
 
 type sampleWithList struct {
 	Place sampleListNested `json:"place"`
+	Rows  [][]string       `json:"rows"`
 }
 
 type sampleListNested struct {
-	Label   string   `json:"label"`
-	Suburbs []string `json:"suburbs"`
+	Label   string     `json:"label"`
+	Suburbs []string   `json:"suburbs"`
+	Bands   [][]string `json:"bands"`
+	Other   *[]string  `json:"other"`
 }
 
-// A nested payload's list stored as null (a Go nil slice marshals to
-// null) is served as an empty list, not an error that empties the read.
+// A Go slice without a value is stored as null. Where the type promises a list
+// it is served as an empty one, and nowhere else.
 func TestNestedNullListServesEmpty(t *testing.T) {
 	b := &builder{types: map[string]*typeEntry{}}
 	obj, err := b.objectFor("SampleWithList", sampleWithList{})
@@ -267,21 +271,52 @@ func TestNestedNullListServesEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	var doc map[string]any
-	if err := json.Unmarshal([]byte(`{"id":"00000000-0000-0000-0000-000000000001","place":{"label":"x","suburbs":null}}`), &doc); err != nil {
-		t.Fatal(err)
-	}
 	schema, err := gql.NewSchema(gql.SchemaConfig{Query: gql.NewObject(gql.ObjectConfig{Name: "Query", Fields: gql.Fields{
 		"row": {Type: obj, Resolve: func(gql.ResolveParams) (any, error) { return doc, nil }},
 	}})})
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { label suburbs } } }"})
-	if len(res.Errors) > 0 {
-		t.Fatalf("errors: %v", res.Errors)
+	for _, c := range []struct{ name, stored, want string }{
+		{"null", `{"place":{"label":"x","suburbs":null,"bands":null}}`, `{"place":{"bands":[],"label":"x","other":null,"suburbs":[]},"rows":null}`},
+		{"no key, as in a document from before the field", `{"place":{"label":"x"}}`, `{"place":{"bands":[],"label":"x","other":null,"suburbs":[]},"rows":null}`},
+		{"null in a list", `{"place":{"label":"x","suburbs":["a"],"bands":[["A"],null,["B"]]},"rows":[null,["C"]]}`,
+			`{"place":{"bands":[["A"],[],["B"]],"label":"x","other":null,"suburbs":["a"]},"rows":[[],["C"]]}`},
+		{"no object", `{"place":"legacy"}`, ``},
+		{"no list", `{"place":{"label":"x","suburbs":"a","bands":[]}}`, ``},
+		{"null in a list of strings", `{"place":{"label":"x","suburbs":["a",null],"bands":[]}}`, ``},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc = nil
+			if err := json.Unmarshal([]byte(c.stored), &doc); err != nil {
+				t.Fatal(err)
+			}
+			res := gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { label suburbs bands other } rows } }"})
+			if c.want == "" {
+				res = gql.Do(gql.Params{Schema: schema, RequestString: "{ row { place { suburbs } } }"})
+				if len(res.Errors) == 0 {
+					t.Fatalf("served without an error: %v", res.Data)
+				}
+				return
+			}
+			if len(res.Errors) > 0 {
+				t.Fatalf("errors: %v", res.Errors)
+			}
+			if got, _ := json.Marshal(res.Data); string(got) != `{"row":`+c.want+`}` {
+				t.Fatalf("got %s, want %s", got, c.want)
+			}
+			if after, _ := json.Marshal(doc); !jsonEqual(t, string(after), c.stored) {
+				t.Fatalf("the document was changed: %s", after)
+			}
+		})
 	}
-	got, _ := json.Marshal(res.Data)
-	if want := `{"row":{"place":{"label":"x","suburbs":[]}}}`; string(got) != want {
-		t.Fatalf("got %s, want %s", got, want)
+}
+
+func jsonEqual(t *testing.T, a, b string) bool {
+	t.Helper()
+	var x, y any
+	if err := errors.Join(json.Unmarshal([]byte(a), &x), json.Unmarshal([]byte(b), &y)); err != nil {
+		t.Fatal(err)
 	}
+	return reflect.DeepEqual(x, y)
 }
