@@ -63,5 +63,7 @@ gcs.New(ctx, gcs.Config{ /* … */
   match and fall back to a full 200 (this is still correct).
 - Signing uses the GCS XML endpoint (`DownloadEndpoint`, default
   `https://storage.googleapis.com`) and path-style S3 URLs. Bucket CORS
-  must allow GET from UI origins for in-browser fetches.
+  must allow GET from UI origins for in-browser fetches. If the service has
+  another origin than the UI, the redirected fetch says `Origin: null`, which
+  a rule that names the UI refuses ([what to do](cors.md#what-it-does-not-do)).
 - The gateway handler accepts only GET (not HEAD).

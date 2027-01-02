@@ -69,6 +69,13 @@ var Rules = []Rule{
 		Since:   "unreleased",
 		Advice:  "a ledger moves an amount between two accounts in one transaction, counts a transfer once however often it is asked for, and keeps failures and returns as steps; a number in a state has none of these",
 	},
+	{
+		ID:      "hand-written-cors",
+		Pattern: "a handler that sets Access-Control-Allow-Origin",
+		Feature: "cors.New around the mux",
+		Since:   "v0.228.0",
+		Advice:  "it allows what each surface of Loom needs from a browser app, and refuses at the start the usual mistakes in an origin; a service that lets each tenant name its own origins keeps its code",
+	},
 }
 
 // Finding is one place a rule matched.
@@ -151,7 +158,7 @@ func finding(id, file string, line, start, lines int, what string) Finding {
 	return Finding{Rule: id, File: filepath.ToSlash(file), Line: line, Start: start, Lines: lines, Feature: ruleByID(id).Feature, What: what}
 }
 
-// scanGo finds ticker goroutines and loom.After calls. A file's import
+// scanGo finds ticker goroutines, loom.After calls and CORS written by hand. A file's import
 // name for loom is whatever it imports github.com/go-apis/loom as.
 func scanGo(path, rel string) ([]Finding, error) {
 	fset := token.NewFileSet()
@@ -173,9 +180,6 @@ func scanGo(path, rel string) ([]Finding, error) {
 			timeName = orDefault(local, "time")
 		}
 	}
-	if loomName == "" && timeName == "" {
-		return nil, nil
-	}
 	var out []Finding
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -188,7 +192,8 @@ func scanGo(path, rel string) ([]Finding, error) {
 		if fn.Recv != nil && len(fn.Recv.List) > 0 {
 			name = recvName(fn.Recv.List[0].Type) + "." + name
 		}
-		tickerSeen := false
+		tickerSeen, corsSeen := false, false
+		answers := responseHeaders(fn.Body)
 		reactsToTick := sigMentions(fn.Type, "Tick")
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -198,6 +203,10 @@ func scanGo(path, rel string) ([]Finding, error) {
 			sel, ok := call.Fun.(*ast.SelectorExpr)
 			if !ok {
 				return true
+			}
+			if !corsSeen && setsAllowOrigin(sel, call.Args, answers) {
+				corsSeen = true
+				out = append(out, finding("hand-written-cors", rel, fset.Position(call.Pos()).Line, start, span, name+" answers CORS by hand"))
 			}
 			pkg, ok := sel.X.(*ast.Ident)
 			if !ok {
@@ -225,6 +234,60 @@ func scanGo(path, rel string) ([]Finding, error) {
 		})
 	}
 	return out, nil
+}
+
+// setsAllowOrigin reports whether a call is Set or Add of
+// Access-Control-Allow-Origin, by that name, on the header of an answer:
+// w.Header() itself, or a variable in answers.
+func setsAllowOrigin(sel *ast.SelectorExpr, args []ast.Expr, answers map[string]bool) bool {
+	if sel.Sel.Name != "Set" && sel.Sel.Name != "Add" || len(args) != 2 {
+		return false
+	}
+	if v, ok := sel.X.(*ast.Ident); !isHeaderCall(sel.X) && (!ok || !answers[v.Name]) {
+		return false
+	}
+	lit, ok := args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	name, err := strconv.Unquote(lit.Value)
+	return err == nil && strings.EqualFold(name, "Access-Control-Allow-Origin")
+}
+
+// responseHeaders is the name of every variable of a function that is given a
+// w.Header(). It goes by the name alone: this is advice, and no type is known.
+func responseHeaders(body *ast.BlockStmt) map[string]bool {
+	out := map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch a := n.(type) {
+		case *ast.AssignStmt:
+			for i, e := range a.Rhs {
+				if i >= len(a.Lhs) {
+					break // a file that parses need not compile
+				}
+				if v, ok := a.Lhs[i].(*ast.Ident); ok && isHeaderCall(e) {
+					out[v.Name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			for i, e := range a.Values {
+				if i < len(a.Names) && isHeaderCall(e) {
+					out[a.Names[i].Name] = true
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func isHeaderCall(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Header"
 }
 
 // literalType is the type name of a command written as &pkg.T{...} or

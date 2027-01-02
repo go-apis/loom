@@ -482,6 +482,23 @@ runs no policies.
   or warm the cache first with `go mod download all` in the module it
   will tidy.
 
+## A browser app of another origin needs `cors.New`
+
+Wrap the whole mux, outside the authentication, and check the error:
+
+```go
+h, err := cors.New(cors.Config{Origins: []string{"https://app.example.com"}}, mux)
+if err != nil { … }
+http.ListenAndServe(addr, h)
+```
+
+It covers GraphQL, subscriptions, MCP, files and REST. Write no CORS middleware
+of your own, unless each tenant names its own origins; `go tool loom adopt` finds
+one (rule `hand-written-cors`). Prefer a bearer token. `Credentials` is for
+callers known by a cookie, and only if app and service are on one site: the
+cookie is `SameSite=Strict` and the app fetches with `credentials: "include"`
+(docs/notes/cors.md, "With cookies").
+
 ## When the generated code does not compile
 
 - `X redeclared` in `loomgen/`: a reactor collides with an

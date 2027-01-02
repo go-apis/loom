@@ -2102,6 +2102,15 @@ mux.Handle("/files", loomgraphql.Protect(auth, loomgraphql.Files(...)))
 mux.Handle("/streams/", http.StripPrefix("/streams", loomgraphql.Protect(auth, loomgraphql.Streams(...))))
 ```
 
+A browser app of another origin needs one more line, outside all of this
+([CORS](docs/notes/cors.md)):
+
+```go
+h, err := cors.New(cors.Config{Origins: []string{"https://app.example.com"}}, mux)
+if err != nil { log.Fatal(err) }
+http.ListenAndServe(":8080", h)
+```
+
 The gateway also ships a generated admin UI — a self-contained page
 that introspects the schema at load time and builds itself from it, so
 there is nothing to regenerate and nothing to drift:

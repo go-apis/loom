@@ -498,6 +498,9 @@ In this order, for the service that goes back: here `orders`, so put its name in
 
 ### Added
 
+- **`cors.New` lets browser apps of other origins call a service** ([CORS](docs/notes/cors.md)). One wrapper around the mux covers the GraphQL gateway, subscriptions, the MCP
+  server, files and `cli.HTTPHandler()`. It answers the browser's preflight before the authentication, and it returns an error for the usual mistakes in an
+  origin, and for every origin together with cookies. Nothing changes for a service that does not use it. `loom adopt` finds CORS written by hand (`hand-written-cors`).
 - **`ledger` in the schema** ([ADR 0023](docs/adr/0023-a-transfer-is-a-stream-and-balances-are-written-with-it.md)), for money, credits or
   stock: a unit, accounts, and transfers that move an amount from one account to another. `loom generate`
   writes `<ledger>_ledger_gen.go` with a type for each account, a command for each transfer, the commands

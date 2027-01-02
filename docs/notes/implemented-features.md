@@ -79,6 +79,8 @@ This does not replace idempotent effects for simultaneous process deliveries.
 - [Range reads and signed downloads](downloads.md) work with the directory,
   GCS and S3 stores. Signing requires remote-store configuration. Keep the
   service API private and authorize callers before issuing a URL.
+- [`cors.New`](cors.md) lets browser apps of the origins you name call every
+  surface of a service.
 - [Performance](perfui.md) charts local rates, step durations, errors and
   sampled lag for up to one hour. It is not durable fleet history.
 - The Issues tab now rebuilds online with progress and cancellation. The

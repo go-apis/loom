@@ -32,11 +32,12 @@ var sectionsBefore = []string{
 }
 
 // sectionsAdded are the new headings: a service's @loop aggregates, the
-// waits they keep and the resources they hold, and ledgers.
+// waits they keep and the resources they hold, ledgers, and browser apps.
 var sectionsAdded = []string{
 	"## `@loop` aggregates and waits",
 	"## A container or process a loop owns is a held resource",
 	"## Money, credits and stock are a ledger",
+	"## A browser app of another origin needs `cors.New`",
 }
 
 func TestSkillKeepsItsSections(t *testing.T) {
@@ -64,6 +65,7 @@ func TestSkillNamesTheFeatureForEachAdoptRule(t *testing.T) {
 		{"self-rearming-timer", "schedule"},
 		{"timer-policy", "@loop"},
 		{"hand-kept-balance", "`ledger`"},
+		{"hand-written-cors", "`cors.New`"},
 	} {
 		if !strings.Contains(out, rule.id) {
 			t.Errorf("skill never names adopt rule %q", rule.id)
