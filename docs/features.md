@@ -695,6 +695,22 @@ with `initialize` and `Mcp-Session-Id`, keep working.
 Makes unnecessary: session affinity or sticky routing in front of a
 service's MCP endpoint.
 
+### Browser apps of another origin: `cors.New`
+
+**Since** v0.228.0 · **adopt rule** `hand-written-cors`
+
+One wrapper around the mux lets the browser apps that you name call every
+surface: GraphQL, subscriptions, MCP, files and REST. It answers the
+preflight before authentication, allows the headers that Loom reads (all but
+`X-Actor`), and refuses at the start the usual mistakes in an origin. See [CORS](notes/cors.md).
+
+Makes unnecessary: a CORS middleware in each service, and the lists of
+methods and headers in it that fall behind what Loom serves. A service whose
+tenants each name their own origins keeps its own. The rule looks for `Set` or `Add`
+of the header by its name, on a `w.Header()`, in a function. It goes by names
+and not by types, and does not see a constant, an assignment to the map, or
+a handler in a package variable.
+
 ## Running
 
 ### Generations and the process lease

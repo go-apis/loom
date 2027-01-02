@@ -13,7 +13,8 @@ const fixture = "testdata/repo"
 // TestAdoptFindsEachRule: one finding per rule in the fixture, at the
 // right place, with the feature to use and the span it covers; tests,
 // generated code, vendor, a ticker read once, a one-shot loom.After, a
-// policy that is not a timer and a balance that is only received are left alone.
+// policy that is not a timer, a balance that is only received and a CORS header
+// that is read, or set on something that is no answer, are left alone.
 func TestAdoptFindsEachRule(t *testing.T) {
 	got, err := Scan(fixture)
 	if err != nil {
@@ -28,6 +29,8 @@ func TestAdoptFindsEachRule(t *testing.T) {
 		{"self-rearming-timer", "svc/watch.go", 16, 3, "schedule"},
 		{"timer-policy", "svc/schema/order.loom", 6, 4, "@loop"},
 		{"hand-kept-balance", "svc/schema/order.loom", 19, 7, "ledger"},
+		{"hand-written-cors", "svc/web.go", 12, 9, "cors.New"},
+		{"hand-written-cors", "svc/web.go", 22, 4, "cors.New"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("found %d, want %d: %+v", len(got), len(want), got)
